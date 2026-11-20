@@ -6,7 +6,11 @@ Last update: 2026-11-20, office PC.
 
 ## Next step
 
-Decide whether a CUDA pack is offered at all: the corrected measurement shows Vulkan and CUDA equally fast on the office NVIDIA card (see [TECH-CHECK.md](TECH-CHECK.md)). Then continue with M3 (preview model on mixed speech) and M10 (refinement prompt and model). The feature interview follows after the measurements.
+On the home PC: measure CUDA against Vulkan (M1). The steps are in [tools/measure/README.md](../tools/measure/README.md) and take about 15 minutes plus a 509 MB download. Close the old Trispr Flow app and every other GPU app first. Write the numbers into [TECH-CHECK.md](TECH-CHECK.md) under "Measured" and into the decisions table.
+
+After that, in any order: M3 (preview model on mixed German and English speech), M10 (refinement prompt and model on real dictations), M5 (microphone start delay), M7 (hooks only after a paste). The feature interview follows after the measurements.
+
+Local leftovers on the office PC, not in git: `spikes/` (11 GB: llama-server, two models, the overlay spike with its build folder). Safe to delete; the README in `tools/measure` rebuilds what is needed.
 
 ## Done
 
@@ -14,6 +18,7 @@ Decide whether a CUDA pack is offered at all: the corrected measurement shows Vu
 - 2026-11-20: Name decided: Trispr Flow Lite.
 - 2026-11-20: Icon decided: TF monogram with a LITE line ([design/icons/final](../design/icons/final)).
 - 2026-11-20: Repository created.
+- 2026-11-20: Measured: VRAM with capped context (M11). Corrected the CUDA against Vulkan result: equally fast on the office NVIDIA card.
 - 2026-11-20: Measured: llama-server on Intel and NVIDIA (M4), overlay click without focus and overlay memory (M9, M6).
 - 2026-11-20: Technical check, research part finished for T1 to T4 and T9 to T14. First measurement done ([TECH-CHECK.md](TECH-CHECK.md)).
 
@@ -21,7 +26,7 @@ Decide whether a CUDA pack is offered at all: the corrected measurement shows Vu
 
 Write the result in one line next to each item when it is answered.
 
-- [x] T1 Whisper as child process or in-process: child process; Vulkan standard; CUDA pack open again
+- [x] T1 Whisper as child process or in-process: child process; Vulkan standard, CUDA on demand; second measurement on the home PC open (M1)
 - [ ] T2 Live transcript: removable module, must handle mixed German and English; to be tried (M3)
 - [x] T3 VAD: VAD built into whisper.cpp; no native OS VAD exists
 - [x] T4 Ollama or llama.cpp server: llama-server; measured, 0.5 s per dictation on NVIDIA with Vulkan
@@ -66,7 +71,7 @@ Not started. Open topics collected so far:
 - The app installs only component versions that were merged into the manifest, never upstream "latest" directly.
 - The installer assumes a bare system.
 - The old repository stays untouched as a reference.
-- Vulkan is the standard engine. A GPU is required. Whether a CUDA pack exists is open again.
+- Vulkan is the standard engine. A GPU is required. CUDA stays available as an on-demand pack; the home PC measurement (M1) shows whether it is worth anything.
 - The overlay webview stays alive while the app runs.
 - Refinement runs on llama-server, not Ollama.
 - Updates come from a public repository that holds only releases.

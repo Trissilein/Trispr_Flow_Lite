@@ -6,7 +6,7 @@ Started 2026-11-20. This file records what was found for each question in [PLAN.
 
 | # | Question | Result | Basis | State |
 |---|---|---|---|---|
-| T1 | Whisper as child process or in-process | Child process (`whisper-server`). Vulkan is the standard engine. Whether a CUDA pack is offered at all is open again after the corrected measurement. | research and measured | CUDA question reopened |
+| T1 | Whisper as child process or in-process | Child process (`whisper-server`). Vulkan is the standard engine. CUDA stays available as an on-demand pack. | research and measured | decided; second measurement on the home PC open |
 | T2 | Live transcript | Separate small preview model, built as a removable module. Must handle mixed German and English. | research | to be tried |
 | T3 | VAD | No usable native VAD on Windows or macOS. Use the VAD built into whisper.cpp. | research | proposed |
 | T4 | Refinement runtime | `llama-server` from llama.cpp instead of Ollama. Half a second per dictation on NVIDIA with Vulkan. | measured | decided |
@@ -262,4 +262,5 @@ Proposed layout for Trispr Flow Lite:
 | 2026-11-20 | Refinement runs on `llama-server`. Ollama is dropped. |
 | 2026-11-20 | Updates come from a public repository that holds only releases. |
 | 2026-11-20 | A GPU is required. There is no CPU fallback. |
+| 2026-11-20 | After the corrected measurement: CUDA stays as an on-demand pack. It is measured again on the home PC before more work goes into it. |
 | 2026-11-20 | The overlay is a webview that stays alive while the app runs. About 90 MB are accepted. |
