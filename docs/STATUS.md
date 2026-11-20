@@ -6,7 +6,7 @@ Last update: 2026-11-20, office PC.
 
 ## Next step
 
-Continue the technical check with the measurements M1 to M9 in [TECH-CHECK.md](TECH-CHECK.md). Start with M9 (overlay click without focus) and M4 (`llama-server`). The feature interview follows after the measurements.
+Decide T6 (overlay memory: keep the webview alive, create it on demand, or draw natively), then continue with the open measurements in [TECH-CHECK.md](TECH-CHECK.md): M3 (preview model on mixed speech), M10 (refinement prompt and model), M11 (VRAM with capped context). The feature interview follows after the measurements.
 
 ## Done
 
@@ -14,6 +14,7 @@ Continue the technical check with the measurements M1 to M9 in [TECH-CHECK.md](T
 - 2026-11-20: Name decided: Trispr Flow Lite.
 - 2026-11-20: Icon decided: TF monogram with a LITE line ([design/icons/final](../design/icons/final)).
 - 2026-11-20: Repository created.
+- 2026-11-20: Measured: llama-server on Intel and NVIDIA (M4), overlay click without focus and overlay memory (M9, M6).
 - 2026-11-20: Technical check, research part finished for T1 to T4 and T9 to T14. First measurement done ([TECH-CHECK.md](TECH-CHECK.md)).
 
 ## Technical check
@@ -23,16 +24,16 @@ Write the result in one line next to each item when it is answered.
 - [x] T1 Whisper as child process or in-process: child process; Vulkan standard, CUDA optional
 - [ ] T2 Live transcript: removable module, must handle mixed German and English; to be tried (M3)
 - [x] T3 VAD: VAD built into whisper.cpp; no native OS VAD exists
-- [x] T4 Ollama or llama.cpp server: llama-server; practical test open (M4)
+- [x] T4 Ollama or llama.cpp server: llama-server; measured, 0.5 s per dictation on NVIDIA with Vulkan
 - [ ] T5 Microphone open permanently or on key press
-- [ ] T6 Overlay as webview or native window
+- [ ] T6 Overlay as webview or native window: webview works without taking focus, costs about 90 MB; decision open
 - [ ] T7 Stay on Tauri 2
 - [ ] T8 Hooks for vocabulary learning
 - [x] T9 App update mechanism: Tauri updater, public releases-only repository
 - [x] T10 Interface reference (Wispr Flow and others): done, input for the feature interview
 - [x] T11 Component updates through the manifest: signed manifest, small own updater
 - [x] T12 Outdated and vulnerable components: Dependabot plus one own weekly CI job
-- [ ] T13 Model swap: built into llama-server; to be tried (M4)
+- [x] T13 Model swap: works in llama-server without own code; Whisper side not tried
 - [x] T14 Installer on a bare system, CUDA reinstall: causes found, new layout proposed; VM tests open (M8)
 
 ## Feature interview
