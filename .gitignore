@@ -1,12 +1,3 @@
-# Codex working files from the icon run
-design/icons/codex-run.log
-design/icons/.build-icons.ps1
-design/icons/A/
-design/icons/B/
-design/icons/C/
-design/icons/contact-sheet.png
-design/icons/NOTES.md
-
 node_modules/
 dist/
 target/
