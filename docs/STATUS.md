@@ -6,7 +6,7 @@ Last update: 2026-11-20, office PC.
 
 ## Next step
 
-Decide T6 (overlay memory: keep the webview alive, create it on demand, or draw natively), then continue with the open measurements in [TECH-CHECK.md](TECH-CHECK.md): M3 (preview model on mixed speech), M10 (refinement prompt and model), M11 (VRAM with capped context). The feature interview follows after the measurements.
+Decide whether a CUDA pack is offered at all: the corrected measurement shows Vulkan and CUDA equally fast on the office NVIDIA card (see [TECH-CHECK.md](TECH-CHECK.md)). Then continue with M3 (preview model on mixed speech) and M10 (refinement prompt and model). The feature interview follows after the measurements.
 
 ## Done
 
@@ -21,12 +21,12 @@ Decide T6 (overlay memory: keep the webview alive, create it on demand, or draw 
 
 Write the result in one line next to each item when it is answered.
 
-- [x] T1 Whisper as child process or in-process: child process; Vulkan standard, CUDA optional
+- [x] T1 Whisper as child process or in-process: child process; Vulkan standard; CUDA pack open again
 - [ ] T2 Live transcript: removable module, must handle mixed German and English; to be tried (M3)
 - [x] T3 VAD: VAD built into whisper.cpp; no native OS VAD exists
 - [x] T4 Ollama or llama.cpp server: llama-server; measured, 0.5 s per dictation on NVIDIA with Vulkan
 - [ ] T5 Microphone open permanently or on key press
-- [ ] T6 Overlay as webview or native window: webview works without taking focus, costs about 90 MB; decision open
+- [x] T6 Overlay as webview or native window: webview, kept alive, about 90 MB accepted
 - [ ] T7 Stay on Tauri 2
 - [ ] T8 Hooks for vocabulary learning
 - [x] T9 App update mechanism: Tauri updater, public releases-only repository
@@ -66,7 +66,8 @@ Not started. Open topics collected so far:
 - The app installs only component versions that were merged into the manifest, never upstream "latest" directly.
 - The installer assumes a bare system.
 - The old repository stays untouched as a reference.
-- Vulkan is the standard engine, CUDA an optional pack. A GPU is required.
+- Vulkan is the standard engine. A GPU is required. Whether a CUDA pack exists is open again.
+- The overlay webview stays alive while the app runs.
 - Refinement runs on llama-server, not Ollama.
 - Updates come from a public repository that holds only releases.
 - Live transcript is a removable module and must handle mixed German and English.

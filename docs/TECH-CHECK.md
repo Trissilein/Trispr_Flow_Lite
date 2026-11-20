@@ -6,12 +6,12 @@ Started 2026-11-20. This file records what was found for each question in [PLAN.
 
 | # | Question | Result | Basis | State |
 |---|---|---|---|---|
-| T1 | Whisper as child process or in-process | Child process (`whisper-server`). Vulkan is the standard engine, CUDA an optional pack. | research and measured | decided |
+| T1 | Whisper as child process or in-process | Child process (`whisper-server`). Vulkan is the standard engine. Whether a CUDA pack is offered at all is open again after the corrected measurement. | research and measured | CUDA question reopened |
 | T2 | Live transcript | Separate small preview model, built as a removable module. Must handle mixed German and English. | research | to be tried |
 | T3 | VAD | No usable native VAD on Windows or macOS. Use the VAD built into whisper.cpp. | research | proposed |
 | T4 | Refinement runtime | `llama-server` from llama.cpp instead of Ollama. Half a second per dictation on NVIDIA with Vulkan. | measured | decided |
 | T5 | Microphone open permanently | Not started. | | open |
-| T6 | Overlay as webview or native | Webview works without taking focus and costs about 90 MB once created. | measured | needs decision |
+| T6 | Overlay as webview or native | Webview, kept alive while the app runs. Costs about 90 MB. | measured | decided |
 | T7 | Stay on Tauri 2 | Yes. Tauri 3 is still alpha. Idle memory not measured yet. | research | proposed |
 | T8 | Hooks for vocabulary learning | Not started. | | open |
 | T9 | App update | Tauri updater with an unsigned per-user install. Downloads come from a public repository that holds only releases. | research | decided |
@@ -25,21 +25,24 @@ Started 2026-11-20. This file records what was found for each question in [PLAN.
 
 Machine: Intel Core Ultra 7 265H, NVIDIA RTX PRO 2000 (8 GB, driver 621.24), Intel Arc Pro 140T, 32 GB RAM. Model `ggml-large-v3-turbo` (1.5 GB, not quantized). Warm `whisper-server`, three clips of 2 to 5 seconds, five requests each after one warm-up. Times are the full HTTP request.
 
-| Engine | Device | Time per dictation |
-|---|---|---|
-| CUDA 13 (engine from the old dev folder) | NVIDIA | 0.18 to 0.27 s |
-| Vulkan (pinned 1.9.5) | NVIDIA | 0.66 to 0.72 s |
-| Vulkan (pinned 1.9.5) | Intel Arc | 0.77 to 0.92 s |
-| CPU only (pinned 1.9.5, `-ng`) | CPU | 13.4 to 14.2 s |
+| Engine | Device | Clean run | First run, GPU shared with the old app |
+|---|---|---|---|
+| CUDA 13 (engine from the old dev folder) | NVIDIA | 0.18 to 0.25 s | 0.18 to 0.27 s |
+| Vulkan (pinned 1.9.5) | NVIDIA | 0.17 to 0.24 s | 0.66 to 0.72 s |
+| Vulkan (pinned 1.9.5) | Intel Arc | 0.76 to 0.89 s | 0.77 to 0.92 s |
+| CPU only (pinned 1.9.5, `-ng`) | CPU | not repeated | 13.4 to 14.2 s |
+
+Correction, same day: the first run was taken while the old Trispr Flow app was open and held 5.2 GB of the NVIDIA card's 8 GB. It showed CUDA about 3.5 times faster than Vulkan. That was wrong. With the old app closed, Vulkan and CUDA are equally fast on this card.
 
 What this shows:
 
-- CUDA is about 3.5 times faster than Vulkan on this NVIDIA card. The outside benchmark that showed them equal does not hold here. In absolute terms the difference is about half a second per dictation.
-- Vulkan on an integrated Intel GPU is nearly as fast as Vulkan on the NVIDIA card. Vulkan alone is a usable path for every GPU vendor.
-- The full turbo model on CPU is not usable. A machine without a GPU needs a small model.
+- On this NVIDIA card CUDA has no speed advantage over Vulkan for Whisper. The 500 MB CUDA pack buys nothing here.
+- One observation speaks for CUDA: when the GPU was shared with another heavy app, Vulkan slowed down to about 0.7 s and CUDA did not. This was seen once and not investigated.
+- Vulkan on an integrated Intel GPU takes about 0.8 s. Vulkan alone is a usable path for every GPU vendor.
+- The full turbo model on CPU is not usable.
 - On a laptop with two GPUs, Vulkan lists the NVIDIA card first and uses it.
 
-Limits of this measurement: the CUDA engine and the Vulkan engine are different builds (the CUDA one is older than 1.9.5), the clips are short, there is no AMD GPU here, and VRAM use was not read.
+Limits of this measurement: the CUDA engine and the Vulkan engine are different builds (the CUDA one is older than 1.9.5), the clips are short, there is one NVIDIA card and no AMD GPU here.
 
 Found by accident: the Vulkan engine in the old dev folder (`src-tauri/bin/vulkan`, built 2026-02-07) crashes on this PC with "Illegal instruction", in both `whisper-cli` and `whisper-server`. The pinned 1.9.5 build runs. The likely cause is that the old build was compiled for the CPU of the machine it was built on. This is the kind of failure a bare-system installer must rule out: engines must be built for a baseline CPU or with CPU dispatch.
 
@@ -165,7 +168,16 @@ Run on the NVIDIA card (8 GB, old app closed, 0.5 GB in use before the start):
 
 - Vulkan is fast enough for refinement on NVIDIA: about half a second per dictation. CUDA is not needed for this step.
 - Idle sleep and server exit give the VRAM back completely.
-- VRAM use is too high with default settings. Whisper needs about 1.6 GB on top, which leaves no room on an 8 GB card and none at all on 6 GB. The context size was left at the server default; it must be capped for short dictations and measured again (M11).
+- VRAM use depends almost entirely on the context size. The server default gave each model a context of 100,000 tokens or more in four parallel slots. With `-c 4096 --parallel 1` (measured as M11, Whisper loaded on the same card):
+
+| | VRAM |
+|---|---|
+| Whisper `large-v3-turbo` over Vulkan | 1.9 GB |
+| Qwen3.5-4B, context 4096 | 2.9 GB |
+| Gemma 4 E4B, context 4096 | 3.0 GB |
+| Both engines loaded | about 4.8 GB plus what the desktop uses |
+
+  Speed is unchanged (0.45 to 0.62 s warm). This fits an 8 GB card with room to spare and a 6 GB card narrowly.
 - An earlier run with the old Trispr Flow app still open (5.2 GB occupied) took 44 seconds per answer. Two GPU apps on one 8 GB card do not fit. The new app must check free VRAM before it loads a model.
 
 ## M9 and M6: overlay click without focus, overlay memory (measured 2026-11-20)
@@ -230,10 +242,9 @@ Proposed layout for Trispr Flow Lite:
 
 | # | What | Where |
 |---|---|---|
-| M1 | CUDA against Vulkan with the same engine version and longer clips | office PC |
+| M1 | CUDA against Vulkan with the same engine version, longer clips, a second NVIDIA card, and with the GPU under load from another app | office PC and home PC |
 | M2 | Vulkan on an AMD GPU | second machine needed |
 | M3 | Preview model on mixed German and English dictations | office PC |
-| M11 | `llama-server` VRAM with a capped context size, next to a loaded Whisper | office PC |
 | M12 | Time to create the overlay webview on demand | office PC |
 | M10 | Refinement prompt and model choice on real mixed dictations | office PC |
 | M5 | Microphone start delay (T5) | office PC and home PC |
@@ -251,3 +262,4 @@ Proposed layout for Trispr Flow Lite:
 | 2026-11-20 | Refinement runs on `llama-server`. Ollama is dropped. |
 | 2026-11-20 | Updates come from a public repository that holds only releases. |
 | 2026-11-20 | A GPU is required. There is no CPU fallback. |
+| 2026-11-20 | The overlay is a webview that stays alive while the app runs. About 90 MB are accepted. |
