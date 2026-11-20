@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img">
+  <title>Trispr Flow Lite, small sizes</title>
+  <rect width="1024" height="1024" rx="195" fill="#1A1D27"/>
+  <rect x="220" y="220" width="584" height="136" fill="#17BEDB"/>
+  <rect x="432" y="220" width="160" height="584" fill="#17BEDB"/>
+  <rect x="632" y="420" width="88" height="384" fill="#FFC107"/>
+  <rect x="632" y="420" width="172" height="94" fill="#FFC107"/>
+  <rect x="632" y="546" width="158" height="94" fill="#FFC107"/>
+</svg>
