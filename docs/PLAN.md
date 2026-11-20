@@ -15,6 +15,8 @@ Decisions taken on 2026-11-20 (the owner):
 - The app is rewritten from scratch. No old code is carried over by default.
 - Installation is optimised for our own small group, not for the public.
 
+Results of the technical check are in [TECH-CHECK.md](TECH-CHECK.md). Where they differ from the hypotheses in this plan, TECH-CHECK.md is right: refinement runs on `llama-server` instead of Ollama, Vulkan is the standard engine with CUDA as an optional pack, a GPU is required, and updates come from a public releases-only repository.
+
 Additions on 2026-11-20 (the owner):
 
 - The rewrite lives in a new repository with new icons. Its name is "Trispr Flow Lite".
