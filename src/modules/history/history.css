@@ -2,6 +2,7 @@
 .hs-export { gap: 8px; }
 .hs-note:empty { display: none; }
 .hs .text { width: 100%; }
+.hs .empty { padding: 16px 0 0; }
 .hs-list { margin-top: 12px; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
 .hs-item + .hs-item { border-top: 1px solid var(--border); }
 .hs-item summary { display: grid; grid-template-columns: 88px 1fr auto; align-items: center; gap: 12px; padding: 8px 12px; list-style: none; cursor: pointer; }
@@ -9,15 +10,19 @@
 .hs-item summary:hover { background: var(--raised); }
 .hs-time { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .hs-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hs-item[open] .hs-text { visibility: hidden; }
+.hs-item[open] summary { align-items: start; }
+.hs-item[open] .hs-time, .hs-item[open] .hs-text { padding-top: 4px; }
+.hs-item[open] .hs-text { overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .hs-acts { display: flex; gap: 4px; }
-.hs-full { padding: 0 12px 12px 112px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.hs-full { padding: 0 12px 12px 112px; overflow-wrap: anywhere; user-select: text; }
 .hs-foot { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
 .hs-foot .hint { margin: 0 auto 0 0; }
 .hs-btn { padding: 4px 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text); font: inherit; cursor: pointer; }
 .hs-btn:hover:not(:disabled) { border-color: var(--hover); }
 .hs-btn:disabled { opacity: 0.6; cursor: default; }
-.hs-del:hover:not(:disabled) { border-color: var(--danger); color: var(--danger); }
+.hs-acts .hs-btn { border-color: transparent; background: transparent; color: var(--muted); }
+.hs-item summary:hover .hs-btn, .hs-item summary:focus-within .hs-btn { border-color: var(--border); color: var(--text); }
+.hs-item .hs-del:hover:not(:disabled), .hs-foot .hs-del:hover:not(:disabled) { border-color: var(--danger); color: var(--danger); }
 @media (max-width: 560px) {
   .hs-item summary { grid-template-columns: 1fr auto; }
   .hs-time { grid-column: 1 / -1; }

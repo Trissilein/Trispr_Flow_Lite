@@ -59,15 +59,17 @@ function when(ms: number): string {
   return `${d.toLocaleDateString("en-GB", { day: "numeric", month: "short" })}, ${time}`;
 }
 
-async function copyText(text: string): Promise<void> {
+async function copyText(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
+    return true;
   } catch {
     const ta = el("textarea", { value: text });
     document.body.append(ta);
     ta.select();
-    document.execCommand("copy");
+    const ok = document.execCommand("copy");
     ta.remove();
+    return ok;
   }
 }
 
@@ -136,8 +138,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
         { class: "hs-acts" },
         btn("Copy", async (b) => {
           const r = await moduleCall<{ text: string }>("history", "copy", { id: e.id });
-          await copyText(r.text);
-          b.textContent = "Copied";
+          b.textContent = (await copyText(r.text)) ? "Copied" : "Not copied";
           setTimeout(() => (b.textContent = "Copy"), 1200);
         }),
         btn("Delete", async () => {
@@ -150,7 +151,6 @@ async function mountSettings(host: HTMLElement): Promise<void> {
       const full = el(
         "div",
         { class: "hs-full" },
-        e.text,
         el("p", { class: "hint" }, meta.filter(Boolean).join(" · ")),
       );
       if (e.raw.trim() && e.raw.trim() !== e.text.trim()) {
@@ -175,7 +175,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
         ? "No dictation matches that search."
         : "Nothing here yet. Your dictations show up after you dictate.");
     more.hidden = items.length >= total;
-    count.textContent = query.trim() ? `${total} found` : `${total} dictation${total === 1 ? "" : "s"}`;
+    count.textContent = query.trim() ? `${total} found` : total ? `${total} dictation${total === 1 ? "" : "s"}` : "";
     clearBtn.hidden = total === 0 || !!error;
     foot.replaceChildren(count, more, clearBtn);
   }
