@@ -88,4 +88,19 @@ Wave 1 (accepted by the orchestrator 2026-11-21: `npm run check` exit 0, 53 test
 - With `windows_subsystem = "windows"` console output needs `AttachConsole(ATTACH_PARENT_PROCESS)`; the self-test does that.
 - First Vulkan request after a cold driver shader cache took 2.8 s instead of 0.1 s. The engine sends a warm-up request at start. Compare first-request times only after one warmed run.
 - Run the app for tests with `TFL_DATA_DIR` pointing into the scratchpad, never the real data folder. End it with `trispr-flow-lite.exe --quit`.
+Wave 2 and core fixes (accepted 2026-11-21: `npm run check` exit 0, 134 tests with default features, 80 without, self-test ok; pushed):
+
+- Read "New in core" in `docs/ARCHITECTURE.md` before building a module: `ctx.pipeline()`, `ctx.engine()` (`transcribe_background`, returns `Err("busy")` while a dictation runs), `ctx.capture()` (`tap`, 16 kHz frames), `Module::engine_prompt`, events `partial` and `text_ready { id, duration_ms, language, at_ms }`.
+- `on_event` runs on the module's own thread. A text stage runs once at a time per module; three deadline misses skip it for three dictations.
+- `ModuleContext` is built by literal in module tests. Never add a field to it; hang new handles on the bus like the existing ones.
+- Pipeline publishes `dropped`/`error` before `state_changed(idle)`. Display logic must wait for idle.
+- All window calls of a module belong on its own worker thread; `on_event` only sends a message. Never hold a lock across a window call.
+- A new webview window sits at the OS default position on DISPLAY1. In tests set a position on DISPLAY2 before showing anything. `TFL_WINDOW_POS=x,y` opens the settings window there, unfocused.
+- WebView2 can be driven for tests with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=<own port>` (screenshots, key events, emitting `tfl:event`). Tool processes cannot read the foreground window: focus proof is static only (`WS_EX_NOACTIVATE`), say so.
+- `module_call` needs the key `args`, even `null`. Use `moduleCall()` from `ipc.ts`.
+- `cargo fmt` formats the whole crate, foreign folders included. With parallel agents run `rustfmt <own files>`. If the shared tree does not compile because of someone's work in progress, prove your work in a `git worktree` on HEAD and remove it afterwards.
+- The scratchpad is shared. Use a sub-folder with your task name.
+- `verbose_json` costs 35 to 45 ms per whisper request. Plugin calls of global-shortcut block until the main thread; call them from a short worker thread, not from the pipeline thread.
+- Refinement guard rules are word heuristics: they catch translation, answers and length outliers, not a change of address ("sie" to "Sie") or number format.
+- CSS is at 788 of 800 lines. New module CSS must be small; reuse the classes listed at the top of `src/settings/settings.css`.
 - A test once overwrote the user's clipboard. Any test or run that touches the clipboard must snapshot and restore it.
