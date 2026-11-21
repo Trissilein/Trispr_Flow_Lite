@@ -508,11 +508,22 @@ mod tests {
         reset();
         let (bus, seen) = bus_log();
         let fake = Fake::new(&[Ok("first take today")]);
+        // Wait for the event itself, not for a guessed time: under load the
+        // request thread can take seconds to get its turn.
+        let (ping, pinged) = std::sync::mpsc::channel();
+        bus.subscribe(move |e| {
+            if matches!(e, Event::Partial { .. }) {
+                let _ = ping.send(());
+            }
+        });
         let tx = start(&bus, fake);
         for f in loud(1100) {
             tx.send(f).unwrap();
         }
-        wait("partial", || partials(&seen) == ["First take today"]);
+        pinged
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the first partial never came");
+        assert_eq!(partials(&seen), ["First take today"]);
         on_state(PipelineState::Idle, &bus, || None);
         let _tx2 = start(&bus, Fake::new(&[]));
         assert_eq!(partials(&seen), ["First take today", ""]);
