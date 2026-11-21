@@ -19,7 +19,19 @@ All user-visible changes. Newest first.
 - The settings window opens centred on the monitor under the mouse pointer.
 - A hotkey that another program holds is refused with a message naming it; the previous hotkeys stay active.
 
+- Hands-free mode (off by default): starts a dictation when you speak and ends it after a pause. One setting: sensitivity. Needs the microphone mode Always open. The toggle key also ends a hands-free take.
+- Refinement module (off by default): cleans dictated text with a local llama-server model; results that translate or rewrite are discarded.
+- Overlay: a small indicator that never takes focus shows recording with the microphone level, transcribing, refining and short messages; drag it where you want it, the position is kept.
+- Settings window: all settings on one page, grouped into dictation, microphone and modules, with hotkey recording that checks whether a combination is free.
+- History: every dictation is kept on this PC (up to 2000), searchable in settings, with copy, delete, clear all and export to Markdown, text or JSON.
+- Vocabulary module (off by default): your terms bias the recognizer, correction pairs fix words after each dictation, opt-in learning suggests corrections for you to accept or reject, one-click import of the old app's terms. Corrections run before refinement and do not show "refining".
+- Modules can add entries to the tray menu; the tray tooltip shows the current state or the last error.
+
 ### Fixed
+
+- A hands-free take of rustling or breathing is no longer pasted as "You" or similar filler.
+- The last dictation is no longer missing from the history when the app is closed right after it.
+- A module switch in settings.json that is not on or off is refused with a message instead of being stored.
 
 - Two dictations within a third of a second no longer leave the first dictated text on the clipboard instead of your own content.
 - A clipboard that could not be read completely is no longer emptied after the paste; the dictated text stays instead.

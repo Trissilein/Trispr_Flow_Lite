@@ -1,6 +1,6 @@
 # Architecture
 
-Trispr Flow Lite is a Tauri 2 tray app. Rust does all the work; the frontend is plain TypeScript for two windows (settings, overlay). State of this file: wave 1b (core hardening after the Codex review, docking points for waves 3 and 4), 2026-11-21.
+Trispr Flow Lite is a Tauri 2 tray app. Rust does all the work; the frontend is plain TypeScript for two windows (settings, overlay). State of this file: wave 3c (stage order and silent stages, module tray entries, test feed for the capture, module-take cleanup), 2026-11-21.
 
 ## Folders
 
@@ -31,12 +31,12 @@ Trispr Flow Lite is a Tauri 2 tray app. Rust does all the work; the frontend is 
 | `paste.rs` | Clipboard snapshot, text, Ctrl+V, restore after 350 ms; keeps the user's original across quick dictations; never restores an incomplete snapshot |
 | `pipeline.rs` | The state machine (pure `Machine`) and its runner (`Pipeline`) |
 | `logging.rs` | File logger `<data>\logs\app.log` |
-| `platform/windows.rs` | All Win32: Job Object, hidden console, clipboard, SendInput, console for the self-test |
+| `platform/windows.rs` | All Win32 of the core: Job Object, hidden console, clipboard, SendInput, foreground window, Documents folder, console for the self-test. Exception: the vocabulary learning window keeps its own hook and UI Automation code (see Modules) |
 
 ## The dictation loop
 
 ```
-Idle --PttDown/Toggle/ExternalStart--> Recording --PttUp/Toggle/ExternalStop/TimeLimit--> Transcribing --text--> [Refining] --> Pasting --> Idle
+Idle --PttDown/Toggle/ExternalStart--> Recording --PttUp/Toggle/ExternalStop/TimeLimit--> Transcribing --text--> [stages] --> Pasting --> Idle
                                        Recording --Cancel (Esc)--> Idle
 ```
 
@@ -45,7 +45,9 @@ Idle --PttDown/Toggle/ExternalStart--> Recording --PttUp/Toggle/ExternalStop/Tim
 - Esc cancels a take. It is a global hotkey only while the state is Recording, so Esc works normally everywhere else.
 - A take ends by itself after `max_take_s` (default 300 s): a forgotten toggle must not record for hours.
 - The key press also warms the engine (`Engine::warm_async`), so the model load overlaps with speaking.
-- `Refining` is entered only when an enabled module offers a text stage (`TextStages::has_stage`). The decision is fixed when the take starts.
+- Text stages run in `stage_order` (lower first; equal keeps the `all()` order): vocabulary (-10) before refinement (0), so the refiner sees corrected words. `Refining` is entered only when at least one enabled stage is not a `silent_stage`; silent stages alone (a word replacement) run while the state stays `Transcribing`. The decision is fixed when the take starts.
+- The toggle key ends a take that a module started (hands-free), not only its own. The hands-free controller sees the state change and lets go of the take.
+- Short-take rules for module takes: a take started by a module has no key hold, and its length is the detector's (3 s of rustling made a 3.4 s take that Whisper turned into "You"). For these takes the hallucination rule uses the voiced time instead of the hold time: 30 ms windows louder than -40 dBFS that cross zero in under 20 % of samples (voiced speech) count, broadband noise does not. Push-to-talk and toggle keep the key-hold rule unchanged.
 
 ## No timers at idle
 
@@ -92,18 +94,19 @@ Rust `core::events::Event`, sent to every enabled module (on its own thread, que
 | `level { rms }` | about 20 per second while recording |
 | `text_ready { raw, text, id, duration_ms, language, at_ms }` | final text of a dictation, before the paste. `id` counts from 1 per run, `duration_ms` is the key-hold time, `language` the settings code (null for auto), `at_ms` the Unix time of the take start |
 | `partial { text }` | preview text while recording (published by the live transcript module) |
-| `pasted { chars }` | paste done |
+| `pasted { chars, id, target }` | paste done; `id` of the `text_ready`, `target` the window the text went to (HWND as a number, read just before Ctrl+V) |
 | `dropped { reason }` | `too_short`, `cancelled`, `empty`, `hallucination`, `silence` |
 | `error { stage, message }` | `microphone`, `transcription`, `paste`, `hotkey`, or a module name |
 | `settings_changed` | after `update_settings` |
 | `engine { running }` | engine started or stopped |
+| `tray_changed` | a module's tray entries changed; the tray menu is rebuilt |
 
 ## Commands
 
 | Command | Args | Returns |
 |---|---|---|
 | `get_settings` | | `Settings` |
-| `update_settings` | `patch` (merge patch) | saved `Settings`; re-registers hotkeys, reconfigures audio, restarts the engine on path change, switches modules. Error: `{ field, message }` (`field` null when no single field is to blame) |
+| `update_settings` | `patch` (merge patch) | saved `Settings`; re-registers hotkeys, reconfigures audio, restarts the engine on path change, switches modules. Error: `{ field, message }` (`field` null when no single field is to blame). Every `modules.<name>` must be an object and its `enabled` a boolean (`field` names the path) |
 | `get_status` | | `{ version, state, engine_running, last_error, data_dir, modules: [{name, enabled}], microphone: { device, rate, open, silent }, hotkeys_paused }` |
 | `list_input_devices` | | device names |
 | `list_input_devices_detailed` | | `[{ name, is_default }]` |
@@ -138,10 +141,13 @@ pub trait Module: Send + Sync {
     fn command(&self, ctx: &ModuleContext, method: &str, args: Value) -> Result<Value, String>;
     fn shutdown(&self, ctx: &ModuleContext);                     // switched off or app exit
     fn engine_prompt(&self, ctx: &ModuleContext) -> Option<String>; // words for Whisper's prompt
+    fn stage_order(&self) -> i32;                                   // lower runs first, default 0
+    fn silent_stage(&self) -> bool;                                 // no Refining state, default false
+    fn tray_items(&self, ctx: &ModuleContext) -> Vec<TrayItem>;     // entries for the tray menu
 }
 ```
 
-All methods except `name` and `default_enabled` have defaults. `ModuleContext` holds `app: Option<AppHandle>` (None in the self-test), `settings`, `bus` and `data_dir`, and three handles (all `None` in unit tests and the self-test):
+All methods except `name` and `default_enabled` have defaults. `ModuleContext` holds `app: Option<AppHandle>` (None in the self-test), `settings`, `bus` and `data_dir`, the method `ctx.documents_dir()` (Windows Known Folder Documents, follows OneDrive redirection; `<data>\exports` when there is none), and three handles (all `None` in unit tests; the plain self-test has none, `--selftest --live` has all three):
 
 | Handle | Gives |
 |---|---|
@@ -154,6 +160,24 @@ The `Registry` keeps modules in line with their `enabled` setting (`sync` after 
 - Events: each enabled module gets its own thread and a queue of 256 events; `publish` never waits for a module. A module's `on_event` may still be running when its `shutdown` is called.
 - Text stages: run with their deadline (a miss, an error or an empty result keeps the input text). At most one run per module at a time: while the previous run still works, the stage is skipped. Three missed deadlines in a row skip the stage for the next three dictations.
 - Prompt: `engine_prompt` of all enabled modules, joined with a space, goes into the `prompt` field of every dictation request.
+- Exit: `shutdown_all` first waits up to 1.5 s until every module handled its queued events (History writes the last entry), then calls `shutdown`. `Registry::flush(limit)` does the waiting; the self-test uses it too.
+- Tray: `tray_items` of enabled modules appear between the status line and Settings. A click calls the module's `command(method, args)` on a worker thread, then the menu is rebuilt. The menu is also rebuilt on `settings_changed` and `tray_changed` (a module publishes it when its entries change, e.g. hands-free paused elsewhere).
+
+### Modules in this build
+
+Read from the module folders (2026-11-21). Settings keys live under `modules.<name>`; every module also has `enabled`.
+
+| Module | Purpose | Default | Settings keys | Env variables | Test hooks |
+|---|---|---|---|---|---|
+| `overlay` | Small always-on-top indicator: recording with level, transcribing, refining, short messages; live text card when `preset` is `live`. One webview kept alive, never takes focus | on | `show_idle`, `preset` (`compact`, `live`), `live_width`, `position` | `TFL_OVERLAY_TEST` enables `module_call overlay inject` | `inject` publishes any event as if from the core; `get_view`, `move_mode`, `reset_position` |
+| `refinement` | Text stage through a `llama-server` child; guard rules discard translations, rewrites and length outliers | off | `server_dir`, `model_path`, `preset` (`minimal`, `copy_words`), `custom_prompt`, `deadline_ms` (2500) | `TFL_REFINE_DIR`, `TFL_REFINE_PRESET`, `TFL_REFINE_WAIT` (load the model at start) | `module_call refinement test` runs the real chain with 120 s; `status` |
+| `vad` | Hands-free: starts a take on speech, ends it after a pause; needs mic mode "always open" | off | `sensitivity` (1 to 5) | `TFL_JFK` (scenario tests) | `module_call vad status`, `pause {on}`; detector scenarios in `vad/scenarios.rs`; `--selftest <wav> --live` |
+| `history` | Every finished dictation in `history.jsonl` under the data folder, list, search, copy, delete, export | on | `export_format` (`md`, `txt`, `json`), `max_entries` (2000) | none | `module_call history list/search/delete/clear/copy/export` |
+| `vocab` | Terms in Whisper's prompt, correction pairs as a silent stage before refinement, opt-in learning window after a paste | off | `learning`, `terms`, `rules`, `suggestions`, `rejected` | `TRISPR_DATA_DIR`, `LOCALAPPDATA` (import of the old app's terms) | `module_call vocab state`, `add_term`, `add_rule`, `accept`, `reject`, `import` |
+| `live_transcript` | Preview text while recording (`partial` events) through `transcribe_background` | off | in progress (wave 3) | | |
+| `updater` | Component and app updates | off | stub (wave 4) | | |
+
+Deliberate exception: `modules/vocab/watch.rs` keeps its Win32 code (low-level keyboard hook, UI Automation reads of the focused field). It serves only the learning window, needs the `windows` crate (COM interfaces are not in `windows-sys`), which `--no-default-features` must not pull in, and works on the module's own types. Only the generic part, "which window has the focus", moved to `core::platform::foreground_window`, and the `pasted` event now carries that window. A macOS version of learning would be a second file in the module, next to `watch.rs`.
 
 Add a module:
 
@@ -179,13 +203,18 @@ Shared core files (`src-tauri/src/core/**`, `app.rs`, `modules/mod.rs`, `Cargo.t
 
 | Module (wave) | Uses | Notes |
 |---|---|---|
-| `vad` (3) | `ctx.capture().tap(n)`, `ctx.pipeline().start_take()` / `stop_take()` | Hands-free needs mode A (stream always open); in mode B the tap flows only during a take. |
+| `vad` (3, built) | `ctx.capture().tap(n)`, `ctx.pipeline().start_take()` / `stop_take()` | Hands-free needs mode A (stream always open); in mode B the tap flows only during a take. Tray entry for "Pause hands-free" through `tray_items` (method `pause`, args `{on}`). |
 | `live_transcript` (3) | `tap`, `ctx.engine().transcribe_background(..)`, publish `Event::Partial { text }` | Background requests yield to dictation; expect `Err("busy")` and skip that window. |
-| `history` (3) | `on_event(TextReady { id, duration_ms, language, at_ms, .. })`, `pasted`, `data_dir`, `module_call` | Disk work runs on the module's own event thread, never on the pipeline. |
-| `vocab` (3) | `Module::engine_prompt`, `on_event(Pasted)` to arm the post-paste window | The prompt is asked before every transcription. |
+| `history` (3, built) | `on_event(TextReady { id, duration_ms, language, at_ms, .. })`, `pasted { id }`, `data_dir`, `documents_dir()`, `module_call` | Disk work runs on the module's own event thread; the exit flush keeps the last entry. |
+| `vocab` (3, built) | `Module::engine_prompt`, `stage_order` -10, `silent_stage`, `on_event(Pasted { target })` to arm the post-paste window | The prompt is asked before every transcription. |
 | `updater` (4) | `ctx.engine().is_idle()` / `stop()`, `ctx.pipeline().state()`, `module_call` | Swap components only while the pipeline is idle and the engine has no request. |
 
 New trait methods always get a default implementation, so existing modules do not change. `ModuleContext` keeps its four public fields; the handles hang off the bus, so module tests that build a context by hand keep compiling.
+
+## Hands-free notes (wave 3, from the VAD agent, not built)
+
+- `whisper-server --vad` needs a Silero model file (`--vad-model`) and works only on finished takes; it cannot start or end a take.
+- The energy detector splits sentences at their pauses once the background noise is above about -40 dBFS.
 
 ## Decisions taken in wave 1
 

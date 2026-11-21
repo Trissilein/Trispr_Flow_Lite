@@ -34,6 +34,7 @@ Release builds have no console. Logs go to `%LOCALAPPDATA%\TrisprFlowLite\logs\a
 | Everything (build, lint, tests) | `npm run check` |
 | Lint only | `npm run lint`: `tsc --noEmit`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` with default features and with `--no-default-features` |
 | Rust tests | `npm run test` (both feature sets) |
+| Line budgets (report only, never fails) | `npm run budget`: Rust code and test lines per area (core, each module), TypeScript per folder, every stylesheet, against the PLAN budgets |
 | Clipboard test (needs a desktop session, restores your clipboard) | `cargo test --manifest-path src-tauri/Cargo.toml -- --ignored clipboard` |
 
 ## Self-test
@@ -44,7 +45,15 @@ Runs the dictation chain without hotkey, paste or window and prints JSON (text, 
 src-tauri\target\release\trispr-flow-lite.exe --selftest D:\GIT\whisper.cpp\samples\jfk.wav
 ```
 
-Exit code 0 when text came out and was not dropped. Timings are only valid when no game, no old Trispr Flow and no other GPU-heavy program runs.
+Exit code 0 when text came out and was not dropped. Text stages run in their real order and are listed under `stages` with ms and outcome; then `text_ready` goes over the bus and the module queues are drained, so History writes an entry. Modules are on or off as in `settings.json` of the data folder (`TFL_DATA_DIR`).
+
+The whole running chain without a microphone:
+
+```
+src-tauri\target\release\trispr-flow-lite.exe --selftest D:\GIT\whisper.cpp\samples\jfk.wav --live
+```
+
+The WAV with 2 s of silence before and after is fed in real time into the capture (`Capture::spawn_fed`), mic mode "always open" and hands-free on (in memory only, settings.json is not changed). Capture tap, hands-free detector, pipeline, engine, cleanup and stages run as in the app; the paste only records the text. Exit code 0 for exactly one take whose text starts with the first words. Takes about the length of the WAV plus 5 s. Timings are only valid when no game, no old Trispr Flow and no other GPU-heavy program runs.
 
 ## Development paths
 
