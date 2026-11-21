@@ -3,6 +3,9 @@
 //! Started lazily (first key press warms it), on its own port, tied to the
 //! app by a Job Object, stopped after `engine_idle_timeout_s` so VRAM returns
 //! to 0. The idle watcher thread exists only while the server runs.
+//!
+//! The lock is never held while the server starts or answers: `stop` always
+//! returns at once. A generation counter tells a start that it was cancelled.
 
 use crate::core::audio::TARGET_RATE;
 use crate::core::events::{Event, EventBus};
@@ -63,36 +66,81 @@ pub fn check_paths(p: &EnginePaths) -> Result<(), String> {
     Ok(())
 }
 
+/// Result of one request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Transcript {
+    pub text: String,
+    /// The language code set in settings, or `None` for "auto" (the json
+    /// answer does not name the detected language).
+    pub language: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Stopped,
+    Starting,
+    Running,
+}
+
 struct Inner {
+    phase: Phase,
     child: Option<Child>,
     paths: Option<EnginePaths>,
     port: u16,
     last_used: Instant,
+    /// Dictation requests in progress or waiting for the engine.
     busy: usize,
+    /// One background request (live transcript) in flight.
+    background: bool,
+    /// Bumped by every start and stop; a start that sees a newer one gives up.
     generation: u64,
 }
+
+/// Builds the server command; replaced in tests.
+type Launcher = fn(&EnginePaths, u16) -> Command;
+/// True when `port` answers as our server; replaced in tests.
+type Probe = fn(u16) -> bool;
 
 pub struct Engine {
     inner: Mutex<Inner>,
     wake: Condvar,
     bus: Arc<EventBus>,
     log_dir: PathBuf,
+    launcher: Launcher,
+    probe: Probe,
+}
+
+fn whisper_command(paths: &EnginePaths, port: u16) -> Command {
+    let mut cmd = Command::new(&paths.exe);
+    cmd.arg("-m")
+        .arg(&paths.model)
+        .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+        .current_dir(paths.exe.parent().unwrap_or(Path::new(".")));
+    cmd
 }
 
 impl Engine {
     pub fn new(bus: Arc<EventBus>, log_dir: PathBuf) -> Arc<Self> {
+        Self::with(bus, log_dir, whisper_command, is_whisper_server)
+    }
+
+    fn with(bus: Arc<EventBus>, log_dir: PathBuf, launcher: Launcher, probe: Probe) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner {
+                phase: Phase::Stopped,
                 child: None,
                 paths: None,
                 port: 0,
                 last_used: Instant::now(),
                 busy: 0,
+                background: false,
                 generation: 0,
             }),
             wake: Condvar::new(),
             bus,
             log_dir,
+            launcher,
+            probe,
         })
     }
 
@@ -101,66 +149,140 @@ impl Engine {
     }
 
     pub fn is_running(&self) -> bool {
-        self.lock().child.is_some()
+        self.lock().phase == Phase::Running
+    }
+
+    /// No request in flight (or not running). For the updater: swap only then.
+    #[allow(dead_code)] // module API, used from wave 3 on
+    pub fn is_idle(&self) -> bool {
+        let g = self.lock();
+        g.phase != Phase::Running || (g.busy == 0 && !g.background)
     }
 
     /// Start in the background so model loading overlaps with speaking.
     pub fn warm_async(self: &Arc<Self>, settings: Settings) {
         let me = self.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = me.ensure_running(&settings) {
-                log::warn!("engine: warm-up failed: {e}");
-            }
-        });
+        let spawned = std::thread::Builder::new()
+            .name("engine-warm".into())
+            .spawn(move || {
+                if let Err(e) = me.ensure_running(&settings) {
+                    log::warn!("engine: warm-up failed: {e}");
+                }
+            });
+        if let Err(e) = spawned {
+            // Not fatal: the transcription starts the engine itself.
+            log::warn!("engine: cannot spawn warm-up thread: {e}");
+        }
     }
 
-    /// Returns the port of a running, healthy server. Blocks while it starts.
+    /// Returns the port of a running, healthy server. Blocks while it starts,
+    /// without holding the lock.
     pub fn ensure_running(self: &Arc<Self>, settings: &Settings) -> Result<u16, String> {
         let paths = resolve_paths(settings);
         let mut g = self.lock();
-        g.last_used = Instant::now();
-        if let Some(child) = g.child.as_mut() {
-            let alive = matches!(child.try_wait(), Ok(None));
-            if alive && g.paths.as_ref() == Some(&paths) {
-                return Ok(g.port);
+        loop {
+            match g.phase {
+                Phase::Starting => {
+                    g = self.wake.wait(g).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                Phase::Running => {
+                    let alive = g
+                        .child
+                        .as_mut()
+                        .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+                    if alive && g.paths.as_ref() == Some(&paths) {
+                        g.last_used = Instant::now();
+                        return Ok(g.port);
+                    }
+                    log::info!("engine: restarting (exited or paths changed)");
+                    Self::kill(&mut g);
+                }
+                Phase::Stopped => {}
             }
-            log::info!("engine: restarting (exited or paths changed)");
-            Self::kill(&mut g);
+            break;
         }
         check_paths(&paths)?;
         let port = free_port();
         let log_path = self.log_dir.join("whisper-server.log");
         let _ = std::fs::create_dir_all(&self.log_dir);
         let log_file = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
-        let started = Instant::now();
-        let mut cmd = Command::new(&paths.exe);
-        cmd.arg("-m")
-            .arg(&paths.model)
-            .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-            .current_dir(paths.exe.parent().unwrap_or(Path::new(".")))
-            .stdin(Stdio::null())
+        let mut cmd = (self.launcher)(&paths, port);
+        cmd.stdin(Stdio::null())
             .stdout(log_file.try_clone().map_err(|e| e.to_string())?)
             .stderr(log_file);
         platform::hide_console(&mut cmd);
-        let mut child = cmd
+        let started = Instant::now();
+        let child = cmd
             .spawn()
             .map_err(|e| format!("Speech engine could not start: {e}"))?;
         platform::assign_to_job(&child);
         log::info!("engine: started pid {} on port {port}", child.id());
+        g.generation += 1;
+        let generation = g.generation;
+        g.child = Some(child);
+        g.paths = Some(paths);
+        g.port = port;
+        g.phase = Phase::Starting;
+        drop(g);
 
-        // Health: the server binds its port only after the model is loaded.
-        loop {
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(format!(
-                    "Speech engine stopped during start ({status}). Last log lines: {}",
-                    log_tail(&log_path)
-                ));
+        let ready = self.wait_ready(generation, port, &log_path, started);
+
+        let mut g = self.lock();
+        if g.generation != generation {
+            return Err("Speech engine was stopped while it started.".into());
+        }
+        match ready {
+            Ok(()) => {
+                g.phase = Phase::Running;
+                g.last_used = Instant::now();
+                drop(g);
+                self.wake.notify_all();
+                log::info!("engine: ready after {} ms", started.elapsed().as_millis());
+                self.bus.publish(Event::Engine { running: true });
+                self.spawn_idle_watch(generation, settings.engine_idle_timeout_s);
+                Ok(port)
             }
-            if http_get_ok(port) {
+            Err(e) => {
+                Self::kill(&mut g);
+                drop(g);
+                self.wake.notify_all();
+                Err(e)
+            }
+        }
+    }
+
+    /// Health poll and warm-up, outside the lock.
+    fn wait_ready(
+        &self,
+        generation: u64,
+        port: u16,
+        log_path: &Path,
+        started: Instant,
+    ) -> Result<(), String> {
+        let stopped = || Err("Speech engine was stopped while it started.".to_string());
+        loop {
+            {
+                let mut g = self.lock();
+                if g.generation != generation {
+                    return stopped();
+                }
+                match g.child.as_mut().map(Child::try_wait) {
+                    Some(Ok(None)) => {}
+                    Some(Ok(Some(status))) => {
+                        return Err(format!(
+                            "Speech engine stopped during start ({status}). Last log lines: {}",
+                            log_tail(log_path)
+                        ))
+                    }
+                    _ => return stopped(),
+                }
+            }
+            // The server binds its port only after the model is loaded.
+            if (self.probe)(port) {
                 break;
             }
             if started.elapsed() > START_TIMEOUT {
-                let _ = child.kill();
                 return Err("Speech engine did not answer within 90 s.".into());
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -169,51 +291,47 @@ impl Engine {
             "engine: listening after {} ms",
             started.elapsed().as_millis()
         );
-        // The first inference compiles GPU kernels (about 2.6 s on Vulkan, measured
-        // with jfk.wav). Pay it here, while the user is still speaking.
+        // The first inference compiles GPU kernels (2.8 s with a cold driver
+        // shader cache). Pay it here, while the user is still speaking. A stop
+        // kills the child, so this request then fails fast.
         let silence = vec![0.0f32; TARGET_RATE as usize];
-        if let Err(e) = request(port, &encode_wav(&silence), "en") {
+        if let Err(e) = request(port, &encode_wav(&silence), "en", None) {
             log::warn!("engine: warm-up request failed: {e}");
         }
-        log::info!("engine: ready after {} ms", started.elapsed().as_millis());
-        g.child = Some(child);
-        g.paths = Some(paths);
-        g.port = port;
-        g.generation += 1;
-        g.last_used = Instant::now();
-        let generation = g.generation;
-        drop(g);
-        self.bus.publish(Event::Engine { running: true });
-        self.spawn_idle_watch(generation, settings.engine_idle_timeout_s);
-        Ok(port)
+        Ok(())
     }
 
     /// Wakes only at the idle deadline; ends with the server.
     fn spawn_idle_watch(self: &Arc<Self>, generation: u64, timeout_s: u32) {
         let me = self.clone();
         let timeout = Duration::from_secs(timeout_s as u64);
-        std::thread::spawn(move || {
-            let mut g = me.lock();
-            loop {
-                if g.generation != generation || g.child.is_none() {
-                    return;
+        let spawned = std::thread::Builder::new()
+            .name("engine-idle".into())
+            .spawn(move || {
+                let mut g = me.lock();
+                loop {
+                    if g.generation != generation || g.phase != Phase::Running {
+                        return;
+                    }
+                    let idle = g.last_used.elapsed();
+                    if g.busy == 0 && !g.background && idle >= timeout {
+                        log::info!("engine: idle for {} s, stopping", idle.as_secs());
+                        Self::kill(&mut g);
+                        drop(g);
+                        me.bus.publish(Event::Engine { running: false });
+                        return;
+                    }
+                    let wait = timeout.saturating_sub(idle).max(Duration::from_secs(1));
+                    g = me
+                        .wake
+                        .wait_timeout(g, wait)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
                 }
-                let idle = g.last_used.elapsed();
-                if g.busy == 0 && idle >= timeout {
-                    log::info!("engine: idle for {} s, stopping", idle.as_secs());
-                    Self::kill(&mut g);
-                    drop(g);
-                    me.bus.publish(Event::Engine { running: false });
-                    return;
-                }
-                let wait = timeout.saturating_sub(idle).max(Duration::from_secs(1));
-                g = me
-                    .wake
-                    .wait_timeout(g, wait)
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
-            }
-        });
+            });
+        if let Err(e) = spawned {
+            log::warn!("engine: no idle watcher ({e}); the engine stays loaded until exit");
+        }
     }
 
     fn kill(g: &mut Inner) {
@@ -222,13 +340,16 @@ impl Engine {
             let _ = child.wait();
         }
         g.paths = None;
+        g.phase = Phase::Stopped;
     }
 
+    /// Stops a running or starting server. Never waits for a start to finish.
     pub fn stop(&self) {
         let was = {
             let mut g = self.lock();
-            let was = g.child.is_some();
+            let was = g.phase != Phase::Stopped;
             Self::kill(&mut g);
+            g.generation += 1;
             was
         };
         self.wake.notify_all();
@@ -237,17 +358,48 @@ impl Engine {
         }
     }
 
-    /// 16 kHz mono in, raw transcript out.
+    /// Dictation request: starts the engine when needed and has priority.
     pub fn transcribe(
         self: &Arc<Self>,
         settings: &Settings,
         samples: &[f32],
-    ) -> Result<String, String> {
-        let port = self.ensure_running(settings)?;
+        prompt: Option<&str>,
+    ) -> Result<Transcript, String> {
         self.lock().busy += 1;
-        let result = request(port, &encode_wav(samples), &settings.language);
+        let result = self
+            .ensure_running(settings)
+            .and_then(|port| request(port, &encode_wav(samples), &settings.language, prompt));
         let mut g = self.lock();
         g.busy -= 1;
+        g.last_used = Instant::now();
+        result
+    }
+
+    /// For modules (live transcript). Never starts the engine, never queues:
+    /// `Err("busy")` while a dictation request waits or runs, or while another
+    /// background request is in flight. A dictation that arrives during a
+    /// background request waits for at most that one request.
+    #[allow(dead_code)] // module API, used from wave 3 on
+    pub fn transcribe_background(
+        &self,
+        settings: &Settings,
+        samples: &[f32],
+        prompt: Option<&str>,
+    ) -> Result<Transcript, String> {
+        let port = {
+            let mut g = self.lock();
+            if g.phase != Phase::Running {
+                return Err("engine not running".into());
+            }
+            if g.busy > 0 || g.background {
+                return Err("busy".into());
+            }
+            g.background = true;
+            g.port
+        };
+        let result = request(port, &encode_wav(samples), &settings.language, prompt);
+        let mut g = self.lock();
+        g.background = false;
         g.last_used = Instant::now();
         result
     }
@@ -263,14 +415,18 @@ fn free_port() -> u16 {
         .unwrap_or(PREFERRED_PORT)
 }
 
-/// Any HTTP answer means the server is up.
-fn http_get_ok(port: u16) -> bool {
-    let r = ureq::AgentBuilder::new()
+/// The port answers with whisper-server's own page. A program that took the
+/// port in the meantime answers differently, and our child then exits on the
+/// failed bind (checked in `wait_ready`).
+fn is_whisper_server(port: u16) -> bool {
+    ureq::AgentBuilder::new()
         .timeout(Duration::from_millis(500))
         .build()
         .get(&format!("http://127.0.0.1:{port}/"))
-        .call();
-    matches!(r, Ok(_) | Err(ureq::Error::Status(..)))
+        .call()
+        .ok()
+        .and_then(|r| r.into_string().ok())
+        .is_some_and(|body| body.to_lowercase().contains("whisper.cpp server"))
 }
 
 fn log_tail(path: &Path) -> String {
@@ -304,8 +460,8 @@ pub fn encode_wav(samples: &[f32]) -> Vec<u8> {
     w
 }
 
-fn request(port: u16, wav: &[u8], language: &str) -> Result<String, String> {
-    let boundary = "----tfl7d3c1b9a";
+/// Multipart body for `POST /inference`. `prompt` biases the decoder (vocabulary).
+fn inference_body(wav: &[u8], language: &str, prompt: Option<&str>, boundary: &str) -> Vec<u8> {
     let mut body = Vec::with_capacity(wav.len() + 1024);
     let _ = write!(
         body,
@@ -313,8 +469,11 @@ fn request(port: u16, wav: &[u8], language: &str) -> Result<String, String> {
     );
     body.extend_from_slice(wav);
     body.extend_from_slice(b"\r\n");
-    // Deterministic, no timestamps, no fallback loops: lowest latency for short takes.
-    for (name, value) in [
+    let prompt = prompt.map(str::trim).filter(|p| !p.is_empty());
+    // Deterministic, no timestamps, no fallback loops: lowest latency for short
+    // takes. Not verbose_json: it would name the detected language but costs
+    // 35 to 45 ms more per request (measured with jfk.wav, 2026-11-21).
+    let fields = [
         ("response_format", "json"),
         ("language", language),
         ("no_timestamps", "true"),
@@ -322,13 +481,42 @@ fn request(port: u16, wav: &[u8], language: &str) -> Result<String, String> {
         ("temperature_inc", "0.0"),
         ("best_of", "1"),
         ("suppress_nst", "true"),
-    ] {
+    ];
+    for (name, value) in fields.into_iter().chain(prompt.map(|p| ("prompt", p))) {
         let _ = write!(
             body,
             "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
         );
     }
     let _ = write!(body, "--{boundary}--\r\n");
+    body
+}
+
+fn parse_answer(value: &serde_json::Value) -> Result<Transcript, String> {
+    if let Some(err) = value.get("error").and_then(|v| v.as_str()) {
+        return Err(format!("engine: {err}"));
+    }
+    let text = value
+        .get("text")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "engine answer has no text".to_string())?;
+    Ok(Transcript {
+        text: text.to_string(),
+        language: value
+            .get("language")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    })
+}
+
+fn request(
+    port: u16,
+    wav: &[u8],
+    language: &str,
+    prompt: Option<&str>,
+) -> Result<Transcript, String> {
+    let boundary = "----tfl7d3c1b9a";
+    let body = inference_body(wav, language, prompt, boundary);
     let response = ureq::AgentBuilder::new()
         .timeout(REQUEST_TIMEOUT)
         .build()
@@ -348,19 +536,149 @@ fn request(port: u16, wav: &[u8], language: &str) -> Result<String, String> {
         }
         Err(e) => return Err(format!("engine request failed: {e}")),
     };
-    if let Some(err) = value.get("error").and_then(|v| v.as_str()) {
-        return Err(format!("engine: {err}"));
+    let mut t = parse_answer(&value)?;
+    if t.language.is_none() && language != "auto" {
+        t.language = Some(language.to_string());
     }
-    value
-        .get("text")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .ok_or_else(|| "engine answer has no text".to_string())
+    Ok(t)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static LAUNCHES: AtomicUsize = AtomicUsize::new(0);
+
+    /// A child that lives 30 s and never answers: an engine stuck in start.
+    fn hanging(_: &EnginePaths, _: u16) -> Command {
+        LAUNCHES.fetch_add(1, Ordering::SeqCst);
+        let mut c = Command::new("ping");
+        c.args(["-n", "30", "127.0.0.1"]);
+        c
+    }
+
+    fn never(_: u16) -> bool {
+        false
+    }
+
+    #[test]
+    fn stop_does_not_wait_for_a_hanging_start() {
+        if std::env::var_os("TFL_ENGINE_DIR").is_some() || std::env::var_os("TFL_MODEL").is_some() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("tfl-engine-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("whisper-server.exe"), b"").unwrap();
+        std::fs::write(dir.join("model.bin"), b"").unwrap();
+        let s = Settings {
+            engine_dir: Some(dir.display().to_string()),
+            model_path: Some(dir.join("model.bin").display().to_string()),
+            ..Settings::default()
+        };
+        let e = Engine::with(Arc::new(EventBus::default()), dir.clone(), hanging, never);
+        let (e1, s1) = (e.clone(), s.clone());
+        let starter = std::thread::spawn(move || e1.ensure_running(&s1));
+        std::thread::sleep(Duration::from_millis(300));
+        // A second caller waits for the first start instead of launching again.
+        let (e2, s2) = (e.clone(), s.clone());
+        let waiter = std::thread::spawn(move || e2.ensure_running(&s2));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(LAUNCHES.load(Ordering::SeqCst), 1);
+        let t = Instant::now();
+        e.stop();
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "stop blocked {:?}",
+            t.elapsed()
+        );
+        assert!(starter.join().unwrap().unwrap_err().contains("stopped"));
+        // The waiter woke up and started again; stop that one too.
+        std::thread::sleep(Duration::from_millis(300));
+        e.stop();
+        assert!(waiter.join().unwrap().is_err());
+        assert!(!e.is_running());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn background_request_never_starts_or_queues() {
+        let e = Engine::new(Arc::new(EventBus::default()), std::env::temp_dir());
+        let s = Settings::default();
+        assert_eq!(
+            e.transcribe_background(&s, &[0.0; 16], None).unwrap_err(),
+            "engine not running"
+        );
+        {
+            let mut g = e.lock();
+            g.phase = Phase::Running;
+            g.busy = 1;
+        }
+        assert_eq!(
+            e.transcribe_background(&s, &[0.0; 16], None).unwrap_err(),
+            "busy"
+        );
+        assert!(!e.is_idle());
+        {
+            let mut g = e.lock();
+            g.busy = 0;
+            g.background = true;
+        }
+        assert_eq!(
+            e.transcribe_background(&s, &[0.0; 16], None).unwrap_err(),
+            "busy"
+        );
+        e.lock().background = false;
+        assert!(e.is_idle());
+    }
+
+    /// Minimal HTTP server answering every request with `body`.
+    fn fake_http(body: &'static str) -> u16 {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in l.incoming().flatten() {
+                let mut r = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while r.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn health_check_rejects_a_foreign_server() {
+        assert!(!is_whisper_server(fake_http("hello from something else")));
+        assert!(is_whisper_server(fake_http(
+            "<html><head><title>Whisper.cpp Server</title></head></html>"
+        )));
+    }
+
+    #[test]
+    fn answer_parsing_and_prompt_field() {
+        let v = serde_json::json!({"text": " hi", "language": "german", "segments": []});
+        assert_eq!(
+            parse_answer(&v).unwrap(),
+            Transcript {
+                text: " hi".into(),
+                language: Some("german".into())
+            }
+        );
+        assert!(parse_answer(&serde_json::json!({"error": "x"})).is_err());
+        let body = inference_body(b"", "auto", Some("Trispr, Codex"), "B");
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("name=\"prompt\"\r\n\r\nTrispr, Codex"));
+        let body = inference_body(b"", "auto", Some("  "), "B");
+        assert!(!String::from_utf8_lossy(&body).contains("prompt"));
+    }
 
     #[test]
     fn wav_header_is_valid() {
