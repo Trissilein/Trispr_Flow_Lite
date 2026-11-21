@@ -78,6 +78,9 @@ impl Backend for EngineBackend {
 /// One take of the preview.
 struct Take {
     stop: AtomicBool,
+    /// Held while a partial is published and while `stop` is raised: after
+    /// `end()` returns, no partial of this take can still come out.
+    gate: Mutex<()>,
     session: Mutex<Session>,
     backend: Arc<dyn Backend>,
     bus: Arc<EventBus>,
@@ -146,17 +149,33 @@ fn finish(take: &Take, res: Result<String, String>) {
     if slow && !TOO_SLOW.swap(true, Ordering::Relaxed) {
         log::warn!("live transcript: the engine is too slow for a preview, switched off");
     }
-    // An answer that arrives after the take ended is dropped.
-    if let Some(text) = text.filter(|_| !take.stopped()) {
-        PUBLISHED.store(true, Ordering::Relaxed);
-        take.bus.publish(Event::Partial { text });
+    // An answer that arrives after the take ended is dropped. Check and
+    // publish under the gate: `end()` cannot slip in between.
+    if let Some(text) = text {
+        let _gate = lock(&take.gate);
+        if !take.stopped() {
+            PUBLISHED.store(true, Ordering::Relaxed);
+            take.bus.publish(Event::Partial { text });
+        }
     }
 }
 
-/// Stop the running take, if any. Idempotent.
+/// Stop the running take, if any. Idempotent. Returns when a partial that is
+/// being published has been delivered; none follows.
 fn end() {
-    if let Some(t) = lock(&CURRENT).as_ref() {
+    let take = lock(&CURRENT).clone();
+    if let Some(t) = take {
+        let _gate = lock(&t.gate);
         t.stop.store(true, Ordering::Release);
+    }
+}
+
+/// The overlay may still show the last preview: tell it to drop it. Once.
+fn clear_preview(bus: &EventBus) {
+    if PUBLISHED.swap(false, Ordering::Relaxed) {
+        bus.publish(Event::Partial {
+            text: String::new(),
+        });
     }
 }
 
@@ -175,14 +194,11 @@ fn on_state(
         return;
     };
     // The overlay may still show the last take's text.
-    if PUBLISHED.swap(false, Ordering::Relaxed) {
-        bus.publish(Event::Partial {
-            text: String::new(),
-        });
-    }
+    clear_preview(bus);
     let epoch = Instant::now();
     let take = Arc::new(Take {
         stop: AtomicBool::new(false),
+        gate: Mutex::new(()),
         session: Mutex::new(Session::new(0)),
         backend,
         bus: bus.clone(),
@@ -261,8 +277,10 @@ impl Module for LiveTranscript {
         }
     }
 
-    fn shutdown(&self, _ctx: &ModuleContext) {
+    fn shutdown(&self, ctx: &ModuleContext) {
         end();
+        // Switched off while a take runs: the overlay must not keep the preview.
+        clear_preview(&ctx.bus);
     }
 }
 
@@ -567,5 +585,74 @@ mod tests {
             data_dir: std::env::temp_dir(),
         };
         assert!(LiveTranscript.command(&ctx, "nope", Value::Null).is_err());
+    }
+
+    fn ctx_on(bus: &Arc<EventBus>) -> ModuleContext {
+        ModuleContext {
+            app: None,
+            settings: Arc::new(SettingsStore::in_memory(Default::default())),
+            bus: bus.clone(),
+            data_dir: std::env::temp_dir(),
+        }
+    }
+
+    #[test]
+    fn switching_off_during_a_take_clears_the_preview() {
+        let _g = serial();
+        reset();
+        let (bus, seen) = bus_log();
+        let (ping, pinged) = std::sync::mpsc::channel();
+        bus.subscribe(move |e| {
+            if matches!(e, Event::Partial { .. }) {
+                let _ = ping.send(());
+            }
+        });
+        let tx = start(&bus, Fake::new(&[Ok("Hello there friend")]));
+        for f in loud(1100) {
+            tx.send(f).unwrap();
+        }
+        pinged
+            .recv_timeout(Duration::from_secs(60))
+            .expect("no partial");
+        assert!(PUBLISHED.load(Ordering::Relaxed));
+        // The take is still running (the state never left Recording).
+        LiveTranscript.shutdown(&ctx_on(&bus));
+        assert_eq!(partials(&seen), ["Hello there friend", ""]);
+        assert!(!PUBLISHED.load(Ordering::Relaxed));
+        // And once only: a second shutdown has nothing to clear.
+        LiveTranscript.shutdown(&ctx_on(&bus));
+        assert_eq!(partials(&seen).len(), 2);
+        wait("tap dropped", || tx.send(loud(10).remove(0)).is_err());
+    }
+
+    #[test]
+    fn no_partial_comes_out_after_end_returns() {
+        let _g = serial();
+        reset();
+        let (bus, seen) = bus_log();
+        // A slow listener: the partial is "in flight" while end() is called.
+        let (inside, entered) = std::sync::mpsc::channel();
+        let delivered = Arc::new(AtomicBool::new(false));
+        let d2 = delivered.clone();
+        bus.subscribe(move |e| {
+            if matches!(e, Event::Partial { text } if !text.is_empty()) {
+                let _ = inside.send(());
+                std::thread::sleep(Duration::from_millis(200));
+                d2.store(true, Ordering::SeqCst);
+            }
+        });
+        let tx = start(&bus, Fake::new(&[Ok("Hello there friend")]));
+        for f in loud(1100) {
+            tx.send(f).unwrap();
+        }
+        entered
+            .recv_timeout(Duration::from_secs(60))
+            .expect("no partial");
+        end();
+        assert!(
+            delivered.load(Ordering::SeqCst),
+            "end() returned while a partial was still being delivered"
+        );
+        assert_eq!(partials(&seen).len(), 1);
     }
 }
