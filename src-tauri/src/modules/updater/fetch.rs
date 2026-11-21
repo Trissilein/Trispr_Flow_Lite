@@ -48,7 +48,9 @@ pub fn agent() -> ureq::Agent {
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(30))
         .user_agent(concat!("TrisprFlowLite/", env!("CARGO_PKG_VERSION")))
-        .try_proxy_from_env(true);
+        .try_proxy_from_env(true)
+        // Redirects are followed by `get`, which checks every hop.
+        .redirects(0);
     match native_tls::TlsConnector::new() {
         Ok(tls) => b = b.tls_connector(std::sync::Arc::new(tls)),
         Err(e) => log::warn!("updater: no TLS connector ({e}); https downloads will fail"),
@@ -75,7 +77,7 @@ pub fn fetch_text(url: &str) -> Result<String, String> {
     if !url.contains("://") {
         return std::fs::read_to_string(url).map_err(|e| format!("{url}: {e}"));
     }
-    let r = agent().get(url).call().map_err(|e| format!("{url}: {e}"))?;
+    let r = get(url, 0).map_err(|e| format!("{url}: {e}"))?;
     let mut s = String::new();
     r.into_reader()
         .take(4 * 1024 * 1024)
@@ -171,14 +173,7 @@ fn open(url: &str, from: u64, size: u64) -> Result<(Box<dyn Read + Send>, u64), 
             .map_err(|e| e.to_string())?;
         return Ok((Box::new(file), from));
     }
-    let mut req = agent().get(url);
-    if from > 0 {
-        req = req.set("Range", &format!("bytes={from}-"));
-    }
-    let r = req.call().map_err(|e| match e {
-        ureq::Error::Status(code, _) => format!("download failed: HTTP {code}"),
-        e => format!("download failed: {e}"),
-    })?;
+    let r = get(url, from).map_err(|e| format!("download failed: {e}"))?;
     let start = if r.status() == 206 {
         let ok = r
             .header("Content-Range")
@@ -205,6 +200,63 @@ fn open(url: &str, from: u64, size: u64) -> Result<(Box<dyn Read + Send>, u64), 
         }
     }
     Ok((Box::new(r.into_reader()), start))
+}
+
+const MAX_HOPS: usize = 8;
+
+/// GET that follows redirects itself: Hugging Face and GitHub send every
+/// download on to a CDN, and each target must pass `url_ok` again (no
+/// HTTPS -> HTTP). `from > 0` asks for the rest with Range on every hop.
+fn get(url: &str, from: u64) -> Result<ureq::Response, String> {
+    let agent = agent();
+    let mut current = url.to_string();
+    for _ in 0..=MAX_HOPS {
+        let mut req = agent.get(&current);
+        if from > 0 {
+            req = req.set("Range", &format!("bytes={from}-"));
+        }
+        let r = req.call().map_err(|e| match e {
+            ureq::Error::Status(code, _) => format!("HTTP {code}"),
+            e => e.to_string(),
+        })?;
+        if !(300..400).contains(&r.status()) {
+            return Ok(r);
+        }
+        let loc = r.header("Location").ok_or("redirect without a target")?;
+        let next = join(&current, loc);
+        if !url_ok(&next) {
+            return Err(format!("refused redirect to {next} (HTTPS only)"));
+        }
+        current = next;
+    }
+    Err(format!("more than {MAX_HOPS} redirects"))
+}
+
+/// Target of a `Location` header relative to `base`.
+fn join(base: &str, loc: &str) -> String {
+    if loc.contains("://") {
+        return loc.to_string();
+    }
+    let scheme_end = base.find("://").map_or(0, |i| i + 3);
+    if let Some(rest) = loc.strip_prefix("//") {
+        return format!("{}{rest}", &base[..scheme_end]);
+    }
+    let path_start = base[scheme_end..]
+        .find('/')
+        .map_or(base.len(), |i| scheme_end + i);
+    if loc.starts_with('/') {
+        return format!("{}{loc}", &base[..path_start]);
+    }
+    let dir_end = base
+        .rfind('/')
+        .filter(|&i| i >= path_start)
+        .map_or(base.len(), |i| i + 1);
+    let sep = if dir_end == base.len() && !base.ends_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    format!("{}{sep}{loc}", &base[..dir_end])
 }
 
 pub fn sha256_file(path: &Path, cancel: &AtomicBool) -> Result<String, String> {
@@ -295,6 +347,66 @@ pub(crate) mod tests {
             }
         });
         Server { url, hits }
+    }
+
+    /// Answers every request with a 302 to `location`.
+    pub fn redirect_to(location: &str) -> String {
+        allow_local(true);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/start", l.local_addr().unwrap().port());
+        let location = location.to_string();
+        std::thread::spawn(move || {
+            for stream in l.incoming() {
+                let Ok(mut s) = stream else { return };
+                let mut reader = std::io::BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(head.as_bytes());
+            }
+        });
+        url
+    }
+
+    /// Every hop of a redirect chain is checked again: an allowed chain
+    /// works, a hop to a source that is not allowed is refused.
+    #[test]
+    fn redirects_are_checked_hop_by_hop() {
+        let body = body();
+        let srv = serve(body.clone(), None, true);
+        let hop = redirect_to(&srv.url);
+        let part = tmp("redirect").join("x.part");
+        let no = AtomicBool::new(false);
+        download(&file_ref(&hop, &body), &part, &no, &mut |_| {}).unwrap();
+        assert_eq!(std::fs::read(&part).unwrap(), body);
+        // To plain HTTP on another host (what an https -> http hop is in a
+        // release build): refused before anything is fetched from there.
+        let bad = redirect_to("http://127.0.0.2:9/x.bin");
+        let part = tmp("redirect-bad").join("x.part");
+        let e = download(&file_ref(&bad, &body), &part, &no, &mut |_| {}).unwrap_err();
+        assert!(e.contains("redirect"), "{e}");
+        let e = fetch_text(&bad).unwrap_err();
+        assert!(e.contains("redirect"), "{e}");
+    }
+
+    #[test]
+    fn redirect_targets() {
+        let hf = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin";
+        assert_eq!(join(hf, "/api/x"), "https://huggingface.co/api/x");
+        assert_eq!(
+            join(hf, "other.bin"),
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/other.bin"
+        );
+        assert_eq!(join(hf, "//cdn.example/y"), "https://cdn.example/y");
+        assert_eq!(join("https://a.example", "b"), "https://a.example/b");
+        assert!(url_ok(&join(hf, "https://cas-bridge.xethub.hf.co/z?sig=1")));
+        assert!(!url_ok(&join(hf, "http://cdn.example/y")), "HTTPS -> HTTP");
     }
 
     pub fn sha(bytes: &[u8]) -> String {
