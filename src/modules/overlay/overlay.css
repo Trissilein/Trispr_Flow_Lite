@@ -52,7 +52,8 @@ body {
 .pill[data-lines] .preview {
   display: block;
 }
-.pill[data-kind="error"] .preview {
+.pill[data-kind="error"] .preview,
+.pill[data-kind="move"] .preview {
   color: var(--muted);
 }
 

@@ -313,6 +313,7 @@ impl Worker {
             }
         } else {
             let _ = self.window.hide();
+            self.set_resizable(false);
             let _ = self.app.emit_to(NAME, VIEW_EVENT, &v);
         }
         *lock(&VIEW) = Some(v.clone());
@@ -329,14 +330,7 @@ impl Worker {
         }
         // Move mode of the live card: the user may drag the right edge, but only the width changes.
         let resizable = v.kind == view::Kind::Move && v.lines > 0;
-        if resizable != self.resizable {
-            let _ = self.window.set_resizable(resizable);
-            if !resizable {
-                let _ = self.window.set_min_size(None::<LogicalSize<f64>>);
-                let _ = self.window.set_max_size(None::<LogicalSize<f64>>);
-            }
-            self.resizable = resizable;
-        }
+        self.set_resizable(resizable);
         let _ = self.window.set_size(LogicalSize::new(size.0, size.1));
         if resizable {
             let _ = self
@@ -346,6 +340,19 @@ impl Worker {
                 .window
                 .set_max_size(Some(LogicalSize::new(f64::from(LIVE_MAX), size.1)));
         }
+    }
+
+    /// The sizing border exists only while it is needed.
+    fn set_resizable(&mut self, on: bool) {
+        if on == self.resizable {
+            return;
+        }
+        let _ = self.window.set_resizable(on);
+        if !on {
+            let _ = self.window.set_min_size(None::<LogicalSize<f64>>);
+            let _ = self.window.set_max_size(None::<LogicalSize<f64>>);
+        }
+        self.resizable = on;
     }
 
     fn monitors(&self) -> Vec<Mon> {
