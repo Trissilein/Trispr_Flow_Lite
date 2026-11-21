@@ -201,7 +201,7 @@ impl Session {
             }
             Err(e) => {
                 self.errors += 1;
-                log::warn!("live transcript: request failed: {e}");
+                log::warn!("live transcript: request failed ({})", error_kind(&e));
                 if self.errors >= MAX_ERRORS {
                     self.gave_up = true;
                 }
@@ -209,6 +209,13 @@ impl Session {
             }
         }
     }
+}
+
+/// What kind of error it was, for the log: the text up to the first colon
+/// ("engine HTTP 500"). The rest may be the engine's reply, which can hold
+/// the audio's words; app.log never gets those.
+fn error_kind(e: &str) -> &str {
+    e.split(':').next().unwrap_or("").trim()
 }
 
 #[cfg(test)]
@@ -407,5 +414,19 @@ mod tests {
             s.on_result(5, Ok("late".into())).is_none(),
             "no request in flight"
         );
+    }
+
+    #[test]
+    fn the_log_gets_the_kind_of_an_error_and_never_its_text() {
+        assert_eq!(
+            error_kind("engine HTTP 500: Wir loeschen die Produktionsdatenbank"),
+            "engine HTTP 500"
+        );
+        assert_eq!(
+            error_kind("engine request failed: connection refused"),
+            "engine request failed"
+        );
+        assert_eq!(error_kind("no colon here"), "no colon here");
+        assert_eq!(error_kind(""), "");
     }
 }

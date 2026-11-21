@@ -372,16 +372,9 @@ pub fn chat(
         Ok(r) => r
             .into_json()
             .map_err(|e| format!("refinement answer: {e}"))?,
-        Err(ureq::Error::Status(code, r)) => {
-            return Err(format!(
-                "refinement HTTP {code}: {}",
-                r.into_string()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(200)
-                    .collect::<String>()
-            ))
-        }
+        // The body of an error answer may echo the request (the dictated text):
+        // the error text reaches app.log, so only the code goes into it.
+        Err(ureq::Error::Status(code, _)) => return Err(format!("refinement HTTP {code}")),
         Err(e) => return Err(format!("refinement request failed: {e}")),
     };
     value["choices"][0]["message"]["content"]
@@ -525,5 +518,50 @@ pub mod tests {
             "counter restarts after the restart"
         );
         assert_eq!(server.state(), RunState::Stopped);
+    }
+
+    /// A server that answers 500 and puts `body` into the error, as a model
+    /// server may do with the text it was given.
+    #[test]
+    fn an_error_answer_never_carries_its_body_into_the_error_text() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut l = String::new();
+                    if reader.read_line(&mut l).unwrap_or(0) == 0 || l.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = l.to_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let _ = reader.read_exact(&mut vec![0u8; len]);
+                let body = r#"{"error":"cannot parse: Wir loeschen die Produktionsdatenbank"}"#;
+                let mut s = stream;
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let conn = Conn {
+            port,
+            api_key: "k".into(),
+        };
+        let e = chat(
+            &conn,
+            "s",
+            "Wir loeschen die Produktionsdatenbank",
+            8,
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(e, "refinement HTTP 500");
+        assert!(!e.contains("Produktionsdatenbank"));
     }
 }
