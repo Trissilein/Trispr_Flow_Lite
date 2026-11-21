@@ -181,7 +181,21 @@ fn needed(c: &Component, st: &State, s: &crate::core::settings::Settings) -> boo
 /// setting, env variable, the development default, or what the module that
 /// uses it answers for its settings key).
 fn external(c: &Component, l: &Layout, s: &crate::core::settings::Settings, ask: Ask) -> bool {
-    let core = crate::core::engine::resolve_paths(s);
+    let mut core = crate::core::engine::resolve_paths(s);
+    if dev_env("TFL_UPDATER_AUTO").is_some() {
+        // Dev hook "behave like a fresh machine": the build PC's default
+        // paths do not count, only env and the user's settings.
+        let own = |env: &str, set: &Option<String>| {
+            std::env::var(env)
+                .ok()
+                .or_else(|| set.clone())
+                .map(std::path::PathBuf::from)
+        };
+        core.exe = own("TFL_ENGINE_DIR", &s.engine_dir)
+            .unwrap_or_default()
+            .join("whisper-server.exe");
+        core.model = own("TFL_MODEL", &s.model_path).unwrap_or_default();
+    }
     let v = serde_json::to_value(s).unwrap_or(Value::Null);
     !c.provides.is_empty()
         && c.provides.iter().all(|p| {
@@ -460,7 +474,13 @@ fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: 
             true,
         );
         let mut s = ctx.settings.get();
-        if s.model_path.is_none() {
+        // The installed model, unless the user's own one exists (a dead path
+        // in settings would fail the engine's self-test).
+        if !s
+            .model_path
+            .as_deref()
+            .is_some_and(|p| std::path::Path::new(p).is_file())
+        {
             s.model_path = installed(&m.components, &l.load(), l, "model_path")
                 .map(|p| p.display().to_string());
         }

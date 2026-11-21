@@ -350,7 +350,8 @@ fn model_for(settings: &Settings, setting: &str) -> Result<PathBuf, String> {
     let v = serde_json::to_value(settings).unwrap_or(Value::Null);
     let set = get_path(&v, setting)
         .and_then(Value::as_str)
-        .map(PathBuf::from);
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
     let model = match set {
         Some(p) => p,
         None if setting == "model_path" => crate::core::engine::resolve_paths(settings).model,
