@@ -1,0 +1,131 @@
+/* Overlay indicator. One pill that fills the window; Rust sizes the window to
+   the text, so nothing transparent is left over to swallow clicks.
+   Motion exists only in active states (see the keyframes) and never under reduced motion (base.css). */
+html,
+body {
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  user-select: none;
+  cursor: default;
+}
+
+.pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 100%;
+  padding: 0 12px 0 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.pill[hidden] {
+  display: none;
+}
+
+/* Six dots, the usual handle. Only shown where the pill can be dragged. */
+.grip {
+  display: none;
+  width: 2px;
+  height: 2px;
+  flex: none;
+  margin: 0 6px 0 0;
+  border-radius: 50%;
+  background: var(--muted);
+  box-shadow:
+    4px 0 var(--muted),
+    0 4px var(--muted),
+    4px 4px var(--muted),
+    0 -4px var(--muted),
+    4px -4px var(--muted);
+}
+.pill[data-drag] {
+  cursor: grab;
+}
+.pill[data-drag] .grip {
+  display: block;
+}
+
+.dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.pill[data-kind="idle"] .dot,
+.pill[data-kind="dropped"] .dot,
+.pill[data-kind="move"] .dot {
+  background: var(--muted);
+}
+.pill[data-kind="error"] .dot {
+  background: var(--danger);
+}
+.pill[data-kind="transcribing"] .dot,
+.pill[data-kind="refining"] .dot {
+  animation: breathe 1.6s ease-in-out infinite;
+}
+@keyframes breathe {
+  50% {
+    opacity: 0.3;
+  }
+}
+
+.label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text);
+}
+.pill[data-kind="dropped"] .label,
+.pill[data-kind="move"] .label {
+  color: var(--muted);
+}
+.pill[data-kind="idle"] .label {
+  display: none;
+}
+
+/* Level meter, recording only. The fill is scaled, never resized. */
+.meter {
+  display: none;
+  width: 48px;
+  height: 4px;
+  flex: none;
+  margin-left: auto;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+.pill[data-kind="recording"] .meter {
+  display: block;
+}
+.meter i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transform-origin: left;
+  transform: scaleX(0);
+  transition: transform 60ms linear;
+}
+
+.done {
+  display: none;
+  margin-left: auto;
+  padding: 3px 8px;
+  font: inherit;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  cursor: pointer;
+}
+.done:hover {
+  border-color: var(--muted);
+}
+.pill[data-kind="move"] .done {
+  display: block;
+}
