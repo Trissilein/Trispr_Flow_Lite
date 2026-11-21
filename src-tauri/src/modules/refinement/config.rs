@@ -10,12 +10,19 @@ pub const PROMPT_MINIMAL: &str = "You clean up dictated text. Remove filler word
 /// Also adds punctuation and paragraphs; closest to a clean result on Qwen, but it may translate a phrase.
 pub const PROMPT_COPY_WORDS: &str = "You are a copy editor for dictated text, not a translator and not a rewriter. Copy the input word for word, in the same language, in the same order. Only do these three things: (1) delete filler words such as \"ähm\", \"äh\", \"uh\", \"um\" and empty interjections like \"also,\" or \"genau,\" used as filler; (2) when the speaker corrects themselves (\"no wait\", \"nein\", \"ich meine\"), delete the corrected-away words and keep the correction; (3) add punctuation and capitalisation, and a blank line where the topic changes. Every other word must stay exactly as written. German sentences stay German, English sentences stay English, even when they alternate. Output only the resulting text.";
 
-/// Dev defaults until the downloader exists (PLAN step 3).
+/// Dev defaults of the build PC, only with the `dev-paths` feature (see
+/// Cargo.toml); without it the updater's installed paths or the user's own.
+#[cfg(feature = "dev-paths")]
 const DEV_SERVER_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../spikes/llama/server");
+#[cfg(feature = "dev-paths")]
 const DEV_MODEL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../spikes/llama/models/Qwen3.5-4B-Q4_K_M.gguf"
 );
+#[cfg(not(feature = "dev-paths"))]
+const DEV_SERVER_DIR: &str = "";
+#[cfg(not(feature = "dev-paths"))]
+const DEV_MODEL: &str = "";
 
 pub const MIN_DEADLINE_MS: u64 = 500;
 pub const MAX_DEADLINE_MS: u64 = 15_000;

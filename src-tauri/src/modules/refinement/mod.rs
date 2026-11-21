@@ -207,6 +207,19 @@ impl Module for Refinement {
     fn shutdown(&self, _ctx: &ModuleContext) {
         server().stop();
     }
+
+    /// What this module would use, so the updater sees a runtime or model
+    /// that is already here (env, settings or dev default) and downloads nothing.
+    fn resolve_path(&self, ctx: &ModuleContext, key: &str) -> Option<std::path::PathBuf> {
+        let p = config::resolve_paths(&config(ctx));
+        match key {
+            "modules.refinement.server_dir" if p.exe.is_file() => {
+                p.exe.parent().map(|d| d.to_path_buf())
+            }
+            "modules.refinement.model_path" if p.model.is_file() => Some(p.model),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

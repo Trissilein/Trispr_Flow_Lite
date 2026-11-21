@@ -1,6 +1,6 @@
 [package]
 name = "trispr-flow-lite"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local dictation: hold a key, speak, release, text appears."
 edition = "2021"
 rust-version = "1.100"
@@ -9,7 +9,12 @@ publish = false
 # Optional modules. Each feature compiles one folder under src/modules/.
 # `--no-default-features` builds a working dictation app without any of them.
 [features]
-default = ["overlay", "refinement", "vad", "history", "vocab", "live_transcript", "updater"]
+default = ["overlay", "refinement", "vad", "history", "vocab", "live_transcript", "updater", "dev-paths"]
+# Development paths of the build PC (spikes/, D:\GIT\whisper.cpp\models) as the
+# last fallback for engine, model and refinement runtime. In `default` only
+# until the engine pack is published: take it out before the first external
+# release. `npm run bundle` builds without it.
+dev-paths = []
 overlay = []
 refinement = []
 vad = []
@@ -67,6 +72,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Com",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
+  "Win32_System_Registry",
 ] }
 # vocab only: UI Automation interfaces are COM and not in windows-sys. Same
 # version Tauri already locks (0.62.2), so nothing new is downloaded.
