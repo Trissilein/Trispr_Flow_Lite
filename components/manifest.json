@@ -1,0 +1,121 @@
+{
+  "schema": 1,
+  "sequence": 1,
+  "components": [
+    {
+      "id": "whisper-model-large-v3-turbo",
+      "title": "Speech model",
+      "version": "1",
+      "min_safe_version": "1",
+      "when": "always",
+      "files": [
+        {
+          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin",
+          "size": 1624555275,
+          "sha256": "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+          "unpack": "copy",
+          "name": "ggml-large-v3-turbo.bin"
+        }
+      ],
+      "provides": [{ "setting": "model_path", "path": "ggml-large-v3-turbo.bin" }],
+      "selftest": { "kind": "file" }
+    },
+    {
+      "id": "whisper-vulkan",
+      "title": "Speech engine",
+      "version": "1.9.5",
+      "min_safe_version": "1.9.5",
+      "available": false,
+      "when": "always",
+      "requires": { "vulkan": true },
+      "files": [
+        {
+          "url": "https://github.com/OWNER/trispr-flow-lite-releases/releases/download/whisper-runtime-v1.9.5/whisper-runtime-vulkan-win64.zip",
+          "size": 15711052,
+          "sha256": "1c19fe8700837a7d32b4e954e043b6916b21d27824d48c39409e26e00dca61e2",
+          "unpack": "zip"
+        }
+      ],
+      "contents": [
+        { "name": "ggml-base.dll", "size": 694272, "sha256": "6c530029fc78da651fa1ee97c0201aa07e2c18d7e357cec48b112f9c4b1b1452" },
+        { "name": "ggml-cpu.dll", "size": 1008640, "sha256": "44dcb76fa1b12fe0d3c5d61c29ec0fa8b039031ff89250a2a01cc17076c2708d" },
+        { "name": "ggml-vulkan.dll", "size": 45303808, "sha256": "605f3cdbc2a78c740e0a120b238a5b816665cf8e620beab15ce3e8c567f97e2f" },
+        { "name": "ggml.dll", "size": 62976, "sha256": "498a5cf3ac7d8babd96486f0601fea8528f0b27962a538e457a667956d827957" },
+        { "name": "whisper-server.exe", "size": 726016, "sha256": "7db24624cee5457bed2270bac6a358a9ee57c6eedb129de4a5525f2794092fbc" },
+        { "name": "whisper.dll", "size": 1370112, "sha256": "d1ac28f895ca64e4b590e7a8bb4330d41c4c9155692fc80384184debe0991a1a" }
+      ],
+      "provides": [{ "setting": "engine_dir", "path": "" }],
+      "selftest": { "kind": "whisper_server", "exe": "whisper-server.exe", "model_setting": "model_path" },
+      "upstream": { "kind": "github", "repo": "ggml-org/whisper.cpp", "version": "v1.9.5" },
+      "build": { "whisper_cpp_version": "v1.9.5", "compiler": "MSVC 19.51", "cpu_baseline": "AVX2/FMA/F16C/BMI2", "vulkan_sdk": "1.4.363.0" }
+    },
+    {
+      "id": "whisper-cuda",
+      "title": "CUDA engine for NVIDIA (optional)",
+      "version": "1.9.5",
+      "min_safe_version": "1.9.5",
+      "available": false,
+      "when": "opt_in",
+      "requires": { "gpu_vendor": "nvidia", "min_driver": "580", "min_compute_capability": "7.5" },
+      "offer": "Download size about 0.5 GB. In our tests, dictation was equally fast and wrote the same text as the standard engine. It may help if the standard engine misbehaves with your driver. It uses additional disk space and video memory. Requires an NVIDIA driver 580 or newer.",
+      "files": [
+        {
+          "url": "https://github.com/OWNER/trispr-flow-lite-releases/releases/download/whisper-runtime-v1.9.5/whisper-runtime-cuda-win64.zip",
+          "size": 509246371,
+          "sha256": "7eb328951a8362db0213feecede812928165eb2cafa331a85fe5c41af465f67c",
+          "unpack": "zip"
+        }
+      ],
+      "contents": [
+        { "name": "cublas64_13.dll", "size": 51870320, "sha256": "f1d500d0cd892f5b8c6b6cdbffd82d0c55d5f5427215668e7ceb55aeeccc1b63" },
+        { "name": "cublasLt64_13.dll", "size": 460301424, "sha256": "b592cd016d7673e9cb97716a22b27c4010ee635377a3ba28f37070a9bdb76a68" },
+        { "name": "cudart64_13.dll", "size": 551024, "sha256": "b00ca6f53699120da815bf3e06e2e4285fae2f201235b883dcbb50eec51e2a2a" },
+        { "name": "ggml-cuda.dll", "size": 130049024, "sha256": "1adf33e698ed6979b1a266b8147853de7a234ccf2d95959eb1be14a8600a08ee" },
+        { "name": "whisper-server.exe", "size": 726016, "sha256": "d107fc53e988283f788cf3b863457a7413f401c8337b91a7f65324ac7d551d78" }
+      ],
+      "provides": [{ "setting": "engine_dir", "path": "" }],
+      "selftest": { "kind": "whisper_server", "exe": "whisper-server.exe", "model_setting": "model_path" },
+      "build": { "whisper_cpp_version": "v1.9.5", "cuda_toolkit_build": "13.3", "cuda_major": 13, "archs": "75;89;120a", "license_files": "not in the pack yet, see docs/TECH-CHECK.md CUDA open point 3" }
+    },
+    {
+      "id": "refine-model-qwen3.5-4b",
+      "title": "Refinement model",
+      "version": "1",
+      "min_safe_version": "1",
+      "when": "module:refinement",
+      "files": [
+        {
+          "url": "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf",
+          "size": 2740937888,
+          "sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+          "unpack": "copy",
+          "name": "Qwen3.5-4B-Q4_K_M.gguf"
+        }
+      ],
+      "provides": [{ "setting": "modules.refinement.model_path", "path": "Qwen3.5-4B-Q4_K_M.gguf" }],
+      "selftest": { "kind": "file" }
+    },
+    {
+      "id": "llama-server-vulkan",
+      "title": "Refinement runtime",
+      "version": "b12569",
+      "min_safe_version": "b12569",
+      "when": "module:refinement",
+      "requires": { "vulkan": true },
+      "files": [
+        {
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12569/llama-b12569-bin-win-vulkan-x64.zip",
+          "size": 38719746,
+          "sha256": "ab6f201bb8a4ce4d4c80bf198126793e54a9ea5e37865acd9bf190c9a8f4e9d7",
+          "unpack": "zip"
+        }
+      ],
+      "contents": [
+        { "name": "llama-server.exe", "size": 10240, "sha256": "4838db6ea9e2ad0cac0c858f4de100d1709c7fab5d7165ab8e6f7e874307a630" }
+      ],
+      "provides": [{ "setting": "modules.refinement.server_dir", "path": "" }],
+      "selftest": { "kind": "llama_server", "exe": "llama-server.exe", "model_setting": "modules.refinement.model_path" },
+      "upstream": { "kind": "github", "repo": "ggml-org/llama.cpp", "version": "b12569" }
+    }
+  ]
+}

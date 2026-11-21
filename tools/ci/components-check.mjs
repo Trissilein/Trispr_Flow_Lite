@@ -2,16 +2,15 @@
 // component manifest with upstream and prints a Markdown report. With
 // --issue-file <path> the report is written there when something differs.
 //
-// ASSUMED manifest format (the manifest is built by another task; adjust here):
-//   components/manifest.json
-//   { "components": [
-//       { "id": "whisper.cpp", "version": "v1.8.3", "upstream": "github:ggml-org/whisper.cpp" },
-//       { "id": "llama.cpp",   "version": "b12569",  "upstream": "github:ggml-org/llama.cpp" },
-//       { "id": "qwen3.5-4b",  "version": "<commit sha>", "upstream": "hf:unsloth/Qwen3.5-4B-GGUF" }
-//   ] }
-// `github:` compares `version` with the latest release tag. `hf:` compares it with
-// the repository's current head sha (a changed head is a hint, not a verdict).
-// Components without `upstream` are skipped. Exit 0 always except on hard errors.
+// Manifest format: see components/manifest.json and
+// src-tauri/src/modules/updater/manifest.rs. Each component may carry
+//   "upstream": { "kind": "github", "repo": "ggml-org/llama.cpp", "version": "b12569" }
+//   "upstream": { "kind": "hf", "repo": "unsloth/Qwen3.5-4B-GGUF", "version": "<commit sha>" }
+// `github` compares `upstream.version` with the latest release tag. `hf` compares
+// it with the repository's current head sha (a changed head is a hint, not a
+// verdict). Components without `upstream` (models pinned by file hash) are
+// skipped; entries marked `"available": false` are checked and labelled.
+// Exit 0 always except on hard errors.
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -36,8 +35,7 @@ if (!Array.isArray(list)) {
 const headers = { "User-Agent": "tfl-components-check", Accept: "application/json" };
 if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
 
-async function latest(upstream) {
-  const [kind, repo] = upstream.split(/:(.+)/);
+async function latest({ kind, repo }) {
   if (kind === "github") {
     const r = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, { headers });
     if (!r.ok) throw new Error(`GitHub ${r.status}`);
@@ -55,13 +53,15 @@ const rows = [];
 let drift = 0;
 for (const c of list) {
   if (!c.upstream) continue;
+  const pinned = c.upstream.version;
+  const note = c.available === false ? " (not published yet)" : "";
   try {
     const up = await latest(c.upstream);
-    const same = up === c.version;
+    const same = up === pinned;
     if (!same) drift++;
-    rows.push(`| ${c.id} | ${c.version} | ${up} | ${same ? "current" : "differs"} |`);
+    rows.push(`| ${c.id}${note} | ${pinned} | ${up} | ${same ? "current" : "differs"} |`);
   } catch (e) {
-    rows.push(`| ${c.id} | ${c.version} | - | check failed: ${e.message} |`);
+    rows.push(`| ${c.id}${note} | ${pinned} | - | check failed: ${e.message} |`);
   }
 }
 
