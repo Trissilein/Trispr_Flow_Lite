@@ -4,6 +4,18 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+### Security
+
+- The updater ignores developer overrides (`TFL_MANIFEST`, `TFL_UPDATER_AUTO`, `file://` and local HTTP) in release builds; only the built-in or a signed HTTPS manifest counts.
+- Every redirect of a component download must stay on HTTPS.
+
+### Fixed
+
+- A damaged components state file no longer deletes installed components; it is kept as `state.json.bad` and rebuilt.
+- A tampered state file can no longer point the speech engine at a folder outside the components folder.
+- A component switch that fails half way keeps the previous version active and retries later.
+- A model path in settings that no longer exists no longer fails the engine's self-test.
+
 ## 0.2.0 (2026-11-21)
 
 First complete build: dictation core plus all modules of PLAN steps 1 to 10.
