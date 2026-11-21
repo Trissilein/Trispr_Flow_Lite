@@ -12,8 +12,8 @@ body {
 
 .pill {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  justify-content: center;
   height: 100%;
   padding: 0 12px 0 10px;
   background: var(--surface);
@@ -26,6 +26,34 @@ body {
 }
 .pill[hidden] {
   display: none;
+}
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  height: 30px;
+}
+
+/* Second block (live text, error detail): whole lines, the page scrolls to the end.
+   Rust sizes the window to the same lines, so nothing jumps while text grows. */
+.preview {
+  display: none;
+  height: calc(var(--lines, 1) * 16px);
+  margin-bottom: 8px;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  line-height: 16px;
+}
+.pill[data-lines] {
+  justify-content: flex-start;
+}
+.pill[data-lines] .preview {
+  display: block;
+}
+.pill[data-kind="error"] .preview {
+  color: var(--muted);
 }
 
 /* Six dots, the usual handle. Only shown where the pill can be dragged. */

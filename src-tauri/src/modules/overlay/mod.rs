@@ -28,7 +28,7 @@ use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent,
 };
-use view::{Model, View};
+use view::{Model, Options, Preset, View, LIVE_DEFAULT, LIVE_MAX, LIVE_MIN};
 
 const NAME: &str = "overlay";
 /// Rust to the overlay webview: the current `View`.
@@ -37,17 +37,39 @@ const VIEW_EVENT: &str = "overlay:view";
 const SAVE_DELAY: Duration = Duration::from_millis(400);
 
 /// `modules.overlay` in settings.json, next to `enabled`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Config {
     /// Show a small dot while idle. Off: nothing on screen outside a dictation.
     show_idle: bool,
+    /// `compact` (one pill) or `live` (card with the running text).
+    preset: Preset,
+    /// Width of the live card in logical px, set by dragging its edge in move mode.
+    live_width: u32,
     position: Option<Saved>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            show_idle: false,
+            preset: Preset::Compact,
+            live_width: LIVE_DEFAULT,
+            position: None,
+        }
+    }
+}
+
+impl Config {
+    fn options(&self) -> Options {
+        Options::new(self.show_idle, self.preset, self.live_width)
+    }
 }
 
 enum Msg {
     Event(Event),
-    Moved,
+    /// Position or size of the window changed (by us or by the user).
+    Changed,
     ResetPosition,
     MoveMode(bool),
     Stop,
@@ -92,10 +114,11 @@ impl Module for Overlay {
             app,
             window,
             settings: ctx.settings.clone(),
-            model: Model::new(cfg.show_idle),
+            model: Model::new(cfg.options()),
             cfg,
             shown: View::hidden(),
             applied: None,
+            resizable: false,
             save_at: None,
         };
         std::thread::Builder::new()
@@ -107,11 +130,13 @@ impl Module for Overlay {
 
     fn on_event(&self, _ctx: &ModuleContext, event: &Event) {
         // Level (20 per second) goes to the webview on the shared event channel; the model does not need it.
+        // Partial text (a few per second) is the live preview.
         if matches!(
             event,
             Event::StateChanged { .. }
                 | Event::Dropped { .. }
                 | Event::Error { .. }
+                | Event::Partial { .. }
                 | Event::SettingsChanged
         ) {
             send(Msg::Event(event.clone()));
@@ -183,8 +208,8 @@ fn ensure_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     .focused(false)
     .build()?;
     window.on_window_event(|e| {
-        if matches!(e, WindowEvent::Moved(_)) {
-            send(Msg::Moved);
+        if matches!(e, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
+            send(Msg::Changed);
         }
     });
     Ok(window)
@@ -199,6 +224,8 @@ struct Worker {
     shown: View,
     /// Where this worker last put the window; a move to anywhere else was the user.
     applied: Option<(i32, i32)>,
+    /// The window has a sizing border: only in move mode of the live preset.
+    resizable: bool,
     save_at: Option<Instant>,
 }
 
@@ -231,7 +258,7 @@ impl Worker {
             self.model.tick(now);
             if self.save_at.is_some_and(|t| t <= now) {
                 self.save_at = None;
-                self.persist_position();
+                self.persist_geometry();
             }
             self.refresh();
         }
@@ -242,10 +269,10 @@ impl Worker {
         match msg {
             Msg::Event(Event::SettingsChanged) => {
                 self.cfg = self.settings.get().module_config(NAME);
-                self.model.set_show_idle(self.cfg.show_idle);
+                self.model.set_options(self.cfg.options());
             }
             Msg::Event(e) => self.model.on_event(&e, now),
-            Msg::Moved => {
+            Msg::Changed => {
                 if self.shown.visible() {
                     self.save_at = Some(now + SAVE_DELAY);
                 }
@@ -272,8 +299,15 @@ impl Worker {
             if v.interactive != self.shown.interactive || !was_visible {
                 let _ = self.window.set_ignore_cursor_events(!v.interactive);
             }
-            self.place(&v);
+            // A bigger window first, so the new content is not clipped; a smaller one after.
+            let grows = v.w * v.h >= self.shown.w * self.shown.h;
+            if grows {
+                self.place(&v);
+            }
             let _ = self.app.emit_to(NAME, VIEW_EVENT, &v);
+            if !grows {
+                self.place(&v);
+            }
             if !was_visible {
                 let _ = self.window.show();
             }
@@ -293,7 +327,25 @@ impl Worker {
             let _ = self.window.set_position(PhysicalPosition::new(x, y));
             self.applied = Some((x, y));
         }
+        // Move mode of the live card: the user may drag the right edge, but only the width changes.
+        let resizable = v.kind == view::Kind::Move && v.lines > 0;
+        if resizable != self.resizable {
+            let _ = self.window.set_resizable(resizable);
+            if !resizable {
+                let _ = self.window.set_min_size(None::<LogicalSize<f64>>);
+                let _ = self.window.set_max_size(None::<LogicalSize<f64>>);
+            }
+            self.resizable = resizable;
+        }
         let _ = self.window.set_size(LogicalSize::new(size.0, size.1));
+        if resizable {
+            let _ = self
+                .window
+                .set_min_size(Some(LogicalSize::new(f64::from(LIVE_MIN), size.1)));
+            let _ = self
+                .window
+                .set_max_size(Some(LogicalSize::new(f64::from(LIVE_MAX), size.1)));
+        }
     }
 
     fn monitors(&self) -> Vec<Mon> {
@@ -330,14 +382,25 @@ impl Worker {
             .collect()
     }
 
-    /// The window stopped moving: if the user moved it, store where it is.
-    fn persist_position(&mut self) {
+    /// The window stopped moving or resizing: store what the user changed.
+    fn persist_geometry(&mut self) {
         if !self.shown.visible() {
             return;
         }
         let (Ok(pos), Ok(size)) = (self.window.outer_position(), self.window.outer_size()) else {
             return;
         };
+        let live_card = self.resizable;
+        if live_card {
+            let scale = self.window.scale_factor().unwrap_or(1.0);
+            let width = (f64::from(size.width) / scale).round();
+            if (width - self.shown.w).abs() > 2.0 {
+                let width = width.clamp(f64::from(LIVE_MIN), f64::from(LIVE_MAX)) as u32;
+                self.store(json!({ "live_width": width }));
+                self.cfg.live_width = width;
+                self.model.set_options(self.cfg.options());
+            }
+        }
         if self
             .applied
             .is_some_and(|(x, y)| (x - pos.x).abs() <= 1 && (y - pos.y).abs() <= 1)
@@ -354,16 +417,23 @@ impl Worker {
         if saved.is_some() {
             self.applied = Some((pos.x, pos.y));
             self.store_position(saved);
-            // Dropped where wanted: move mode is over.
-            self.model.set_move_mode(false);
+            // The compact pill is dropped where wanted: move mode is over.
+            // The live card stays until "Done", because it may still need its width.
+            if !live_card {
+                self.model.set_move_mode(false);
+            }
+        }
+    }
+
+    fn store(&mut self, fields: Value) {
+        let patch = json!({"modules": {NAME: fields}});
+        if let Err(e) = self.settings.update(&patch, |_| Ok(())) {
+            log::warn!("overlay: cannot save: {e}");
         }
     }
 
     fn store_position(&mut self, saved: Option<Saved>) {
-        let patch = json!({"modules": {NAME: {"position": saved}}});
-        if let Err(e) = self.settings.update(&patch, |_| Ok(())) {
-            log::warn!("overlay: cannot save the position: {e}");
-        }
+        self.store(json!({ "position": saved }));
         self.cfg.position = saved;
     }
 }
@@ -384,6 +454,9 @@ fn parse_event(v: &Value) -> Option<Event> {
         },
         "level" => Event::Level {
             rms: v.get("rms")?.as_f64()? as f32,
+        },
+        "partial" => Event::Partial {
+            text: text("text")?,
         },
         "dropped" => Event::Dropped {
             reason: text("reason")?,
@@ -416,6 +489,28 @@ mod tests {
             })
         );
         assert_eq!(Config::default().position, None);
+        assert_eq!(c.preset, Preset::Compact);
+        assert_eq!(c.live_width, LIVE_DEFAULT);
+    }
+
+    #[test]
+    fn preset_and_width_come_from_settings() {
+        let c: Config = crate::core::settings::tolerant_from_value(
+            Config::default(),
+            &json!({"preset": "live", "live_width": 9000}),
+        );
+        assert_eq!(c.preset, Preset::Live);
+        let o = c.options();
+        assert_eq!(o.live_width, LIVE_MAX, "an absurd stored width is clamped");
+        let bad: Config = crate::core::settings::tolerant_from_value(
+            Config::default(),
+            &json!({"preset": "huge"}),
+        );
+        assert_eq!(
+            bad.preset,
+            Preset::Compact,
+            "unknown preset keeps the default"
+        );
     }
 
     #[test]
@@ -450,6 +545,12 @@ mod tests {
         assert_eq!(
             parse_event(&json!({"type": "level", "rms": 0.5})),
             Some(Event::Level { rms: 0.5 })
+        );
+        assert_eq!(
+            parse_event(&json!({"type": "partial", "text": "hello"})),
+            Some(Event::Partial {
+                text: "hello".into()
+            })
         );
         assert_eq!(
             parse_event(&json!({"type": "error", "stage": "paste", "message": "x"})),

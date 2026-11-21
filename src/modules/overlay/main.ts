@@ -12,6 +12,8 @@ import { getSettings, moduleCall, onAppEvent } from "../../core/ipc";
 interface View {
   kind: "hidden" | "idle" | "recording" | "transcribing" | "refining" | "dropped" | "error" | "move";
   text: string;
+  preview: string;
+  lines: number;
   interactive: boolean;
 }
 
@@ -19,6 +21,7 @@ const byId = <T extends HTMLElement>(id: string): T => document.getElementById(i
 const pill = byId("pill");
 const label = byId("label");
 const meter = byId("meter");
+const preview = byId("preview");
 
 let kind: View["kind"] = "hidden";
 let level = 0;
@@ -42,6 +45,11 @@ function render(v: View): void {
   pill.dataset.kind = v.kind;
   pill.toggleAttribute("data-drag", v.interactive);
   label.textContent = v.text;
+  preview.textContent = v.preview;
+  pill.style.setProperty("--lines", String(v.lines));
+  pill.toggleAttribute("data-lines", v.lines > 0);
+  // Newest text last: keep the end in view. Only runs while a card is on screen.
+  if (v.lines > 0) preview.scrollTop = preview.scrollHeight;
   if (v.kind !== "recording") setMeter(0);
 }
 

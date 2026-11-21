@@ -2,7 +2,7 @@
 // draws the module's title and its on/off switch; this adds what is specific:
 // show when idle, move, reset position. Markup uses the settings page's row
 // classes (`row`, `row-text`, `hint`, `row-control`, `switch`).
-import { getSettings, moduleCall, updateSettings } from "../../core/ipc";
+import { getSettings, getStatus, moduleCall, updateSettings } from "../../core/ipc";
 import type { FrontendModule } from "../index";
 import "./settings.css";
 
@@ -43,7 +43,7 @@ function button(text: string, onClick: () => Promise<unknown>): HTMLButtonElemen
   return b;
 }
 
-export const overlay: FrontendModule & { title: string; description: string } = {
+export const overlay: FrontendModule = {
   name: "overlay",
   title: "Overlay",
   description: "A small indicator that stays on top while you dictate. It never takes focus and lets clicks through.",
@@ -56,7 +56,23 @@ export const overlay: FrontendModule & { title: string; description: string } = 
     showIdle.addEventListener("change", () =>
       void updateSettings({ modules: { overlay: { show_idle: showIdle.checked } } }),
     );
+    // The live preset shows the running text, which comes from the live transcript module.
+    const rows: HTMLElement[] = [];
+    if ((await getStatus()).modules.some((m) => m.name === "live_transcript")) {
+      const preset = el("select", { class: "select" });
+      preset.append(el("option", { value: "compact" }, "Compact indicator"), el("option", { value: "live" }, "Live transcript"));
+      preset.value = settings.modules["overlay"]?.["preset"] === "live" ? "live" : "compact";
+      preset.addEventListener("change", () => void updateSettings({ modules: { overlay: { preset: preset.value } } }));
+      rows.push(
+        row(
+          "Layout",
+          "Live transcript shows the running text while you speak, as long as the Live transcript module is on. Without text it looks like the compact indicator.",
+          preset,
+        ),
+      );
+    }
     host.replaceChildren(
+      ...rows,
       row(
         "Show when idle",
         "Keeps a small dot on screen between dictations. You can drag the dot. Off: the overlay appears only while you dictate.",
@@ -64,7 +80,7 @@ export const overlay: FrontendModule & { title: string; description: string } = 
       ),
       row(
         "Move",
-        "Shows the overlay so you can drag it. It stays where you drop it, on that monitor.",
+        "Shows the overlay so you can drag it. It stays where you drop it, on that monitor. With the live layout, drag the right edge to change the width, then press Done.",
         button("Move overlay", () => moduleCall("overlay", "move_mode", { on: true })),
       ),
       row(
