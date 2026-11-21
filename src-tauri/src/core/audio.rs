@@ -66,6 +66,14 @@ impl Recorder {
         self.take = Some(pre);
     }
 
+    /// What a take started now would hold: the running take, or the ring.
+    pub fn snapshot(&self) -> Vec<f32> {
+        match &self.take {
+            Some(t) => t.clone(),
+            None => self.ring.iter().copied().collect(),
+        }
+    }
+
     /// Reserve room in the running take so the callback does not reallocate.
     pub fn reserve_take(&mut self, samples: usize) {
         if let Some(t) = &mut self.take {
@@ -312,8 +320,10 @@ pub struct MicInfo {
 /// Device-rate chunks for the tap thread; bounded, dropped when full.
 #[allow(dead_code)] // module API, used from wave 3 on
 const TAP_QUEUE: usize = 64;
-/// Device rate and one mono chunk at that rate.
-type RateChunk = (u32, Vec<f32>);
+/// Sequence number, device rate and one mono chunk at that rate.
+type RateChunk = (u64, u32, Vec<f32>);
+/// A tap subscriber and the first chunk it wants (older ones are in its backlog).
+type Subscriber = (SyncSender<Arc<[f32]>>, u64);
 /// Reserved per take so the callback rarely grows the buffer (30 s).
 const TAKE_RESERVE_S: usize = 30;
 
@@ -331,26 +341,29 @@ struct Shared {
     /// Fast path: false means no tap subscriber, the callback skips the tap.
     tapping: AtomicBool,
     tap_tx: Mutex<Option<SyncSender<RateChunk>>>,
-    #[allow(dead_code)] // module API, used from wave 3 on
-    subscribers: Mutex<Vec<SyncSender<Arc<[f32]>>>>,
+    subscribers: Mutex<Vec<Subscriber>>,
+    /// Counts chunks under the recorder lock, so a subscriber can start
+    /// exactly where its backlog ends (`tap_take`).
+    seq: AtomicU64,
 }
 
 impl Shared {
     fn push(&self, mono: &[f32], peak: f32) {
-        {
+        let seq = {
             let mut r = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
             r.push(mono);
             if r.is_recording() {
                 self.level.store(rms(mono).to_bits(), Ordering::Relaxed);
             }
-        }
+            self.seq.fetch_add(1, Ordering::Relaxed)
+        };
         self.peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
         self.frames.fetch_add(mono.len() as u64, Ordering::Relaxed);
         if self.tapping.load(Ordering::Relaxed) {
             if let Ok(tx) = self.tap_tx.try_lock() {
                 if let Some(tx) = tx.as_ref() {
                     let rate = self.rate.load(Ordering::Relaxed);
-                    let _ = tx.try_send((rate, mono.to_vec()));
+                    let _ = tx.try_send((seq, rate, mono.to_vec()));
                 }
             }
         }
@@ -375,11 +388,10 @@ impl Shared {
 }
 
 /// Resamples tapped chunks to 16 kHz and hands them to every subscriber.
-#[allow(dead_code)] // module API, used from wave 3 on
 fn tap_thread(shared: Arc<Shared>, rx: Receiver<RateChunk>) {
     let mut resampler: Option<(u32, StreamResampler)> = None;
     let mut out = Vec::new();
-    while let Ok((rate, chunk)) = rx.recv() {
+    while let Ok((seq, rate, chunk)) = rx.recv() {
         if resampler.as_ref().map(|(r, _)| *r) != Some(rate) {
             resampler = Some((rate, StreamResampler::new(rate, TARGET_RATE)));
         }
@@ -393,11 +405,12 @@ fn tap_thread(shared: Arc<Shared>, rx: Receiver<RateChunk>) {
         let frame: Arc<[f32]> = Arc::from(out.as_slice());
         let mut subs = shared.subscribers.lock().unwrap_or_else(|e| e.into_inner());
         // A full subscriber misses this frame; a dropped receiver leaves.
-        subs.retain(|s| {
-            !matches!(
-                s.try_send(frame.clone()),
-                Err(TrySendError::Disconnected(_))
-            )
+        subs.retain(|(s, from)| {
+            seq < *from
+                || !matches!(
+                    s.try_send(frame.clone()),
+                    Err(TrySendError::Disconnected(_))
+                )
         });
         if subs.is_empty() {
             shared.tapping.store(false, Ordering::Relaxed);
@@ -472,6 +485,7 @@ impl Capture {
             tapping: AtomicBool::new(false),
             tap_tx: Mutex::new(None),
             subscribers: Mutex::new(Vec::new()),
+            seq: AtomicU64::new(0),
         });
         let (tx, rx) = channel::<Cmd>();
         let s = shared.clone();
@@ -539,8 +553,22 @@ impl Capture {
     /// take in mode B. The channel holds `capacity` frames; when the receiver
     /// falls behind, new frames are dropped. Dropping the receiver ends the
     /// subscription; without subscribers the callback does no extra work.
-    #[allow(dead_code)] // module API, used from wave 3 on
+    #[allow(dead_code)] // module API (vad)
     pub fn tap(&self, capacity: usize) -> Receiver<Arc<[f32]>> {
+        self.subscribe(capacity, false)
+    }
+
+    /// Like `tap`, but the first frame is what the take already holds, in
+    /// mode A including the pre-roll (16 kHz, one larger frame), and the live
+    /// frames follow without a gap or overlap. Called before the take starts
+    /// (the `Recording` event comes first), the first frame is the ring: the
+    /// part the take will start with. For a live transcript.
+    #[allow(dead_code)] // module API (live_transcript)
+    pub fn tap_take(&self, capacity: usize) -> Receiver<Arc<[f32]>> {
+        self.subscribe(capacity, true)
+    }
+
+    fn subscribe(&self, capacity: usize, backlog: bool) -> Receiver<Arc<[f32]>> {
         let (tx, rx) = sync_channel(capacity.max(1));
         {
             let mut tap_tx = self.shared.tap_tx.lock().unwrap_or_else(|e| e.into_inner());
@@ -556,12 +584,28 @@ impl Capture {
                 }
             }
         }
+        // Under the recorder lock no chunk can slip between the backlog and
+        // the first live chunk (`seq`).
+        let r = self
+            .shared
+            .recorder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let from = self.shared.seq.load(Ordering::Relaxed);
+        if backlog {
+            let held = r.snapshot();
+            if !held.is_empty() {
+                let rate = self.shared.rate.load(Ordering::Relaxed);
+                let _ = tx.try_send(Arc::from(resample(&held, rate, TARGET_RATE)));
+            }
+        }
         self.shared
             .subscribers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(tx);
+            .push((tx, from));
         self.shared.tapping.store(true, Ordering::Relaxed);
+        drop(r);
         rx
     }
 }
@@ -1029,6 +1073,37 @@ mod tests {
             let v = voiced_ms(&s);
             assert!(v > 3000, "jfk voiced {v} ms");
         }
+    }
+
+    #[test]
+    fn tap_take_starts_with_the_ring_and_has_no_gap() {
+        let cap = Capture::spawn(AudioConfig {
+            mode: MicMode::PushToTalk,
+            device: None,
+            preroll_ms: 0,
+        });
+        cap.shared.rate.store(16_000, Ordering::Relaxed);
+        // Ring of 0.5 s holding a ramp 0..800.
+        cap.shared.recorder.lock().unwrap().set_ring_capacity(8_000);
+        let ramp: Vec<f32> = (0..800).map(|i| i as f32 / 10_000.0).collect();
+        cap.shared.push(&ramp, 0.1);
+        let plain = cap.tap(100);
+        let rx = cap.tap_take(100);
+        let next: Vec<f32> = (800..960).map(|i| i as f32 / 10_000.0).collect();
+        cap.shared.push(&next, 0.1);
+        std::thread::sleep(Duration::from_millis(200));
+        let frames: Vec<Arc<[f32]>> = rx.try_iter().collect();
+        assert_eq!(frames[0].len(), 800, "backlog = ring");
+        assert!((frames[0][799] - 0.0799).abs() < 1e-6);
+        let live: usize = frames[1..].iter().map(|f| f.len()).sum();
+        assert!(live > 100 && live <= 160, "only the new chunk: {live}");
+        // The plain tap never sees the backlog.
+        assert!(plain.try_iter().all(|f| f.len() <= 160));
+        // Started take: the backlog is the take (ring 960 + 160 after the start).
+        cap.shared.recorder.lock().unwrap().start();
+        cap.shared.push(&next, 0.1);
+        let rx2 = cap.tap_take(10);
+        assert_eq!(rx2.recv().unwrap().len(), 1120);
     }
 
     #[test]
