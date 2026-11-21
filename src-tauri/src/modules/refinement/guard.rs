@@ -7,8 +7,13 @@
 //! shorter or longer than the input, brings in words that were not spoken, or
 //! shifts the share of English function words. Very short texts are not sent
 //! to the model at all.
+//!
+//! Those counts miss a change that keeps the word count and the vocabulary:
+//! "lösche nicht die Datenbank" to "lösche die Datenbank". So `meaning` also
+//! checks, word for word, that what carries the sense is still there
+//! (negations, numbers, names and nouns), unless the speaker took it back.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Below this many words the model is not asked: little to clean, much risk
 /// of an answer instead of a copy.
@@ -58,6 +63,12 @@ fn en_count(words: &[String]) -> usize {
 
 /// Why the model result must not be used, or `Ok` when it may replace the input.
 pub fn check(input: &str, output: &str) -> Result<(), &'static str> {
+    counts(input, output)?;
+    meaning(input, output)
+}
+
+/// Length, novelty and language share: the word-count rules.
+fn counts(input: &str, output: &str) -> Result<(), &'static str> {
     let (wi, wo) = (words(input), words(output));
     if wo.is_empty() {
         return Err("empty result");
@@ -78,6 +89,204 @@ pub fn check(input: &str, output: &str) -> Result<(), &'static str> {
     let drift = ei.abs_diff(eo);
     if drift > 1 && drift as f32 > EN_DRIFT_SHARE * ei as f32 {
         return Err("language of the result differs from the input");
+    }
+    Ok(())
+}
+
+/// A token as written, cut to its letters and digits at both ends.
+struct Tok {
+    core: String,
+    lower: String,
+    /// First word of a sentence: its capital letter says nothing.
+    start: bool,
+    comma: bool,
+}
+
+fn tokens(text: &str) -> Vec<Tok> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut start = true;
+        for chunk in line.split_whitespace() {
+            let core = chunk.trim_matches(|c: char| !c.is_alphanumeric());
+            if core.is_empty() {
+                continue;
+            }
+            let core = core.replace('’', "'");
+            let ordinal = core.chars().all(|c| c.is_ascii_digit());
+            let closers = ['"', ')', '”', '“', '\''];
+            let ends = chunk.trim_end_matches(closers).ends_with(['.', '!', '?']);
+            out.push(Tok {
+                lower: core.to_lowercase(),
+                core,
+                start,
+                comma: chunk.ends_with(','),
+            });
+            start = ends && !ordinal;
+        }
+    }
+    out
+}
+
+/// Negation words, merged by meaning: "kein" and "keine" are one.
+fn negation(lower: &str) -> Option<&'static str> {
+    Some(match lower {
+        "nicht" | "not" | "cannot" => "not",
+        _ if lower.ends_with("n't") => "not",
+        _ if lower.starts_with("kein") => "kein",
+        "nie" | "niemals" | "never" => "never",
+        "nichts" | "nothing" => "nothing",
+        "niemand" | "nobody" => "nobody",
+        "ohne" | "without" => "without",
+        "nirgends" | "nirgendwo" => "nowhere",
+        "weder" | "neither" | "nor" => "neither",
+        "nein" | "nee" | "no" => "no",
+        "none" => "none",
+        _ => return None,
+    })
+}
+
+/// A word with a digit in it, spelled without separators: 45000, 45.000 and
+/// 2,4 / 2.4 are the same number.
+fn number(core: &str) -> Option<String> {
+    let digit = core.chars().any(|c| c.is_ascii_digit());
+    digit.then(|| {
+        core.chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase()
+    })
+}
+
+/// Words before a take-back marker that may be dropped with it
+/// ("nächste Woche, nein warte, übernächste Woche").
+const ZONE_BEFORE: usize = 5;
+
+/// Length of the take-back marker that starts at `i` ("nein warte"), if any.
+fn marker_at(toks: &[Tok], i: usize) -> Option<usize> {
+    let after_comma = i > 0 && toks[i - 1].comma;
+    let next = toks.get(i + 1).map_or("", |t| t.lower.as_str());
+    match toks[i].lower.as_str() {
+        "nein" | "nee" | "no" if matches!(next, "warte" | "wait" | "moment" | "sorry") => Some(2),
+        "nein" | "nee" | "no" if after_comma => Some(1),
+        "ich" if after_comma && next == "meine" => Some(2),
+        "i" if after_comma && next == "mean" => Some(2),
+        _ => None,
+    }
+}
+
+/// A word the sense depends on, with the keys the output must offer for it.
+struct Need {
+    keys: Vec<String>,
+    why: &'static str,
+    /// Inside a take-back: may be dropped.
+    free: bool,
+}
+
+fn needs(toks: &[Tok]) -> Vec<Need> {
+    let mut free = vec![false; toks.len()];
+    for i in 0..toks.len() {
+        if let Some(len) = marker_at(toks, i) {
+            let to = (i + len).min(toks.len());
+            free[i.saturating_sub(ZONE_BEFORE)..to].fill(true);
+        }
+    }
+    let mut out = Vec::new();
+    for (t, free) in toks.iter().zip(free) {
+        let (keys, why) = if let Some(n) = negation(&t.lower) {
+            (vec![format!("neg:{n}")], "result drops a negation")
+        } else if let Some(n) = number(&t.core) {
+            (vec![format!("num:{n}")], "result changes a number")
+        } else if t.core.contains('-') {
+            // "Jan-Erik" as "Jan Erik" is fine: every part must be there.
+            let parts = t.lower.split('-').filter(|p| !p.is_empty());
+            (parts.map(String::from).collect(), "result changes a name")
+        } else if is_name(t) {
+            (vec![t.lower.clone()], "result drops a name or noun")
+        } else {
+            continue;
+        };
+        out.push(Need { keys, why, free });
+    }
+    // Words that must stay claim theirs first: a taken-back twin cannot steal it.
+    out.sort_by_key(|n| n.free);
+    out
+}
+
+/// A capital inside the word (GitHub, API) or at a place where only names and
+/// nouns have one.
+fn is_name(t: &Tok) -> bool {
+    let mut chars = t.core.chars();
+    let first = chars.next().is_some_and(char::is_uppercase);
+    chars.any(char::is_uppercase)
+        || (first && !t.start && t.core != "I" && !t.core.starts_with("I'"))
+}
+
+/// Count of each negation kind.
+fn negations(toks: &[Tok]) -> HashMap<&'static str, usize> {
+    let mut m = HashMap::new();
+    for n in toks.iter().filter_map(|t| negation(&t.lower)) {
+        *m.entry(n).or_default() += 1;
+    }
+    m
+}
+
+/// "Sie", "Ihnen", ... in the middle of a sentence: the formal address.
+fn formal(toks: &[Tok]) -> usize {
+    const FORMAL: [&str; 8] = [
+        "Sie", "Ihnen", "Ihr", "Ihre", "Ihren", "Ihrem", "Ihrer", "Ihres",
+    ];
+    toks.iter()
+        .filter(|t| !t.start && FORMAL.contains(&t.core.as_str()))
+        .count()
+}
+
+/// What carries the sense must survive. Counts, not positions: the model may
+/// move words, but not lose one, unless the speaker took it back.
+fn meaning(input: &str, output: &str) -> Result<(), &'static str> {
+    let (ti, to) = (tokens(input), tokens(output));
+    let mut have: HashMap<String, usize> = HashMap::new();
+    for t in &to {
+        let mut keys = vec![t.lower.clone()];
+        if let Some(n) = negation(&t.lower) {
+            keys.push(format!("neg:{n}"));
+        }
+        if let Some(n) = number(&t.core) {
+            keys.push(format!("num:{n}"));
+        }
+        keys.extend(
+            t.lower
+                .split('-')
+                .filter(|p| !p.is_empty())
+                .map(String::from),
+        );
+        for k in keys {
+            *have.entry(k).or_default() += 1;
+        }
+    }
+    for need in needs(&ti) {
+        let there = need
+            .keys
+            .iter()
+            .all(|k| have.get(k).is_some_and(|n| *n > 0));
+        if there {
+            need.keys
+                .iter()
+                .for_each(|k| *have.get_mut(k).unwrap() -= 1);
+        } else if !need.free {
+            return Err(need.why);
+        }
+    }
+    // The other way round: no negation that was not spoken.
+    let spoken = negations(&ti);
+    if negations(&to)
+        .iter()
+        .any(|(n, c)| *c > spoken.get(n).copied().unwrap_or(0))
+    {
+        return Err("result adds a negation");
+    }
+    // "verlinkt sie" must not become "verlinken Sie".
+    if formal(&to) > formal(&ti) {
+        return Err("result changes the form of address");
     }
     Ok(())
 }
@@ -185,5 +394,194 @@ mod tests {
     fn very_short_texts_are_below_the_minimum() {
         assert!(word_count("Okay, mach das.") < MIN_WORDS);
         assert!(word_count(R03) >= MIN_WORDS);
+    }
+
+    const R04: &str = "Das Meeting verschieben wir auf Donnerstag, den 26. November, um 14:30 Uhr. Die Version 2.4 soll am 3. Dezember erscheinen. Wir rechnen mit etwa 1200 neuen Nutzern pro Tag und einem Budget von 45000 Euro für die ersten vier Wochen. Die Ticketnummer dazu ist 5127, bitte verlinkt sie in der Besprechung.";
+
+    #[test]
+    fn a_dropped_negation_is_discarded() {
+        // Codex review: passes the length, novelty and language rules.
+        let said = "Bitte lösche nicht die Produktionsdatenbank heute.";
+        let model = "Bitte lösche die Produktionsdatenbank heute.";
+        assert_eq!(counts(said, model), Ok(()), "the count rules let it pass");
+        assert_eq!(check(said, model), Err("result drops a negation"));
+        // English: "not" is also a language word, so the count rules see part of it.
+        // `meaning` alone names the reason.
+        assert_eq!(
+            meaning(
+                "Please do not delete the production database today",
+                "Please delete the production database today"
+            ),
+            Err("result drops a negation")
+        );
+        assert_eq!(
+            meaning(
+                "We don't ship it without the review today",
+                "We ship it with the review today"
+            ),
+            Err("result drops a negation")
+        );
+        // Same word in another form is the same word.
+        assert_eq!(
+            check(
+                "Das ist kein Problem heute Morgen",
+                "Das ist keine Problem heute Morgen"
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_new_negation_is_discarded() {
+        let said = "Bitte lösche die Produktionsdatenbank heute Abend noch";
+        assert_eq!(
+            check(
+                said,
+                "Bitte lösche nicht die Produktionsdatenbank heute Abend noch"
+            ),
+            Err("result adds a negation")
+        );
+    }
+
+    #[test]
+    fn a_changed_number_is_discarded_but_a_separator_is_not() {
+        assert_eq!(check(R04, R04), Ok(()));
+        let sep = R04.replace("45000", "45.000").replace("1200", "1.200");
+        assert_eq!(
+            check(R04, &sep),
+            Ok(()),
+            "thousands separator is formatting"
+        );
+        let time = R04.replace("14:30", "14.30").replace("2.4", "2,4");
+        assert_eq!(check(R04, &time), Ok(()));
+        for (from, to) in [
+            ("45000", "54000"),
+            ("5127", "5172"),
+            ("14:30", "13:30"),
+            ("2.4", "2.5"),
+        ] {
+            assert_eq!(
+                check(R04, &R04.replace(from, to)),
+                Err("result changes a number"),
+                "{from}"
+            );
+        }
+        assert_eq!(
+            check(R04, &R04.replace("1200 neuen", "neuen")),
+            Err("result drops a name or noun").or(Err("result changes a number"))
+        );
+    }
+
+    #[test]
+    fn names_nouns_and_identifiers_must_stay() {
+        let said =
+            "Bitte schickt die Unterlagen an Lukas Hänsel und an Jan-Erik in Bremen heute noch";
+        assert_eq!(check(said, said), Ok(()));
+        // sentence start and fillers may go
+        assert_eq!(check("Also ähm bitte schickt die Unterlagen an Lukas Hänsel und an Jan-Erik in Bremen heute noch", said), Ok(()));
+        assert_eq!(
+            check(said, &said.replace("Bremen ", "")),
+            Err("result drops a name or noun")
+        );
+        assert_eq!(
+            check(said, &said.replace("Hänsel", "Köhler")),
+            Err("result drops a name or noun")
+        );
+        assert_eq!(
+            check(said, &said.replace("Jan-Erik", "Jan Erik")),
+            Ok(()),
+            "same parts"
+        );
+        assert_eq!(
+            check(said, &said.replace("Jan-Erik", "Jan")),
+            Err("result changes a name")
+        );
+        let id = "Der Fehler steckt im GitHub Workflow und nicht im Code";
+        assert_eq!(
+            check(id, "Der Fehler steckt im Workflow und nicht im Code"),
+            Err("result drops a name or noun")
+        );
+    }
+
+    #[test]
+    fn taking_back_a_phrase_may_drop_it() {
+        // M10 text 08: "nächste Woche, nein warte, übernächste Woche".
+        let said = "Wir veröffentlichen das Update nächste Woche, nein warte, übernächste Woche, und das Meeting um 14 Uhr, nein, um 15 Uhr dazu.";
+        let clean =
+            "Wir veröffentlichen das Update übernächste Woche, und das Meeting um 15 Uhr dazu.";
+        assert_eq!(check(said, clean), Ok(()));
+        // ... but only there: the second Woche and the unrelated name stay required.
+        let lost = "Wir veröffentlichen das Update, und das Meeting um 15 Uhr dazu.";
+        assert_eq!(check(said, lost), Err("result drops a name or noun"));
+        // a negation outside the take-back is still protected
+        let said = "Das schicken wir nicht heute, sondern morgen. Am Montag, nein warte, am Dienstag treffen wir uns.";
+        let model = "Das schicken wir heute, sondern morgen. Am Dienstag treffen wir uns.";
+        assert_eq!(check(said, model), Err("result drops a negation"));
+    }
+
+    #[test]
+    fn a_change_of_address_is_discarded() {
+        // M10 text 04: "bitte verlinkt sie" is "please link it", not "please link, formal".
+        let model = R04.replace("verlinkt sie", "verlinken Sie");
+        assert_eq!(counts(R04, &model), Ok(()), "the count rules let it pass");
+        assert_eq!(
+            check(R04, &model),
+            Err("result changes the form of address")
+        );
+        // Sie that was spoken as Sie stays fine, at the start of a sentence too.
+        let said = "Bitte melden Sie sich morgen früh bei uns. Sie bekommen dann den Zugang";
+        assert_eq!(check(said, said), Ok(()));
+    }
+
+    /// The model answers of the M10 dry run (`spikes/m10`, not in git) against
+    /// the count rules alone and against all rules. Prints one line per answer
+    /// that one of them discards. `TFL_M10_DIR` overrides the folder.
+    #[test]
+    #[ignore = "reads spikes/m10, which is not in git; run by hand"]
+    fn m10_answers_before_and_after() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../");
+        let spikes = std::env::var("TFL_M10_DIR").unwrap_or_else(|_| format!("{root}spikes/m10"));
+        let refs = format!("{root}tools/measure/dictations/ref/");
+        let mut rows = std::fs::read_dir(&spikes)
+            .expect("spikes/m10")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".txt") && n.as_bytes()[0].is_ascii_digit())
+            .collect::<Vec<_>>();
+        rows.sort();
+        let (mut old_ok, mut new_ok) = (0, 0);
+        // text x (model, prompt): "ok" both accept, "NEW" only the count rules
+        // accept, "x" the count rules already discard.
+        let mut grid: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for name in &rows {
+            let input = std::fs::read_to_string(format!("{refs}{}.txt", &name[..2])).unwrap();
+            let output = tidy(&std::fs::read_to_string(format!("{spikes}/{name}")).unwrap());
+            let (old, new) = (counts(&input, &output), check(&input, &output));
+            old_ok += old.is_ok() as u32;
+            new_ok += new.is_ok() as u32;
+            let cell = match (&old, &new) {
+                (Ok(()), Ok(())) => "ok",
+                (Ok(()), Err(_)) => "NEW",
+                _ => "x",
+            };
+            let part: Vec<&str> = name.split('.').collect();
+            let col = format!("{}-{}", &part[1][..4], &part[part.len() - 2][..1]);
+            grid.entry(name[..2].to_string())
+                .or_default()
+                .push(format!("{col}={cell}"));
+            if old != new {
+                println!(
+                    "{name}: before {old:?}, after {new:?}
+    {output}"
+                );
+            }
+        }
+        for (text, cells) in &grid {
+            println!("{text}: {}", cells.join(" "));
+        }
+        println!(
+            "answers {}, accepted before {old_ok}, after {new_ok}",
+            rows.len()
+        );
     }
 }
