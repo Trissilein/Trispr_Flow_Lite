@@ -232,6 +232,30 @@ pub fn rms(samples: &[f32]) -> f32 {
     (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
 }
 
+/// A 30 ms window counts as voiced when it is louder than -40 dBFS and
+/// crosses zero rarely: voiced speech (vowels, nasals) crosses at its
+/// pitch and formants, under 20 % of samples at 16 kHz; rustling, breath
+/// and other broadband noise crosses at 30 to 50 %.
+pub const VOICED_RMS: f32 = 0.01;
+pub const VOICED_MAX_ZCR: f32 = 0.2;
+
+/// Milliseconds of voice-like sound in 16 kHz audio. Used where no key hold
+/// tells how long someone spoke (takes started by a module).
+pub fn voiced_ms(samples: &[f32]) -> u64 {
+    let window = TARGET_RATE as usize * 30 / 1000;
+    let voiced = samples
+        .chunks_exact(window)
+        .filter(|w| {
+            let crossings = w
+                .windows(2)
+                .filter(|p| (p[0] >= 0.0) != (p[1] >= 0.0))
+                .count();
+            rms(w) > VOICED_RMS && (crossings as f32 / window as f32) < VOICED_MAX_ZCR
+        })
+        .count();
+    voiced as u64 * 30
+}
+
 /// Loudest window's RMS. Pre-roll silence does not dilute it.
 pub fn peak_window_rms(samples: &[f32], window: usize) -> f32 {
     samples.chunks(window.max(1)).map(rms).fold(0.0, f32::max)
@@ -252,13 +276,20 @@ pub struct Captured {
     /// 16 kHz mono.
     pub samples: Vec<f32>,
     pub peak_rms: f32,
+    /// Time with voice-like sound (see `voiced_ms`).
+    pub voiced_ms: u64,
 }
 
 impl Captured {
     pub fn from_device(samples: &[f32], rate: u32) -> Self {
         let samples = resample(samples, rate, TARGET_RATE);
         let peak_rms = peak_window_rms(&samples, (TARGET_RATE as usize * 30) / 1000);
-        Self { samples, peak_rms }
+        let voiced_ms = voiced_ms(&samples);
+        Self {
+            samples,
+            peak_rms,
+            voiced_ms,
+        }
     }
 
     pub fn duration_ms(&self) -> u64 {
@@ -388,9 +419,50 @@ pub struct Capture {
 
 impl Capture {
     pub fn spawn(config: AudioConfig) -> Arc<Self> {
+        Self::spawn_with(config, None)
+    }
+
+    /// Test and self-test source instead of a microphone: `samples` (mono,
+    /// `rate`) are delivered in real time, 10 ms per chunk, through the same
+    /// path as the device callback (ring, take, level, tap). Like a device in
+    /// mode B, nothing arrives while the "stream" is closed. The feed ends
+    /// after the last sample; returns when it is done via `fed`.
+    pub fn spawn_fed(
+        config: AudioConfig,
+        samples: Vec<f32>,
+        rate: u32,
+    ) -> (Arc<Self>, Receiver<()>) {
+        let cap = Self::spawn_with(config, Some(rate));
+        let (done, fed) = channel();
+        let shared = cap.shared.clone();
+        let feeder = move || {
+            let chunk = (rate as usize / 100).max(1);
+            let start = std::time::Instant::now();
+            for (i, c) in samples.chunks(chunk).enumerate() {
+                let due = start + Duration::from_millis(10 * i as u64);
+                if let Some(wait) = due.checked_duration_since(std::time::Instant::now()) {
+                    std::thread::sleep(wait);
+                }
+                if shared.open.load(Ordering::Relaxed) {
+                    let peak = c.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    shared.push(c, peak);
+                }
+            }
+            let _ = done.send(());
+        };
+        if let Err(e) = std::thread::Builder::new()
+            .name("audio-feed".into())
+            .spawn(feeder)
+        {
+            log::error!("audio: cannot spawn the test feed: {e}");
+        }
+        (cap, fed)
+    }
+
+    fn spawn_with(config: AudioConfig, fed_rate: Option<u32>) -> Arc<Self> {
         let shared = Arc::new(Shared {
             recorder: Mutex::new(Recorder::new(0)),
-            rate: AtomicU32::new(0),
+            rate: AtomicU32::new(fed_rate.unwrap_or(0)),
             level: AtomicU32::new(0),
             broken: AtomicBool::new(false),
             open: AtomicBool::new(false),
@@ -411,6 +483,7 @@ impl Capture {
                     config,
                     stream: None,
                     pending: None,
+                    fed: fed_rate.is_some(),
                 };
                 worker.apply_mode();
                 while let Ok(cmd) = rx.recv() {
@@ -498,6 +571,8 @@ struct Worker {
     config: AudioConfig,
     stream: Option<cpal::Stream>,
     pending: Option<AudioConfig>,
+    /// Test feed instead of a device (`Capture::spawn_fed`).
+    fed: bool,
 }
 
 impl Worker {
@@ -516,7 +591,7 @@ impl Worker {
                 let _ = reply.send(self.start());
             }
             Cmd::Finish(grace, reply) => {
-                if grace > 0 && self.stream.is_some() {
+                if grace > 0 && (self.stream.is_some() || self.fed) {
                     std::thread::sleep(Duration::from_millis(grace as u64));
                 }
                 let samples = self.lock().finish();
@@ -602,6 +677,18 @@ impl Worker {
     }
 
     fn open(&mut self) -> Result<(), String> {
+        if self.fed {
+            let rate = self.shared.rate.load(Ordering::Relaxed);
+            let cap = match self.config.mode {
+                MicMode::AlwaysOpen => rate as usize * self.config.preroll_ms as usize / 1000,
+                MicMode::PushToTalk => 0,
+            };
+            self.lock().set_ring_capacity(cap);
+            *self.shared.device.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some("test feed".into());
+            self.shared.open.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
         let device = find_device(self.config.device.as_deref())?;
         let name = device.name().unwrap_or_default();
         let supported = device
@@ -839,6 +926,7 @@ mod tests {
             },
             stream: None,
             pending: None,
+            fed: false,
         }
     }
 
@@ -902,6 +990,71 @@ mod tests {
         assert!(cap.mic_info().silent);
         cap.shared.push(&[0.1; 960], 0.1);
         assert!(!cap.mic_info().silent);
+    }
+
+    #[test]
+    fn voiced_time_separates_voice_from_rustle() {
+        // Broadband noise (rustling, breath): loud, but crosses zero often.
+        let mut x = 12345u32;
+        let rustle: Vec<f32> = (0..16_000 * 3)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x as f32 / u32::MAX as f32 - 0.5) * 0.3
+            })
+            .collect();
+        assert!(voiced_ms(&rustle) < 100, "{}", voiced_ms(&rustle));
+        // A vowel: 140 Hz pitch with three harmonics.
+        let vowel: Vec<f32> = (0..16_000)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                (1..=3)
+                    .map(|h| (2.0 * std::f32::consts::PI * 140.0 * h as f32 * t).sin() / h as f32)
+                    .sum::<f32>()
+                    * 0.1
+            })
+            .collect();
+        assert!(voiced_ms(&vowel) >= 960, "{}", voiced_ms(&vowel));
+        assert_eq!(voiced_ms(&vec![0.0; 16_000]), 0);
+        // Real speech, when the sample is on this machine.
+        let jfk = std::env::var("TFL_JFK")
+            .unwrap_or_else(|_| r"D:\GIT\whisper.cpp\samples\jfk.wav".into());
+        if let Ok(mut r) = hound::WavReader::open(&jfk) {
+            let s: Vec<f32> = r
+                .samples::<i16>()
+                .filter_map(Result::ok)
+                .map(|v| v as f32 / 32768.0)
+                .collect();
+            let v = voiced_ms(&s);
+            assert!(v > 3000, "jfk voiced {v} ms");
+        }
+    }
+
+    #[test]
+    fn fed_capture_delivers_frames_like_a_device() {
+        let (cap, fed) = Capture::spawn_fed(
+            AudioConfig {
+                mode: MicMode::AlwaysOpen,
+                device: None,
+                preroll_ms: 200,
+            },
+            vec![0.2; 48_000 / 2],
+            48_000,
+        );
+        let rx = cap.tap(100);
+        std::thread::sleep(Duration::from_millis(300));
+        cap.start().unwrap();
+        fed.recv().unwrap();
+        let take = cap.finish(0).unwrap();
+        // Pre-roll (200 ms) plus what came after the start, all at 16 kHz.
+        assert!(
+            take.duration_ms() >= 350 && take.duration_ms() <= 520,
+            "{}",
+            take.duration_ms()
+        );
+        assert!(rx.try_iter().count() > 20);
+        assert_eq!(cap.mic_info().device.as_deref(), Some("test feed"));
     }
 
     #[test]
