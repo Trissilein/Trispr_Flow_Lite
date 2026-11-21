@@ -1,0 +1,26 @@
+//! What dictation cannot work without. Core never names a module
+//! (see `crate::modules` and docs/ARCHITECTURE.md).
+
+pub mod audio;
+pub mod cleanup;
+pub mod engine;
+pub mod events;
+pub mod hotkey;
+pub mod logging;
+pub mod paste;
+pub mod pipeline;
+pub mod platform;
+pub mod settings;
+
+use std::path::PathBuf;
+
+/// `%LOCALAPPDATA%\TrisprFlowLite`, or `TFL_DATA_DIR` when set (tests, measurements).
+pub fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("TFL_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("TrisprFlowLite")
+}
