@@ -1,6 +1,6 @@
 # Build report: version 0.2.0
 
-Date: 2026-11-21. Branch `build/mvp-1`, pushed, 94 commits ahead of `main`. Written by the orchestrator for the owner. `main` is untouched; nothing is merged.
+Date: 2026-11-21. Branch `build/mvp-1`, pushed, 92 commits ahead of `main`. Written by the orchestrator for the owner. `main` is untouched; nothing is merged.
 
 ## Try it (10 minutes)
 
