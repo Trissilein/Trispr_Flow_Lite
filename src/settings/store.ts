@@ -1,0 +1,61 @@
+// Settings state of the window: the last stored settings, the controls that
+// show them, and the one save path (merge patch, errors shown at the field).
+import { getSettings, updateSettings } from "../core/ipc";
+import type { Settings } from "../core/types";
+import { errText } from "./dom";
+
+type Sync = (s: Settings) => void;
+
+let current: Settings;
+const syncs: Sync[] = [];
+const errSlots = new Map<string, (msg: string | null) => void>();
+
+export const settings = (): Settings => current;
+
+/** Register a control: `sync` is called whenever stored settings change. */
+export function bind(sync: Sync): void {
+  syncs.push(sync);
+  if (current) sync(current);
+}
+
+export function errorSlot(key: string, show: (msg: string | null) => void): void {
+  errSlots.set(key, show);
+}
+
+export function setError(key: string, msg: string | null): void {
+  errSlots.get(key)?.(msg);
+}
+
+/** Show stored settings in every control. Controls skip the field the user is typing in. */
+export function apply(s: Settings): void {
+  current = s;
+  document.documentElement.style.setProperty("--accent", s.accent_color);
+  document.documentElement.style.setProperty("--on-accent", isLight(s.accent_color) ? "#0b0d12" : "#ffffff");
+  syncs.forEach((f) => f(s));
+}
+
+export async function reload(): Promise<void> {
+  apply(await getSettings());
+}
+
+/** Save a merge patch right away. On failure nothing changed: show the error at `key` and restore the controls. */
+export async function save(patch: Record<string, unknown>, key: string): Promise<void> {
+  try {
+    apply(await updateSettings(patch));
+    setError(key, null);
+  } catch (e) {
+    setError(key, errText(e));
+    apply(current);
+  }
+}
+
+/** Dark text on light accents and the other way round (equal-contrast point at relative luminance 0.18). */
+function isLight(hex: string): boolean {
+  const m = /^#([0-9a-f]{6})$/i.exec(hex);
+  if (!m) return true;
+  const [r, g, b] = [0, 2, 4].map((i) => {
+    const c = parseInt(m[1].slice(i, i + 2), 16) / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.18;
+}
