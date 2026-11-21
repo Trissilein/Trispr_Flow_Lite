@@ -20,6 +20,7 @@ The app embeds the built frontend (`dist/`) at compile time, so the frontend is 
 |---|---|
 | Frontend | `npm run build` |
 | App, release | `npm run app` (same as `npm run build` then `cargo build --manifest-path src-tauri/Cargo.toml --release -j 4`) |
+| Installer (NSIS, per-user, without `dev-paths`) | `npm run bundle` → `src-tauri/target/release/bundle/nsis/Trispr Flow Lite_<version>_x64-setup.exe` (about 2 MB; set `CARGO_TARGET_DIR` to move it) |
 | App without optional modules | `cargo build --manifest-path src-tauri/Cargo.toml --release -j 4 --no-default-features --target-dir src-tauri/target/nodef` |
 | Frontend while editing | `npm run dev` (rebuilds `dist/` on change), then rebuild or rerun the app |
 
@@ -61,6 +62,16 @@ src-tauri\target\release\trispr-flow-lite.exe --selftest D:\GIT\whisper.cpp\samp
 
 The WAV with 2 s of silence before and after is fed in real time into the capture (`Capture::spawn_fed`), mic mode "always open" and hands-free on (in memory only, settings.json is not changed). Capture tap, hands-free detector, pipeline, engine, cleanup and stages run as in the app; the paste only records the text. Exit code 0 for exactly one take whose text starts with the first words. Takes about the length of the WAV plus 5 s. Timings are only valid when no game, no old Trispr Flow and no other GPU-heavy program runs.
 
+## Features
+
+All modules and `dev-paths` are in `default`. `dev-paths` adds the build PC's engine, model and refinement paths as the last fallback; without it a fresh machine reports "Setup needed" until the updater has installed the engine. Builds without it:
+
+```
+cargo build --manifest-path src-tauri/Cargo.toml --release -j 4 --no-default-features --features overlay,refinement,vad,history,vocab,live_transcript,updater
+```
+
+`npm run bundle` uses exactly these features. Take `dev-paths` out of `default` before the first external release.
+
 ## Development paths
 
 Until the downloader exists (wave 4) the engine and the model are found like this, first match wins:
@@ -69,7 +80,8 @@ Until the downloader exists (wave 4) the engine and the model are found like thi
 |---|---|---|
 | Environment | `TFL_ENGINE_DIR` | `TFL_MODEL` |
 | Settings | `engine_dir` | `model_path` |
-| Default | `spikes/rt195/vulkan` in this repository | `D:\GIT\whisper.cpp\models\ggml-large-v3-turbo.bin` |
+| Installed by the updater | `<data>\components\whisper-vulkan\<version>` | `<data>\components\whisper-model-large-v3-turbo\<version>\...` |
+| Default (only with `dev-paths`) | `spikes/rt195/vulkan` in this repository | `D:\GIT\whisper.cpp\models\ggml-large-v3-turbo.bin` |
 
 `spikes/` is not in git; `tools/measure/README.md` says how to fetch the engine pack. A missing engine or model gives one message (self-test JSON, tray status, `get_status().last_error`), not a crash.
 

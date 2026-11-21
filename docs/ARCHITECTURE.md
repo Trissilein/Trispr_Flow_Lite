@@ -1,6 +1,6 @@
 # Architecture
 
-Trispr Flow Lite is a Tauri 2 tray app. Rust does all the work; the frontend is plain TypeScript for two windows (settings, overlay). State of this file: wave 3c (stage order and silent stages, module tray entries, test feed for the capture, module-take cleanup), 2026-11-21.
+Trispr Flow Lite is a Tauri 2 tray app. Rust does all the work; the frontend is plain TypeScript for two windows (settings, overlay). State of this file: version 0.2.0, wave 4c (component paths through modules, dev-paths feature, installer, autostart, first run, microphone test), 2026-11-21.
 
 ## Folders
 
@@ -76,8 +76,10 @@ One JSON file `%LOCALAPPDATA%\TrisprFlowLite\settings.json` (`TFL_DATA_DIR` over
 | `grace_ms` | 300 | recording continues after release |
 | `input_device` | null | part of the device name; null = Windows default |
 | `language` | `auto` | Whisper language code |
-| `engine_dir`, `model_path` | null | null = development default; env `TFL_ENGINE_DIR`, `TFL_MODEL` win |
+| `engine_dir`, `model_path` | null | the user's own paths. Resolution (`engine::resolve_paths_with`): env `TFL_ENGINE_DIR`/`TFL_MODEL`, this setting, what an enabled module answers through `Module::resolve_path` (the updater's installed components), then the development default (only with the `dev-paths` feature). The first that exists wins; none at all gives "Setup needed" |
 | `engine_idle_timeout_s` | 300 | engine stops after this, VRAM returns |
+| `autostart` | false | per-user Run entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `TrisprFlowLite`; follows a moved exe |
+| `first_run_done` | false | until true the settings window opens by itself at start (first-run card); takes over the old `modules.settings_window.first_run_done` marker |
 | `max_take_s` | 300 | longest take, 10 to 3600; 5 minutes is far above a dictation and holds about 58 MB of 48 kHz audio |
 | `accent_color` | `#17bedb` | UI accent |
 | `modules.<name>` | `{ "enabled": … }` | owned by the module; read with `Settings::module_config::<T>(name)` |
@@ -114,8 +116,9 @@ Rust `core::events::Event`, sent to every enabled module (on its own thread, que
 | `module_call` | `module`, `method`, `args` | whatever `Module::command` returns |
 | `probe_hotkey` | `combo` | `true` when free or already ours; registers for a moment and releases, takes nothing over |
 | `pause_hotkeys`, `resume_hotkeys` | | while the settings window records a new combination; closing the window resumes |
+| `mic_test_start`, `mic_test_stop` | | `level` events without a take (20 per second) while the settings window has the focus; stops when the window closes. In mic mode B the stream opens only for the test |
 
-A second start of the exe opens settings. `trispr-flow-lite.exe --quit` ends the running app cleanly. `TFL_WINDOW_POS=x,y` opens the settings window at that position without focus (agent tests).
+On the first start (`first_run_done` false) the settings window opens by itself. A second start of the exe opens settings. `trispr-flow-lite.exe --quit` ends the running app cleanly. `TFL_WINDOW_POS=x,y` opens the settings window at that position without focus (agent tests).
 
 ## Windows
 
@@ -144,16 +147,17 @@ pub trait Module: Send + Sync {
     fn stage_order(&self) -> i32;                                   // lower runs first, default 0
     fn silent_stage(&self) -> bool;                                 // no Refining state, default false
     fn tray_items(&self, ctx: &ModuleContext) -> Vec<TrayItem>;     // entries for the tray menu
+    fn resolve_path(&self, ctx: &ModuleContext, key: &str) -> Option<PathBuf>; // a path this module provides
 }
 ```
 
-All methods except `name` and `default_enabled` have defaults. `ModuleContext` holds `app: Option<AppHandle>` (None in the self-test), `settings`, `bus` and `data_dir`, the methods `ctx.engine_prompt()` (the joined prompt every dictation gets, for preview requests) and `ctx.documents_dir()` (Windows Known Folder Documents, follows OneDrive redirection; `<data>\exports` when there is none), and three handles (all `None` in unit tests; the plain self-test has none, `--selftest --live` has all three):
+All methods except `name` and `default_enabled` have defaults. `ModuleContext` holds `app: Option<AppHandle>` (None in the self-test), `settings`, `bus` and `data_dir`, the methods `ctx.resolve_path(key)` (first existing path an enabled module answers), `ctx.engine_prompt()` (the joined prompt every dictation gets, for preview requests) and `ctx.documents_dir()` (Windows Known Folder Documents, follows OneDrive redirection; `<data>\exports` when there is none), and three handles (all `None` in unit tests; the plain self-test has none, `--selftest --live` has all three):
 
 | Handle | Gives |
 |---|---|
 | `ctx.pipeline()` | `start_take()`, `stop_take()`, `cancel_take()`, `state()`. `start_take` works only when idle; `stop_take` ends a take started by a module or the toggle key, never a push-to-talk take |
 | `ctx.engine()` | `transcribe_background(settings, samples_16k, prompt)`: never starts the engine and never queues; `Err("busy")` while a dictation request waits or runs or another background request is in flight, `Err("engine not running")` when stopped. A dictation that arrives during a background request waits for at most that one request. Also `stop()`, `is_running()`, `is_idle()` |
-| `ctx.capture()` | `tap_take(capacity)`: like `tap`, but the first frame is what the take already holds, in mode A with the pre-roll (or the ring, when called before the take starts), then the live frames with no gap or overlap (a sequence number under the recorder lock). For the live transcript. `tap(capacity) -> Receiver<Arc<[f32]>>`: 16 kHz mono frames of about 10 ms, bounded, new frames dropped while full, ends when the receiver is dropped. Frames flow while the stream is open: always in mode A, only during a take in mode B. Without a subscriber the audio callback does no extra work. Also `mic_info()` |
+| `ctx.capture()` | `tap_closable(capacity) -> (Receiver, TapCloser)`: `close()` or dropping the closer disconnects at once, so a thread blocked in `recv` wakes even when no frame comes (mode B). `meter(on)`: level without a take (microphone test). `tap_take(capacity)`: like `tap`, but the first frame is what the take already holds, in mode A with the pre-roll (or the ring, when called before the take starts), then the live frames with no gap or overlap (a sequence number under the recorder lock). For the live transcript. `tap(capacity) -> Receiver<Arc<[f32]>>`: 16 kHz mono frames of about 10 ms, bounded, new frames dropped while full, ends when the receiver is dropped. Frames flow while the stream is open: always in mode A, only during a take in mode B. Without a subscriber the audio callback does no extra work. Also `mic_info()` |
 
 The `Registry` keeps modules in line with their `enabled` setting (`sync` after every settings change) and routes `module_call`. Isolation:
 
@@ -175,7 +179,7 @@ Read from the module folders (2026-11-21). Settings keys live under `modules.<na
 | `history` | Every finished dictation in `history.jsonl` under the data folder, list, search, copy, delete, export | on | `export_format` (`md`, `txt`, `json`), `max_entries` (2000) | none | `module_call history list/search/delete/clear/copy/export` |
 | `vocab` | Terms in Whisper's prompt, correction pairs as a silent stage before refinement, opt-in learning window after a paste | off | `learning`, `terms`, `rules`, `suggestions`, `rejected` | `TRISPR_DATA_DIR`, `LOCALAPPDATA` (import of the old app's terms) | `module_call vocab state`, `add_term`, `add_rule`, `accept`, `reject`, `import` |
 | `live_transcript` | Preview text while recording (`partial` events) through `transcribe_background`, fed by `tap_take` (pre-roll included) with the dictation's prompt; switches itself off on a too slow PC | off | none besides `enabled` | `TFL_JFK`, `TFL_START_DELAY_MS`, `TFL_MIC_MODE`, `TFL_RUNS` (harness) | `pipeline_end_to_end`, `long_take_slides` (ignored, need engine and jfk.wav); `module_call live_transcript status` |
-| `updater` | Component and app updates | off | stub (wave 4) | | |
+| `updater` | Speech engine, models and refinement runtime from `components/manifest.json`: resumable download, sha256, self-test, switch while idle, rollback. Answers `engine_dir`/`model_path` through `resolve_path` from `<data>\components\state.json` (not written into settings); module components go into `modules.<name>.*` settings. Never downloads over 200 MB without the Download click; a component a module already has (its `resolve_path` answer) counts as external. Tray entry "Check for updates". Frontend channel `tfl:updater` | on | none besides `enabled` (state in `components\state.json`) | `TFL_MANIFEST` (dev manifest, may use `file://`), `TFL_UPDATER_AUTO=1` (install setup components at start) | `module_call updater status`, `check`, `install`, `cancel`, `opt_in {id, on}`, `rollback {id}` |
 
 Deliberate exception: `modules/vocab/watch.rs` keeps its Win32 code (low-level keyboard hook, UI Automation reads of the focused field). It serves only the learning window, needs the `windows` crate (COM interfaces are not in `windows-sys`), which `--no-default-features` must not pull in, and works on the module's own types. Only the generic part, "which window has the focus", moved to `core::platform::foreground_window`, and the `pasted` event now carries that window. A macOS version of learning would be a second file in the module, next to `watch.rs`.
 
@@ -211,10 +215,28 @@ Shared core files (`src-tauri/src/core/**`, `app.rs`, `modules/mod.rs`, `Cargo.t
 
 New trait methods always get a default implementation, so existing modules do not change. `ModuleContext` keeps its four public fields; the handles hang off the bus, so module tests that build a context by hand keep compiling.
 
+## Refinement guard
+
+`modules/refinement/guard.rs` decides whether the model's answer may replace the raw text. Counts: the answer must keep 45 to 130 % of the words, bring in at most 20 % new words, and not shift the share of English function words by more than 15 % (catches a translated sentence). `guard::meaning()` checks word for word what carries the sense: negations, numbers, names, nouns and identifiers, and the form of address ("sie" must not become "Sie"); words inside a spoken self-correction ("nein warte", "ich meine") may go. Known limits: the counts ignore word order; a digit that becomes a number word is rejected; a noun at the start of a sentence is not protected (German capitalises every first word).
+
+## Notes from the module agents
+
+- Hands-free (`vad`) runs its worker only while the module is on and the mic mode is "always open"; in mode B no frames flow between takes. `Capture::tap_closable` lets it wake its worker at once.
+- History keeps a dictation whose line could not be written in memory and in a `pending` queue; the next dictation writes the waiting lines first, a delete or clear rewrites the file. The History section shows a notice while lines wait.
+
 ## Hands-free notes (wave 3, from the VAD agent, not built)
 
 - `whisper-server --vad` needs a Silero model file (`--vad-model`) and works only on finished takes; it cannot start or end a take.
 - The energy detector splits sentences at their pauses once the background noise is above about -40 dBFS.
+
+## Build features and installer
+
+| Feature | In `default` | What it does |
+|---|---|---|
+| `overlay`, `refinement`, `vad`, `history`, `vocab`, `live_transcript`, `updater` | yes | one module each |
+| `dev-paths` | yes, until the engine pack is published | the build PC's paths (`spikes/rt195/vulkan`, `D:\GIT\whisper.cpp\models\...`, `spikes/llama/...`) as the last fallback. Take it out of `default` before the first external release |
+
+`npm run bundle` builds the NSIS installer without `dev-paths` (all modules on): per-user install, English, no extra pages, WebView2 through the download bootstrapper (Windows 11 has the runtime; the embedded bootstrapper of T14 needs a download at bundle time and is left for CI). No engine or model is inside; the updater fetches them.
 
 ## Decisions taken in wave 1
 

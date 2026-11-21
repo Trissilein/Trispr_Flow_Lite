@@ -4,7 +4,16 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.2.0 (2026-11-21)
+
+First complete build: dictation core plus all modules of PLAN steps 1 to 10.
+
 ### Added
+
+- Updates: the app installs the speech engine and model from a pinned component list (resumable download, sha256 check, self-test, switch while idle, automatic rollback) and shows one status line in settings. Downloads over 200 MB start only when you click Download, also when a module that needs them is switched on; a component that is already on this PC is used instead of downloaded.
+- Installer: one per-user setup program for Windows (English, no extra pages); it brings no engine or model, the app downloads them.
+- Start with Windows (setting `autostart`, off by default).
+- The settings window opens by itself on the first start; the microphone check shows the level without holding a key.
 
 - Tray app that starts without a window and uses no CPU while idle. Tray menu: status, settings, quit.
 - Push-to-talk (`Ctrl+Alt+D`, hold) and hands-free toggle (`Ctrl+Alt+Shift+D`). Presses under 250 ms are ignored.
@@ -29,7 +38,19 @@ All user-visible changes. Newest first.
 - Overlay: live transcript layout, Cancelled message, two-line errors.
 - Modules can add entries to the tray menu; the tray tooltip shows the current state or the last error.
 
+### Changed
+
+- Refinement: results that drop a negation, change a number, lose a name or noun, or turn "sie" into "Sie" are discarded and the raw text is pasted. Words inside a spoken correction ("nein warte") may still be removed.
+- Engine and model paths the updater installs are no longer written into your settings; your own paths still win.
+
 ### Fixed
+
+- Hands-free: switching the module on and off while the microphone is in push-to-talk mode no longer leaves a listener thread behind.
+- History: a dictation that could not be written to disk stays in the list, is saved with the next dictation, and the History section shows a notice.
+- Live transcript: switching the module off during a take clears the preview in the overlay; no preview text appears after the take ended.
+- Learning from typing: a slow start of the keyboard hook can no longer leave a global hook installed.
+- Logs: error messages from the refinement server and the live preview no longer carry reply text; the core's debug log no longer contains dictated text.
+- Switching refinement on no longer starts its 2.7 GB download without asking.
 
 - A hands-free take of rustling or breathing is no longer pasted as "You" or similar filler.
 - The last dictation is no longer missing from the history when the app is closed right after it.

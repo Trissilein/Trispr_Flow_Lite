@@ -2,17 +2,25 @@
 
 This file is the handover between sessions and machines. Read it first. Update it and push before you stop.
 
-Last update: 2026-11-21, home PC.
+Last update: 2026-11-21, home PC (build 0.2.0).
 
 ## Next step
 
-The CUDA question is decided (the owner, 2026-11-21): CUDA stays as an unticked installer option, offered only for a fitting NVIDIA card and driver; details in [TECH-CHECK.md](TECH-CHECK.md) under "CUDA pack in the installer". Next measurements, in any order: M3 (preview model on mixed German and English speech), M10 (refinement prompt and model on real dictations), M5 (microphone start delay), M7 (hooks only after a paste). The feature interview follows after the measurements. Optional later: repeat the shared-GPU run of M1 with a real game, and test the CUDA pack on an RTX 30xx card.
+Version 0.2.0 is built on branch `build/mvp-1` (PLAN steps 1 to 10 in a first form). Next, in this order:
+
+1. Manual checks by the owner on the home PC (the agents have no interactive desktop): hold `Ctrl+Alt+D`, speak, release into Notepad, a browser field and a terminal; toggle `Ctrl+Alt+Shift+D`; Esc during a take; overlay position and drag; settings window, first-run card, microphone bars without a key; refinement and hands-free on; tray menu; autostart on and off (check `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `TrisprFlowLite`); install `Trispr Flow Lite_0.2.0_x64-setup.exe` once and uninstall it.
+2. Publish the engine pack (`whisper-vulkan` in `components/manifest.json` is `available: false`) in the public releases repository, then take `dev-paths` out of the Cargo `default` features. Until then only `npm run app` (with `dev-paths`) reaches a dictation on this PC; the installer build reports "Setup needed".
+3. Decide the line budget (see "Budget" below).
+4. Open measurements: M2 (Vulkan on an AMD GPU), M3 (preview model on mixed German and English), M7 (hooks only after a paste), M8 (installer on clean virtual machines), M10 (refinement prompt and model on real dictations).
+5. Then step 11: one week of daily use by the group.
 
 Local leftovers on the home PC, not in git: `spikes/` (about 1.1 GB: `rt195` engine packs and `m1` raw results).
 
 Local leftovers on the office PC, not in git: `spikes/` (11 GB: llama-server, two models, the overlay spike with its build folder). Safe to delete; the README in `tools/measure` rebuilds what is needed.
 
 ## Done
+
+- 2026-11-21: Built version 0.2.0: core loop, overlay, refinement, hands-free, history, vocabulary, live transcript, component updater, settings window with first run, NSIS installer (not run). Proof per wave in the commit messages and `.agents/BUILD-BRIEF.md` findings.
 
 - 2026-11-21: Measured M5 on the home PC (cold open 46 to 48 ms on RODE NT-USB; always-open stream with ring buffer under 0.2 % of one core, no dropouts) and decided T5 with the owner: two microphone modes, proposed default A, to be confirmed.
 - 2026-11-21: Decided with the owner: CUDA stays as an optional installer pack, off by default, delivered by us (pinned, CI-tested); the offer text promises neither speed nor quality.
@@ -57,18 +65,38 @@ Not started. Open topics collected so far:
 
 ## Rewrite steps
 
-- [x] 0 Repository, name, icons (CI, dependency alerts and manifest still open)
-- [ ] 1 Skeleton
-- [ ] 2 Core loop
-- [ ] 3 Engine and model download
-- [ ] 4 Overlay
-- [ ] 5 Refinement
-- [ ] 6 VAD mode
-- [ ] 7 History and export
-- [ ] 8 Vocabulary
-- [ ] 9 Settings window and first run
-- [ ] 10 Installer, updaters, model swap
+"Built" means compiled, unit-tested and, where named, run headless; "manual check" means it needs a real desktop, keyboard or microphone, which the build agents do not have.
+
+- [x] 0 Repository, name, icons, CI, dependency alerts, component manifest
+- [x] 1 Skeleton: tray, single instance, settings file, logging, release profile; idle 0 CPU cycles over 15 s in mic mode B (measured)
+- [ ] 2 Core loop: built; `--selftest` and `--selftest --live` (fed WAV through capture, hands-free, pipeline, engine) pass; real hotkey, paste and microphone need a manual check by the owner
+- [ ] 3 Engine and model download: built (updater, GPU detection, checksum, self-test, rollback; tested against a local server); the engine pack is not published, so no real download was run
+- [ ] 4 Overlay: built, needs a manual check by the owner (live transcript layout, drag)
+- [ ] 5 Refinement: built; stage order and guard tested, self-test runs it in order; quality on real dictations open (M10)
+- [ ] 6 VAD mode: built; `--selftest --live` gives exactly one take with the first words; real microphone needs a manual check
+- [x] 7 History and export: entries survive restart, export writes one file (tests, self-test writes an entry)
+- [ ] 8 Vocabulary: built; corrections and prompt tested; the learning window needs a manual check
+- [ ] 9 Settings window and first run: built, needs a manual check by the owner
+- [ ] 10 Installer, updaters, model swap: installer built (2.1 MB) but not installed; component updater built; app self-update (Tauri updater, T9) and model swap are not built
 - [ ] 11 Polish and soak
+
+## Budget
+
+`npm run budget`, 2026-11-21, Rust production code (blank lines and comments included; "dense" without them), tests excluded:
+
+| Area | Code | Dense |
+|---|---|---|
+| core | 5007 | 4186 |
+| history | 666 | 552 |
+| live_transcript | 387 | 266 |
+| overlay | 1015 | 845 |
+| refinement | 1042 | 849 |
+| updater | 1955 | 1665 |
+| vad | 411 | 289 |
+| vocab | 1307 | 1063 |
+| total | 11790 | 9715 |
+
+The PLAN budget of 8,000 Rust lines is exceeded with the full scope. Decision for the owner: raise the budget or cut. TypeScript 2294 of 4000, CSS 635 of 800 lines.
 
 ## Decisions
 
@@ -81,6 +109,12 @@ Not started. Open topics collected so far:
 - Refinement runs on llama-server, not Ollama.
 - Updates come from a public repository that holds only releases.
 - Live transcript is a removable module and must handle mixed German and English.
+- Build 0.2.0 (orchestrator, the owner adjusts later): hotkeys `Ctrl+Alt+D` (hold) and `Ctrl+Alt+Shift+D` (toggle), because `Ctrl+Alt+Space` is taken on the home PC and the old app uses `Ctrl+Shift+Space`; Esc cancels only while recording.
+- Module defaults: overlay, history and updater on; refinement, hands-free, vocabulary and live transcript off.
+- Vocabulary learning suggests corrections for Accept or Reject; nothing is learned silently.
+- Hands-free uses an energy detector in the app, not the VAD of whisper.cpp (which needs a Silero model and works only on finished takes).
+- Microphone mode A (always open, 1.5 s pre-roll) is the default.
+- No component over 200 MB is downloaded without a click.
 
 ## Where things are
 
