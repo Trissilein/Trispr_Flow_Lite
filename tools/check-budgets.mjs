@@ -1,9 +1,15 @@
 // Line budgets (docs/PLAN.md): Rust under 8,000, TypeScript under 4,000, one
 // stylesheet under 800. Reports, never fails. Run: npm run budget
 //
-// Rust counts exclude tests: everything from a top-level `#[cfg(test)]` to the
-// end of a file, and whole files that their parent declares as
-// `#[cfg(test)] mod name;`. Blank lines and comments are counted.
+// How Rust is counted (two numbers per area):
+// - "code": every line of production code, blank lines and comments
+//   included. This is the number compared with the budget.
+// - "dense": the same lines without blank lines and without lines that are
+//   only a comment (`//`, `///`, `//!`). A lower number quoted elsewhere is
+//   usually this one.
+// Both exclude tests: everything from a top-level `#[cfg(test)]` to the end
+// of a file, and whole files that their parent declares as
+// `#[cfg(test)] mod name;`. "tests" is what was excluded.
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, sep, dirname, basename } from "node:path";
 
@@ -38,11 +44,12 @@ for (const f of rustFiles) {
 }
 
 function rustCount(f) {
-  if (testOnly.has(f)) return { code: 0, test: lines(f).length };
+  if (testOnly.has(f)) return { code: 0, dense: 0, test: lines(f).length };
   const l = lines(f);
   const cut = l.findIndex((x) => /^#\[cfg\(test\)\]/.test(x));
   const code = cut < 0 ? l.length : cut;
-  return { code, test: l.length - code };
+  const dense = l.slice(0, code).filter((x) => x.trim() && !x.trim().startsWith("//")).length;
+  return { code, dense, test: l.length - code };
 }
 
 function area(rel) {
@@ -55,8 +62,8 @@ const rust = new Map();
 for (const f of rustFiles) {
   const a = area(relative(join(root, "src-tauri", "src"), f));
   const c = rustCount(f);
-  const cur = rust.get(a) ?? { code: 0, test: 0 };
-  rust.set(a, { code: cur.code + c.code, test: cur.test + c.test });
+  const cur = rust.get(a) ?? { code: 0, dense: 0, test: 0 };
+  rust.set(a, { code: cur.code + c.code, dense: cur.dense + c.dense, test: cur.test + c.test });
 }
 
 const front = new Map();
@@ -71,14 +78,16 @@ for (const f of walk(join(root, "src"), ".css")) css.push([relative(root, f), li
 const pad = (s, n) => String(s).padEnd(n);
 const num = (n) => String(n).padStart(6);
 let rustCode = 0;
+let rustDense = 0;
 let rustTest = 0;
-console.log("Rust (src-tauri/src)        code   tests");
+console.log("Rust (src-tauri/src)        code   dense   tests");
 for (const [a, c] of [...rust].sort((x, y) => (x[0] === "core" ? -1 : y[0] === "core" ? 1 : x[0].localeCompare(y[0])))) {
-  console.log(`  ${pad(a, 24)}${num(c.code)}  ${num(c.test)}`);
+  console.log(`  ${pad(a, 24)}${num(c.code)}  ${num(c.dense)}  ${num(c.test)}`);
   rustCode += c.code;
+  rustDense += c.dense;
   rustTest += c.test;
 }
-console.log(`  ${pad("total", 24)}${num(rustCode)}  ${num(rustTest)}   budget ${BUDGET.rust} (code)`);
+console.log(`  ${pad("total", 24)}${num(rustCode)}  ${num(rustDense)}  ${num(rustTest)}   budget ${BUDGET.rust} (code)`);
 
 let tsTotal = 0;
 console.log("\nTypeScript (src)");
