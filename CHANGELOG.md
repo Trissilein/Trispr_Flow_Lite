@@ -25,6 +25,8 @@ All user-visible changes. Newest first.
 - Settings window: all settings on one page, grouped into dictation, microphone and modules, with hotkey recording that checks whether a combination is free.
 - History: every dictation is kept on this PC (up to 2000), searchable in settings, with copy, delete, clear all and export to Markdown, text or JSON.
 - Vocabulary module (off by default): your terms bias the recognizer, correction pairs fix words after each dictation, opt-in learning suggests corrections for you to accept or reject, one-click import of the old app's terms. Corrections run before refinement and do not show "refining".
+- Live transcript (optional, off by default): the overlay shows the recognized text while you speak. The speech engine is asked about once a second with the same model, only during a recording; the pasted text is not delayed, and the preview switches itself off on a PC that is too slow. The preview includes the words spoken just before the key press and uses your vocabulary terms.
+- Overlay: live transcript layout, Cancelled message, two-line errors.
 - Modules can add entries to the tray menu; the tray tooltip shows the current state or the last error.
 
 ### Fixed

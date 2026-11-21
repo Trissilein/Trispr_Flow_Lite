@@ -90,7 +90,7 @@ Rust `core::events::Event`, sent to every enabled module (on its own thread, que
 
 | Event | When |
 |---|---|
-| `state_changed { state }` | every pipeline transition |
+| `state_changed { state }` | every pipeline transition. `recording` is published before the capture starts (the level meter needs the state), so a subscriber that opens a tap on it cannot miss the start; `tap_take` then delivers the ring that the take begins with |
 | `level { rms }` | about 20 per second while recording |
 | `text_ready { raw, text, id, duration_ms, language, at_ms }` | final text of a dictation, before the paste. `id` counts from 1 per run, `duration_ms` is the key-hold time, `language` the settings code (null for auto), `at_ms` the Unix time of the take start |
 | `partial { text }` | preview text while recording (published by the live transcript module) |
@@ -147,13 +147,13 @@ pub trait Module: Send + Sync {
 }
 ```
 
-All methods except `name` and `default_enabled` have defaults. `ModuleContext` holds `app: Option<AppHandle>` (None in the self-test), `settings`, `bus` and `data_dir`, the method `ctx.documents_dir()` (Windows Known Folder Documents, follows OneDrive redirection; `<data>\exports` when there is none), and three handles (all `None` in unit tests; the plain self-test has none, `--selftest --live` has all three):
+All methods except `name` and `default_enabled` have defaults. `ModuleContext` holds `app: Option<AppHandle>` (None in the self-test), `settings`, `bus` and `data_dir`, the methods `ctx.engine_prompt()` (the joined prompt every dictation gets, for preview requests) and `ctx.documents_dir()` (Windows Known Folder Documents, follows OneDrive redirection; `<data>\exports` when there is none), and three handles (all `None` in unit tests; the plain self-test has none, `--selftest --live` has all three):
 
 | Handle | Gives |
 |---|---|
 | `ctx.pipeline()` | `start_take()`, `stop_take()`, `cancel_take()`, `state()`. `start_take` works only when idle; `stop_take` ends a take started by a module or the toggle key, never a push-to-talk take |
 | `ctx.engine()` | `transcribe_background(settings, samples_16k, prompt)`: never starts the engine and never queues; `Err("busy")` while a dictation request waits or runs or another background request is in flight, `Err("engine not running")` when stopped. A dictation that arrives during a background request waits for at most that one request. Also `stop()`, `is_running()`, `is_idle()` |
-| `ctx.capture()` | `tap(capacity) -> Receiver<Arc<[f32]>>`: 16 kHz mono frames of about 10 ms, bounded, new frames dropped while full, ends when the receiver is dropped. Frames flow while the stream is open: always in mode A, only during a take in mode B. Without a subscriber the audio callback does no extra work. Also `mic_info()` |
+| `ctx.capture()` | `tap_take(capacity)`: like `tap`, but the first frame is what the take already holds, in mode A with the pre-roll (or the ring, when called before the take starts), then the live frames with no gap or overlap (a sequence number under the recorder lock). For the live transcript. `tap(capacity) -> Receiver<Arc<[f32]>>`: 16 kHz mono frames of about 10 ms, bounded, new frames dropped while full, ends when the receiver is dropped. Frames flow while the stream is open: always in mode A, only during a take in mode B. Without a subscriber the audio callback does no extra work. Also `mic_info()` |
 
 The `Registry` keeps modules in line with their `enabled` setting (`sync` after every settings change) and routes `module_call`. Isolation:
 
@@ -174,7 +174,7 @@ Read from the module folders (2026-11-21). Settings keys live under `modules.<na
 | `vad` | Hands-free: starts a take on speech, ends it after a pause; needs mic mode "always open" | off | `sensitivity` (1 to 5) | `TFL_JFK` (scenario tests) | `module_call vad status`, `pause {on}`; detector scenarios in `vad/scenarios.rs`; `--selftest <wav> --live` |
 | `history` | Every finished dictation in `history.jsonl` under the data folder, list, search, copy, delete, export | on | `export_format` (`md`, `txt`, `json`), `max_entries` (2000) | none | `module_call history list/search/delete/clear/copy/export` |
 | `vocab` | Terms in Whisper's prompt, correction pairs as a silent stage before refinement, opt-in learning window after a paste | off | `learning`, `terms`, `rules`, `suggestions`, `rejected` | `TRISPR_DATA_DIR`, `LOCALAPPDATA` (import of the old app's terms) | `module_call vocab state`, `add_term`, `add_rule`, `accept`, `reject`, `import` |
-| `live_transcript` | Preview text while recording (`partial` events) through `transcribe_background` | off | in progress (wave 3) | | |
+| `live_transcript` | Preview text while recording (`partial` events) through `transcribe_background`, fed by `tap_take` (pre-roll included) with the dictation's prompt; switches itself off on a too slow PC | off | none besides `enabled` | `TFL_JFK`, `TFL_START_DELAY_MS`, `TFL_MIC_MODE`, `TFL_RUNS` (harness) | `pipeline_end_to_end`, `long_take_slides` (ignored, need engine and jfk.wav); `module_call live_transcript status` |
 | `updater` | Component and app updates | off | stub (wave 4) | | |
 
 Deliberate exception: `modules/vocab/watch.rs` keeps its Win32 code (low-level keyboard hook, UI Automation reads of the focused field). It serves only the learning window, needs the `windows` crate (COM interfaces are not in `windows-sys`), which `--no-default-features` must not pull in, and works on the module's own types. Only the generic part, "which window has the focus", moved to `core::platform::foreground_window`, and the `pasted` event now carries that window. A macOS version of learning would be a second file in the module, next to `watch.rs`.

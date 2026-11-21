@@ -37,6 +37,12 @@ Release builds have no console. Logs go to `%LOCALAPPDATA%\TrisprFlowLite\logs\a
 | Line budgets (report only, never fails) | `npm run budget`: Rust code and test lines per area (core, each module), TypeScript per folder, every stylesheet, against the PLAN budgets |
 | Clipboard test (needs a desktop session, restores your clipboard) | `cargo test --manifest-path src-tauri/Cargo.toml -- --ignored clipboard` |
 
+## CI
+
+`.github/workflows/ci.yml` runs on pull requests into `main`, pushes to `main` and by hand (Windows minutes count double in a private repo). Steps: `npm ci`, `npm run check`, `cargo audit`, `npm audit --audit-level=high`, then the budget report (`tools/ci/budget-summary.mjs`, which calls `npm run budget`) in the job summary. Tests that need a microphone, a desktop, a GPU or the engine are `#[ignore]`; `spikes/` is not in the repository. `.github/workflows/components.yml` compares the component manifest with upstream every Monday and opens or updates one issue.
+
+Locally the same audits: `npm run audit` (needs `cargo install cargo-audit --locked` once).
+
 ## Self-test
 
 Runs the dictation chain without hotkey, paste or window and prints JSON (text, ms per stage, engine paths):

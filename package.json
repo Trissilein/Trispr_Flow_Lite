@@ -14,7 +14,8 @@
     "test": "cargo test --manifest-path src-tauri/Cargo.toml -j 4 && cargo test --manifest-path src-tauri/Cargo.toml --no-default-features -j 4",
     "app": "npm run build && cargo build --manifest-path src-tauri/Cargo.toml --release -j 4",
     "check": "npm run build && npm run lint && npm run test",
-    "budget": "node tools/check-budgets.mjs"
+    "budget": "node tools/check-budgets.mjs",
+    "audit": "npm audit --audit-level=high && cargo audit --file src-tauri/Cargo.lock"
   },
   "dependencies": {
     "@tauri-apps/api": "2.12.5"
