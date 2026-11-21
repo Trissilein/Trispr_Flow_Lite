@@ -1,0 +1,1 @@
+Bitte schickt die Unterlagen an Lukas Hänsel und an Jan-Erik. Das Projekt heißt Nordlicht 2030, und die Schnittstelle zum Studio in Bremen betreut Frau Berger. Für das Minigame nutzen wir Godot, und die Texte kommen aus dem Confluence der Abteilung. Falls Lindholm noch Fragen hat, melde ich mich direkt bei denen.

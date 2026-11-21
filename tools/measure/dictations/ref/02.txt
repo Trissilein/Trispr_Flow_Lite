@@ -1,0 +1,1 @@
+Ich habe heute den Pull Request für das neue Tutorial gemerged. Der Build auf dem Staging Server läuft noch, aber die Unit Tests sind grün. Bitte schaut euch im Confluence die Seite zum Onboarding Flow an, da habe ich das Game Design Document aktualisiert. Wenn ihr Feedback habt, schreibt es einfach als Kommentar in den Jira Ticket oder postet es im Slack Channel.
