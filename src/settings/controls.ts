@@ -39,7 +39,8 @@ export function row(label: string, hint: string, control: HTMLElement, errKey?: 
 export const card = (...rows: HTMLElement[]): HTMLElement => h("div", { class: "card" }, ...rows);
 
 export function group(title: string, lede: string | null, ...body: HTMLElement[]): HTMLElement {
-  return h("section", { class: "group" }, h("h2", {}, title), lede && h("p", { class: "lede" }, lede), ...body);
+  const id = `g-${title.toLowerCase().replace(/\W+/g, "-")}`;
+  return h("section", { class: "group", id }, h("h2", {}, title), lede && h("p", { class: "lede" }, lede), ...body);
 }
 
 /** Replace the options of a select, keeping an unknown stored value visible instead of dropping it. */
@@ -84,6 +85,8 @@ export function slider(key: "preroll_ms" | "grace_ms", max: number, step: number
 export function toggle(read: (s: Settings) => boolean, patch: (on: boolean) => Record<string, unknown>, key: string, onSync?: (on: boolean) => void): HTMLInputElement {
   const el = h("input", { type: "checkbox", role: "switch", class: "switch" });
   el.addEventListener("change", () => void save(patch(el.checked), key));
+  // A checkbox answers Space only; a switch also answers Enter.
+  el.addEventListener("keydown", (e) => e.key === "Enter" && (e.preventDefault(), el.click()));
   bind((s) => {
     el.checked = read(s);
     onSync?.(el.checked);

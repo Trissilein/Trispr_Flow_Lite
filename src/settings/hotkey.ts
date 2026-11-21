@@ -1,6 +1,9 @@
 // Hotkey field: a keycap button that records a key combination when clicked.
 // Strings follow the Rust side (`global-hotkey` names): "Ctrl+Alt+Shift+Super+<Key>".
+import { pauseHotkeys, probeHotkey, resumeHotkeys } from "../core/ipc";
+import { row, type Row, uid } from "./controls";
 import { h } from "./dom";
+import { bind, save, setError, settings } from "./store";
 
 const MODIFIER_KEYS = new Set(["Control", "Alt", "Shift", "Meta", "AltGraph"]);
 
@@ -102,4 +105,24 @@ export function hotkeyField(
   });
 
   return { button, show };
+}
+
+/** A settings row for one hotkey: records, probes, saves. Pass the same key twice and both rows follow the setting. */
+export function hotkeyRow(key: "hotkey_ptt" | "hotkey_toggle", label: string, hint: string): Row {
+  const other = key === "hotkey_ptt" ? "hotkey_toggle" : "hotkey_ptt";
+  const f = hotkeyField(
+    uid("hotkey"),
+    async (combo) => {
+      setError(key, null);
+      setError(other, null);
+      if (combo === settings()[other]) return setError(key, "Push-to-talk and toggle need different hotkeys.");
+      if (!(await probeHotkey(combo).catch(() => true))) return setError(key, `${combo} is in use by another app.`);
+      await save({ [key]: combo }, key);
+    },
+    (msg) => setError(key, msg),
+    // Hotkeys are off while a combination is recorded, so pressing a current one is recorded, not run.
+    (on) => void (on ? pauseHotkeys() : resumeHotkeys()).catch(() => undefined),
+  );
+  bind((s) => f.show(s[key]));
+  return row(label, hint, f.button, key);
 }

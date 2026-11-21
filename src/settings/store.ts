@@ -8,7 +8,8 @@ type Sync = (s: Settings) => void;
 
 let current: Settings;
 const syncs: Sync[] = [];
-const errSlots = new Map<string, (msg: string | null) => void>();
+/** Error places per field. A field can sit on the page twice (first-run card and its group): both show the error. */
+const errSlots = new Map<string, ((msg: string | null) => void)[]>();
 
 export const settings = (): Settings => current;
 
@@ -19,12 +20,19 @@ export function bind(sync: Sync): void {
 }
 
 export function errorSlot(key: string, show: (msg: string | null) => void): void {
-  errSlots.set(key, show);
+  errSlots.set(key, [...(errSlots.get(key) ?? []), show]);
 }
 
 export function setError(key: string, msg: string | null): void {
-  errSlots.get(key)?.(msg);
+  errSlots.get(key)?.forEach((show) => show(msg));
 }
+
+/**
+ * First-run marker. The core has no such field yet, so it lives where the
+ * core keeps arbitrary per-name objects: `modules.settings_window`.
+ */
+export const firstRunDone = (s: Settings): boolean => s.modules.settings_window?.first_run_done === true;
+export const markFirstRunDone = (): Promise<void> => save({ modules: { settings_window: { first_run_done: true } } }, "first_run");
 
 /** Show stored settings in every control. Controls skip the field the user is typing in. */
 export function apply(s: Settings): void {
