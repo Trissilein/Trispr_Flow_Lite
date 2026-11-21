@@ -63,12 +63,14 @@ trait Backend: Send + Sync {
 struct EngineBackend {
     engine: Arc<Engine>,
     settings: Arc<SettingsStore>,
+    /// The dictation's prompt (vocabulary), read when the take starts.
+    prompt: Option<String>,
 }
 
 impl Backend for EngineBackend {
     fn transcribe(&self, samples: &[f32]) -> Result<String, String> {
         self.engine
-            .transcribe_background(&self.settings.get(), samples, None)
+            .transcribe_background(&self.settings.get(), samples, self.prompt.as_deref())
             .map(|t| t.text)
     }
 }
@@ -222,9 +224,11 @@ impl Module for LiveTranscript {
                 let backend = EngineBackend {
                     engine,
                     settings: ctx.settings.clone(),
+                    prompt: ctx.engine_prompt(),
                 };
+                // tap_take: the pre-roll is in the preview too.
                 Some((
-                    capture.tap(TAP_FRAMES),
+                    capture.tap_take(TAP_FRAMES),
                     Arc::new(backend) as Arc<dyn Backend>,
                 ))
             });

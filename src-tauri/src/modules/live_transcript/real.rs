@@ -121,6 +121,7 @@ fn real_engine() {
     let backend: Arc<dyn Backend> = Arc::new(EngineBackend {
         engine: engine.clone(),
         settings: Arc::new(SettingsStore::in_memory(settings.clone())),
+        prompt: None,
     });
 
     println!("\nlen_s | base_ms | with_ms | same | requests answers skipped mean_ms interval_ms | gpu mean/max % | vram MiB");
@@ -394,6 +395,7 @@ fn long_take_slides() {
     let backend: Arc<dyn Backend> = Arc::new(EngineBackend {
         engine: engine.clone(),
         settings: Arc::new(SettingsStore::in_memory(settings.clone())),
+        prompt: None,
     });
     PUBLISHED.store(false, Ordering::Relaxed);
     TOO_SLOW.store(false, Ordering::Relaxed);
