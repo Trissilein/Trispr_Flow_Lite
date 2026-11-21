@@ -13,8 +13,9 @@
 
 use super::learn::Obs;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{
@@ -134,7 +135,7 @@ fn run(
             }
         }
     };
-    remove_hook(hook);
+    drop(hook);
     if let Some(reason) = outcome {
         let last_read = (foreground() == Some(target))
             .then(|| read(ui.as_ref()))
@@ -149,9 +150,56 @@ fn run(
     }
 }
 
+/// The hook thread. Dropping it ends the thread and with it the hook, also
+/// when the watch thread unwinds.
+struct HookThread {
+    tid: u32,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for HookThread {
+    fn drop(&mut self) {
+        let _ = unsafe { PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// An installed hook; removed and counted down when it goes out of scope, on
+/// every path of the hook thread (a panic included).
+struct Installed(HHOOK);
+
+impl Installed {
+    fn new(hook: HHOOK) -> Self {
+        HOOKS.fetch_add(1, Ordering::SeqCst);
+        Self(hook)
+    }
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        let _ = unsafe { UnhookWindowsHookEx(self.0) };
+        HOOKS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// How long the watch thread waits for the hook thread to say it is ready.
+const READY_WAIT: Duration = Duration::from_secs(2);
+
+fn install_hook(tx: Sender<Signal>, target: isize) -> Option<HookThread> {
+    install_hook_within(tx, target, READY_WAIT)
+}
+
 /// Hook thread: installs the hook, pumps messages until WM_QUIT, removes it.
-fn install_hook(tx: Sender<Signal>, target: isize) -> Option<(u32, std::thread::JoinHandle<()>)> {
+/// When it is not ready within `wait` (a slow start under load), the caller
+/// gives up: it raises `abandoned`, and the thread, whenever it gets that far,
+/// removes its hook and ends instead of pumping for ever. The caller waits for
+/// that, so no hook outlives a window.
+fn install_hook_within(tx: Sender<Signal>, target: isize, wait: Duration) -> Option<HookThread> {
     let (ready_tx, ready_rx) = channel();
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let gave_up = abandoned.clone();
     let handle = std::thread::Builder::new()
         .name("vocab-hook".into())
         .spawn(move || unsafe {
@@ -161,30 +209,46 @@ fn install_hook(tx: Sender<Signal>, target: isize) -> Option<(u32, std::thread::
             HOOK_TX.with(|c| *c.borrow_mut() = Some(tx));
             TARGET.set(target);
             let hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), None, 0) {
-                Ok(h) => h,
+                Ok(h) => Installed::new(h),
                 Err(e) => {
                     log::warn!("vocab: keyboard hook refused ({e}); the window only reads the field at its end");
                     let _ = ready_tx.send(None);
                     return;
                 }
             };
-            HOOKS.fetch_add(1, Ordering::SeqCst);
-            let _ = ready_tx.send(Some(GetCurrentThreadId()));
+            // The caller gave up on us (the flag is read after the message went
+            // out, so one of the two reaches us): leave, the guard unhooks.
+            if ready_tx.send(Some(GetCurrentThreadId())).is_err() || gave_up.load(Ordering::SeqCst) {
+                return;
+            }
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
-            let _ = UnhookWindowsHookEx(hook);
-            HOOKS.fetch_sub(1, Ordering::SeqCst);
+            drop(hook);
         })
         .ok()?;
-    match ready_rx.recv_timeout(Duration::from_secs(2)) {
-        Ok(Some(tid)) => Some((tid, handle)),
-        _ => None,
-    }
-}
-
-fn remove_hook(hook: Option<(u32, std::thread::JoinHandle<()>)>) {
-    if let Some((tid, handle)) = hook {
-        let _ = unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
-        let _ = handle.join();
+    match ready_rx.recv_timeout(wait) {
+        Ok(Some(tid)) => Some(HookThread {
+            tid,
+            handle: Some(handle),
+        }),
+        Ok(None) => {
+            let _ = handle.join();
+            None
+        }
+        Err(_) => {
+            abandoned.store(true, Ordering::SeqCst);
+            // Ready just now: the thread pumps, WM_QUIT ends it. Not yet: it
+            // sees the flag after it said so and leaves. Either way it ends.
+            match ready_rx.try_recv() {
+                Ok(Some(tid)) => drop(HookThread {
+                    tid,
+                    handle: Some(handle),
+                }),
+                _ => {
+                    let _ = handle.join();
+                }
+            }
+            None
+        }
     }
 }
 
@@ -272,7 +336,7 @@ mod tests {
     use std::sync::mpsc::sync_channel;
     use std::sync::Mutex;
 
-    /// Both tests count HOOKS.
+    /// The tests count HOOKS.
     static SERIAL: Mutex<()> = Mutex::new(());
 
     /// The real hook and UI Automation, from a test process: a window opens,
@@ -322,5 +386,33 @@ mod tests {
             "no callback"
         );
         assert_eq!(HOOKS.load(Ordering::SeqCst), 0, "hook removed");
+    }
+
+    /// A hook thread that is not ready in time (here: no time at all) must
+    /// not leave its hook behind, however the race falls.
+    #[test]
+    fn a_late_hook_thread_removes_its_hook() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..20 {
+            let (tx, _rx) = channel();
+            let late = install_hook_within(tx, -9, Duration::ZERO);
+            // Some: it made it; dropping ends it. None: it must be gone already.
+            drop(late);
+            assert_eq!(HOOKS.load(Ordering::SeqCst), 0, "a hook is still installed");
+        }
+    }
+
+    #[test]
+    fn the_hook_is_removed_when_its_thread_panics() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let r = std::thread::spawn(|| unsafe {
+            let h = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), None, 0).unwrap();
+            let _installed = Installed::new(h);
+            assert_eq!(HOOKS.load(Ordering::SeqCst), 1);
+            panic!("test: the hook thread fails");
+        })
+        .join();
+        assert!(r.is_err());
+        assert_eq!(HOOKS.load(Ordering::SeqCst), 0);
     }
 }
