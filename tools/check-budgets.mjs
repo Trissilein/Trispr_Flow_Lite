@@ -1,0 +1,104 @@
+// Line budgets (docs/PLAN.md): Rust under 8,000, TypeScript under 4,000, one
+// stylesheet under 800. Reports, never fails. Run: npm run budget
+//
+// Rust counts exclude tests: everything from a top-level `#[cfg(test)]` to the
+// end of a file, and whole files that their parent declares as
+// `#[cfg(test)] mod name;`. Blank lines and comments are counted.
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative, sep, dirname, basename } from "node:path";
+
+const root = join(import.meta.dirname, "..");
+const BUDGET = { rust: 8000, ts: 4000, css: 800 };
+
+function walk(dir, ext) {
+  const out = [];
+  for (const name of readdirSync(dir)) {
+    const p = join(dir, name);
+    if (statSync(p).isDirectory()) out.push(...walk(p, ext));
+    else if (name.endsWith(ext)) out.push(p);
+  }
+  return out;
+}
+
+const lines = (p) => readFileSync(p, "utf8").split(/\r?\n/);
+
+// Files that exist only for tests: `#[cfg(test)]` directly above `mod x;`.
+const rustFiles = walk(join(root, "src-tauri", "src"), ".rs");
+const testOnly = new Set();
+for (const f of rustFiles) {
+  const l = lines(f);
+  l.forEach((line, i) => {
+    const m = /^\s*(pub\s+)?mod\s+(\w+)\s*;/.exec(line);
+    if (m && /^\s*#\[cfg\(test\)\]\s*$/.test(l[i - 1] ?? "")) {
+      const base = basename(f) === "mod.rs" || basename(f) === "main.rs" ? dirname(f) : join(dirname(f), basename(f, ".rs"));
+      testOnly.add(join(base, `${m[2]}.rs`));
+      testOnly.add(join(base, m[2], "mod.rs"));
+    }
+  });
+}
+
+function rustCount(f) {
+  if (testOnly.has(f)) return { code: 0, test: lines(f).length };
+  const l = lines(f);
+  const cut = l.findIndex((x) => /^#\[cfg\(test\)\]/.test(x));
+  const code = cut < 0 ? l.length : cut;
+  return { code, test: l.length - code };
+}
+
+function area(rel) {
+  const parts = rel.split(sep);
+  if (parts[0] === "modules" && parts.length > 2) return `module ${parts[1]}`;
+  return "core";
+}
+
+const rust = new Map();
+for (const f of rustFiles) {
+  const a = area(relative(join(root, "src-tauri", "src"), f));
+  const c = rustCount(f);
+  const cur = rust.get(a) ?? { code: 0, test: 0 };
+  rust.set(a, { code: cur.code + c.code, test: cur.test + c.test });
+}
+
+const front = new Map();
+const css = [];
+for (const f of walk(join(root, "src"), ".ts")) {
+  const parts = relative(join(root, "src"), f).split(sep);
+  const a = parts[0] === "modules" && parts.length > 2 ? `module ${parts[1]}` : parts[0];
+  front.set(a, (front.get(a) ?? 0) + lines(f).length);
+}
+for (const f of walk(join(root, "src"), ".css")) css.push([relative(root, f), lines(f).length]);
+
+const pad = (s, n) => String(s).padEnd(n);
+const num = (n) => String(n).padStart(6);
+let rustCode = 0;
+let rustTest = 0;
+console.log("Rust (src-tauri/src)        code   tests");
+for (const [a, c] of [...rust].sort((x, y) => (x[0] === "core" ? -1 : y[0] === "core" ? 1 : x[0].localeCompare(y[0])))) {
+  console.log(`  ${pad(a, 24)}${num(c.code)}  ${num(c.test)}`);
+  rustCode += c.code;
+  rustTest += c.test;
+}
+console.log(`  ${pad("total", 24)}${num(rustCode)}  ${num(rustTest)}   budget ${BUDGET.rust} (code)`);
+
+let tsTotal = 0;
+console.log("\nTypeScript (src)");
+for (const [a, n] of [...front].sort()) {
+  console.log(`  ${pad(a, 24)}${num(n)}`);
+  tsTotal += n;
+}
+console.log(`  ${pad("total", 24)}${num(tsTotal)}   budget ${BUDGET.ts}`);
+
+let cssTotal = 0;
+console.log("\nCSS");
+for (const [f, n] of css) {
+  console.log(`  ${pad(f, 40)}${num(n)}`);
+  cssTotal += n;
+}
+console.log(`  ${pad("total", 40)}${num(cssTotal)}   budget ${BUDGET.css}`);
+
+const over = [
+  rustCode > BUDGET.rust && `Rust ${rustCode} > ${BUDGET.rust}`,
+  tsTotal > BUDGET.ts && `TypeScript ${tsTotal} > ${BUDGET.ts}`,
+  cssTotal > BUDGET.css && `CSS ${cssTotal} > ${BUDGET.css}`,
+].filter(Boolean);
+console.log(over.length ? `\nOver budget: ${over.join("; ")}` : "\nAll within budget.");
