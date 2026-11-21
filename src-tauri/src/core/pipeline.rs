@@ -11,7 +11,6 @@ use crate::core::audio::{Capture, Captured};
 use crate::core::cleanup::{self, AudioInfo};
 use crate::core::engine::{Engine, Transcript};
 use crate::core::events::{Event, EventBus};
-use crate::core::paste;
 use crate::core::settings::SettingsStore;
 use serde::Serialize;
 use std::sync::mpsc::{channel, Sender};
@@ -69,8 +68,33 @@ pub enum Input {
     Captured(Captured),
     Transcribed(Result<Transcript, String>),
     Refined(String),
-    Pasted(Result<(), String>),
+    /// `Ok(target)`: the window the text went to, if known.
+    Pasted(Result<Option<isize>, String>),
 }
+
+/// How the text stages of one dictation run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageKind {
+    /// No stage: straight to Pasting.
+    None,
+    /// Only quick stages (vocabulary): they run, the state stays Transcribing.
+    Silent,
+    /// At least one stage takes noticeable time (refinement): state Refining.
+    Visible,
+}
+
+impl From<bool> for StageKind {
+    fn from(visible: bool) -> Self {
+        if visible {
+            StageKind::Visible
+        } else {
+            StageKind::None
+        }
+    }
+}
+
+/// The paste step; `paste::paste` in the app, a recorder in the self-test.
+pub type PasteFn = Arc<dyn Fn(&str) -> Result<Option<isize>, String> + Send + Sync>;
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -88,6 +112,10 @@ pub enum Action {
 pub trait TextStages: Send + Sync {
     /// True when an enabled module will transform the text.
     fn has_stage(&self) -> bool;
+    /// True when one of those stages takes noticeable time (state Refining).
+    fn visible_stage(&self) -> bool {
+        self.has_stage()
+    }
     /// Run all stages; returns the input text when a stage fails or misses its deadline.
     fn run(&self, text: &str) -> String;
     /// Prompt for Whisper (vocabulary), joined from enabled modules.
@@ -110,12 +138,13 @@ pub struct Machine {
     pressed_at: u64,
     held_ms: u64,
     peak_rms: f32,
+    voiced_ms: u64,
     raw: String,
     language: Option<String>,
     started_unix_ms: u64,
     id: u64,
     pasted_chars: usize,
-    with_stage: bool,
+    stage: StageKind,
 }
 
 impl Default for Machine {
@@ -126,12 +155,13 @@ impl Default for Machine {
             pressed_at: 0,
             held_ms: 0,
             peak_rms: 0.0,
+            voiced_ms: 0,
             raw: String::new(),
             language: None,
             started_unix_ms: 0,
             id: 0,
             pasted_chars: 0,
-            with_stage: false,
+            stage: StageKind::None,
         }
     }
 }
@@ -150,8 +180,9 @@ impl Machine {
         self.go(PipelineState::Idle, out);
     }
 
-    /// `with_stage` is read when a take starts and holds for that dictation.
-    pub fn on(&mut self, input: Input, with_stage: bool) -> Vec<Action> {
+    /// `stages` is read when a take starts and holds for that dictation.
+    pub fn on(&mut self, input: Input, stages: impl Into<StageKind>) -> Vec<Action> {
+        let with_stage = stages.into();
         use PipelineState as S;
         use Trigger as T;
         let mut out = Vec::new();
@@ -166,7 +197,8 @@ impl Machine {
             (S::Recording, Input::PttUp { at_ms }) if self.trigger == T::Ptt => {
                 self.end(at_ms, &mut out)
             }
-            (S::Recording, Input::Toggle { at_ms }) if self.trigger == T::Toggle => {
+            // The toggle key also ends a take a module started (hands-free).
+            (S::Recording, Input::Toggle { at_ms }) if self.trigger != T::Ptt => {
                 self.end(at_ms, &mut out)
             }
             (S::Recording, Input::ExternalStop { at_ms }) if self.trigger != T::Ptt => {
@@ -188,6 +220,7 @@ impl Machine {
             }
             (S::Transcribing, Input::Captured(c)) => {
                 self.peak_rms = c.peak_rms;
+                self.voiced_ms = c.voiced_ms;
                 out.push(Action::Transcribe(c.samples));
             }
             (S::Transcribing, Input::Transcribed(Err(msg))) => {
@@ -195,8 +228,14 @@ impl Machine {
             }
             (S::Transcribing, Input::Transcribed(Ok(t))) => {
                 let text = cleanup::clean(&t.text);
+                // A module's take has no key hold: its length is the
+                // detector's, so short-take rules use the voiced time.
+                let held_ms = match self.trigger {
+                    T::External => self.voiced_ms,
+                    _ => self.held_ms,
+                };
                 let info = AudioInfo {
-                    held_ms: self.held_ms,
+                    held_ms,
                     peak_rms: self.peak_rms,
                 };
                 self.language = t.language;
@@ -205,21 +244,27 @@ impl Machine {
                         reason: reason.into(),
                     }));
                     self.go(S::Idle, &mut out);
-                } else if self.with_stage {
+                } else if self.stage != StageKind::None {
                     self.raw = t.text;
-                    self.go(S::Refining, &mut out);
+                    if self.stage == StageKind::Visible {
+                        self.go(S::Refining, &mut out);
+                    }
                     out.push(Action::Refine(text));
                 } else {
                     self.deliver(t.text, text, &mut out);
                 }
             }
-            (S::Refining, Input::Refined(text)) => {
+            (S::Refining, Input::Refined(text)) | (S::Transcribing, Input::Refined(text))
+                if self.stage != StageKind::None =>
+            {
                 let raw = std::mem::take(&mut self.raw);
                 self.deliver(raw, text, &mut out);
             }
-            (S::Pasting, Input::Pasted(Ok(()))) => {
+            (S::Pasting, Input::Pasted(Ok(target))) => {
                 out.push(Action::Publish(Event::Pasted {
                     chars: self.pasted_chars,
+                    id: self.id,
+                    target,
                 }));
                 self.go(S::Idle, &mut out)
             }
@@ -229,10 +274,10 @@ impl Machine {
         out
     }
 
-    fn begin(&mut self, trigger: Trigger, at_ms: u64, with_stage: bool, out: &mut Vec<Action>) {
+    fn begin(&mut self, trigger: Trigger, at_ms: u64, stage: StageKind, out: &mut Vec<Action>) {
         self.trigger = trigger;
         self.pressed_at = at_ms;
-        self.with_stage = with_stage;
+        self.stage = stage;
         self.started_unix_ms = unix_ms();
         self.language = None;
         // State first: the level meter started by StartCapture runs while Recording.
@@ -283,6 +328,7 @@ pub struct Deps {
     pub settings: Arc<SettingsStore>,
     pub bus: Arc<EventBus>,
     pub stages: Arc<dyn TextStages>,
+    pub paste: PasteFn,
 }
 
 impl Pipeline {
@@ -300,8 +346,11 @@ impl Pipeline {
             .spawn(move || {
                 let mut machine = Machine::default();
                 while let Ok(input) = rx.recv() {
-                    let with_stage =
-                        matches!(machine.state, PipelineState::Idle) && deps.stages.has_stage();
+                    let with_stage = match machine.state {
+                        PipelineState::Idle if deps.stages.visible_stage() => StageKind::Visible,
+                        PipelineState::Idle if deps.stages.has_stage() => StageKind::Silent,
+                        _ => StageKind::None,
+                    };
                     for action in machine.on(input, with_stage) {
                         execute(action, &deps, &tx, &state, epoch);
                     }
@@ -459,9 +508,9 @@ fn execute(
             worker("refine", tx, f, Input::Refined(raw));
         }
         Action::Paste(text) => {
-            let tx2 = tx.clone();
+            let (tx2, paste) = (tx.clone(), d.paste.clone());
             let f = move || {
-                let _ = tx2.send(Input::Pasted(paste::paste(&text)));
+                let _ = tx2.send(Input::Pasted(paste(&text)));
             };
             worker("paste", tx, f, Input::Pasted(Err(no_thread("paste"))));
         }
@@ -529,6 +578,7 @@ mod tests {
         Captured {
             samples: vec![0.1; samples],
             peak_rms: 0.2,
+            voiced_ms: 1500,
         }
     }
 
@@ -549,9 +599,11 @@ mod tests {
         assert!(a.contains(&Action::FinishCapture));
         assert!(a.contains(&Action::Transcribe(vec![0.1; 16])));
         assert!(a.contains(&Action::Paste(JFK.trim().into())));
-        a.extend(m.on(Input::Pasted(Ok(())), false));
+        a.extend(m.on(Input::Pasted(Ok(None)), false));
         assert!(a.contains(&Action::Publish(Event::Pasted {
-            chars: JFK.trim().chars().count()
+            chars: JFK.trim().chars().count(),
+            id: 1,
+            target: None,
         })));
         assert_eq!(
             states(&a),
@@ -581,7 +633,7 @@ mod tests {
         assert!(a.contains(&Action::Paste("Refined.".into())));
         let (raw, text, ..) = ready(&a).unwrap();
         assert_eq!((raw.as_str(), text.as_str()), (JFK, "Refined."));
-        a.extend(m.on(Input::Pasted(Ok(())), true));
+        a.extend(m.on(Input::Pasted(Ok(None)), true));
         assert_eq!(
             states(&a),
             vec![
@@ -660,7 +712,7 @@ mod tests {
     fn release_without_press_is_ignored() {
         let mut m = Machine::default();
         assert!(m.on(Input::PttUp { at_ms: 10 }, false).is_empty());
-        assert!(m.on(Input::Pasted(Ok(())), false).is_empty());
+        assert!(m.on(Input::Pasted(Ok(None)), false).is_empty());
         assert_eq!(m.state, S::Idle);
     }
 
@@ -720,6 +772,7 @@ mod tests {
             Input::Captured(Captured {
                 samples: vec![0.0; 10],
                 peak_rms: 0.0,
+                voiced_ms: 0,
             }),
             false,
         );
@@ -774,7 +827,7 @@ mod tests {
         for want in 1..=3 {
             let a = ptt_run(&mut m, false, JFK);
             assert_eq!(ready(&a).unwrap().4, want);
-            m.on(Input::Pasted(Ok(())), false);
+            m.on(Input::Pasted(Ok(None)), false);
         }
     }
 
@@ -802,6 +855,94 @@ mod tests {
     }
 
     #[test]
+    fn silent_stage_runs_without_refining_state() {
+        let mut m = Machine::default();
+        let mut a = m.on(Input::PttDown { at_ms: 0 }, StageKind::Silent);
+        a.extend(m.on(Input::PttUp { at_ms: 2000 }, StageKind::None));
+        a.extend(m.on(Input::Captured(loud(16)), StageKind::None));
+        a.extend(m.on(Input::Transcribed(Ok(tr(JFK))), StageKind::None));
+        assert!(a.contains(&Action::Refine(JFK.trim().into())));
+        assert_eq!(m.state, S::Transcribing);
+        a.extend(m.on(Input::Refined("Fixed.".into()), StageKind::None));
+        assert!(a.contains(&Action::Paste("Fixed.".into())));
+        a.extend(m.on(Input::Pasted(Ok(Some(42))), StageKind::None));
+        assert_eq!(
+            states(&a),
+            vec![S::Recording, S::Transcribing, S::Pasting, S::Idle],
+            "no Refining for a silent stage"
+        );
+        assert!(a.contains(&Action::Publish(Event::Pasted {
+            chars: 6,
+            id: 1,
+            target: Some(42)
+        })));
+    }
+
+    #[test]
+    fn refined_without_stage_is_ignored() {
+        let mut m = Machine::default();
+        m.on(Input::PttDown { at_ms: 0 }, false);
+        m.on(Input::PttUp { at_ms: 2000 }, false);
+        assert!(m.on(Input::Refined("x".into()), false).is_empty());
+        assert_eq!(m.state, S::Transcribing);
+    }
+
+    #[test]
+    fn toggle_key_ends_a_module_take() {
+        let mut m = Machine::default();
+        m.on(Input::ExternalStart { at_ms: 0 }, false);
+        let a = m.on(Input::Toggle { at_ms: 1500 }, false);
+        assert!(a.contains(&Action::FinishCapture));
+        assert_eq!(m.state, S::Transcribing);
+    }
+
+    /// Module takes have no key hold: "You" over 3.4 s of rustling was pasted
+    /// (wave 3 report). The voiced time decides instead.
+    #[test]
+    fn module_take_uses_voiced_time_for_short_phrases() {
+        let run = |trigger: Input, end: Input, voiced_ms: u64, text: &str| {
+            let mut m = Machine::default();
+            m.on(trigger, false);
+            m.on(end, false);
+            m.on(
+                Input::Captured(Captured {
+                    samples: vec![0.1; 16],
+                    peak_rms: 0.2,
+                    voiced_ms,
+                }),
+                false,
+            );
+            m.on(Input::Transcribed(Ok(tr(text))), false)
+        };
+        let ext = || {
+            (
+                Input::ExternalStart { at_ms: 0 },
+                Input::ExternalStop { at_ms: 3400 },
+            )
+        };
+        let dropped = |a: &[Action]| {
+            a.iter()
+                .any(|x| matches!(x, Action::Publish(Event::Dropped { .. })))
+        };
+        // Rustling: hardly any voiced time.
+        let (s, e) = ext();
+        assert!(dropped(&run(s, e, 90, " You")));
+        // A real short answer is kept even with little voiced time.
+        let (s, e) = ext();
+        assert!(!dropped(&run(s, e, 300, " Ja.")));
+        // A short phrase actually spoken at length stays.
+        let (s, e) = ext();
+        assert!(!dropped(&run(s, e, 1500, " Thank you.")));
+        // Push-to-talk unchanged: a 3.4 s hold keeps "You".
+        assert!(!dropped(&run(
+            Input::PttDown { at_ms: 0 },
+            Input::PttUp { at_ms: 3400 },
+            90,
+            " You"
+        )));
+    }
+
+    #[test]
     fn many_dictations_in_a_row() {
         let mut m = Machine::default();
         for i in 0..50 {
@@ -809,7 +950,7 @@ mod tests {
             if i % 2 == 0 {
                 m.on(Input::Refined("x y z".into()), true);
             }
-            m.on(Input::Pasted(Ok(())), false);
+            m.on(Input::Pasted(Ok(None)), false);
             assert_eq!(m.state, S::Idle, "round {i}");
         }
     }

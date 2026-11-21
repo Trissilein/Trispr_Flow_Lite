@@ -20,6 +20,10 @@ const MODIFIER_WAIT: Duration = Duration::from_millis(1000);
 /// The OS side of pasting; faked in tests.
 pub trait Clip: Send + Sync + 'static {
     fn wait_modifiers_released(&self) -> bool;
+    /// The window the text goes to (foreground just before Ctrl+V).
+    fn target(&self) -> Option<isize> {
+        None
+    }
     fn snapshot(&self) -> Result<ClipboardSnapshot, String>;
     fn set_text(&self, text: &str) -> Result<(), String>;
     fn send_paste(&self) -> Result<(), String>;
@@ -31,6 +35,9 @@ struct System;
 impl Clip for System {
     fn wait_modifiers_released(&self) -> bool {
         platform::wait_modifiers_released(MODIFIER_WAIT)
+    }
+    fn target(&self) -> Option<isize> {
+        platform::foreground_window()
     }
     fn snapshot(&self) -> Result<ClipboardSnapshot, String> {
         platform::clipboard_snapshot()
@@ -68,7 +75,8 @@ impl<C: Clip> Paster<C> {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn paste(self: &Arc<Self>, text: &str) -> Result<(), String> {
+    /// Returns the window the text went to, if known.
+    pub fn paste(self: &Arc<Self>, text: &str) -> Result<Option<isize>, String> {
         if !self.clip.wait_modifiers_released() {
             log::warn!("paste: modifier keys still held after 1 s, pasting anyway");
         }
@@ -90,6 +98,7 @@ impl<C: Clip> Paster<C> {
                 }
             },
         };
+        let target = self.clip.target();
         let sent = self
             .clip
             .set_text(text)
@@ -103,7 +112,7 @@ impl<C: Clip> Paster<C> {
             return Err(e);
         }
         let Some(original) = original else {
-            return Ok(());
+            return Ok(target);
         };
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         *pending = Some((generation, original));
@@ -125,11 +134,12 @@ impl<C: Clip> Paster<C> {
         {
             log::warn!("paste: cannot spawn restore thread ({e}); the next paste restores");
         }
-        Ok(())
+        Ok(target)
     }
 }
 
-pub fn paste(text: &str) -> Result<(), String> {
+/// The one paste path. `Ok(target)` names the window the text went to.
+pub fn paste(text: &str) -> Result<Option<isize>, String> {
     static PASTER: OnceLock<Arc<Paster<System>>> = OnceLock::new();
     PASTER
         .get_or_init(|| Paster::new(System, RESTORE_DELAY))

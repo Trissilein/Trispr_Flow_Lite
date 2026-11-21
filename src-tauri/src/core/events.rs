@@ -38,6 +38,10 @@ pub enum Event {
     },
     Pasted {
         chars: usize,
+        /// `id` of the `text_ready` this paste belongs to.
+        id: u64,
+        /// Window the text went to (HWND as a number), if known.
+        target: Option<isize>,
     },
     /// The dictation ended without text (too short, silence, hallucination).
     Dropped {
@@ -48,6 +52,8 @@ pub enum Event {
         message: String,
     },
     SettingsChanged,
+    /// A module's tray items changed; the tray menu is rebuilt.
+    TrayChanged,
     Engine {
         running: bool,
     },
