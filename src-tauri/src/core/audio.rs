@@ -322,8 +322,33 @@ pub struct MicInfo {
 const TAP_QUEUE: usize = 64;
 /// Sequence number, device rate and one mono chunk at that rate.
 type RateChunk = (u64, u32, Vec<f32>);
-/// A tap subscriber and the first chunk it wants (older ones are in its backlog).
-type Subscriber = (SyncSender<Arc<[f32]>>, u64);
+/// A tap subscriber, the first chunk it wants (older ones are in its
+/// backlog) and its id (for `TapCloser`).
+type Subscriber = (SyncSender<Arc<[f32]>>, u64, u64);
+
+/// Ends one tap subscription: the receiver's blocked `recv` returns at once
+/// (disconnected). Also closes when dropped.
+pub struct TapCloser {
+    shared: std::sync::Weak<Shared>,
+    id: u64,
+}
+
+impl TapCloser {
+    pub fn close(&self) {
+        if let Some(sh) = self.shared.upgrade() {
+            sh.subscribers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(_, _, id)| *id != self.id);
+        }
+    }
+}
+
+impl Drop for TapCloser {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
 /// Reserved per take so the callback rarely grows the buffer (30 s).
 const TAKE_RESERVE_S: usize = 30;
 
@@ -340,11 +365,14 @@ struct Shared {
     frames: AtomicU64,
     /// Fast path: false means no tap subscriber, the callback skips the tap.
     tapping: AtomicBool,
+    /// Microphone test: level without a take (settings window open).
+    metering: AtomicBool,
     tap_tx: Mutex<Option<SyncSender<RateChunk>>>,
     subscribers: Mutex<Vec<Subscriber>>,
     /// Counts chunks under the recorder lock, so a subscriber can start
     /// exactly where its backlog ends (`tap_take`).
     seq: AtomicU64,
+    next_tap: AtomicU64,
 }
 
 impl Shared {
@@ -352,7 +380,7 @@ impl Shared {
         let seq = {
             let mut r = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
             r.push(mono);
-            if r.is_recording() {
+            if r.is_recording() || self.metering.load(Ordering::Relaxed) {
                 self.level.store(rms(mono).to_bits(), Ordering::Relaxed);
             }
             self.seq.fetch_add(1, Ordering::Relaxed)
@@ -405,7 +433,7 @@ fn tap_thread(shared: Arc<Shared>, rx: Receiver<RateChunk>) {
         let frame: Arc<[f32]> = Arc::from(out.as_slice());
         let mut subs = shared.subscribers.lock().unwrap_or_else(|e| e.into_inner());
         // A full subscriber misses this frame; a dropped receiver leaves.
-        subs.retain(|(s, from)| {
+        subs.retain(|(s, from, _)| {
             seq < *from
                 || !matches!(
                     s.try_send(frame.clone()),
@@ -423,6 +451,7 @@ enum Cmd {
     Start(Sender<Result<(), String>>),
     Finish(u32, Sender<Result<Captured, String>>),
     Cancel,
+    Meter(bool),
 }
 
 pub struct Capture {
@@ -483,9 +512,11 @@ impl Capture {
             peak: AtomicU32::new(0),
             frames: AtomicU64::new(0),
             tapping: AtomicBool::new(false),
+            metering: AtomicBool::new(false),
             tap_tx: Mutex::new(None),
             subscribers: Mutex::new(Vec::new()),
             seq: AtomicU64::new(0),
+            next_tap: AtomicU64::new(1),
         });
         let (tx, rx) = channel::<Cmd>();
         let s = shared.clone();
@@ -539,6 +570,17 @@ impl Capture {
         self.send(Cmd::Cancel);
     }
 
+    /// Microphone test: `level` follows the microphone without a take. In
+    /// mode B the stream opens for the test and closes when it ends.
+    pub fn meter(&self, on: bool) {
+        self.shared.metering.store(on, Ordering::Relaxed);
+        self.send(Cmd::Meter(on));
+    }
+
+    pub fn metering(&self) -> bool {
+        self.shared.metering.load(Ordering::Relaxed)
+    }
+
     /// Level of the last callback while recording, 0..1.
     pub fn level(&self) -> f32 {
         f32::from_bits(self.shared.level.load(Ordering::Relaxed))
@@ -555,7 +597,22 @@ impl Capture {
     /// subscription; without subscribers the callback does no extra work.
     #[allow(dead_code)] // module API (vad)
     pub fn tap(&self, capacity: usize) -> Receiver<Arc<[f32]>> {
-        self.subscribe(capacity, false)
+        self.subscribe(capacity, false).0
+    }
+
+    /// `tap` with a closer: `close()` (or dropping it) disconnects the
+    /// receiver at once, so a thread blocked in `recv` wakes up even when no
+    /// frame will come (mic mode B between takes).
+    #[allow(dead_code)] // module API (vad)
+    pub fn tap_closable(&self, capacity: usize) -> (Receiver<Arc<[f32]>>, TapCloser) {
+        let (rx, id) = self.subscribe(capacity, false);
+        (
+            rx,
+            TapCloser {
+                shared: Arc::downgrade(&self.shared),
+                id,
+            },
+        )
     }
 
     /// Like `tap`, but the first frame is what the take already holds, in
@@ -565,10 +622,10 @@ impl Capture {
     /// part the take will start with. For a live transcript.
     #[allow(dead_code)] // module API (live_transcript)
     pub fn tap_take(&self, capacity: usize) -> Receiver<Arc<[f32]>> {
-        self.subscribe(capacity, true)
+        self.subscribe(capacity, true).0
     }
 
-    fn subscribe(&self, capacity: usize, backlog: bool) -> Receiver<Arc<[f32]>> {
+    fn subscribe(&self, capacity: usize, backlog: bool) -> (Receiver<Arc<[f32]>>, u64) {
         let (tx, rx) = sync_channel(capacity.max(1));
         {
             let mut tap_tx = self.shared.tap_tx.lock().unwrap_or_else(|e| e.into_inner());
@@ -592,6 +649,7 @@ impl Capture {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let from = self.shared.seq.load(Ordering::Relaxed);
+        let id = self.shared.next_tap.fetch_add(1, Ordering::Relaxed);
         if backlog {
             let held = r.snapshot();
             if !held.is_empty() {
@@ -603,10 +661,10 @@ impl Capture {
             .subscribers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((tx, from));
+            .push((tx, from, id));
         self.shared.tapping.store(true, Ordering::Relaxed);
         drop(r);
-        rx
+        (rx, id)
     }
 }
 
@@ -661,6 +719,19 @@ impl Worker {
                 self.lock().finish();
                 self.after_take();
             }
+            Cmd::Meter(on) => {
+                self.shared.metering.store(on, Ordering::Relaxed);
+                if on && self.stream.is_none() {
+                    if let Err(e) = self.open() {
+                        log::warn!("audio: microphone test: {e}");
+                    }
+                } else if !on && self.config.mode == MicMode::PushToTalk && !self.recording() {
+                    self.close();
+                }
+                if !on {
+                    self.shared.level.store(0, Ordering::Relaxed);
+                }
+            }
         }
     }
 
@@ -707,7 +778,9 @@ impl Worker {
             self.config = c;
             self.close();
             self.apply_mode();
-        } else if self.config.mode == MicMode::PushToTalk {
+        } else if self.config.mode == MicMode::PushToTalk
+            && !self.shared.metering.load(Ordering::Relaxed)
+        {
             self.close();
         }
     }
@@ -1104,6 +1177,53 @@ mod tests {
         cap.shared.push(&next, 0.1);
         let rx2 = cap.tap_take(10);
         assert_eq!(rx2.recv().unwrap().len(), 1120);
+    }
+
+    #[test]
+    fn closing_a_tap_wakes_a_blocked_receiver() {
+        let cap = Capture::spawn(AudioConfig {
+            mode: MicMode::PushToTalk,
+            device: None,
+            preroll_ms: 0,
+        });
+        let (rx, closer) = cap.tap_closable(4);
+        let waiter = std::thread::spawn(move || rx.recv().is_err());
+        std::thread::sleep(Duration::from_millis(100));
+        let t = std::time::Instant::now();
+        closer.close();
+        assert!(waiter.join().unwrap(), "recv ended with disconnected");
+        assert!(t.elapsed() < Duration::from_millis(500));
+        // Dropping the closer closes too.
+        let (rx, closer) = cap.tap_closable(4);
+        drop(closer);
+        assert!(rx.recv().is_err());
+    }
+
+    #[test]
+    fn microphone_test_gives_a_level_without_a_take() {
+        let (cap, _fed) = Capture::spawn_fed(
+            AudioConfig {
+                mode: MicMode::PushToTalk,
+                device: None,
+                preroll_ms: 0,
+            },
+            vec![0.3; 48_000],
+            48_000,
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(cap.level(), 0.0, "mode B, no take: stream closed, no level");
+        cap.meter(true);
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(cap.metering());
+        assert!(cap.level() > 0.2, "{}", cap.level());
+        assert!(cap.mic_info().open);
+        cap.meter(false);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !cap.mic_info().open,
+            "mode B: the test closed the stream again"
+        );
+        assert_eq!(cap.level(), 0.0);
     }
 
     #[test]
