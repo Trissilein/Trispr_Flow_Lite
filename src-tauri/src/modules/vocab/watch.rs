@@ -5,8 +5,11 @@
 //! runs: both threads and the hook end with it. Password fields are never
 //! read. Injected input (our own Ctrl+V, other tools) is ignored.
 //!
-//! Should move to `core/platform/windows.rs` (reported to the orchestrator);
-//! it lives here so the module owns its whole feature.
+//! Stays in the module on purpose (wave 3c review): the hook and UI
+//! Automation serve only this learning window, need the `windows` crate
+//! (COM), which the core must not pull into `--no-default-features`, and
+//! work on the module's own `Obs` type. The generic part, "which window has
+//! the focus", is `core::platform::foreground_window`.
 
 use super::learn::Obs;
 use std::cell::{Cell, RefCell};
@@ -59,18 +62,18 @@ thread_local! {
     static SHIFT: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The foreground window, unless it is ours or there is none.
-fn foreground() -> Option<isize> {
-    let hwnd = unsafe { GetForegroundWindow() };
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    (!hwnd.is_invalid() && pid != 0 && pid != std::process::id()).then_some(hwnd.0 as isize)
-}
+/// The foreground window, unless it is ours or there is none (core platform).
+use crate::core::platform::foreground_window as foreground;
 
-/// Open a window on the current foreground window. `done` gets what was seen
-/// and why the window ended; it is not called when the window is dropped.
-pub fn start(done: impl FnOnce(Vec<Obs>, &'static str) + Send + 'static) -> Option<Window> {
-    let target = foreground()?;
+/// Open a window on `target` (the window the paste went to, from the
+/// `pasted` event), else on the current foreground window. `done` gets what
+/// was seen and why the window ended; it is not called when the window is
+/// dropped.
+pub fn start(
+    target: Option<isize>,
+    done: impl FnOnce(Vec<Obs>, &'static str) + Send + 'static,
+) -> Option<Window> {
+    let target = target.or_else(foreground)?;
     start_on(target, IDLE, done)
 }
 

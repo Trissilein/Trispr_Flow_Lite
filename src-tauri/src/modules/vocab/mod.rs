@@ -5,10 +5,11 @@
 //! Reject in the settings window. Everything stays in settings.json under
 //! `modules.vocab`: local, no sync.
 //!
-//! Stage order: the registry runs text stages in `modules::all()` order, so
-//! this pass runs AFTER refinement. Matching is whole-word and
-//! case-insensitive, so it fixes refined text as well; the stage exists only
-//! while there is at least one pair.
+//! Stage order: `stage_order` -10 runs this pass BEFORE refinement, so the
+//! refiner already sees the corrected words. It is a silent stage (a word
+//! replacement, microseconds): alone it does not show "refining". Matching
+//! is whole-word and case-insensitive; the stage exists only while there is
+//! at least one pair.
 //!
 //! `module_call` methods: `state`, `add_term`, `remove_term`, `add_rule`,
 //! `remove_rule`, `accept`, `reject`, `import`.
@@ -267,10 +268,10 @@ fn end_window(learn: bool) {
 }
 
 #[cfg(windows)]
-fn start_window(ctx: &ModuleContext, pasted: String) {
+fn start_window(ctx: &ModuleContext, pasted: String, target: Option<isize>) {
     end_window(false);
     let ctx = ctx.clone();
-    let w = watch::start(move |obs, reason| {
+    let w = watch::start(target, move |obs, reason| {
         let pairs = learn::observe(&pasted, &obs);
         log::info!(
             "vocab: window ended ({reason}), {} observations, {} pairs",
@@ -287,7 +288,7 @@ fn start_window(ctx: &ModuleContext, pasted: String) {
     *WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = w;
 }
 #[cfg(not(windows))]
-fn start_window(_: &ModuleContext, _: String) {}
+fn start_window(_: &ModuleContext, _: String, _: Option<isize>) {}
 
 pub struct Vocab;
 
@@ -311,10 +312,10 @@ impl Module for Vocab {
                 let keep = config(ctx).learning.then(|| text.clone());
                 *LAST_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = keep;
             }
-            Event::Pasted { .. } => {
+            Event::Pasted { target, .. } => {
                 let text = LAST_TEXT.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some(text) = text.filter(|_| config(ctx).learning) {
-                    start_window(ctx, text);
+                    start_window(ctx, text, *target);
                 }
             }
             // A new dictation ends the window: what the user did so far counts.
@@ -334,6 +335,16 @@ impl Module for Vocab {
 
     fn text_stage(&self) -> Option<Duration> {
         HAS_RULES.load(Ordering::Relaxed).then_some(STAGE_DEADLINE)
+    }
+
+    /// Before refinement (order 0), so the refiner sees corrected words.
+    fn stage_order(&self) -> i32 {
+        -10
+    }
+
+    /// A word replacement: no "refining" state for it.
+    fn silent_stage(&self) -> bool {
+        true
     }
 
     fn transform_text(&self, ctx: &ModuleContext, text: &str) -> Result<String, String> {
