@@ -14,3 +14,14 @@ All user-visible changes. Newest first.
 - Paste into the active window; the previous clipboard content comes back afterwards.
 - Settings file with defaults, tolerant of old or broken files.
 - `--selftest <wav>` prints the transcript and timings as JSON; `--quit` ends a running instance.
+- Esc while recording discards the take; Esc works normally the rest of the time.
+- A take ends by itself after 5 minutes (`max_take_s`), so a forgotten hands-free take does not record for hours.
+- The settings window opens centred on the monitor under the mouse pointer.
+- A hotkey that another program holds is refused with a message naming it; the previous hotkeys stay active.
+
+### Fixed
+
+- Two dictations within a third of a second no longer leave the first dictated text on the clipboard instead of your own content.
+- A clipboard that could not be read completely is no longer emptied after the paste; the dictated text stays instead.
+- A microphone that fails during a recording now reports an error instead of transcribing a cut-off take.
+- Settings that could not be saved no longer appear saved until the next restart.

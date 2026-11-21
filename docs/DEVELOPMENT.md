@@ -60,10 +60,14 @@ Until the downloader exists (wave 4) the engine and the model are found like thi
 
 `TFL_DATA_DIR` moves the data folder (settings, logs), useful for tests that must not touch the real settings.
 
+`TFL_WINDOW_POS=x,y` opens the settings window at that screen position without taking focus (agent tests: put it on the monitor without the game, e.g. `3540,100`). Without it the window opens centred on the monitor under the mouse pointer.
+
+Several agents building at once: give each its own `CARGO_TARGET_DIR` (for example `src-tauri/target/<agent>`); `npm run check` passes it on to cargo. The app is single-instance, so app starts of different agents must not overlap.
+
 ## Running the app
 
 - Start the exe. It goes to the tray without a window. Left click on the tray icon or "Settings" opens the settings window.
-- Hold `Ctrl+Alt+D`, speak, release: the text is pasted into the active window. `Ctrl+Alt+Shift+D` starts and stops hands-free.
+- Hold `Ctrl+Alt+D`, speak, release: the text is pasted into the active window. `Ctrl+Alt+Shift+D` starts and stops hands-free. Esc while recording discards the take. A take ends by itself after `max_take_s` (default 5 minutes).
 - Quit from the tray menu, or `trispr-flow-lite.exe --quit` from a shell.
 - Starting the exe again while it runs opens settings in the running app.
 
