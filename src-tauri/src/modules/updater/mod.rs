@@ -20,9 +20,12 @@
 //! `module_call` methods: `status`, `check`, `install`, `cancel`,
 //! `opt_in {id, on}`, `rollback {id}`.
 //!
-//! Test hooks: `TFL_MANIFEST` (path or URL of a dev manifest that may use
-//! `file://`), `TFL_UPDATER_AUTO=1` (start installs what setup needs, as if
-//! the user clicked Download).
+//! Developer hooks, read only in builds with the `dev-paths` feature (the
+//! installer build has none of them): `TFL_MANIFEST` (path or URL of a dev
+//! manifest that may use `file://` and http to 127.0.0.1),
+//! `TFL_UPDATER_AUTO=1` (start installs what setup needs, as if the user
+//! clicked Download). A release build follows only the manifest inside the
+//! exe, or a remote one over HTTPS with a valid minisign signature.
 
 mod fetch;
 mod gpu;
@@ -102,10 +105,11 @@ fn embedded() -> Manifest {
 /// Any failure falls back to the embedded one and says why.
 fn load_manifest(st: &mut State, network: bool) -> (Manifest, Source, Option<String>) {
     let base = embedded();
-    let (url, source) = match std::env::var("TFL_MANIFEST") {
-        Ok(u) if !u.trim().is_empty() => (u, Source::Dev),
-        _ => match MANIFEST_URL {
-            Some(u) if network => (u.to_string(), Source::Remote),
+    let (url, source) = match dev_env("TFL_MANIFEST") {
+        Some(u) => (u, Source::Dev),
+        // Remote only signed: without a public key there is no remote source.
+        None => match (MANIFEST_URL, manifest::PUBLIC_KEY) {
+            (Some(u), Some(_)) if network => (u.to_string(), Source::Remote),
             _ => return (base, Source::Embedded, None),
         },
     };
@@ -132,6 +136,14 @@ fn load_manifest(st: &mut State, network: bool) -> (Manifest, Source, Option<Str
             )
         }
     }
+}
+
+/// A developer override from the environment: only in `dev-paths` builds.
+fn dev_env(name: &str) -> Option<String> {
+    if !cfg!(feature = "dev-paths") {
+        return None;
+    }
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
 fn current_manifest() -> (Manifest, Source) {
@@ -656,7 +668,7 @@ impl Module for Updater {
             return Ok(());
         }
         reconcile(ctx);
-        let auto = std::env::var_os("TFL_UPDATER_AUTO").is_some();
+        let auto = dev_env("TFL_UPDATER_AUTO").is_some();
         spawn(ctx, if auto { Job::Install } else { Job::Check });
         Ok(())
     }
@@ -995,6 +1007,7 @@ mod tests {
     /// Replay through `load_manifest`: an older dev manifest falls back to
     /// the built-in one; a newer one is taken and remembered.
     #[test]
+    #[cfg(feature = "dev-paths")]
     fn dev_manifest_and_replay() {
         let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let d = fetch::tests::tmp("replay");
@@ -1015,6 +1028,27 @@ mod tests {
         assert_eq!((got.sequence, src), (embedded().sequence, Source::Embedded));
         assert!(note.unwrap().contains("replay"));
         std::env::remove_var("TFL_MANIFEST");
+    }
+
+    /// Release builds (no `dev-paths`) ignore the developer overrides.
+    #[test]
+    fn overrides_exist_only_in_dev_builds() {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let d = fetch::tests::tmp("overrides");
+        let mut m = embedded();
+        m.sequence = 999;
+        let p = d.join("m.json");
+        std::fs::write(&p, serde_json::to_string(&m).unwrap()).unwrap();
+        std::env::set_var("TFL_MANIFEST", &p);
+        std::env::set_var("TFL_UPDATER_AUTO", "1");
+        let (_, src, note) = load_manifest(&mut State::default(), true);
+        let auto = dev_env("TFL_UPDATER_AUTO").is_some();
+        std::env::remove_var("TFL_MANIFEST");
+        std::env::remove_var("TFL_UPDATER_AUTO");
+        let dev = cfg!(feature = "dev-paths");
+        assert_eq!(src, if dev { Source::Dev } else { Source::Embedded });
+        assert_eq!(note, None);
+        assert_eq!(auto, dev, "TFL_UPDATER_AUTO only in dev builds");
     }
 
     static ENV: Mutex<()> = Mutex::new(());

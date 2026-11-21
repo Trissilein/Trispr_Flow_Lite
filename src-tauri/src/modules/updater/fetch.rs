@@ -13,6 +13,34 @@ use std::time::Duration;
 
 const CHUNK: usize = 256 * 1024;
 
+/// Developer sources (`file://`, plain HTTP to 127.0.0.1, a manifest file
+/// path) exist only in builds with the `dev-paths` feature. The installer
+/// build (`npm run bundle`) has no such feature: there only HTTPS counts.
+pub fn dev_sources() -> bool {
+    cfg!(feature = "dev-paths") || test_local()
+}
+
+#[cfg(test)]
+thread_local! {
+    static ALLOW_LOCAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn test_local() -> bool {
+    ALLOW_LOCAL.with(|c| c.get())
+}
+
+#[cfg(not(test))]
+fn test_local() -> bool {
+    false
+}
+
+/// HTTPS always; the developer sources only in dev builds.
+pub fn url_ok(url: &str) -> bool {
+    url.starts_with("https://")
+        || (dev_sources() && (url.starts_with("file:///") || url.starts_with("http://127.0.0.1:")))
+}
+
 /// HTTPS through Windows' own TLS (schannel): the system certificate store,
 /// no bundled root list to keep current. `HTTPS_PROXY` is honoured.
 pub fn agent() -> ureq::Agent {
@@ -34,8 +62,13 @@ pub fn file_url_path(url: &str) -> Option<PathBuf> {
         .map(|p| PathBuf::from(p.replace("%20", " ").replace('/', "\\")))
 }
 
-/// Small text (the manifest, its signature): https, dev http or a file path.
+/// Small text (the manifest, its signature): https; in dev builds also
+/// local http, `file://` or a plain file path.
 pub fn fetch_text(url: &str) -> Result<String, String> {
+    let path = !url.contains("://");
+    if !(url_ok(url) || (path && dev_sources())) {
+        return Err(format!("{url}: only HTTPS sources are allowed"));
+    }
     if let Some(p) = file_url_path(url) {
         return std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()));
     }
@@ -59,6 +92,9 @@ pub fn download(
     cancel: &AtomicBool,
     on: &mut dyn FnMut(u64),
 ) -> Result<(), String> {
+    if !url_ok(&f.url) {
+        return Err(format!("download URL not allowed (HTTPS only): {}", f.url));
+    }
     if let Some(dir) = part.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
@@ -207,7 +243,14 @@ pub(crate) mod tests {
         pub hits: Arc<AtomicUsize>,
     }
 
+    /// Allow local sources on this test thread, as a dev build does.
+    pub fn allow_local(on: bool) {
+        ALLOW_LOCAL.with(|c| c.set(on));
+    }
+
+    /// Also allows local sources on the calling thread (`allow_local`).
     pub fn serve(body: Vec<u8>, cut: Option<usize>, range: bool) -> Server {
+        allow_local(true);
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://127.0.0.1:{}/f.bin", l.local_addr().unwrap().port());
         let hits = Arc::new(AtomicUsize::new(0));
@@ -352,6 +395,7 @@ pub(crate) mod tests {
                 .replace(' ', "%20")
         );
         let f = file_ref(&url, &body);
+        allow_local(true);
         let part = dir.join("x.part");
         let cancel = AtomicBool::new(false);
         let e = download(&f, &part, &cancel, &mut |n| {
@@ -371,6 +415,22 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(first, Some(kept));
         assert_eq!(std::fs::read(&part).unwrap(), body);
+    }
+
+    /// Plain HTTP to localhost and `file://` exist only in dev builds.
+    #[test]
+    fn local_sources_need_a_dev_build() {
+        let body = body();
+        let srv = serve(body.clone(), None, true);
+        allow_local(false);
+        let part = tmp("localpolicy").join("x.part");
+        let r = download(
+            &file_ref(&srv.url, &body),
+            &part,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        assert_eq!(r.is_ok(), cfg!(feature = "dev-paths"), "{r:?}");
     }
 
     /// The one real network test (task W4-COMPONENTS): ggml-tiny.bin from

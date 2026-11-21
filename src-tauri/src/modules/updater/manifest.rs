@@ -145,7 +145,7 @@ fn url_allowed(url: &str, source: Source) -> bool {
     if url.starts_with("https://") {
         return true;
     }
-    source == Source::Dev && (url.starts_with("file:///") || url.starts_with("http://127.0.0.1:"))
+    source == Source::Dev && super::fetch::url_ok(url)
 }
 
 pub fn validate(m: &Manifest, source: Source) -> Result<(), String> {
@@ -186,6 +186,12 @@ pub fn validate(m: &Manifest, source: Source) -> Result<(), String> {
         for x in &c.contents {
             if !safe_name(&x.name) || !is_sha256(&x.sha256) {
                 return bad("content entry with an unsafe name or bad sha256");
+            }
+        }
+        if let SelfTest::WhisperServer { exe, .. } | SelfTest::LlamaServer { exe, .. } = &c.selftest
+        {
+            if !safe_name(exe) {
+                return bad("self-test exe must be a file name inside the component");
             }
         }
         for p in &c.provides {
@@ -347,6 +353,12 @@ pub(crate) mod tests {
         c["files"][0]["name"] = json!("..\\evil.dll");
         assert!(parse(&manifest_json(c), Source::Remote).is_err());
         let mut c = good();
+        c["selftest"] = json!({"kind": "whisper_server", "exe": "../../evil.exe", "model_setting": "model_path"});
+        assert!(
+            parse(&manifest_json(c), Source::Remote).is_err(),
+            "exe outside"
+        );
+        let mut c = good();
         c["files"][0]["url"] = json!("http://example.org/m.bin");
         assert!(
             parse(&manifest_json(c), Source::Remote).is_err(),
@@ -355,7 +367,11 @@ pub(crate) mod tests {
         let mut c = good();
         c["files"][0]["url"] = json!("file:///C:/x/m.bin");
         assert!(parse(&manifest_json(c.clone()), Source::Remote).is_err());
-        assert!(parse(&manifest_json(c.clone()), Source::Dev).is_ok());
+        // A dev manifest may use file:// only in a dev build.
+        assert_eq!(
+            parse(&manifest_json(c.clone()), Source::Dev).is_ok(),
+            cfg!(feature = "dev-paths")
+        );
         // An unavailable entry may carry a placeholder URL.
         c["available"] = json!(false);
         assert!(parse(&manifest_json(c), Source::Remote).is_ok());
