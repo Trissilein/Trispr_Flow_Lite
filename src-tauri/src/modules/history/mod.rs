@@ -70,19 +70,6 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// The user's Documents folder, or `<data>\exports` when it cannot be found.
-/// std has no known-folder call; `USERPROFILE\Documents` is right unless the
-/// folder was moved, which the fallback covers (see docs, wave 3 findings).
-fn export_dir(data_dir: &std::path::Path) -> PathBuf {
-    let home = |var: &str| std::env::var_os(var).map(PathBuf::from);
-    [home("USERPROFILE"), home("OneDrive")]
-        .into_iter()
-        .flatten()
-        .map(|p| p.join("Documents"))
-        .find(|p| p.is_dir())
-        .unwrap_or_else(|| data_dir.join("exports"))
-}
-
 /// Write the export. `path` may be a directory or a file; none = Documents.
 fn export_to(
     ctx: &ModuleContext,
@@ -93,13 +80,11 @@ fn export_to(
     let format = Format::parse(&config(ctx).export_format);
     let target = match path {
         Some(p) if !p.is_dir() && p.extension().is_some() => p,
-        other => other
-            .unwrap_or_else(|| export_dir(&ctx.data_dir))
-            .join(format!(
-                "trispr-flow-lite-history-{}.{}",
-                export::file_stamp(now_ms(), off_min),
-                format.ext()
-            )),
+        other => other.unwrap_or_else(|| ctx.documents_dir()).join(format!(
+            "trispr-flow-lite-history-{}.{}",
+            export::file_stamp(now_ms(), off_min),
+            format.ext()
+        )),
     };
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir)
