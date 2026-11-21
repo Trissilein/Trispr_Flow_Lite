@@ -3,6 +3,11 @@
 // modules that the Rust build reports in `get_status().modules`.
 import { overlay } from "./overlay/settings";
 import { refinement } from "./refinement/settings";
+import { vad } from "./vad/settings";
+import { history } from "./history/settings";
+import { vocab } from "./vocab/settings";
+import { liveTranscript } from "./live_transcript/settings";
+import { updater } from "./updater/settings";
 
 export interface FrontendModule {
   /** Same name as `Module::name()` in Rust. */
@@ -15,4 +20,12 @@ export interface FrontendModule {
   mountSettings?(host: HTMLElement): void | Promise<void>;
 }
 
-export const frontendModules: FrontendModule[] = [overlay, refinement];
+export const frontendModules: FrontendModule[] = [
+  overlay,
+  refinement,
+  vad,
+  history,
+  vocab,
+  liveTranscript,
+  updater,
+];

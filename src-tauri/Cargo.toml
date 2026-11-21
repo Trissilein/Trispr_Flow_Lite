@@ -8,11 +8,15 @@ publish = false
 
 # Optional modules. Each feature compiles one folder under src/modules/.
 # `--no-default-features` builds a working dictation app without any of them.
-# Later waves add: vad, history, vocab, live_transcript, updater.
 [features]
-default = ["overlay", "refinement"]
+default = ["overlay", "refinement", "vad", "history", "vocab", "live_transcript", "updater"]
 overlay = []
 refinement = []
+vad = []
+history = []
+vocab = []
+live_transcript = []
+updater = []
 
 [build-dependencies]
 tauri-build = { version = "=2.7.6", features = [] }

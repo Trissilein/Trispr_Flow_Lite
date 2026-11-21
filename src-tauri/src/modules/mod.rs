@@ -11,10 +11,20 @@
 //! Add a module: create `modules/<name>/mod.rs`, add the feature in
 //! Cargo.toml and one `#[cfg]` line in `all()`. Remove: the reverse.
 
+#[cfg(feature = "history")]
+pub mod history;
+#[cfg(feature = "live_transcript")]
+pub mod live_transcript;
 #[cfg(feature = "overlay")]
 pub mod overlay;
 #[cfg(feature = "refinement")]
 pub mod refinement;
+#[cfg(feature = "updater")]
+pub mod updater;
+#[cfg(feature = "vad")]
+pub mod vad;
+#[cfg(feature = "vocab")]
+pub mod vocab;
 
 use crate::core::audio::Capture;
 use crate::core::engine::Engine;
@@ -106,6 +116,16 @@ pub fn all() -> Vec<Arc<dyn Module>> {
     v.push(Arc::new(overlay::Overlay));
     #[cfg(feature = "refinement")]
     v.push(Arc::new(refinement::Refinement));
+    #[cfg(feature = "vad")]
+    v.push(Arc::new(vad::Vad));
+    #[cfg(feature = "history")]
+    v.push(Arc::new(history::History));
+    #[cfg(feature = "vocab")]
+    v.push(Arc::new(vocab::Vocab));
+    #[cfg(feature = "live_transcript")]
+    v.push(Arc::new(live_transcript::LiveTranscript));
+    #[cfg(feature = "updater")]
+    v.push(Arc::new(updater::Updater));
     v
 }
 
