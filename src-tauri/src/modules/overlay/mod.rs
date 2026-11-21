@@ -152,10 +152,18 @@ impl Module for Overlay {
     }
 }
 
-/// The overlay window, created hidden. An existing one is reused.
+/// A fresh overlay window, created hidden. One that is still around (switched
+/// off and on again within a moment) is destroyed first: it may already be on
+/// its way out, and the label must be free for the new one.
 fn ensure_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
-    if let Some(w) = app.get_webview_window(NAME) {
-        return Ok(w);
+    if let Some(old) = app.get_webview_window(NAME) {
+        let _ = old.destroy();
+        for _ in 0..100 {
+            if app.get_webview_window(NAME).is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     let window = WebviewWindowBuilder::new(
         app,
