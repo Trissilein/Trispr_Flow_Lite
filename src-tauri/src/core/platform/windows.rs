@@ -1,12 +1,15 @@
 //! Win32: Job Object for child processes, hidden consoles, clipboard
 //! snapshot and restore, Ctrl+V through SendInput, console for the self-test.
 
+use super::{
+    release_after_partial_paste, snapshot_complete, ClipboardSnapshot, Key, HANDLE_FORMATS,
+};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard,
     SetClipboardData,
@@ -52,6 +55,7 @@ fn job() -> Option<usize> {
         );
         if ok == 0 {
             log::warn!("platform: SetInformationJobObject failed");
+            CloseHandle(handle);
             return None;
         }
         // The handle is never closed: closing it is what kills the children.
@@ -72,13 +76,7 @@ pub fn assign_to_job(child: &Child) {
 
 // ------------------------------------------------------------------- clipboard
 
-/// Formats backed by GDI handles, not HGLOBAL: cannot be copied as bytes.
-const HANDLE_FORMATS: &[u32] = &[2, 3, 9, 14, 0x80, 0x82, 0x83, 0x8E];
 const SNAPSHOT_LIMIT: usize = 64 * 1024 * 1024;
-
-/// Copy of every HGLOBAL clipboard format.
-#[derive(Default)]
-pub struct ClipboardSnapshot(Vec<(u32, Vec<u8>)>);
 
 struct OpenGuard;
 
@@ -104,12 +102,11 @@ impl Drop for OpenGuard {
     }
 }
 
-pub fn clipboard_snapshot() -> ClipboardSnapshot {
-    let Ok(_guard) = OpenGuard::open() else {
-        log::warn!("paste: clipboard busy, previous content will not be restored");
-        return ClipboardSnapshot::default();
-    };
-    let mut out = Vec::new();
+/// Copy every HGLOBAL format. `complete` says whether a restore is safe.
+pub fn clipboard_snapshot() -> Result<ClipboardSnapshot, String> {
+    let _guard = OpenGuard::open()?;
+    let mut listed = Vec::new();
+    let mut formats = Vec::new();
     let mut total = 0usize;
     let mut format = 0u32;
     loop {
@@ -117,6 +114,7 @@ pub fn clipboard_snapshot() -> ClipboardSnapshot {
         if format == 0 {
             break;
         }
+        listed.push(format);
         if HANDLE_FORMATS.contains(&format) {
             continue;
         }
@@ -133,54 +131,90 @@ pub fn clipboard_snapshot() -> ClipboardSnapshot {
             if p.is_null() {
                 continue;
             }
-            out.push((format, std::slice::from_raw_parts(p, size).to_vec()));
+            formats.push((format, std::slice::from_raw_parts(p, size).to_vec()));
             GlobalUnlock(h);
             total += size;
         }
     }
-    ClipboardSnapshot(out)
+    let copied: Vec<u32> = formats.iter().map(|(f, _)| *f).collect();
+    Ok(ClipboardSnapshot {
+        complete: snapshot_complete(&listed, &copied),
+        formats,
+    })
 }
 
-fn put(format: u32, bytes: &[u8]) -> bool {
-    unsafe {
-        let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1));
-        if h.is_null() {
-            return false;
+/// Moveable global memory holding a copy of `bytes`; freed on drop unless
+/// the clipboard took it.
+struct Global(HGLOBAL);
+
+impl Global {
+    fn new(bytes: &[u8]) -> Option<Self> {
+        unsafe {
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1));
+            if h.is_null() {
+                return None;
+            }
+            let g = Self(h);
+            let p = GlobalLock(h) as *mut u8;
+            if p.is_null() {
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            GlobalUnlock(h);
+            Some(g)
         }
-        let p = GlobalLock(h) as *mut u8;
-        if p.is_null() {
-            GlobalFree(h);
-            return false;
+    }
+
+    fn hand_to_clipboard(self, format: u32) -> bool {
+        let ok = unsafe { !SetClipboardData(format, self.0 as HANDLE).is_null() };
+        if ok {
+            std::mem::forget(self); // the clipboard owns it now
         }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-        GlobalUnlock(h);
-        if SetClipboardData(format, h as HANDLE).is_null() {
-            GlobalFree(h);
-            return false;
-        }
-        true // the clipboard owns the memory now
+        ok
     }
 }
 
-pub fn clipboard_restore(snapshot: ClipboardSnapshot) -> Result<(), String> {
+impl Drop for Global {
+    fn drop(&mut self) {
+        unsafe { GlobalFree(self.0) };
+    }
+}
+
+/// Replace the clipboard with `formats`. All memory is prepared before the
+/// clipboard is emptied, so an allocation failure leaves it untouched.
+fn write_formats(formats: &[(u32, Vec<u8>)]) -> Result<(), String> {
+    let mut prepared = Vec::with_capacity(formats.len());
+    for (format, bytes) in formats {
+        let g = Global::new(bytes).ok_or("out of memory for the clipboard")?;
+        prepared.push((*format, g));
+    }
     let _guard = OpenGuard::open()?;
-    unsafe { EmptyClipboard() };
-    for (format, bytes) in &snapshot.0 {
-        put(*format, bytes);
+    if unsafe { EmptyClipboard() } == 0 {
+        return Err("could not empty the clipboard".into());
     }
-    Ok(())
+    let failed: Vec<u32> = prepared
+        .into_iter()
+        .filter_map(|(format, g)| (!g.hand_to_clipboard(format)).then_some(format))
+        .collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("clipboard refused formats {failed:?}"))
+    }
+}
+
+/// Only a complete snapshot is restored; see `ClipboardSnapshot::complete`.
+pub fn clipboard_restore(snapshot: ClipboardSnapshot) -> Result<(), String> {
+    if !snapshot.complete {
+        return Err("snapshot incomplete, not restored".into());
+    }
+    write_formats(&snapshot.formats)
 }
 
 pub fn clipboard_set_text(text: &str) -> Result<(), String> {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes: Vec<u8> = wide.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let _guard = OpenGuard::open()?;
-    unsafe { EmptyClipboard() };
-    if put(CF_UNICODETEXT as u32, &bytes) {
-        Ok(())
-    } else {
-        Err("could not write the clipboard".into())
-    }
+    write_formats(&[(CF_UNICODETEXT as u32, bytes)])
 }
 
 #[cfg(test)]
@@ -251,17 +285,31 @@ pub fn send_ctrl_v() -> Result<(), String> {
         key(v, true),
         key(VK_CONTROL, true),
     ];
-    let sent = unsafe {
+    let sent = send(&inputs);
+    if sent as usize == inputs.len() {
+        return Ok(());
+    }
+    // Never leave Ctrl or V virtually held after a partial send.
+    let ups: Vec<INPUT> = release_after_partial_paste(sent)
+        .iter()
+        .map(|k| match k {
+            Key::VUp => key(v, true),
+            Key::CtrlUp => key(VK_CONTROL, true),
+        })
+        .collect();
+    if !ups.is_empty() {
+        send(&ups);
+    }
+    Err("Windows blocked the paste keystroke (target may run as administrator)".into())
+}
+
+fn send(inputs: &[INPUT]) -> u32 {
+    unsafe {
         SendInput(
             inputs.len() as u32,
             inputs.as_ptr(),
             std::mem::size_of::<INPUT>() as i32,
         )
-    };
-    if sent as usize == inputs.len() {
-        Ok(())
-    } else {
-        Err("Windows blocked the paste keystroke (target may run as administrator)".into())
     }
 }
 
