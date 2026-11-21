@@ -11,7 +11,9 @@
 }
 
 [hidden] { display: none !important; }
+html { scroll-padding-top: 104px; }
 h1, h2, p { margin: 0; }
+h2 { font-size: 15px; font-weight: 500; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* ---- header: live state and input level ---- */
@@ -21,9 +23,10 @@ h1, h2, p { margin: 0; }
   z-index: 1;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   justify-content: space-between;
-  gap: 16px;
-  padding: 16px max(24px, calc((100% - 672px) / 2 + 24px));
+  gap: 8px 16px;
+  padding: 12px max(24px, calc((100% - 672px) / 2 + 24px)) 8px;
   background: var(--bg);
   border-bottom: 1px solid var(--border);
 }
@@ -34,6 +37,12 @@ h1, h2, p { margin: 0; }
 .dot[data-state="on"], .dot[data-state="recording"] { background: var(--accent); }
 .dot[data-state="transcribing"], .dot[data-state="refining"], .dot[data-state="pasting"] { background: var(--text); }
 .meter { width: 120px; height: 8px; border-radius: 4px; background: var(--raised); overflow: hidden; }
+.meter.wide { width: 200px; }
+.jump { display: flex; flex: 1 0 100%; gap: 4px; margin: 0 -8px; overflow-x: auto; scrollbar-width: none; }
+.jump a { padding: 4px 8px; border-radius: 6px; color: var(--muted); text-decoration: none; white-space: nowrap; }
+.jump a:hover { color: var(--text); }
+.jump a[aria-current] { background: var(--raised); color: var(--text); }
+@media (max-height: 520px) { .jump { display: none; } }
 .meter i {
   display: block;
   height: 100%;
@@ -76,6 +85,9 @@ h1, h2, p { margin: 0; }
 .module-body { background: color-mix(in srgb, var(--bg) 40%, var(--surface)); }
 .module-body > .row { padding-left: 32px; }
 .module-body > :not(.row) { margin: 16px 20px 16px 32px; }
+.module-body.own { background: none; }
+.module-body.own > .row { padding-left: 20px; }
+.module-body.own > :not(.row) { margin: 16px 20px; }
 .module-body > .row + .row { border-top: 1px solid var(--border); }
 
 /* ---- controls ---- */
@@ -170,6 +182,15 @@ h1, h2, p { margin: 0; }
 .mode input:checked { border-color: var(--accent); background: var(--accent); box-shadow: inset 0 0 0 3px var(--raised); }
 .mode-title { font-weight: 500; }
 .mode .hint { grid-column: 2; margin: 0; }
+
+/* ---- first-run card ---- */
+.btn { height: 36px; padding: 0 20px; border: 0; border-radius: 8px; background: var(--accent); color: var(--on-accent); font: inherit; font-weight: 500; cursor: pointer; }
+.btn:hover { filter: brightness(1.1); }
+.firstrun { margin-bottom: 40px; }
+.fr-head { padding: 20px 20px 16px; }
+.fr-head h2 { margin-bottom: 4px; font-size: 16px; font-weight: 500; }
+.fr-foot { display: flex; align-items: center; justify-content: flex-end; gap: 16px; padding: 16px 20px; }
+.fr-foot .err { margin-right: auto; }
 
 /* ---- engine, advanced ---- */
 .engine-state { display: inline-flex; align-items: center; gap: 8px; }

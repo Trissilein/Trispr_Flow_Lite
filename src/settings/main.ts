@@ -1,13 +1,16 @@
 // Entry of the settings window (label "settings"): one page, grouped, every change saved at once.
 import "../core/base.css";
 import "./settings.css";
-import { getStatus, listInputDevicesDetailed, onAppEvent, pauseHotkeys, probeHotkey, resumeHotkeys } from "../core/ipc";
-import type { AppEvent, InputDevice, MicMode, PipelineState, Status } from "../core/types";
+import { getStatus, onAppEvent, resumeHotkeys } from "../core/ipc";
+import type { AppEvent, MicMode, PipelineState, Status } from "../core/types";
 import { frontendModules } from "../modules";
-import { card, fillSelect, group, row, select, slider, textField, toggle, uid } from "./controls";
+import { mountSetupCard } from "../modules/updater/settings";
+import { card, group, row, select, slider, textField, toggle, uid } from "./controls";
 import { errText, h, titleCase } from "./dom";
-import { hotkeyField } from "./hotkey";
-import { bind, errorSlot, reload, save, setError, settings } from "./store";
+import { firstRunCard } from "./firstrun";
+import { hotkeyRow } from "./hotkey";
+import { deviceRow, feedLevel, levelMeter, refreshMic } from "./mic";
+import { bind, errorSlot, reload, save, setError } from "./store";
 
 const STATE_TEXT: Record<PipelineState, string> = {
   idle: "Ready",
@@ -54,74 +57,57 @@ const TAKE_OPTIONS: [string, string][] = [
   ["3600", "1 hour"],
 ];
 
-const SILENT = "This device delivers silence. Pick another one.";
 
 // ---------------------------------------------------------------- header
 
-function buildHeader(): { el: HTMLElement; setState(s: PipelineState): void; setLevel(rms: number): void } {
+function buildHeader(): { el: HTMLElement; setState(s: PipelineState): void } {
   const dot = h("span", { class: "dot", "data-state": "idle" });
   const text = h("span", {}, STATE_TEXT.idle);
-  const bar = h("i");
-  let shown = 0;
   const el = h(
     "header",
     { class: "top" },
     h("h1", {}, "Trispr Flow Lite"),
-    h(
-      "div",
-      { class: "live" },
-      h("p", { class: "state", role: "status" }, dot, text),
-      h("div", { class: "meter", "aria-hidden": "true" }, bar),
-    ),
+    h("div", { class: "live" }, h("p", { class: "state", role: "status" }, dot, text), levelMeter()),
   );
-  const setLevel = (rms: number): void => {
-    const raw = Math.min(1, Math.max(0, (20 * Math.log10(Math.max(rms, 1e-5)) + 60) / 60));
-    shown = Math.max(raw, shown - 0.1);
-    bar.style.transform = `scaleX(${shown})`;
-  };
   return {
     el,
     setState(s) {
       dot.dataset.state = s;
       text.textContent = STATE_TEXT[s];
-      if (s !== "recording") {
-        shown = 0;
-        bar.style.transform = "scaleX(0)";
-      }
+      if (s !== "recording") feedLevel(null);
     },
-    setLevel,
   };
 }
 
-// ---------------------------------------------------------------- groups
-
-function hotkeyRow(key: "hotkey_ptt" | "hotkey_toggle", label: string, hint: string): HTMLElement {
-  const other = key === "hotkey_ptt" ? "hotkey_toggle" : "hotkey_ptt";
-  const id = uid("hotkey");
-  const f = hotkeyField(
-    id,
-    async (combo) => {
-      setError(key, null);
-      setError(other, null);
-      if (combo === settings()[other]) return setError(key, "Push-to-talk and toggle need different hotkeys.");
-      if (!(await probeHotkey(combo).catch(() => true))) return setError(key, `${combo} is in use by another app.`);
-      await save({ [key]: combo }, key);
+/** Jump links to the groups; the one in view is marked. Links of hidden groups hide too. No timers: an IntersectionObserver reports. */
+function buildNav(groups: HTMLElement[]): HTMLElement {
+  const links = groups.map((g) => h("a", { href: `#${g.id}` }, g.querySelector("h2")?.textContent ?? ""));
+  const seen = new Set<Element>();
+  const mark = (): void => {
+    const now = groups.map((g) => seen.has(g)).lastIndexOf(true);
+    links.forEach((l, i) => (i === now ? l.setAttribute("aria-current", "true") : l.removeAttribute("aria-current")));
+  };
+  const io = new IntersectionObserver(
+    (entries) => {
+      entries.forEach((e) => (e.isIntersecting ? seen.add(e.target) : seen.delete(e.target)));
+      mark();
     },
-    (msg) => setError(key, msg),
-    // Hotkeys are off while a combination is recorded, so pressing a current one is recorded, not run.
-    (on) => void (on ? pauseHotkeys() : resumeHotkeys()).catch(() => undefined),
+    { rootMargin: "-96px 0px -70% 0px" },
   );
-  bind((s) => f.show(s[key]));
-  return row(label, hint, f.button, key).el;
+  groups.forEach((g) => io.observe(g));
+  bind(() => links.forEach((l, i) => (l.hidden = groups[i].hidden)));
+  return h("nav", { class: "jump", "aria-label": "Sections" }, ...links);
 }
+
+// ---------------------------------------------------------------- groups
 
 function dictationGroup(): HTMLElement {
   return group(
     "Dictation",
     "To change a hotkey, click it, then press the new combination. Esc cancels.",
     card(
-      hotkeyRow("hotkey_ptt", "Push-to-talk", "Hold to record, release to paste. Esc cancels a running recording."),
-      hotkeyRow("hotkey_toggle", "Toggle", "Press once to start, again to stop and paste."),
+      hotkeyRow("hotkey_ptt", "Push-to-talk", "Hold to record, release to paste. Esc cancels a running recording.").el,
+      hotkeyRow("hotkey_toggle", "Toggle", "Press once to start, again to stop and paste.").el,
       row(
         "Language",
         "Choose your language for more reliable results on short phrases.",
@@ -132,30 +118,7 @@ function dictationGroup(): HTMLElement {
   );
 }
 
-function micGroup(): { el: HTMLElement; refresh(): void } {
-  const device = h("select", { class: "select", id: uid("device") });
-  let devices: InputDevice[] = [];
-  let silent = false;
-  const fill = (): void => {
-    const saved = settings().input_device ?? "";
-    const names = devices.map((d) => d.name);
-    const match = names.find((n) => n.toLowerCase().includes(saved.toLowerCase())) ?? saved;
-    const std = devices.find((d) => d.is_default)?.name;
-    const options: [string, string][] = [["", std ? `Windows default (${std})` : "Windows default"], ...names.map((n): [string, string] => [n, n])];
-    fillSelect(device, options, saved ? match : "", (v) => `${v} (not connected)`);
-  };
-  // Devices come and go and a stream can go silent: read both again on window focus and state changes (no timer).
-  const refresh = async (): Promise<void> => {
-    devices = await listInputDevicesDetailed().catch(() => devices);
-    fill();
-    const quiet = await getStatus().then((s) => s.microphone.silent, () => silent);
-    if (quiet !== silent) setError("input_device", (silent = quiet) ? SILENT : null);
-  };
-  device.addEventListener("change", () => void save({ input_device: device.value || null }, "input_device"));
-  bind(fill);
-  window.addEventListener("focus", () => void refresh());
-  void refresh();
-
+function micGroup(): HTMLElement {
   const modes = h("div", { class: "modes", role: "radiogroup", "aria-label": "Microphone mode" });
   for (const mode of Object.keys(MODE_TEXT) as MicMode[]) {
     const input = h("input", { type: "radio", name: "mic_mode", value: mode });
@@ -171,34 +134,47 @@ function micGroup(): { el: HTMLElement; refresh(): void } {
   bind((s) => preroll.el.classList.toggle("off", s.mic_mode !== "always_open"));
   bind((s) => ((preroll.el.querySelector("input") as HTMLInputElement).disabled = s.mic_mode !== "always_open"));
 
-  const el = group(
+  return group(
     "Microphone",
     "Hold your push-to-talk key and speak. The bar at the top moves with your voice.",
     card(
-      row("Input device", "The microphone to record from.", device, "input_device").el,
+      deviceRow().el,
       h("div", { class: "row stack" }, h("p", { class: "label" }, "Mode"), modes, modeErr),
       preroll.el,
       row("Grace time", "Recording continues this long after you release the key, so the last word is not cut.", slider("grace_ms", 2000, 50), "grace_ms").el,
     ),
   );
-  return { el, refresh: () => void refresh() };
 }
 
-async function modulesGroup(status: Status): Promise<HTMLElement> {
+/** Modules whose content is long get a group of their own; their switch stays in the Modules card. */
+const OWN_GROUP = new Set(["history"]);
+
+async function modulesGroup(status: Status): Promise<HTMLElement[]> {
   const body: HTMLElement[] = [];
+  const own: HTMLElement[] = [];
   const known = new Map(frontendModules.map((m) => [m.name, m]));
   for (const info of status.modules) {
     const mod = known.get(info.name);
     const title = mod?.title ?? titleCase(info.name);
     const desc = mod?.description ?? "Optional module.";
-    const host = h("div", { class: "module-body" });
+    const standalone = OWN_GROUP.has(info.name);
+    const host = h("div", { class: standalone ? "module-body own" : "module-body" });
+    const wrap = standalone ? group(title, null, card(host)) : null;
+    let was: boolean | undefined;
     const sw = toggle(
       (s) => s.modules[info.name]?.enabled ?? info.enabled,
       (on) => ({ modules: { [info.name]: { enabled: on } } }),
       `module:${info.name}`,
-      (on) => (host.hidden = !on || !host.childElementCount),
+      (on) => {
+        host.hidden = !on || !host.childElementCount;
+        if (wrap) wrap.hidden = !on;
+        if (was !== undefined && was !== on) mod?.onEnabledChange?.(on);
+        was = on;
+      },
     );
-    body.push(row(title, desc, sw, `module:${info.name}`).el, host);
+    body.push(row(title, desc, sw, `module:${info.name}`).el);
+    if (wrap) own.push(wrap);
+    else body.push(host);
     if (mod?.mountSettings) {
       try {
         await mod.mountSettings(host);
@@ -209,8 +185,9 @@ async function modulesGroup(status: Status): Promise<HTMLElement> {
     }
   }
   if (!body.length) body.push(h("p", { class: "empty" }, "This build has no optional modules."));
-  return group("Modules", "Optional features. Switch off what you do not use.", card(...body));
+  return [group("Modules", "Optional features. Switch off what you do not use.", card(...body)), ...own];
 }
+
 
 function engineGroup(initial: Status): { el: HTMLElement; setRunning(on: boolean): void } {
   const dot = h("span", { class: "dot", "data-state": "idle" });
@@ -285,26 +262,25 @@ async function main(): Promise<void> {
   if (!app) return;
   const header = buildHeader();
   app.append(header.el);
-  const main = h("div", { class: "content" });
-  app.append(main);
+  const content = h("div", { class: "content" });
+  app.append(content);
 
   let engine: ReturnType<typeof engineGroup> | undefined;
   let about: ReturnType<typeof aboutGroup> | undefined;
-  let mic: ReturnType<typeof micGroup> | undefined;
   const onEvent = (e: AppEvent): void => {
     switch (e.type) {
       case "state_changed":
         header.setState(e.state);
-        return mic?.refresh();
+        return void refreshMic();
       case "level":
-        return header.setLevel(e.rms);
+        return feedLevel(e.rms);
       case "pasted":
         return about?.setError(null);
       case "engine":
         return engine?.setRunning(e.running);
       case "settings_changed":
         void reload();
-        return mic?.refresh();
+        return void refreshMic();
       case "error":
         about?.setError(`${e.stage}: ${e.message}`);
         if (e.stage === "microphone") setError("input_device", e.message);
@@ -319,8 +295,15 @@ async function main(): Promise<void> {
   if (status.hotkeys_paused) void resumeHotkeys(); // left over from a window that died while recording a combination
   engine = engineGroup(status);
   about = aboutGroup(status);
-  mic = micGroup();
-  main.append(dictationGroup(), mic.el, await modulesGroup(status), engine.el, appearanceGroup(), about.el);
+
+  // Cards on top only when there is something to do; both are settled before anything is shown, so the page does not jump.
+  const setup = h("div", { class: "setup" });
+  const setupNeeded = status.modules.some((m) => m.name === "updater") && (await mountSetupCard(setup).catch(() => false));
+  const welcome = firstRunCard(status.modules.some((m) => m.name === "refinement"));
+  const [modules, ...own] = await modulesGroup(status);
+  const groups = [dictationGroup(), micGroup(), modules, engine.el, appearanceGroup(), about.el, ...own];
+  header.el.append(buildNav(groups));
+  content.append(...(setupNeeded ? [setup] : []), ...(welcome ? [welcome] : []), ...groups);
 }
 
 main().catch((e) => {
