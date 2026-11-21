@@ -47,6 +47,13 @@ const EVENT: &str = "tfl:updater";
 /// Manifest in the public releases repository (T9). `None` until it exists:
 /// then the manifest built into the exe is the only source.
 const MANIFEST_URL: Option<&str> = None;
+/// A component bigger than this is never downloaded without the user's
+/// click on Download, also not when a module that needs it is switched on.
+const LARGE: u64 = 200 * 1024 * 1024;
+
+/// What enabled modules (not this one) say they already have for a settings
+/// key: `Module::resolve_path` through the registry. `None` in tests.
+type Ask<'a> = &'a dyn Fn(&str) -> Option<std::path::PathBuf>;
 
 #[derive(Clone, Debug, Default, Serialize)]
 struct Live {
@@ -159,8 +166,9 @@ fn needed(c: &Component, st: &State, s: &crate::core::settings::Settings) -> boo
 }
 
 /// A path outside our folder already serves this component (manual
-/// setting, env variable or the development default).
-fn external(c: &Component, l: &Layout, s: &crate::core::settings::Settings) -> bool {
+/// setting, env variable, the development default, or what the module that
+/// uses it answers for its settings key).
+fn external(c: &Component, l: &Layout, s: &crate::core::settings::Settings, ask: Ask) -> bool {
     let core = crate::core::engine::resolve_paths(s);
     let v = serde_json::to_value(s).unwrap_or(Value::Null);
     !c.provides.is_empty()
@@ -170,7 +178,9 @@ fn external(c: &Component, l: &Layout, s: &crate::core::settings::Settings) -> b
                 "model_path" => Some(core.model.clone()),
                 other => install::get_path(&v, other)
                     .and_then(Value::as_str)
-                    .map(std::path::PathBuf::from),
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.exists())
+                    .or_else(|| ask(other)),
             };
             path.is_some_and(|p| p.exists() && !l.owns(&p))
         })
@@ -201,6 +211,7 @@ fn plan(
     l: &Layout,
     s: &crate::core::settings::Settings,
     g: &gpu::Gpu,
+    ask: Ask,
 ) -> Vec<Item> {
     m.components
         .iter()
@@ -230,7 +241,7 @@ fn plan(
                     }
                     Some(_) if c.available => "update",
                     Some(_) => "current",
-                    None if external(c, l, s) => "external",
+                    None if external(c, l, s, ask) => "external",
                     None if !c.available => "unavailable",
                     None => "missing",
                 }
@@ -249,12 +260,14 @@ fn plan(
         .collect()
 }
 
-/// What a run installs: updates always, missing module components (the
-/// user switched the module on), missing setup components only on `install`,
-/// a version that failed its self-test only when the user asked.
+/// What a run installs: updates, missing module components (the user
+/// switched the module on), missing setup components only on `install`, a
+/// version that failed its self-test only when the user asked. Anything
+/// over `LARGE` only on `install` (the Download click).
 fn to_install(items: &[Item], install: bool, asked: bool) -> Vec<String> {
     items
         .iter()
+        .filter(|i| install || i.size <= LARGE)
         .filter(|i| match i.state {
             "update" | "unsafe" => true,
             "failed" => asked,
@@ -366,6 +379,7 @@ fn run(ctx: &ModuleContext, job: Job) {
         &l,
         &ctx.settings.get(),
         &gpu_now(job != Job::Activate),
+        &|k| ctx.resolve_path(k),
     );
     let todo = if job == Job::Activate {
         Vec::new()
@@ -433,7 +447,12 @@ fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: 
             },
             true,
         );
-        let r = install::test(c, &dir, &ctx.settings.get(), &ctx.data_dir.join("logs"))
+        let mut s = ctx.settings.get();
+        if s.model_path.is_none() {
+            s.model_path = installed(&m.components, &l.load(), l, "model_path")
+                .map(|p| p.display().to_string());
+        }
+        let r = install::test(c, &dir, &s, &ctx.data_dir.join("logs"))
             .and_then(|()| install::activate(c, l, &ctx.settings));
         match r {
             Ok(kept) if !kept.is_empty() => set_live(
@@ -507,10 +526,20 @@ fn status(ctx: &ModuleContext) -> Value {
     let s = ctx.settings.get();
     let (m, src) = current_manifest();
     let g = gpu_now(false);
-    let items = plan(&m, &st, &l, &s, &g);
+    let items = plan(&m, &st, &l, &s, &g, &|k| ctx.resolve_path(k));
     let live = lock(&rt().live).clone();
-    let setup_needed =
-        crate::core::engine::check_paths(&crate::core::engine::resolve_paths(&s)).is_err();
+    let setup_needed = crate::core::engine::check_paths(&crate::core::engine::resolve_paths_with(
+        &s,
+        ctx.bus.stages(),
+    ))
+    .is_err();
+    // Needed, not here, and only downloaded after a click (over 200 MB).
+    let consent: Vec<&Item> = items
+        .iter()
+        .filter(|i| i.when != "always" && i.size > LARGE)
+        .filter(|i| matches!(i.state, "missing" | "update" | "unsafe"))
+        .collect();
+    let consent_size: u64 = consent.iter().map(|i| i.size).sum();
     let setup: Vec<&Item> = items
         .iter()
         .filter(|i| i.when == "always" && i.state != "current" && i.state != "external")
@@ -525,7 +554,14 @@ fn status(ctx: &ModuleContext) -> Value {
         .components
         .iter()
         .find(|c| c.when == "opt_in" && c.available && meets(c, &g).is_ok());
-    let line = status_line(&live, setup_needed, &setup, &items);
+    let line = match consent.first() {
+        Some(i) if live.phase == "idle" && live.error.is_none() && !setup_needed => format!(
+            "{} needs a download ({:.1} GB). Click Download to get it.",
+            i.title,
+            consent_size as f64 / 1e9
+        ),
+        _ => status_line(&live, setup_needed, &setup, &items),
+    };
     json!({
         "line": line,
         "busy": rt().busy.load(Ordering::Relaxed),
@@ -533,6 +569,7 @@ fn status(ctx: &ModuleContext) -> Value {
         "setup_needed": setup_needed,
         "setup_ready": setup_needed && !setup.is_empty() && setup.iter().all(|i| i.state == "missing" || i.state == "pending"),
         "setup_size": setup_size,
+        "consent_size": consent_size,
         "components": items,
         "cuda_offer": cuda.map(|c| json!({
             "id": c.id, "title": c.title, "text": c.offer, "size": c.files.iter().map(|f| f.size).sum::<u64>(),
@@ -596,6 +633,12 @@ fn status_line(live: &Live, setup_needed: bool, setup: &[&Item], items: &[Item])
     "Everything is current.".into()
 }
 
+/// Core key (`engine_dir`, `model_path`) from the needed, active components.
+fn installed(comps: &[Component], st: &State, l: &Layout, key: &str) -> Option<std::path::PathBuf> {
+    let all: Vec<&Component> = comps.iter().collect();
+    install::provided(&all, st, l, key)
+}
+
 pub struct Updater;
 
 impl Module for Updater {
@@ -631,7 +674,7 @@ impl Module for Updater {
                 let st = l.load();
                 let s = ctx.settings.get();
                 let (m, _) = current_manifest();
-                if plan(&m, &st, &l, &s, &gpu_now(false))
+                if plan(&m, &st, &l, &s, &gpu_now(false), &|k| ctx.resolve_path(k))
                     .iter()
                     .any(|i| i.state == "missing" && i.when.starts_with("module:"))
                 {
@@ -706,6 +749,29 @@ impl Module for Updater {
     fn shutdown(&self, _ctx: &ModuleContext) {
         rt().cancel.store(true, Ordering::Relaxed);
     }
+
+    /// The core asks here for `engine_dir` and `model_path`: the installed
+    /// components (a later one wins, CUDA after Vulkan when opted in).
+    fn resolve_path(&self, ctx: &ModuleContext, key: &str) -> Option<std::path::PathBuf> {
+        if !install::CORE_KEYS.contains(&key) {
+            return None;
+        }
+        let l = Layout::new(&ctx.data_dir);
+        let st = l.load();
+        let s = ctx.settings.get();
+        let (m, _) = current_manifest();
+        let comps: Vec<&Component> = m.components.iter().filter(|c| needed(c, &st, &s)).collect();
+        install::provided(&comps, &st, &l, key)
+    }
+
+    fn tray_items(&self, _ctx: &ModuleContext) -> Vec<super::TrayItem> {
+        vec![super::TrayItem {
+            label: "Check for updates".into(),
+            checked: None,
+            method: "check".into(),
+            args: Value::Null,
+        }]
+    }
 }
 
 #[cfg(test)]
@@ -758,6 +824,14 @@ mod tests {
             item("x", "current", "always"),
         ];
         assert_eq!(to_install(&items, false, false), vec!["engine", "llama"]);
+        // Over 200 MB: only with the Download click, also for a module.
+        let mut big = item("refine-model", "missing", "module:refinement");
+        big.size = 2_740_937_888;
+        assert!(to_install(std::slice::from_ref(&big), false, true).is_empty());
+        assert_eq!(
+            to_install(std::slice::from_ref(&big), true, true),
+            vec!["refine-model"]
+        );
         assert_eq!(
             to_install(&items, true, true),
             vec!["model", "engine", "llama"]
@@ -789,14 +863,19 @@ mod tests {
             vulkan: true,
             ..gpu::Gpu::default()
         };
-        let items = plan(&m, &State::default(), &l, &s, &g);
+        let items = plan(&m, &State::default(), &l, &s, &g, &|_| None);
         let st = |id: &str| items.iter().find(|i| i.id == id).unwrap().state;
-        assert_eq!(st("whisper-model-large-v3-turbo"), "missing");
-        assert_eq!(
-            st("whisper-vulkan"),
-            "unavailable",
-            "engine pack not published yet"
-        );
+        // With `dev-paths` on the build PC the dev model exists: "external".
+        if !crate::core::engine::resolve_paths(&s).model.is_file() {
+            assert_eq!(st("whisper-model-large-v3-turbo"), "missing");
+        }
+        if !crate::core::engine::resolve_paths(&s).exe.is_file() {
+            assert_eq!(
+                st("whisper-vulkan"),
+                "unavailable",
+                "engine pack not published yet"
+            );
+        }
         assert_eq!(st("whisper-cuda"), "off");
         assert_eq!(
             st("llama-server-vulkan"),
@@ -804,14 +883,16 @@ mod tests {
             "refinement is off by default"
         );
         // No Vulkan: one clear reason instead of a download.
-        let items = plan(&m, &State::default(), &l, &s, &gpu::Gpu::default());
+        let items = plan(&m, &State::default(), &l, &s, &gpu::Gpu::default(), &|_| {
+            None
+        });
         let e = items.iter().find(|i| i.id == "whisper-vulkan").unwrap();
         assert_eq!(e.state, "blocked");
         assert!(e.reason.as_ref().unwrap().contains("Vulkan"));
         // Refinement on: its two components are wanted.
         s.modules
             .insert("refinement".into(), json!({"enabled": true}));
-        let items = plan(&m, &State::default(), &l, &s, &g);
+        let items = plan(&m, &State::default(), &l, &s, &g, &|_| None);
         assert_eq!(
             items
                 .iter()
@@ -820,6 +901,38 @@ mod tests {
                 .state,
             "missing"
         );
+    }
+
+    /// Refinement on, and the module already has its runtime and model (dev
+    /// default or the user's folder): nothing is downloaded.
+    #[test]
+    fn module_paths_that_exist_mean_no_download() {
+        let d = fetch::tests::tmp("modpaths");
+        let l = Layout::new(&d);
+        let m = embedded();
+        let mut s = Settings::default();
+        s.modules
+            .insert("refinement".into(), json!({"enabled": true}));
+        let g = gpu::Gpu {
+            vulkan: true,
+            ..gpu::Gpu::default()
+        };
+        let here = d.clone();
+        let ask = |k: &str| k.starts_with("modules.refinement.").then(|| here.clone());
+        let items = plan(&m, &State::default(), &l, &s, &g, &ask);
+        for id in ["llama-server-vulkan", "refine-model-qwen3.5-4b"] {
+            let i = items.iter().find(|i| i.id == id).unwrap();
+            assert_eq!(i.state, "external", "{id}");
+        }
+        assert!(to_install(&items, false, false)
+            .iter()
+            .all(|id| !id.starts_with("llama") && !id.starts_with("refine")));
+        // Without the module's answer the runtime is planned, the 2.7 GB model
+        // only after the Download click.
+        let items = plan(&m, &State::default(), &l, &s, &g, &|_| None);
+        let todo = to_install(&items, false, false);
+        assert!(todo.contains(&"llama-server-vulkan".to_string()));
+        assert!(!todo.contains(&"refine-model-qwen3.5-4b".to_string()));
     }
 
     #[test]
@@ -842,7 +955,14 @@ mod tests {
                     previous: None,
                 },
             );
-            let items = plan(&m, &st, &l, &Settings::default(), &gpu::Gpu::default());
+            let items = plan(
+                &m,
+                &st,
+                &l,
+                &Settings::default(),
+                &gpu::Gpu::default(),
+                &|_| None,
+            );
             assert_eq!(items[0].state, want, "installed {v}");
         }
     }

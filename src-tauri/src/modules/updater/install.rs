@@ -404,8 +404,33 @@ pub fn activate(
     Ok(kept)
 }
 
+/// Settings the core resolves through `Module::resolve_path` (env, the
+/// user's setting, the installed component, the dev default). They are not
+/// written: the settings file holds only what the user chose.
+pub const CORE_KEYS: &[&str] = &["engine_dir", "model_path"];
+
+/// The path `key` gets from the active components in `comps`; a later
+/// component wins (CUDA after Vulkan). Only existing paths.
+pub fn provided(comps: &[&Component], st: &State, l: &Layout, key: &str) -> Option<PathBuf> {
+    comps
+        .iter()
+        .filter_map(|c| {
+            let dir = l.active_dir(st, &c.id)?;
+            let p = c.provides.iter().find(|p| p.setting == key)?;
+            Some(if p.path.is_empty() {
+                dir
+            } else {
+                dir.join(&p.path)
+            })
+        })
+        .rev()
+        .find(|p| p.exists())
+}
+
 /// Write the provided settings (idempotent). Also used at start to repair a
-/// crash between `state.json` and the settings file.
+/// crash between `state.json` and the settings file. Core keys are not
+/// written (see `CORE_KEYS`); a value an older version wrote into them
+/// (inside our folder) is removed.
 pub fn apply_settings(
     c: &Component,
     dir: &Path,
@@ -424,6 +449,19 @@ pub fn apply_settings(
         let now = get_path(&current, &p.setting)
             .and_then(Value::as_str)
             .map(PathBuf::from);
+        if CORE_KEYS.contains(&p.setting.as_str()) {
+            match now {
+                // A null in the patch removes the value (merge patch).
+                Some(n) if l.owns(&n) => {
+                    if let Some(o) = patch.as_object_mut() {
+                        o.insert(p.setting.clone(), Value::Null);
+                    }
+                }
+                Some(n) if n.exists() => kept.push(p.setting.clone()),
+                _ => {}
+            }
+            continue;
+        }
         match now {
             Some(n) if n == target => {}
             // The user's own path wins while it exists; a dead one is replaced.
@@ -543,9 +581,10 @@ mod tests {
             test(&c, &dir, &s.get(), &data).unwrap();
             assert!(activate(&c, &l, &s).unwrap().is_empty());
             assert_eq!(
-                s.get().engine_dir.as_deref(),
-                Some(dir.display().to_string().as_str())
+                provided(&[&c], &l.load(), &l, "engine_dir"),
+                Some(dir.clone())
             );
+            assert_eq!(s.get().engine_dir, None, "core keys are not written");
             assert_eq!(
                 std::fs::read(dir.join("whisper-server.exe")).unwrap(),
                 v.as_bytes()
@@ -571,7 +610,9 @@ mod tests {
         // rollback to the kept one
         let c = zip_component("eng", "1.2", "https://x", b"x");
         assert_eq!(rollback(&c, &l, &s).unwrap(), "1.1");
-        assert!(s.get().engine_dir.unwrap().ends_with("1.1"));
+        assert!(provided(&[&c], &l.load(), &l, "engine_dir")
+            .unwrap()
+            .ends_with("1.1"));
     }
 
     #[test]
@@ -653,7 +694,9 @@ mod tests {
         assert!(e.contains("previous version stays"), "{e}");
         assert!(!d2.exists(), "failed version deleted");
         assert_eq!(l.load().active["eng"].version, "1.0");
-        assert!(s.get().engine_dir.unwrap().ends_with("1.0"));
+        assert!(provided(&[&good], &l.load(), &l, "engine_dir")
+            .unwrap()
+            .ends_with("1.0"));
     }
 
     #[test]
@@ -671,13 +714,19 @@ mod tests {
             s.get().engine_dir.as_deref(),
             Some(mine.display().to_string().as_str())
         );
-        // A path that no longer exists is replaced.
+        // A path that no longer exists is left alone: the core skips it
+        // and takes the installed component (engine::resolve_paths_with).
         s.update(&json!({"engine_dir": "Z:\\gone"}), |_| Ok(()))
             .unwrap();
         assert!(apply_settings(&c, &l.version_dir("eng", "1.0"), &l, &s)
             .unwrap()
             .is_empty());
-        assert!(s.get().engine_dir.unwrap().ends_with("1.0"));
+        assert_eq!(s.get().engine_dir.as_deref(), Some("Z:\\gone"));
+        // A value an older version wrote into our folder is removed.
+        let ours = l.version_dir("eng", "0.9").display().to_string();
+        s.update(&json!({"engine_dir": ours}), |_| Ok(())).unwrap();
+        apply_settings(&c, &l.version_dir("eng", "1.0"), &l, &s).unwrap();
+        assert_eq!(s.get().engine_dir, None);
     }
 
     #[test]

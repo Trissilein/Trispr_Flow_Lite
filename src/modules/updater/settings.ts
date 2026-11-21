@@ -31,6 +31,8 @@ export interface UpdaterStatus {
   setup_needed: boolean;
   setup_ready: boolean;
   setup_size: number;
+  /** Bytes of module components that wait for a Download click (over 200 MB each). */
+  consent_size: number;
   components: Item[];
   cuda_offer: { id: string; title: string; text: string; size: number; selected: boolean } | null;
   trust: string;
@@ -111,6 +113,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   const bar = progress();
   const list = el("ul", { class: "up-list" });
   const check = button("Check now", () => call("check").then(render));
+  const fetchBig = button("Download", () => call("install").then(render));
   const cuda = el("div", { class: "up-cuda", hidden: true });
 
   function render(s: UpdaterStatus): void {
@@ -119,6 +122,8 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     trust.textContent = [s.live.note, s.trust].filter(Boolean).join(" ");
     bar.show(s);
     check.disabled = s.busy;
+    fetchBig.hidden = !(s.consent_size > 0) || s.busy;
+    fetchBig.textContent = `Download (${gb(s.consent_size)})`;
     list.replaceChildren(
       ...s.components
         .filter((c) => c.state !== "off" || c.installed)
@@ -150,7 +155,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   }
 
   host.append(
-    el("div", { class: "up" }, line, trust, bar.node, list, el("div", { class: "up-actions" }, check)),
+    el("div", { class: "up" }, line, trust, bar.node, list, el("div", { class: "up-actions" }, check, fetchBig)),
     cuda,
   );
   render(await call("status"));
@@ -203,4 +208,5 @@ export const updater: FrontendModule = {
   title: "Updates",
   description: "Installs the speech engine and models and keeps them at the tested versions.",
   mountSettings,
+  mountSetup: mountSetupCard,
 };
