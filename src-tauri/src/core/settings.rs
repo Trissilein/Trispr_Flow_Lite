@@ -88,6 +88,21 @@ impl Settings {
         }
     }
 
+    /// Strict check for `update_settings`: every `modules.<name>` is an
+    /// object and its `enabled`, when present, is true or false. Returns the
+    /// field path that is wrong. (Loading stays tolerant.)
+    pub fn check_modules(&self) -> Result<(), String> {
+        for (name, value) in &self.modules {
+            let Some(obj) = value.as_object() else {
+                return Err(format!("modules.{name}"));
+            };
+            if obj.get("enabled").is_some_and(|v| !v.is_boolean()) {
+                return Err(format!("modules.{name}.enabled"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn module_enabled(&self, name: &str, default: bool) -> bool {
         self.modules
             .get(name)
@@ -169,8 +184,7 @@ impl SettingsStore {
         store
     }
 
-    /// In-memory store for tests.
-    #[cfg(test)]
+    /// In-memory store: tests and the self-test (never written to disk).
     pub fn in_memory(settings: Settings) -> Self {
         Self {
             path: PathBuf::new(),
@@ -415,6 +429,21 @@ mod tests {
             "memory must stay in step with the file"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn module_enabled_must_be_a_bool() {
+        let store = SettingsStore::in_memory(Settings::default());
+        let bad = store
+            .preview(&json!({"modules": {"vad": {"enabled": "x"}}}))
+            .unwrap();
+        assert_eq!(bad.check_modules(), Err("modules.vad.enabled".into()));
+        let bad = store.preview(&json!({"modules": {"vad": 3}})).unwrap();
+        assert_eq!(bad.check_modules(), Err("modules.vad".into()));
+        let good = store
+            .preview(&json!({"modules": {"vad": {"enabled": true, "sensitivity": 3}}}))
+            .unwrap();
+        assert_eq!(good.check_modules(), Ok(()));
     }
 
     #[test]
