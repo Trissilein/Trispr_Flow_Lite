@@ -357,13 +357,14 @@ pub fn documents_dir() -> Option<std::path::PathBuf> {
 // ------------------------------------------------------------------- autostart
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "TrisprFlowLite";
+/// The product name: the uninstaller Tauri generates deletes exactly this value.
+const RUN_VALUE: &str = "Trispr Flow Lite";
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// The command in `HKCU\...\Run\TrisprFlowLite`, if the value exists.
+/// The command in `HKCU\...\Run\Trispr Flow Lite`, if the value exists.
 pub fn autostart_get() -> Option<String> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
     let (key, value) = (wide(RUN_KEY), wide(RUN_VALUE));

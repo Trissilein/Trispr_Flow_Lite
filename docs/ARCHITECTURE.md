@@ -78,7 +78,7 @@ One JSON file `%LOCALAPPDATA%\TrisprFlowLite\settings.json` (`TFL_DATA_DIR` over
 | `language` | `auto` | Whisper language code |
 | `engine_dir`, `model_path` | null | the user's own paths. Resolution (`engine::resolve_paths_with`): env `TFL_ENGINE_DIR`/`TFL_MODEL`, this setting, what an enabled module answers through `Module::resolve_path` (the updater's installed components), then the development default (only with the `dev-paths` feature). The first that exists wins; none at all gives "Setup needed" |
 | `engine_idle_timeout_s` | 300 | engine stops after this, VRAM returns |
-| `autostart` | false | per-user Run entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `TrisprFlowLite`; follows a moved exe |
+| `autostart` | false | per-user Run entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Trispr Flow Lite` (the name the generated uninstaller removes); follows a moved exe |
 | `first_run_done` | false | until true the settings window opens by itself at start (first-run card); takes over the old `modules.settings_window.first_run_done` marker |
 | `max_take_s` | 300 | longest take, 10 to 3600; 5 minutes is far above a dictation and holds about 58 MB of 48 kHz audio |
 | `accent_color` | `#17bedb` | UI accent |
