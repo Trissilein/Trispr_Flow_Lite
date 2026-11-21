@@ -464,9 +464,16 @@ fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: 
             s.model_path = installed(&m.components, &l.load(), l, "model_path")
                 .map(|p| p.display().to_string());
         }
-        let r = install::test(c, &dir, &s, &ctx.data_dir.join("logs"))
-            .and_then(|()| install::activate(c, l, &ctx.settings));
-        match r {
+        if let Err(e) = install::test(c, &dir, &s, &ctx.data_dir.join("logs")) {
+            let mut st = l.load();
+            st.pending.remove(&c.id);
+            st.failed.insert(c.id.clone(), c.version.clone());
+            let _ = l.save(&st);
+            set_live(ctx, |x| x.error = Some(e), true);
+            continue;
+        }
+        // A failed switch keeps the version pending: tried again when idle.
+        match install::activate(c, l, &ctx.settings) {
             Ok(kept) if !kept.is_empty() => set_live(
                 ctx,
                 |x| {
@@ -479,13 +486,7 @@ fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: 
                 true,
             ),
             Ok(_) => {}
-            Err(e) => {
-                let mut st = l.load();
-                st.pending.remove(&c.id);
-                st.failed.insert(c.id.clone(), c.version.clone());
-                let _ = l.save(&st);
-                set_live(ctx, |x| x.error = Some(e), true);
-            }
+            Err(e) => set_live(ctx, |x| x.error = Some(e), true),
         }
     }
     rt().has_pending

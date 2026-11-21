@@ -13,7 +13,8 @@
 //! is then rebuilt from the markers, and nothing is deleted in that run.
 //!
 //! A version becomes active only after its self-test passed. Activation
-//! writes `state.json` first (tmp + rename), then the settings it provides.
+//! writes the settings it provides, then `state.json` (tmp + rename) as the
+//! commit; until that it stays pending.
 //! A failed self-test deletes the new folder and leaves the active one: that
 //! is the rollback. One previous version is kept for `rollback`.
 
@@ -491,8 +492,8 @@ fn patch_for(dotted: &str, value: Value) -> Value {
         .fold(value, |inner, key| json!({ key: inner }))
 }
 
-/// Make `id` at `version` active: state first, then the settings it
-/// provides. A setting the user pointed somewhere else is left alone.
+/// Make `id` at `version` active: the settings it provides, then
+/// `state.json` (the commit point). A setting the user pointed somewhere else is left alone.
 /// Returns the settings that were kept as the user set them.
 pub fn activate(
     c: &Component,
@@ -501,6 +502,7 @@ pub fn activate(
 ) -> Result<Vec<String>, String> {
     let (mut st, rebuilt) = l.load_checked();
     let prev = st.active.get(&c.id).map(|a| a.version.clone());
+    let prev_active = prev.clone();
     if prev.as_deref() != Some(c.version.as_str()) {
         st.active.insert(
             c.id.clone(),
@@ -512,8 +514,24 @@ pub fn activate(
     }
     st.pending.remove(&c.id);
     st.failed.remove(&c.id);
-    l.save(&st)?;
+    // Settings first: if they fail, state.json still names the old version
+    // and the new one stays pending. If state.json then fails, the settings
+    // go back to the old version.
     let kept = apply_settings(c, &l.version_dir(&c.id, &c.version), l, settings)?;
+    if let Err(e) = l.save(&st) {
+        if let Some(old) = prev_active
+            .as_deref()
+            .and_then(|v| l.checked_dir(&c.id, v).map(|d| (v, d)))
+        {
+            let mut back = c.clone();
+            back.version = old.0.to_string();
+            let _ = apply_settings(&back, &old.1, l, settings);
+        }
+        return Err(format!(
+            "cannot record {} {} as active: {e}",
+            c.id, c.version
+        ));
+    }
     mark_active(l, &c.id, &c.version);
     if !rebuilt {
         cleanup(l, &c.id, &st);
@@ -889,6 +907,65 @@ mod tests {
         assert_eq!(provided(&[&c], &l.load(), &l, "engine_dir"), None);
         std::fs::write(untested.join(".tfl-tested"), b"ok").unwrap();
         assert_eq!(provided(&[&c], &l.load(), &l, "engine_dir"), Some(untested));
+    }
+
+    /// A settings write that fails during activation must leave the old
+    /// version active and the new one pending, not half switched.
+    #[test]
+    fn failed_settings_write_keeps_the_old_version() {
+        let data = tmp("halfswitch");
+        let l = Layout::new(&data);
+        let s = store();
+        let make = |v: &str| {
+            let z = zip_bytes(&[("llama-server.exe", v.as_bytes())]);
+            let srv = serve(z.clone(), None, true);
+            let mut c = zip_component("llama", v, &srv.url, &z);
+            c.provides = vec![Provide {
+                setting: "modules.x.server_dir".into(),
+                path: String::new(),
+            }];
+            (c, srv)
+        };
+        let (c1, _s1) = make("1.0");
+        let d1 = prepare(&c1, &l, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+        test(&c1, &d1, &s.get(), &data).unwrap();
+        activate(&c1, &l, &s).unwrap();
+
+        let (c2, _s2) = make("1.1");
+        let d2 = prepare(&c2, &l, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+        test(&c2, &d2, &s.get(), &data).unwrap();
+        let mut st = l.load();
+        st.pending.insert("llama".into(), "1.1".into());
+        l.save(&st).unwrap();
+        // A settings store whose file cannot be written.
+        std::fs::write(data.join("blocker"), b"x").unwrap();
+        let broken = SettingsStore::load(data.join("blocker").join("settings.json"));
+        broken
+            .update(&json!({"modules": {"x": {"server_dir": d1}}}), |_| Ok(()))
+            .unwrap_err();
+        assert!(activate(&c2, &l, &broken).is_err());
+        let st = l.load();
+        assert_eq!(
+            st.active["llama"].version, "1.0",
+            "old version stays active"
+        );
+        assert_eq!(
+            st.pending.get("llama").map(String::as_str),
+            Some("1.1"),
+            "still pending"
+        );
+        assert!(d1.is_dir() && d2.is_dir());
+        // Settings written, state.json not: the settings go back to 1.0.
+        std::fs::create_dir_all(l.root.join("state.json.tmp")).unwrap();
+        assert!(activate(&c2, &l, &s).is_err());
+        assert_eq!(l.load().active["llama"].version, "1.0");
+        let dir = get_path(
+            &serde_json::to_value(s.get()).unwrap(),
+            "modules.x.server_dir",
+        )
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+        assert_eq!(dir, Some(d1));
     }
 
     #[test]
