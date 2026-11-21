@@ -7,6 +7,10 @@ import { refinement } from "./refinement/settings";
 export interface FrontendModule {
   /** Same name as `Module::name()` in Rust. */
   name: string;
+  /** Heading of the module's settings group, e.g. "Overlay". */
+  title?: string;
+  /** One line under the heading: what the module does. */
+  description?: string;
   /** Renders the module's settings group into `host`. Optional. */
   mountSettings?(host: HTMLElement): void | Promise<void>;
 }
