@@ -2,18 +2,22 @@
 
 This file is the handover between sessions and machines. Read it first. Update it and push before you stop.
 
-Last update: 2026-11-20, office PC.
+Last update: 2026-11-21, home PC.
 
 ## Next step
 
-On the home PC: measure CUDA against Vulkan (M1). The steps are in [tools/measure/README.md](../tools/measure/README.md) and take about 15 minutes plus a 509 MB download. Close the old Trispr Flow app and every other GPU app first. Write the numbers into [TECH-CHECK.md](TECH-CHECK.md) under "Measured" and into the decisions table.
+The CUDA question is decided (the owner, 2026-11-21): CUDA stays as an unticked installer option, offered only for a fitting NVIDIA card and driver; details in [TECH-CHECK.md](TECH-CHECK.md) under "CUDA pack in the installer". Next measurements, in any order: M3 (preview model on mixed German and English speech), M10 (refinement prompt and model on real dictations), M5 (microphone start delay), M7 (hooks only after a paste). The feature interview follows after the measurements. Optional later: repeat the shared-GPU run of M1 with a real game, and test the CUDA pack on an RTX 30xx card.
 
-After that, in any order: M3 (preview model on mixed German and English speech), M10 (refinement prompt and model on real dictations), M5 (microphone start delay), M7 (hooks only after a paste). The feature interview follows after the measurements.
+Local leftovers on the home PC, not in git: `spikes/` (about 1.1 GB: `rt195` engine packs and `m1` raw results).
 
 Local leftovers on the office PC, not in git: `spikes/` (11 GB: llama-server, two models, the overlay spike with its build folder). Safe to delete; the README in `tools/measure` rebuilds what is needed.
 
 ## Done
 
+- 2026-11-21: Measured M5 on the home PC (cold open 46 to 48 ms on RODE NT-USB; always-open stream with ring buffer under 0.2 % of one core, no dropouts) and decided T5 with the owner: two microphone modes, proposed default A, to be confirmed.
+- 2026-11-21: Decided with the owner: CUDA stays as an optional installer pack, off by default, delivered by us (pinned, CI-tested); the offer text promises neither speed nor quality.
+- 2026-11-21: Measured M1Q on the home PC: CUDA and Vulkan wrote identical text on 4 clips (one real speech clip; a sanity check, not an error rate).
+- 2026-11-21: Measured M1 on the home PC (RTX 5070 Ti): CUDA and Vulkan equally fast, also with a synthetic shared-GPU load.
 - 2026-11-20: Inventory of Trispr Flow 0.10.0 and MVP definition written ([PLAN.md](PLAN.md)).
 - 2026-11-20: Name decided: Trispr Flow Lite.
 - 2026-11-20: Icon decided: TF monogram with a LITE line ([design/icons/final](../design/icons/final)).
@@ -26,11 +30,11 @@ Local leftovers on the office PC, not in git: `spikes/` (11 GB: llama-server, tw
 
 Write the result in one line next to each item when it is answered.
 
-- [x] T1 Whisper as child process or in-process: child process; Vulkan standard, CUDA on demand; second measurement on the home PC open (M1)
+- [x] T1 Whisper as child process or in-process: child process; Vulkan standard; M1 and M1Q show CUDA no faster and no different in text; decided: CUDA stays an optional installer pack, off by default
 - [ ] T2 Live transcript: removable module, must handle mixed German and English; to be tried (M3)
 - [x] T3 VAD: VAD built into whisper.cpp; no native OS VAD exists
 - [x] T4 Ollama or llama.cpp server: llama-server; measured, 0.5 s per dictation on NVIDIA with Vulkan
-- [ ] T5 Microphone open permanently or on key press
+- [x] T5 Microphone: two modes in the settings (A always open with ring-buffer pre-roll and grace time, B push-to-talk only); proposed default A, to be confirmed; cost of A under 0.2 % of one core, about 1 MB (M5)
 - [x] T6 Overlay as webview or native window: webview, kept alive, about 90 MB accepted
 - [ ] T7 Stay on Tauri 2
 - [ ] T8 Hooks for vocabulary learning
@@ -49,6 +53,7 @@ Not started. Open topics collected so far:
 - Overlay: live transcript layout and WYSIWYG configuration.
 - Overlay: which of the further interactions in TECH-CHECK.md go into 1.0.
 - Export: which single format.
+- Mic mode switch: default and wording of the hint (A always open, B push-to-talk only), and the Windows microphone indicator / first-run privacy note.
 
 ## Rewrite steps
 
@@ -71,7 +76,7 @@ Not started. Open topics collected so far:
 - The app installs only component versions that were merged into the manifest, never upstream "latest" directly.
 - The installer assumes a bare system.
 - The old repository stays untouched as a reference.
-- Vulkan is the standard engine. A GPU is required. CUDA stays available as an on-demand pack; the home PC measurement (M1) shows whether it is worth anything.
+- Vulkan is the standard engine. A GPU is required. CUDA is an optional installer pack for fitting NVIDIA cards and drivers, off by default, delivered by us; the offer text promises neither speed nor quality.
 - The overlay webview stays alive while the app runs.
 - Refinement runs on llama-server, not Ollama.
 - Updates come from a public repository that holds only releases.

@@ -1,0 +1,13 @@
+[package]
+name = "m5-mic"
+version = "0.1.0"
+edition = "2021"
+
+# Same audio crate and version as the old app (src-tauri/Cargo.toml: cpal = "0.15").
+# cpal 0.15 talks to WASAPI in shared mode, which is what Lite would use.
+[dependencies]
+cpal = "0.15"
+
+[profile.release]
+opt-level = 2
+[workspace]
