@@ -1,0 +1,72 @@
+# Development
+
+Windows only for now. All commands run from the repository root unless noted.
+
+## Toolchain
+
+- Rust 1.100.0, pinned in `rust-toolchain.toml` (rustup installs it on first use, with `rustfmt` and `clippy`).
+- Node 24.11.1, pinned in `.nvmrc`; npm packages pinned exactly in `package.json`, lockfile committed.
+- WebView2 runtime (part of Windows 11).
+
+```
+npm install
+```
+
+## Build
+
+The app embeds the built frontend (`dist/`) at compile time, so the frontend is built first.
+
+| What | Command |
+|---|---|
+| Frontend | `npm run build` |
+| App, release | `npm run app` (same as `npm run build` then `cargo build --manifest-path src-tauri/Cargo.toml --release -j 4`) |
+| App without optional modules | `cargo build --manifest-path src-tauri/Cargo.toml --release -j 4 --no-default-features --target-dir src-tauri/target/nodef` |
+| Frontend while editing | `npm run dev` (rebuilds `dist/` on change), then rebuild or rerun the app |
+
+Output: `src-tauri/target/release/trispr-flow-lite.exe` (about 7 MB). No installer yet (wave 4).
+
+Release builds have no console. Logs go to `%LOCALAPPDATA%\TrisprFlowLite\logs\app.log`; the engine writes `whisper-server.log` next to it.
+
+## Check
+
+| What | Command |
+|---|---|
+| Everything (build, lint, tests) | `npm run check` |
+| Lint only | `npm run lint`: `tsc --noEmit`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` with default features and with `--no-default-features` |
+| Rust tests | `npm run test` (both feature sets) |
+| Clipboard test (needs a desktop session, restores your clipboard) | `cargo test --manifest-path src-tauri/Cargo.toml -- --ignored clipboard` |
+
+## Self-test
+
+Runs the dictation chain without hotkey, paste or window and prints JSON (text, ms per stage, engine paths):
+
+```
+src-tauri\target\release\trispr-flow-lite.exe --selftest D:\GIT\whisper.cpp\samples\jfk.wav
+```
+
+Exit code 0 when text came out and was not dropped. Timings are only valid when no game, no old Trispr Flow and no other GPU-heavy program runs.
+
+## Development paths
+
+Until the downloader exists (wave 4) the engine and the model are found like this, first match wins:
+
+| | Engine folder (holds `whisper-server.exe`) | Model file |
+|---|---|---|
+| Environment | `TFL_ENGINE_DIR` | `TFL_MODEL` |
+| Settings | `engine_dir` | `model_path` |
+| Default | `spikes/rt195/vulkan` in this repository | `D:\GIT\whisper.cpp\models\ggml-large-v3-turbo.bin` |
+
+`spikes/` is not in git; `tools/measure/README.md` says how to fetch the engine pack. A missing engine or model gives one message (self-test JSON, tray status, `get_status().last_error`), not a crash.
+
+`TFL_DATA_DIR` moves the data folder (settings, logs), useful for tests that must not touch the real settings.
+
+## Running the app
+
+- Start the exe. It goes to the tray without a window. Left click on the tray icon or "Settings" opens the settings window.
+- Hold `Ctrl+Alt+D`, speak, release: the text is pasted into the active window. `Ctrl+Alt+Shift+D` starts and stops hands-free.
+- Quit from the tray menu, or `trispr-flow-lite.exe --quit` from a shell.
+- Starting the exe again while it runs opens settings in the running app.
+
+## Icons
+
+`src-tauri/icons/icon.ico` is packed from `design/icons/final/icon-{16,32,48,64,128,256}.png` (PNG-compressed ICO entries). Tray icons are embedded straight from `design/icons/final/tray-*.png`. Do not regenerate with `tauri icon`.
