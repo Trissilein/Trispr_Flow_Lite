@@ -145,3 +145,115 @@ impl Controller {
         Act::Start
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use PipelineState as S;
+
+    fn tone(frames: usize) -> Vec<f32> {
+        (0..frames * FRAME)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                0.2 * (2.0 * std::f32::consts::PI * 1000.0 * t).sin()
+                    * (1.0 + 0.5 * (2.0 * std::f32::consts::PI * 4.0 * t).sin())
+            })
+            .collect()
+    }
+
+    fn env(state: S) -> Env {
+        Env {
+            state,
+            lockout: false,
+        }
+    }
+
+    fn acts(c: &mut Controller, samples: &[f32], e: Env) -> Vec<Act> {
+        c.feed(samples, e).into_iter().map(|(_, a)| a).collect()
+    }
+
+    fn ctl() -> Controller {
+        let mut c = Controller::new(Tuning::new(3, 300));
+        acts(&mut c, &vec![0.0; 50 * FRAME], env(S::Idle));
+        c
+    }
+
+    #[test]
+    fn leaves_a_hotkey_take_alone() {
+        let mut c = ctl();
+        // Push-to-talk take in progress: speech and its end change nothing.
+        assert!(acts(&mut c, &tone(100), env(S::Recording)).is_empty());
+        assert!(acts(&mut c, &vec![0.0; 100 * FRAME], env(S::Recording)).is_empty());
+        assert!(!c.owns_take());
+    }
+
+    #[test]
+    fn starts_once_stops_once() {
+        let mut c = ctl();
+        assert_eq!(acts(&mut c, &tone(60), env(S::Idle)), [Act::Start]);
+        assert!(c.owns_take());
+        assert!(acts(&mut c, &tone(60), env(S::Recording)).is_empty());
+        assert_eq!(
+            acts(&mut c, &vec![0.0; 100 * FRAME], env(S::Recording)),
+            [Act::Stop]
+        );
+        assert!(!c.owns_take());
+    }
+
+    #[test]
+    fn a_take_ended_by_someone_else_is_not_stopped_again() {
+        let mut c = ctl();
+        assert_eq!(acts(&mut c, &tone(30), env(S::Idle)), [Act::Start]);
+        acts(&mut c, &tone(5), env(S::Recording));
+        // Esc: the pipeline is idle again while the speech goes on.
+        acts(&mut c, &tone(5), env(S::Idle));
+        assert!(!c.owns_take());
+        // The user now takes a toggle take; the end of the speech must not end it.
+        acts(&mut c, &tone(10), env(S::Recording));
+        assert!(acts(&mut c, &vec![0.0; 100 * FRAME], env(S::Recording)).is_empty());
+    }
+
+    #[test]
+    fn speech_during_busy_time_starts_when_idle() {
+        let mut c = ctl();
+        assert!(acts(&mut c, &tone(40), env(S::Transcribing)).is_empty());
+        // Idle but a paste just happened: still held back.
+        let locked = Env {
+            state: S::Idle,
+            lockout: true,
+        };
+        assert!(acts(&mut c, &tone(10), locked).is_empty());
+        assert_eq!(acts(&mut c, &tone(10), env(S::Idle)), [Act::Start]);
+    }
+
+    #[test]
+    fn noise_that_never_varies_is_cancelled() {
+        let mut c = ctl();
+        let mut r = 1u32;
+        let noise: Vec<f32> = (0..500 * FRAME)
+            .map(|_| {
+                r ^= r << 13;
+                r ^= r >> 17;
+                r ^= r << 5;
+                (r as f32 / u32::MAX as f32 - 0.5) * 0.3
+            })
+            .collect();
+        let got = acts(&mut c, &noise[..20 * FRAME], env(S::Idle));
+        assert_eq!(
+            got,
+            [Act::Start],
+            "a step to loud noise looks like speech first"
+        );
+        let more = acts(&mut c, &noise[20 * FRAME..], env(S::Recording));
+        assert_eq!(more, [Act::Cancel]);
+        assert!(!c.owns_take());
+    }
+
+    #[test]
+    fn reset_stops_an_own_take() {
+        let mut c = ctl();
+        acts(&mut c, &tone(30), env(S::Idle));
+        assert_eq!(c.reset(Tuning::new(3, 300)), Some(Act::Stop));
+        assert_eq!(c.reset(Tuning::new(3, 300)), None);
+    }
+}

@@ -10,6 +10,6 @@
 }
 .vad-btn:hover:not(:disabled) { border-color: var(--muted); }
 .vad-btn:disabled { opacity: 0.6; cursor: default; }
-.vad-live { display: inline-flex; align-items: center; gap: 8px; min-width: 120px; }
-.vad-notes:empty { display: none; }
+.vad-live { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 120px; }
+.vad-notes { display: contents; }
 .vad-notes > .row { padding-left: 32px; border-bottom: 1px solid var(--border); }
