@@ -12,7 +12,7 @@
 
 use crate::core::audio::{AudioConfig, Capture, Captured};
 use crate::core::cleanup::{self, AudioInfo};
-use crate::core::engine::{self, Engine};
+use crate::core::engine::Engine;
 use crate::core::events::{Event, EventBus};
 use crate::core::pipeline::{Deps, Pipeline, PipelineState, TextStages};
 use crate::core::settings::{MicMode, SettingsStore};
@@ -84,7 +84,6 @@ fn chain(path: &str) -> Result<Value, String> {
     logging::init(&dir.join("logs"), false);
     let settings = Arc::new(SettingsStore::load(dir.join("settings.json")));
     let s = settings.get();
-    let paths = engine::resolve_paths(&s);
 
     let t = Instant::now();
     let (mono, rate, channels) = read_wav(path)?;
@@ -97,6 +96,7 @@ fn chain(path: &str) -> Result<Value, String> {
     let bus = Arc::new(EventBus::default());
     let engine = Engine::new(bus.clone(), dir.join("logs"));
     let registry = start_modules(&settings, &bus, &dir);
+    let paths = engine.paths(&s);
     let started_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

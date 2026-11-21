@@ -83,6 +83,12 @@ impl ModuleContext {
         self.bus.stages().and_then(|s| s.engine_prompt())
     }
 
+    /// First existing path an enabled module provides for `key` (see
+    /// `Module::resolve_path`).
+    pub fn resolve_path(&self, key: &str) -> Option<PathBuf> {
+        self.bus.stages().and_then(|s| s.resolve_path(key))
+    }
+
     /// The user's Documents folder (Windows Known Folder, follows OneDrive
     /// redirection); `<data>\exports` when there is none.
     pub fn documents_dir(&self) -> PathBuf {
@@ -140,6 +146,14 @@ pub trait Module: Send + Sync {
     fn shutdown(&self, _ctx: &ModuleContext) {}
     /// Words for Whisper's prompt (vocabulary), asked before every transcription.
     fn engine_prompt(&self, _ctx: &ModuleContext) -> Option<String> {
+        None
+    }
+    /// A path this module provides for `key`: the updater answers
+    /// `engine_dir` and `model_path` with installed components, a module
+    /// answers its own settings keys (`modules.<name>.<field>`) with what it
+    /// would use, so the updater sees a component that is already there.
+    /// Only existing paths. Default: none.
+    fn resolve_path(&self, _ctx: &ModuleContext, _key: &str) -> Option<PathBuf> {
         None
     }
     /// Order of text stages: lower runs first; equal keeps the `all()` order.
@@ -520,6 +534,15 @@ impl TextStages for Registry {
         self.run_traced(text).0
     }
 
+    fn resolve_path(&self, key: &str) -> Option<PathBuf> {
+        let ctx = self.ctx.get()?;
+        self.modules
+            .iter()
+            .filter(|m| self.is_active(m.name()))
+            .filter_map(|m| m.resolve_path(ctx, key))
+            .find(|p| p.exists())
+    }
+
     fn engine_prompt(&self) -> Option<String> {
         let ctx = self.ctx.get()?;
         let parts: Vec<String> = self
@@ -821,6 +844,36 @@ mod tests {
         assert_eq!(ctx.engine_prompt().as_deref(), Some("Trispr Codex"));
         r.shutdown_all();
         assert_eq!(ctx.engine_prompt(), None);
+    }
+
+    struct Provides(&'static str, PathBuf);
+    impl Module for Provides {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn default_enabled(&self) -> bool {
+            true
+        }
+        fn resolve_path(&self, _: &ModuleContext, key: &str) -> Option<PathBuf> {
+            (key == "model_path").then(|| self.1.clone())
+        }
+    }
+
+    #[test]
+    fn resolve_path_takes_the_first_existing_answer() {
+        let here = std::env::temp_dir();
+        let r = tagged(vec![
+            Arc::new(Provides("a", PathBuf::from(r"Z:\gone"))),
+            Arc::new(Provides("b", here.clone())),
+        ]);
+        assert_eq!(r.resolve_path("model_path"), Some(here));
+        assert_eq!(r.resolve_path("engine_dir"), None);
+        r.shutdown_all();
+        assert_eq!(
+            r.resolve_path("model_path"),
+            None,
+            "only enabled modules answer"
+        );
     }
 
     #[test]

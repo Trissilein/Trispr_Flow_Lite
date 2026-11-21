@@ -9,6 +9,7 @@
 
 use crate::core::audio::TARGET_RATE;
 use crate::core::events::{Event, EventBus};
+use crate::core::pipeline::TextStages;
 use crate::core::platform;
 use crate::core::settings::Settings;
 use std::io::{Read, Write};
@@ -23,9 +24,25 @@ pub const PREFERRED_PORT: u16 = 8231;
 const START_TIMEOUT: Duration = Duration::from_secs(90);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Development defaults until the downloader (PLAN step 3) exists.
-const DEV_ENGINE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../spikes/rt195/vulkan");
-const DEV_MODEL: &str = r"D:\GIT\whisper.cpp\models\ggml-large-v3-turbo.bin";
+/// Paths of this development machine, only with the `dev-paths` feature.
+/// The feature is in `default` for now (the engine pack is not published
+/// yet); take it out of `default` before the first external release. The
+/// release bundle (`npm run bundle`) is built without it.
+#[cfg(feature = "dev-paths")]
+const DEV_ENGINE_DIR: Option<&str> = Some(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../spikes/rt195/vulkan"
+));
+#[cfg(feature = "dev-paths")]
+const DEV_MODEL: Option<&str> = Some(r"D:\GIT\whisper.cpp\models\ggml-large-v3-turbo.bin");
+#[cfg(not(feature = "dev-paths"))]
+const DEV_ENGINE_DIR: Option<&str> = None;
+#[cfg(not(feature = "dev-paths"))]
+const DEV_MODEL: Option<&str> = None;
+
+/// Keys a module can answer through `TextStages::resolve_path`.
+pub const KEY_ENGINE_DIR: &str = "engine_dir";
+pub const KEY_MODEL_PATH: &str = "model_path";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EnginePaths {
@@ -33,24 +50,71 @@ pub struct EnginePaths {
     pub model: PathBuf,
 }
 
-/// Env (`TFL_ENGINE_DIR`, `TFL_MODEL`) beats settings beats the dev default.
-pub fn resolve_paths(s: &Settings) -> EnginePaths {
-    let pick = |env: &str, setting: &Option<String>, dev: &str| -> PathBuf {
-        std::env::var(env)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| setting.clone().filter(|v| !v.trim().is_empty()))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(dev))
-    };
+fn non_empty(v: Option<String>) -> Option<PathBuf> {
+    v.filter(|v| !v.trim().is_empty()).map(PathBuf::from)
+}
+
+/// First candidate that exists; if none does, the first one there is (so the
+/// message names the path the user set); an empty path when there is none.
+fn pick(
+    candidates: impl IntoIterator<Item = Option<PathBuf>>,
+    exists: impl Fn(&PathBuf) -> bool,
+) -> PathBuf {
+    let all: Vec<PathBuf> = candidates.into_iter().flatten().collect();
+    all.iter()
+        .find(|p| exists(p))
+        .or_else(|| all.first())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Env (`TFL_ENGINE_DIR`, `TFL_MODEL`), then settings (the user's own
+/// choice), then what a module provides (`hooks`: the updater's installed
+/// components), then the development default. The first that exists wins.
+pub fn resolve_paths_with(s: &Settings, hooks: Option<&Arc<dyn TextStages>>) -> EnginePaths {
+    let hook = |key: &str| hooks.and_then(|h| h.resolve_path(key));
+    let dir = pick(
+        [
+            non_empty(std::env::var("TFL_ENGINE_DIR").ok()),
+            non_empty(s.engine_dir.clone()),
+            hook(KEY_ENGINE_DIR),
+            DEV_ENGINE_DIR.map(PathBuf::from),
+        ],
+        |d| d.join("whisper-server.exe").is_file(),
+    );
+    let model = pick(
+        [
+            non_empty(std::env::var("TFL_MODEL").ok()),
+            non_empty(s.model_path.clone()),
+            hook(KEY_MODEL_PATH),
+            DEV_MODEL.map(PathBuf::from),
+        ],
+        |m| m.is_file(),
+    );
     EnginePaths {
-        exe: pick("TFL_ENGINE_DIR", &s.engine_dir, DEV_ENGINE_DIR).join("whisper-server.exe"),
-        model: pick("TFL_MODEL", &s.model_path, DEV_MODEL),
+        exe: if dir.as_os_str().is_empty() {
+            PathBuf::new()
+        } else {
+            dir.join("whisper-server.exe")
+        },
+        model,
     }
+}
+
+/// Without module answers: env, settings, development default.
+#[allow(dead_code)] // used by the updater module and tests
+pub fn resolve_paths(s: &Settings) -> EnginePaths {
+    resolve_paths_with(s, None)
 }
 
 /// One clear sentence when something is missing.
 pub fn check_paths(p: &EnginePaths) -> Result<(), String> {
+    if p.exe.as_os_str().is_empty() || p.model.as_os_str().is_empty() {
+        return Err(
+            "Setup needed: the speech engine and model are not installed. Open settings to download them."
+                .into(),
+        );
+    }
     if !p.exe.is_file() {
         return Err(format!(
             "Speech engine not found at {}. Set engine_dir in settings or TFL_ENGINE_DIR.",
@@ -148,6 +212,11 @@ impl Engine {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Paths with the answers of enabled modules (installed components).
+    pub fn paths(&self, settings: &Settings) -> EnginePaths {
+        resolve_paths_with(settings, self.bus.stages())
+    }
+
     pub fn is_running(&self) -> bool {
         self.lock().phase == Phase::Running
     }
@@ -178,7 +247,7 @@ impl Engine {
     /// Returns the port of a running, healthy server. Blocks while it starts,
     /// without holding the lock.
     pub fn ensure_running(self: &Arc<Self>, settings: &Settings) -> Result<u16, String> {
-        let paths = resolve_paths(settings);
+        let paths = self.paths(settings);
         let mut g = self.lock();
         loop {
             match g.phase {
@@ -700,16 +769,100 @@ mod tests {
     }
 
     #[test]
-    fn settings_paths_are_used() {
+    fn pick_prefers_the_first_existing_path() {
+        let here = std::env::temp_dir();
+        let gone = PathBuf::from(r"Z:\gone");
+        assert_eq!(
+            pick([Some(gone.clone()), Some(here.clone())], |p| p.exists()),
+            here
+        );
+        // Nothing exists: the first one, so the message names it.
+        assert_eq!(pick([None, Some(gone.clone())], |p| p.exists()), gone);
+        assert_eq!(pick([None, None], |p| p.exists()), PathBuf::new());
+        assert!(check_paths(&EnginePaths {
+            exe: PathBuf::new(),
+            model: PathBuf::new()
+        })
+        .unwrap_err()
+        .starts_with("Setup needed"));
+    }
+
+    /// The installed component (a module's answer) comes between the
+    /// user's settings and the development default.
+    #[test]
+    fn module_answer_sits_between_settings_and_dev_default() {
+        if std::env::var_os("TFL_ENGINE_DIR").is_some() || std::env::var_os("TFL_MODEL").is_some() {
+            return;
+        }
+        struct Answer(PathBuf);
+        impl TextStages for Answer {
+            fn has_stage(&self) -> bool {
+                false
+            }
+            fn run(&self, t: &str) -> String {
+                t.into()
+            }
+            fn resolve_path(&self, key: &str) -> Option<PathBuf> {
+                (key == KEY_MODEL_PATH).then(|| self.0.clone())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("tfl-hook-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let installed = dir.join("installed.bin");
+        std::fs::write(&installed, b"x").unwrap();
+        let hooks: Arc<dyn TextStages> = Arc::new(Answer(installed.clone()));
+        let p = resolve_paths_with(&Settings::default(), Some(&hooks));
+        assert_eq!(p.model, installed, "installed beats the dev default");
+        let mine = dir.join("mine.bin");
+        std::fs::write(&mine, b"x").unwrap();
         let s = Settings {
-            engine_dir: Some(r"C:\e".into()),
-            model_path: Some(r"C:\m.bin".into()),
+            model_path: Some(mine.display().to_string()),
             ..Settings::default()
         };
-        if std::env::var_os("TFL_ENGINE_DIR").is_none() && std::env::var_os("TFL_MODEL").is_none() {
-            let p = resolve_paths(&s);
-            assert_eq!(p.exe, PathBuf::from(r"C:\e\whisper-server.exe"));
-            assert_eq!(p.model, PathBuf::from(r"C:\m.bin"));
+        assert_eq!(
+            resolve_paths_with(&s, Some(&hooks)).model,
+            mine,
+            "the user's own path wins"
+        );
+        let s = Settings {
+            model_path: Some(r"Z:\gone.bin".into()),
+            ..Settings::default()
+        };
+        assert_eq!(
+            resolve_paths_with(&s, Some(&hooks)).model,
+            installed,
+            "a dead setting falls through"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(feature = "dev-paths"))]
+    #[test]
+    fn without_dev_paths_a_fresh_machine_needs_setup() {
+        if std::env::var_os("TFL_ENGINE_DIR").is_some() || std::env::var_os("TFL_MODEL").is_some() {
+            return;
         }
+        let e = check_paths(&resolve_paths(&Settings::default())).unwrap_err();
+        assert!(e.starts_with("Setup needed"), "{e}");
+    }
+
+    #[test]
+    fn settings_paths_are_used() {
+        if std::env::var_os("TFL_ENGINE_DIR").is_some() || std::env::var_os("TFL_MODEL").is_some() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("tfl-set-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("whisper-server.exe"), b"").unwrap();
+        std::fs::write(dir.join("m.bin"), b"").unwrap();
+        let s = Settings {
+            engine_dir: Some(dir.display().to_string()),
+            model_path: Some(dir.join("m.bin").display().to_string()),
+            ..Settings::default()
+        };
+        let p = resolve_paths(&s);
+        assert_eq!(p.exe, dir.join("whisper-server.exe"));
+        assert_eq!(p.model, dir.join("m.bin"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

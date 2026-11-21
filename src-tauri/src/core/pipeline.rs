@@ -96,6 +96,26 @@ impl From<bool> for StageKind {
 /// The paste step; `paste::paste` in the app, a recorder in the self-test.
 pub type PasteFn = Arc<dyn Fn(&str) -> Result<Option<isize>, String> + Send + Sync>;
 
+impl Input {
+    /// Variant name for logs; never the text or audio inside.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Input::PttDown { .. } => "PttDown",
+            Input::PttUp { .. } => "PttUp",
+            Input::Toggle { .. } => "Toggle",
+            Input::ExternalStart { .. } => "ExternalStart",
+            Input::ExternalStop { .. } => "ExternalStop",
+            Input::Cancel => "Cancel",
+            Input::TimeLimit { .. } => "TimeLimit",
+            Input::CaptureFailed(_) => "CaptureFailed",
+            Input::Captured(_) => "Captured",
+            Input::Transcribed(_) => "Transcribed",
+            Input::Refined(_) => "Refined",
+            Input::Pasted(_) => "Pasted",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Action {
     StartCapture,
@@ -120,6 +140,12 @@ pub trait TextStages: Send + Sync {
     fn run(&self, text: &str) -> String;
     /// Prompt for Whisper (vocabulary), joined from enabled modules.
     fn engine_prompt(&self) -> Option<String> {
+        None
+    }
+    /// A path an enabled module provides for `key` (`engine_dir`,
+    /// `model_path`, or a module setting such as
+    /// `modules.refinement.model_path`).
+    fn resolve_path(&self, _key: &str) -> Option<std::path::PathBuf> {
         None
     }
 }
@@ -269,7 +295,8 @@ impl Machine {
                 self.go(S::Idle, &mut out)
             }
             (S::Pasting, Input::Pasted(Err(msg))) => self.fail("paste", msg, &mut out),
-            (_, other) => log::debug!("pipeline: ignored {other:?} in {:?}", self.state),
+            // Only the variant name: inputs carry dictated text and audio.
+            (_, other) => log::debug!("pipeline: ignored {} in {:?}", other.kind(), self.state),
         }
         out
     }
