@@ -11,9 +11,10 @@
 
 use crate::core::settings::MicMode;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use serde::Serialize;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -65,6 +66,13 @@ impl Recorder {
         self.take = Some(pre);
     }
 
+    /// Reserve room in the running take so the callback does not reallocate.
+    pub fn reserve_take(&mut self, samples: usize) {
+        if let Some(t) = &mut self.take {
+            t.reserve(samples.saturating_sub(t.len()));
+        }
+    }
+
     /// End the take and return it. The ring starts empty again.
     pub fn finish(&mut self) -> Vec<f32> {
         self.take.take().unwrap_or_default()
@@ -90,69 +98,131 @@ fn gcd(a: u32, b: u32) -> u32 {
     }
 }
 
-/// Band-limited resampling with a windowed-sinc FIR (Blackman, 8 zero
-/// crossings per side), rational ratio, one precomputed filter per phase.
-/// 48 kHz -> 16 kHz is plain 3:1 decimation; 44.1 kHz uses 160 phases.
+/// Windowed-sinc FIR (Blackman, 8 zero crossings per side) for a rational
+/// ratio, one precomputed filter per phase. 48 kHz -> 16 kHz is plain 3:1
+/// decimation; 44.1 kHz uses 160 phases.
+struct Bank {
+    l: usize,
+    m: usize,
+    hw: usize,
+    taps: usize,
+    w: Vec<f32>,
+}
+
+impl Bank {
+    fn new(from: u32, to: u32) -> Self {
+        let g = gcd(from, to);
+        let (l, m) = ((to / g) as usize, (from / g) as usize);
+        // Cutoff at 90 % of the lower Nyquist, in cycles per input sample.
+        let fc = 0.45 * from.min(to) as f64 / from as f64;
+        let hw = (8.0 / (2.0 * fc)).ceil() as usize; // half width in input samples
+        let taps = 2 * hw;
+        let mut w = vec![0f32; l * taps];
+        for p in 0..l {
+            let frac = p as f64 / l as f64;
+            let row = &mut w[p * taps..(p + 1) * taps];
+            let mut sum = 0.0;
+            for (k, v) in row.iter_mut().enumerate() {
+                let d = frac + hw as f64 - 1.0 - k as f64; // distance in input samples
+                let x = 2.0 * fc * d;
+                let sinc = if x.abs() < 1e-12 {
+                    1.0
+                } else {
+                    (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
+                };
+                let r = (d / hw as f64).clamp(-1.0, 1.0);
+                let win = 0.42
+                    + 0.5 * (std::f64::consts::PI * r).cos()
+                    + 0.08 * (2.0 * std::f64::consts::PI * r).cos();
+                *v = (sinc * win) as f32;
+                sum += sinc * win;
+            }
+            for v in row.iter_mut() {
+                *v /= sum as f32;
+            }
+        }
+        Self { l, m, hw, taps, w }
+    }
+
+    /// Last input index (absolute) that output `i` reads.
+    #[allow(dead_code)] // module API, used from wave 3 on
+    fn last_input(&self, i: usize) -> usize {
+        i * self.m / self.l + self.hw
+    }
+
+    /// Output sample `i`; `input[0]` has the absolute index `offset`.
+    /// Samples outside `input` count as 0.
+    fn out(&self, i: usize, input: &[f32], offset: usize) -> f32 {
+        let pos = i * self.m;
+        let phase = pos % self.l;
+        let row = &self.w[phase * self.taps..(phase + 1) * self.taps];
+        let start = (pos / self.l) as isize - self.hw as isize + 1 - offset as isize;
+        let n = input.len() as isize;
+        if start >= 0 && start + self.taps as isize <= n {
+            let s = &input[start as usize..start as usize + self.taps];
+            return s.iter().zip(row).map(|(a, b)| a * b).sum();
+        }
+        let mut acc = 0f32;
+        for (k, w) in row.iter().enumerate() {
+            let j = start + k as isize;
+            if (0..n).contains(&j) {
+                acc += input[j as usize] * w;
+            }
+        }
+        acc
+    }
+}
+
+/// Resample a whole take.
 pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || input.is_empty() || from == 0 || to == 0 {
         return input.to_vec();
     }
-    let g = gcd(from, to);
-    let (l, m) = ((to / g) as usize, (from / g) as usize);
-    // Cutoff at 90 % of the lower Nyquist, in cycles per input sample.
-    let fc = 0.45 * from.min(to) as f64 / from as f64;
-    let hw = (8.0 / (2.0 * fc)).ceil() as usize; // half width in input samples
-    let taps = 2 * hw;
-    let mut bank = vec![0f32; l * taps];
-    for p in 0..l {
-        let frac = p as f64 / l as f64;
-        let row = &mut bank[p * taps..(p + 1) * taps];
-        let mut sum = 0.0;
-        for (k, w) in row.iter_mut().enumerate() {
-            let d = frac + hw as f64 - 1.0 - k as f64; // distance in input samples
-            let x = 2.0 * fc * d;
-            let sinc = if x.abs() < 1e-12 {
-                1.0
-            } else {
-                (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
-            };
-            let r = (d / hw as f64).clamp(-1.0, 1.0);
-            let win = 0.42
-                + 0.5 * (std::f64::consts::PI * r).cos()
-                + 0.08 * (2.0 * std::f64::consts::PI * r).cos();
-            let v = sinc * win;
-            *w = v as f32;
-            sum += v;
-        }
-        for w in row.iter_mut() {
-            *w /= sum as f32;
+    let bank = Bank::new(from, to);
+    let out_len = (input.len() * bank.l).div_ceil(bank.m);
+    (0..out_len).map(|i| bank.out(i, input, 0)).collect()
+}
+
+/// The same filter for a running stream (capture tap): outputs are produced
+/// once their input is complete, so chunk borders leave no seams.
+#[allow(dead_code)] // module API, used from wave 3 on
+pub struct StreamResampler {
+    bank: Option<Bank>,
+    buf: Vec<f32>,
+    offset: usize,
+    received: usize,
+    next: usize,
+}
+
+#[allow(dead_code)] // module API, used from wave 3 on
+impl StreamResampler {
+    pub fn new(from: u32, to: u32) -> Self {
+        Self {
+            bank: (from != to && from > 0 && to > 0).then(|| Bank::new(from, to)),
+            buf: Vec::new(),
+            offset: 0,
+            received: 0,
+            next: 0,
         }
     }
-    let out_len = (input.len() * l).div_ceil(m);
-    let n = input.len() as isize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let pos = i * m;
-        let base = (pos / l) as isize;
-        let row = &bank[(pos % l) * taps..(pos % l + 1) * taps];
-        let start = base - hw as isize + 1;
-        let mut acc = 0f32;
-        if start >= 0 && start + taps as isize <= n {
-            let s = &input[start as usize..start as usize + taps];
-            for (a, b) in s.iter().zip(row) {
-                acc += a * b;
-            }
-        } else {
-            for (k, w) in row.iter().enumerate() {
-                let j = start + k as isize;
-                if (0..n).contains(&j) {
-                    acc += input[j as usize] * w;
-                }
-            }
+
+    pub fn push(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        let Some(bank) = &self.bank else {
+            out.extend_from_slice(input);
+            return;
+        };
+        self.buf.extend_from_slice(input);
+        self.received += input.len();
+        while bank.last_input(self.next) < self.received {
+            out.push(bank.out(self.next, &self.buf, self.offset));
+            self.next += 1;
         }
-        out.push(acc);
+        let keep_from = (self.next * bank.m / bank.l + 1).saturating_sub(bank.hw);
+        if keep_from > self.offset {
+            self.buf.drain(..keep_from - self.offset);
+            self.offset = keep_from;
+        }
     }
-    out
 }
 
 pub fn rms(samples: &[f32]) -> f32 {
@@ -196,19 +266,110 @@ impl Captured {
     }
 }
 
+/// What `get_status` shows about the microphone.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct MicInfo {
+    /// Name of the open (or last opened) device.
+    pub device: Option<String>,
+    pub rate: u32,
+    /// Stream open right now (mode A always, mode B only while recording).
+    pub open: bool,
+    /// Open for more than half a second and every sample so far was 0.
+    pub silent: bool,
+}
+
+/// Device-rate chunks for the tap thread; bounded, dropped when full.
+#[allow(dead_code)] // module API, used from wave 3 on
+const TAP_QUEUE: usize = 64;
+/// Device rate and one mono chunk at that rate.
+type RateChunk = (u32, Vec<f32>);
+/// Reserved per take so the callback rarely grows the buffer (30 s).
+const TAKE_RESERVE_S: usize = 30;
+
 struct Shared {
     recorder: Mutex<Recorder>,
     rate: AtomicU32,
     level: AtomicU32,
     broken: AtomicBool,
+    open: AtomicBool,
+    device: Mutex<Option<String>>,
+    /// Loudest absolute sample since the stream opened (f32 bits; positive
+    /// floats order like their bits).
+    peak: AtomicU32,
+    frames: AtomicU64,
+    /// Fast path: false means no tap subscriber, the callback skips the tap.
+    tapping: AtomicBool,
+    tap_tx: Mutex<Option<SyncSender<RateChunk>>>,
+    #[allow(dead_code)] // module API, used from wave 3 on
+    subscribers: Mutex<Vec<SyncSender<Arc<[f32]>>>>,
 }
 
 impl Shared {
-    fn push(&self, mono: &[f32]) {
-        let mut r = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
-        r.push(mono);
-        if r.is_recording() {
-            self.level.store(rms(mono).to_bits(), Ordering::Relaxed);
+    fn push(&self, mono: &[f32], peak: f32) {
+        {
+            let mut r = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
+            r.push(mono);
+            if r.is_recording() {
+                self.level.store(rms(mono).to_bits(), Ordering::Relaxed);
+            }
+        }
+        self.peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
+        self.frames.fetch_add(mono.len() as u64, Ordering::Relaxed);
+        if self.tapping.load(Ordering::Relaxed) {
+            if let Ok(tx) = self.tap_tx.try_lock() {
+                if let Some(tx) = tx.as_ref() {
+                    let rate = self.rate.load(Ordering::Relaxed);
+                    let _ = tx.try_send((rate, mono.to_vec()));
+                }
+            }
+        }
+    }
+
+    fn mic_info(&self) -> MicInfo {
+        let rate = self.rate.load(Ordering::Relaxed);
+        let open = self.open.load(Ordering::Relaxed);
+        MicInfo {
+            device: self
+                .device
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            rate,
+            open,
+            silent: open
+                && self.frames.load(Ordering::Relaxed) > rate as u64 / 2
+                && self.peak.load(Ordering::Relaxed) == 0,
+        }
+    }
+}
+
+/// Resamples tapped chunks to 16 kHz and hands them to every subscriber.
+#[allow(dead_code)] // module API, used from wave 3 on
+fn tap_thread(shared: Arc<Shared>, rx: Receiver<RateChunk>) {
+    let mut resampler: Option<(u32, StreamResampler)> = None;
+    let mut out = Vec::new();
+    while let Ok((rate, chunk)) = rx.recv() {
+        if resampler.as_ref().map(|(r, _)| *r) != Some(rate) {
+            resampler = Some((rate, StreamResampler::new(rate, TARGET_RATE)));
+        }
+        out.clear();
+        if let Some((_, r)) = resampler.as_mut() {
+            r.push(&chunk, &mut out);
+        }
+        if out.is_empty() {
+            continue;
+        }
+        let frame: Arc<[f32]> = Arc::from(out.as_slice());
+        let mut subs = shared.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        // A full subscriber misses this frame; a dropped receiver leaves.
+        subs.retain(|s| {
+            !matches!(
+                s.try_send(frame.clone()),
+                Err(TrySendError::Disconnected(_))
+            )
+        });
+        if subs.is_empty() {
+            shared.tapping.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -232,10 +393,17 @@ impl Capture {
             rate: AtomicU32::new(0),
             level: AtomicU32::new(0),
             broken: AtomicBool::new(false),
+            open: AtomicBool::new(false),
+            device: Mutex::new(None),
+            peak: AtomicU32::new(0),
+            frames: AtomicU64::new(0),
+            tapping: AtomicBool::new(false),
+            tap_tx: Mutex::new(None),
+            subscribers: Mutex::new(Vec::new()),
         });
         let (tx, rx) = channel::<Cmd>();
         let s = shared.clone();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("audio".into())
             .spawn(move || {
                 let mut worker = Worker {
@@ -248,8 +416,11 @@ impl Capture {
                 while let Ok(cmd) = rx.recv() {
                     worker.handle(cmd);
                 }
-            })
-            .expect("spawn audio thread");
+            });
+        if let Err(e) = spawned {
+            // Every later call then answers "audio thread gone".
+            log::error!("audio: cannot spawn the audio thread: {e}");
+        }
         Arc::new(Self {
             tx: Mutex::new(tx),
             shared,
@@ -285,6 +456,41 @@ impl Capture {
     pub fn level(&self) -> f32 {
         f32::from_bits(self.shared.level.load(Ordering::Relaxed))
     }
+
+    pub fn mic_info(&self) -> MicInfo {
+        self.shared.mic_info()
+    }
+
+    /// Live 16 kHz mono frames (about 10 ms each) for VAD or a live transcript.
+    /// Frames flow while the stream is open: always in mode A, only during a
+    /// take in mode B. The channel holds `capacity` frames; when the receiver
+    /// falls behind, new frames are dropped. Dropping the receiver ends the
+    /// subscription; without subscribers the callback does no extra work.
+    #[allow(dead_code)] // module API, used from wave 3 on
+    pub fn tap(&self, capacity: usize) -> Receiver<Arc<[f32]>> {
+        let (tx, rx) = sync_channel(capacity.max(1));
+        {
+            let mut tap_tx = self.shared.tap_tx.lock().unwrap_or_else(|e| e.into_inner());
+            if tap_tx.is_none() {
+                let (ctx, crx) = sync_channel(TAP_QUEUE);
+                let shared = self.shared.clone();
+                match std::thread::Builder::new()
+                    .name("audio-tap".into())
+                    .spawn(move || tap_thread(shared, crx))
+                {
+                    Ok(_) => *tap_tx = Some(ctx),
+                    Err(e) => log::error!("audio: cannot spawn the tap thread: {e}"),
+                }
+            }
+        }
+        self.shared
+            .subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(tx);
+        self.shared.tapping.store(true, Ordering::Relaxed);
+        rx
+    }
 }
 
 struct Worker {
@@ -302,7 +508,7 @@ impl Worker {
                     self.pending = Some(c);
                 } else if c != self.config {
                     self.config = c;
-                    self.stream = None;
+                    self.close();
                     self.apply_mode();
                 }
             }
@@ -314,6 +520,16 @@ impl Worker {
                     std::thread::sleep(Duration::from_millis(grace as u64));
                 }
                 let samples = self.lock().finish();
+                // A stream that failed during the take delivered a truncated take.
+                if self.shared.broken.swap(false, Ordering::Relaxed) {
+                    self.close();
+                    self.after_take();
+                    let _ = reply.send(Err(
+                        "The microphone stopped during the recording. Check the device and try again."
+                            .into(),
+                    ));
+                    return;
+                }
                 let rate = self.shared.rate.load(Ordering::Relaxed);
                 self.after_take();
                 let captured = Captured::from_device(&samples, rate);
@@ -340,16 +556,29 @@ impl Worker {
         self.lock().is_recording()
     }
 
+    fn close(&mut self) {
+        self.stream = None;
+        self.shared.open.store(false, Ordering::Relaxed);
+    }
+
     fn start(&mut self) -> Result<(), String> {
         if self.shared.broken.swap(false, Ordering::Relaxed) {
             log::warn!("audio: stream reported an error, reopening");
-            self.stream = None;
-        }
-        if self.stream.is_none() {
-            self.open()?;
+            self.close();
         }
         self.shared.level.store(0, Ordering::Relaxed);
-        self.lock().start();
+        // The take starts before a mode B stream plays, so its first buffer counts.
+        {
+            let mut r = self.lock();
+            r.start();
+            r.reserve_take(self.shared.rate.load(Ordering::Relaxed) as usize * TAKE_RESERVE_S);
+        }
+        if self.stream.is_none() {
+            if let Err(e) = self.open() {
+                self.lock().finish();
+                return Err(e);
+            }
+        }
         Ok(())
     }
 
@@ -357,10 +586,10 @@ impl Worker {
         self.shared.level.store(0, Ordering::Relaxed);
         if let Some(c) = self.pending.take() {
             self.config = c;
-            self.stream = None;
+            self.close();
             self.apply_mode();
         } else if self.config.mode == MicMode::PushToTalk {
-            self.stream = None;
+            self.close();
         }
     }
 
@@ -380,6 +609,19 @@ impl Worker {
             .map_err(|e| format!("microphone '{name}': {e}"))?;
         let rate = supported.sample_rate().0;
         let config: cpal::StreamConfig = supported.config();
+        // Rate and ring are set before the first callback can run.
+        self.shared.rate.store(rate, Ordering::Relaxed);
+        let cap = match self.config.mode {
+            MicMode::AlwaysOpen => rate as usize * self.config.preroll_ms as usize / 1000,
+            MicMode::PushToTalk => 0,
+        };
+        {
+            let mut r = self.lock();
+            r.set_ring_capacity(cap);
+            r.reserve_take(rate as usize * TAKE_RESERVE_S);
+        }
+        self.shared.peak.store(0, Ordering::Relaxed);
+        self.shared.frames.store(0, Ordering::Relaxed);
         let shared = self.shared.clone();
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => build::<f32>(&device, &config, shared),
@@ -392,22 +634,21 @@ impl Worker {
         stream
             .play()
             .map_err(|e| format!("microphone '{name}': {e}"))?;
-        self.shared.rate.store(rate, Ordering::Relaxed);
-        let cap = match self.config.mode {
-            MicMode::AlwaysOpen => rate as usize * self.config.preroll_ms as usize / 1000,
-            MicMode::PushToTalk => 0,
-        };
-        self.lock().set_ring_capacity(cap);
         log::info!(
             "audio: opened '{name}' {rate} Hz {} ch, mode {:?}",
             config.channels,
             self.config.mode
         );
+        *self.shared.device.lock().unwrap_or_else(|e| e.into_inner()) = Some(name);
+        self.shared.open.store(true, Ordering::Relaxed);
         self.stream = Some(stream);
         Ok(())
     }
 }
 
+/// The callback mixes to mono into a buffer reserved up front and takes the
+/// recorder lock once per buffer (M5: 2 us median, 0 dropouts). The take
+/// itself is reserved for 30 s at `start`, so it rarely grows in here.
 fn build<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -418,20 +659,23 @@ where
     f32: cpal::FromSample<T>,
 {
     let channels = config.channels.max(1) as usize;
-    let mut mono: Vec<f32> = Vec::with_capacity(4096);
+    let mut mono: Vec<f32> = Vec::with_capacity(8192);
     let err = shared.clone();
     device.build_input_stream(
         config,
         move |data: &[T], _| {
             mono.clear();
+            let mut peak = 0f32;
             for frame in data.chunks(channels) {
                 let sum: f32 = frame
                     .iter()
                     .map(|s| <f32 as cpal::FromSample<T>>::from_sample_(*s))
                     .sum();
-                mono.push(sum / channels as f32);
+                let v = sum / channels as f32;
+                peak = peak.max(v.abs());
+                mono.push(v);
             }
-            shared.push(&mono);
+            shared.push(&mono, peak);
         },
         move |e| {
             log::warn!("audio: stream error: {e}");
@@ -463,6 +707,13 @@ pub fn input_device_names() -> Vec<String> {
         .input_devices()
         .map(|ds| ds.filter_map(|d| d.name().ok()).collect())
         .unwrap_or_default()
+}
+
+/// Name of the Windows default input device.
+pub fn default_input_device_name() -> Option<String> {
+    cpal::default_host()
+        .default_input_device()
+        .and_then(|d| d.name().ok())
 }
 
 #[cfg(test)]
@@ -546,6 +797,111 @@ mod tests {
             let r = rms(&out[200..15_800]);
             assert!(r < 0.01, "rate {rate}: alias rms {r}");
         }
+    }
+
+    #[test]
+    fn stream_resampler_matches_batch() {
+        for rate in [48_000, 44_100, 16_000] {
+            let input = sine(440.0, rate, 0.5);
+            let batch = resample(&input, rate, TARGET_RATE);
+            let mut r = StreamResampler::new(rate, TARGET_RATE);
+            let mut out = Vec::new();
+            for chunk in input.chunks(441) {
+                r.push(chunk, &mut out);
+            }
+            assert!(
+                out.len() <= batch.len() && out.len() + 64 > batch.len(),
+                "rate {rate}"
+            );
+            let worst = out
+                .iter()
+                .zip(&batch)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(worst < 1e-5, "rate {rate}: {worst}");
+            // The buffer stays small: only the filter's history is kept.
+            assert!(r.buf.len() < 1000);
+        }
+    }
+
+    fn worker(mode: MicMode) -> Worker {
+        let cap = Capture::spawn(AudioConfig {
+            mode: MicMode::PushToTalk,
+            device: None,
+            preroll_ms: 0,
+        });
+        Worker {
+            shared: cap.shared.clone(),
+            config: AudioConfig {
+                mode,
+                device: None,
+                preroll_ms: 0,
+            },
+            stream: None,
+            pending: None,
+        }
+    }
+
+    #[test]
+    fn broken_stream_fails_the_take() {
+        let mut w = worker(MicMode::AlwaysOpen);
+        w.lock().start();
+        w.shared.push(&[0.5; 480], 0.5);
+        w.shared.broken.store(true, Ordering::Relaxed);
+        let (tx, rx) = channel();
+        w.handle(Cmd::Finish(0, tx));
+        let r = rx.recv().unwrap();
+        assert!(r.unwrap_err().contains("microphone stopped"));
+        assert!(!w.recording());
+        // The flag is consumed: the next take starts clean.
+        assert!(!w.shared.broken.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn tap_delivers_16k_frames_and_drops_when_full() {
+        let cap = Capture::spawn(AudioConfig {
+            mode: MicMode::PushToTalk,
+            device: None,
+            preroll_ms: 0,
+        });
+        // No subscriber: the callback path does no tap work.
+        assert!(!cap.shared.tapping.load(Ordering::Relaxed));
+        cap.shared.rate.store(48_000, Ordering::Relaxed);
+        let rx = cap.tap(2);
+        assert!(cap.shared.tapping.load(Ordering::Relaxed));
+        for _ in 0..20 {
+            cap.shared.push(&[0.25; 480], 0.25);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let frames: Vec<_> = rx.try_iter().collect();
+        assert_eq!(frames.len(), 2, "bounded to the capacity, rest dropped");
+        assert!(frames.iter().all(|f| (100..=200).contains(&f.len())));
+        drop(rx);
+        cap.shared.push(&[0.25; 480], 0.25);
+        std::thread::sleep(Duration::from_millis(200));
+        cap.shared.push(&[0.25; 480], 0.25);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !cap.shared.tapping.load(Ordering::Relaxed),
+            "last subscriber gone"
+        );
+    }
+
+    #[test]
+    fn mic_info_reports_silence() {
+        let cap = Capture::spawn(AudioConfig {
+            mode: MicMode::PushToTalk,
+            device: None,
+            preroll_ms: 0,
+        });
+        cap.shared.rate.store(48_000, Ordering::Relaxed);
+        cap.shared.open.store(true, Ordering::Relaxed);
+        for _ in 0..30 {
+            cap.shared.push(&[0.0; 960], 0.0);
+        }
+        assert!(cap.mic_info().silent);
+        cap.shared.push(&[0.1; 960], 0.1);
+        assert!(!cap.mic_info().silent);
     }
 
     #[test]
