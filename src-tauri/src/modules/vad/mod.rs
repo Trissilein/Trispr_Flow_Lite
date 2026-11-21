@@ -18,7 +18,7 @@ mod detect;
 #[cfg(test)]
 mod scenarios;
 
-use super::{Module, ModuleContext};
+use super::{Module, ModuleContext, TrayItem};
 use crate::core::events::Event;
 use crate::core::pipeline::{Pipeline, PipelineState};
 use crate::core::settings::{MicMode, Settings};
@@ -316,11 +316,23 @@ impl Module for Vad {
             }
             "pause" => {
                 let on = args.get("on").and_then(Value::as_bool).unwrap_or(true);
-                sh.paused.store(on, Ordering::Relaxed);
+                if sh.paused.swap(on, Ordering::Relaxed) != on {
+                    ctx.bus.publish(Event::TrayChanged);
+                }
                 Ok(json!({ "paused": on }))
             }
             _ => Err(format!("{NAME}: unknown method '{method}'")),
         }
+    }
+
+    fn tray_items(&self, _ctx: &ModuleContext) -> Vec<TrayItem> {
+        let paused = state().shared.paused.load(Ordering::Relaxed);
+        vec![TrayItem {
+            label: "Pause hands-free".into(),
+            checked: Some(paused),
+            method: "pause".into(),
+            args: json!({ "on": !paused }),
+        }]
     }
 
     fn shutdown(&self, _ctx: &ModuleContext) {
@@ -548,6 +560,33 @@ mod tests {
             Vad.command(&c, "status", Value::Null).unwrap()["paused"],
             false
         );
+    }
+
+    #[test]
+    fn tray_entry_mirrors_the_pause_and_toggling_publishes_once() {
+        let _g = serial();
+        let c = ctx(json!({}), MicMode::AlwaysOpen);
+        Vad.init(&c).unwrap();
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n2 = n.clone();
+        c.bus.subscribe(move |e| {
+            if matches!(e, Event::TrayChanged) {
+                n2.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let item = Vad.tray_items(&c).remove(0);
+        assert_eq!(item.label, "Pause hands-free");
+        assert_eq!((item.checked, item.method.as_str()), (Some(false), "pause"));
+        assert_eq!(item.args, json!({"on": true}));
+        Vad.command(&c, "pause", item.args).unwrap();
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        let item = Vad.tray_items(&c).remove(0);
+        assert_eq!(item.checked, Some(true));
+        assert_eq!(item.args, json!({"on": false}));
+        Vad.command(&c, "pause", json!({"on": true})).unwrap();
+        assert_eq!(n.load(Ordering::SeqCst), 1, "no change, no event");
+        Vad.command(&c, "pause", item.args).unwrap();
+        assert_eq!(n.load(Ordering::SeqCst), 2);
     }
 
     #[test]
