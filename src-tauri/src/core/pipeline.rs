@@ -4,17 +4,19 @@
 //! `Machine` is pure: inputs in, actions out, fully tested. `Pipeline` runs
 //! it on one thread that blocks on a channel (no timer at idle) and executes
 //! slow actions on short-lived worker threads that report back as inputs.
+//! A worker that cannot be spawned reports its failure as an input too, so
+//! the machine never waits forever.
 
 use crate::core::audio::{Capture, Captured};
 use crate::core::cleanup::{self, AudioInfo};
-use crate::core::engine::Engine;
+use crate::core::engine::{Engine, Transcript};
 use crate::core::events::{Event, EventBus};
 use crate::core::paste;
 use crate::core::settings::SettingsStore;
 use serde::Serialize;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Presses shorter than this are accidents and are ignored.
 pub const MIN_HOLD_MS: u64 = 250;
@@ -33,16 +35,39 @@ pub enum PipelineState {
 pub enum Trigger {
     Ptt,
     Toggle,
+    /// Started by a module (VAD) through `Pipeline::start_take`.
+    External,
 }
 
 #[derive(Debug)]
 pub enum Input {
-    PttDown { at_ms: u64 },
-    PttUp { at_ms: u64 },
-    Toggle { at_ms: u64 },
+    PttDown {
+        at_ms: u64,
+    },
+    PttUp {
+        at_ms: u64,
+    },
+    Toggle {
+        at_ms: u64,
+    },
+    /// A module starts or ends a take (`Pipeline::start_take`, `stop_take`).
+    #[allow(dead_code)] // module API, used from wave 3 on
+    ExternalStart {
+        at_ms: u64,
+    },
+    #[allow(dead_code)] // module API, used from wave 3 on
+    ExternalStop {
+        at_ms: u64,
+    },
+    /// Esc, or `Pipeline::cancel_take`: discard the running take.
+    Cancel,
+    /// The take reached `max_take_s`.
+    TimeLimit {
+        at_ms: u64,
+    },
     CaptureFailed(String),
     Captured(Captured),
-    Transcribed(Result<String, String>),
+    Transcribed(Result<Transcript, String>),
     Refined(String),
     Pasted(Result<(), String>),
 }
@@ -58,12 +83,24 @@ pub enum Action {
     Publish(Event),
 }
 
-/// Text stages offered by modules (refinement). Core does not know which.
+/// Hooks that modules offer to the pipeline. Core does not know which
+/// module answers. New methods always get a default.
 pub trait TextStages: Send + Sync {
     /// True when an enabled module will transform the text.
     fn has_stage(&self) -> bool;
     /// Run all stages; returns the input text when a stage fails or misses its deadline.
     fn run(&self, text: &str) -> String;
+    /// Prompt for Whisper (vocabulary), joined from enabled modules.
+    fn engine_prompt(&self) -> Option<String> {
+        None
+    }
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[derive(Debug)]
@@ -74,6 +111,9 @@ pub struct Machine {
     held_ms: u64,
     peak_rms: f32,
     raw: String,
+    language: Option<String>,
+    started_unix_ms: u64,
+    id: u64,
     pasted_chars: usize,
     with_stage: bool,
 }
@@ -87,6 +127,9 @@ impl Default for Machine {
             held_ms: 0,
             peak_rms: 0.0,
             raw: String::new(),
+            language: None,
+            started_unix_ms: 0,
+            id: 0,
             pasted_chars: 0,
             with_stage: false,
         }
@@ -110,19 +153,35 @@ impl Machine {
     /// `with_stage` is read when a take starts and holds for that dictation.
     pub fn on(&mut self, input: Input, with_stage: bool) -> Vec<Action> {
         use PipelineState as S;
+        use Trigger as T;
         let mut out = Vec::new();
         match (self.state, input) {
-            (S::Idle, Input::PttDown { at_ms }) => {
-                self.begin(Trigger::Ptt, at_ms, with_stage, &mut out)
-            }
+            (S::Idle, Input::PttDown { at_ms }) => self.begin(T::Ptt, at_ms, with_stage, &mut out),
             (S::Idle, Input::Toggle { at_ms }) => {
-                self.begin(Trigger::Toggle, at_ms, with_stage, &mut out)
+                self.begin(T::Toggle, at_ms, with_stage, &mut out)
             }
-            (S::Recording, Input::PttUp { at_ms }) if self.trigger == Trigger::Ptt => {
+            (S::Idle, Input::ExternalStart { at_ms }) => {
+                self.begin(T::External, at_ms, with_stage, &mut out)
+            }
+            (S::Recording, Input::PttUp { at_ms }) if self.trigger == T::Ptt => {
                 self.end(at_ms, &mut out)
             }
-            (S::Recording, Input::Toggle { at_ms }) if self.trigger == Trigger::Toggle => {
+            (S::Recording, Input::Toggle { at_ms }) if self.trigger == T::Toggle => {
                 self.end(at_ms, &mut out)
+            }
+            (S::Recording, Input::ExternalStop { at_ms }) if self.trigger != T::Ptt => {
+                self.end(at_ms, &mut out)
+            }
+            (S::Recording, Input::TimeLimit { at_ms }) => {
+                log::info!("pipeline: take reached the time limit");
+                self.end(at_ms, &mut out)
+            }
+            (S::Recording, Input::Cancel) => {
+                out.push(Action::CancelCapture);
+                out.push(Action::Publish(Event::Dropped {
+                    reason: "cancelled".into(),
+                }));
+                self.go(S::Idle, &mut out);
             }
             (S::Recording | S::Transcribing, Input::CaptureFailed(msg)) => {
                 self.fail("microphone", msg, &mut out)
@@ -134,23 +193,24 @@ impl Machine {
             (S::Transcribing, Input::Transcribed(Err(msg))) => {
                 self.fail("transcription", msg, &mut out)
             }
-            (S::Transcribing, Input::Transcribed(Ok(raw))) => {
-                let text = cleanup::clean(&raw);
+            (S::Transcribing, Input::Transcribed(Ok(t))) => {
+                let text = cleanup::clean(&t.text);
                 let info = AudioInfo {
                     held_ms: self.held_ms,
                     peak_rms: self.peak_rms,
                 };
+                self.language = t.language;
                 if let Some(reason) = cleanup::drop_reason(&text, info) {
                     out.push(Action::Publish(Event::Dropped {
                         reason: reason.into(),
                     }));
                     self.go(S::Idle, &mut out);
                 } else if self.with_stage {
-                    self.raw = raw;
+                    self.raw = t.text;
                     self.go(S::Refining, &mut out);
                     out.push(Action::Refine(text));
                 } else {
-                    self.deliver(raw, text, &mut out);
+                    self.deliver(t.text, text, &mut out);
                 }
             }
             (S::Refining, Input::Refined(text)) => {
@@ -173,6 +233,8 @@ impl Machine {
         self.trigger = trigger;
         self.pressed_at = at_ms;
         self.with_stage = with_stage;
+        self.started_unix_ms = unix_ms();
+        self.language = None;
         // State first: the level meter started by StartCapture runs while Recording.
         self.go(PipelineState::Recording, out);
         out.push(Action::StartCapture);
@@ -194,16 +256,21 @@ impl Machine {
 
     fn deliver(&mut self, raw: String, text: String, out: &mut Vec<Action>) {
         self.pasted_chars = text.chars().count();
+        self.id += 1;
         out.push(Action::Publish(Event::TextReady {
             raw,
             text: text.clone(),
+            id: self.id,
+            duration_ms: self.held_ms,
+            language: self.language.clone(),
+            at_ms: self.started_unix_ms,
         }));
         self.go(PipelineState::Pasting, out);
         out.push(Action::Paste(text));
     }
 }
 
-/// Runs the machine. Cloneable handle; inputs go through `send`.
+/// Runs the machine. Shared handle: hotkeys and modules send inputs.
 pub struct Pipeline {
     tx: Mutex<Sender<Input>>,
     state: Arc<Mutex<PipelineState>>,
@@ -227,7 +294,8 @@ impl Pipeline {
             state: state.clone(),
             epoch: Instant::now(),
         });
-        std::thread::Builder::new()
+        let epoch = pipeline.epoch;
+        let spawned = std::thread::Builder::new()
             .name("pipeline".into())
             .spawn(move || {
                 let mut machine = Machine::default();
@@ -235,11 +303,13 @@ impl Pipeline {
                     let with_stage =
                         matches!(machine.state, PipelineState::Idle) && deps.stages.has_stage();
                     for action in machine.on(input, with_stage) {
-                        execute(action, &deps, &tx, &state);
+                        execute(action, &deps, &tx, &state, epoch);
                     }
                 }
-            })
-            .expect("spawn pipeline thread");
+            });
+        if let Err(e) = spawned {
+            log::error!("pipeline: cannot spawn the pipeline thread: {e}");
+        }
         pipeline
     }
 
@@ -258,60 +328,142 @@ impl Pipeline {
     pub fn state(&self) -> PipelineState {
         *self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
-}
 
-fn worker(name: &str, f: impl FnOnce() + Send + 'static) {
-    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f) {
-        log::error!("pipeline: cannot spawn {name}: {e}");
+    /// For modules (VAD): start a take as if the toggle key was pressed.
+    /// Ignored unless the pipeline is idle.
+    #[allow(dead_code)] // module API, used from wave 3 on
+    pub fn start_take(&self) {
+        self.send(Input::ExternalStart {
+            at_ms: self.now_ms(),
+        });
+    }
+
+    /// End a take started by `start_take` or the toggle key; it is transcribed
+    /// and pasted. A push-to-talk take ends only with its key.
+    #[allow(dead_code)] // module API, used from wave 3 on
+    pub fn stop_take(&self) {
+        self.send(Input::ExternalStop {
+            at_ms: self.now_ms(),
+        });
+    }
+
+    /// Discard the running take (also bound to Esc while recording).
+    pub fn cancel_take(&self) {
+        self.send(Input::Cancel);
     }
 }
 
-fn execute(action: Action, d: &Deps, tx: &Sender<Input>, state: &Arc<Mutex<PipelineState>>) {
+/// Run `f` on a new thread; if the OS refuses the thread, run `fallback`
+/// right here so the machine still gets an answer.
+fn worker_or(
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    name: &str,
+    f: impl FnOnce() + Send + 'static,
+    fallback: impl FnOnce(),
+) {
+    if let Err(e) = spawn(Box::new(f)) {
+        log::error!("pipeline: cannot spawn {name}: {e}");
+        fallback();
+    }
+}
+
+fn os_spawn(name: &str) -> impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()> + '_ {
+    move |f| {
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(f)
+            .map(|_| ())
+    }
+}
+
+fn worker(name: &str, tx: &Sender<Input>, f: impl FnOnce() + Send + 'static, fail: Input) {
+    worker_or(os_spawn(name), name, f, || {
+        let _ = tx.send(fail);
+    });
+}
+
+fn execute(
+    action: Action,
+    d: &Deps,
+    tx: &Sender<Input>,
+    state: &Arc<Mutex<PipelineState>>,
+    epoch: Instant,
+) {
+    let no_thread = |what: &str| format!("could not start the {what} (system out of threads)");
     match action {
         Action::StartCapture => {
             if let Err(e) = d.capture.start() {
                 let _ = tx.send(Input::CaptureFailed(e));
                 return;
             }
-            d.engine.warm_async(d.settings.get());
-            // Level meter, only while recording.
-            let (capture, bus, st) = (d.capture.clone(), d.bus.clone(), state.clone());
-            worker("level", move || {
+            let settings = d.settings.get();
+            let limit = Duration::from_secs(settings.max_take_s as u64);
+            d.engine.warm_async(settings);
+            // Level meter and time limit, only while recording.
+            let (capture, bus, st, tx2) =
+                (d.capture.clone(), d.bus.clone(), state.clone(), tx.clone());
+            let started = Instant::now();
+            let level = move || {
                 while *st.lock().unwrap_or_else(|e| e.into_inner()) == PipelineState::Recording {
+                    if started.elapsed() >= limit {
+                        let at_ms = epoch.elapsed().as_millis() as u64;
+                        let _ = tx2.send(Input::TimeLimit { at_ms });
+                        return;
+                    }
                     bus.publish(Event::Level {
                         rms: capture.level(),
                     });
                     std::thread::sleep(Duration::from_millis(50));
                 }
+            };
+            worker_or(os_spawn("level"), "level", level, || {
+                log::warn!("pipeline: no level meter and no time limit for this take");
             });
         }
         Action::FinishCapture => {
-            let (capture, tx, grace) = (d.capture.clone(), tx.clone(), d.settings.get().grace_ms);
-            worker("finish", move || {
-                let _ = tx.send(match capture.finish(grace) {
+            let (capture, tx2, grace) = (d.capture.clone(), tx.clone(), d.settings.get().grace_ms);
+            let f = move || {
+                let _ = tx2.send(match capture.finish(grace) {
                     Ok(c) => Input::Captured(c),
                     Err(e) => Input::CaptureFailed(e),
                 });
-            });
+            };
+            worker(
+                "finish",
+                tx,
+                f,
+                Input::CaptureFailed(no_thread("recording end")),
+            );
         }
         Action::CancelCapture => d.capture.cancel(),
         Action::Transcribe(samples) => {
-            let (engine, tx, settings) = (d.engine.clone(), tx.clone(), d.settings.get());
-            worker("transcribe", move || {
-                let _ = tx.send(Input::Transcribed(engine.transcribe(&settings, &samples)));
-            });
+            let (engine, tx2, settings) = (d.engine.clone(), tx.clone(), d.settings.get());
+            let prompt = d.stages.engine_prompt();
+            let f = move || {
+                let r = engine.transcribe(&settings, &samples, prompt.as_deref());
+                let _ = tx2.send(Input::Transcribed(r));
+            };
+            worker(
+                "transcribe",
+                tx,
+                f,
+                Input::Transcribed(Err(no_thread("transcription"))),
+            );
         }
         Action::Refine(text) => {
-            let (stages, tx) = (d.stages.clone(), tx.clone());
-            worker("refine", move || {
-                let _ = tx.send(Input::Refined(stages.run(&text)));
-            });
+            let (stages, tx2, raw) = (d.stages.clone(), tx.clone(), text.clone());
+            let f = move || {
+                let _ = tx2.send(Input::Refined(stages.run(&text)));
+            };
+            // Without a thread the text goes out unrefined.
+            worker("refine", tx, f, Input::Refined(raw));
         }
         Action::Paste(text) => {
-            let tx = tx.clone();
-            worker("paste", move || {
-                let _ = tx.send(Input::Pasted(paste::paste(&text)));
-            });
+            let tx2 = tx.clone();
+            let f = move || {
+                let _ = tx2.send(Input::Pasted(paste::paste(&text)));
+            };
+            worker("paste", tx, f, Input::Pasted(Err(no_thread("paste"))));
         }
         Action::Publish(event) => {
             if let Event::StateChanged { state: s } = &event {
@@ -342,6 +494,37 @@ mod tests {
             .collect()
     }
 
+    fn tr(text: &str) -> Transcript {
+        Transcript {
+            text: text.into(),
+            language: Some("english".into()),
+        }
+    }
+
+    /// (raw, text, duration_ms, language) of the TextReady event, if any.
+    fn ready(actions: &[Action]) -> Option<(String, String, u64, Option<String>, u64)> {
+        actions.iter().find_map(|a| match a {
+            Action::Publish(Event::TextReady {
+                raw,
+                text,
+                duration_ms,
+                language,
+                id,
+                at_ms,
+            }) => {
+                assert!(*at_ms > 0);
+                Some((
+                    raw.clone(),
+                    text.clone(),
+                    *duration_ms,
+                    language.clone(),
+                    *id,
+                ))
+            }
+            _ => None,
+        })
+    }
+
     fn loud(samples: usize) -> Captured {
         Captured {
             samples: vec![0.1; samples],
@@ -354,7 +537,7 @@ mod tests {
         let mut all = m.on(Input::PttDown { at_ms: 0 }, stage);
         all.extend(m.on(Input::PttUp { at_ms: 2000 }, stage));
         all.extend(m.on(Input::Captured(loud(16)), stage));
-        all.extend(m.on(Input::Transcribed(Ok(text.into())), stage));
+        all.extend(m.on(Input::Transcribed(Ok(tr(text))), stage));
         all
     }
 
@@ -381,10 +564,11 @@ mod tests {
     fn text_ready_carries_raw_and_clean() {
         let mut m = Machine::default();
         let a = ptt_run(&mut m, false, " hallo welt");
-        assert!(a.contains(&Action::Publish(Event::TextReady {
-            raw: " hallo welt".into(),
-            text: "Hallo welt".into()
-        })));
+        let (raw, text, duration, language, id) = ready(&a).unwrap();
+        assert_eq!((raw.as_str(), text.as_str()), (" hallo welt", "Hallo welt"));
+        assert_eq!(duration, 2000);
+        assert_eq!(language.as_deref(), Some("english"));
+        assert_eq!(id, 1);
     }
 
     #[test]
@@ -395,10 +579,8 @@ mod tests {
         assert!(a.contains(&Action::Refine(JFK.trim().into())));
         a.extend(m.on(Input::Refined("Refined.".into()), true));
         assert!(a.contains(&Action::Paste("Refined.".into())));
-        assert!(a.contains(&Action::Publish(Event::TextReady {
-            raw: JFK.into(),
-            text: "Refined.".into()
-        })));
+        let (raw, text, ..) = ready(&a).unwrap();
+        assert_eq!((raw.as_str(), text.as_str()), (JFK, "Refined."));
         a.extend(m.on(Input::Pasted(Ok(())), true));
         assert_eq!(
             states(&a),
@@ -418,7 +600,7 @@ mod tests {
         m.on(Input::PttDown { at_ms: 0 }, false);
         m.on(Input::PttUp { at_ms: 1000 }, true);
         m.on(Input::Captured(loud(1)), true);
-        m.on(Input::Transcribed(Ok(JFK.into())), true);
+        m.on(Input::Transcribed(Ok(tr(JFK))), true);
         assert_eq!(m.state, S::Pasting);
     }
 
@@ -521,7 +703,7 @@ mod tests {
         m.on(Input::PttDown { at_ms: 0 }, false);
         m.on(Input::PttUp { at_ms: 600 }, false);
         m.on(Input::Captured(loud(1)), false);
-        let a = m.on(Input::Transcribed(Ok(" Thank you.".into())), false);
+        let a = m.on(Input::Transcribed(Ok(tr(" Thank you."))), false);
         assert!(a.contains(&Action::Publish(Event::Dropped {
             reason: "hallucination".into()
         })));
@@ -541,10 +723,82 @@ mod tests {
             }),
             false,
         );
-        let a = m.on(Input::Transcribed(Ok(" Ja.".into())), false);
+        let a = m.on(Input::Transcribed(Ok(tr(" Ja."))), false);
         assert!(a.contains(&Action::Publish(Event::Dropped {
             reason: "silence".into()
         })));
+    }
+
+    #[test]
+    fn cancel_discards_the_take() {
+        let mut m = Machine::default();
+        m.on(Input::PttDown { at_ms: 0 }, false);
+        let a = m.on(Input::Cancel, false);
+        assert!(a.contains(&Action::CancelCapture));
+        assert!(a.contains(&Action::Publish(Event::Dropped {
+            reason: "cancelled".into()
+        })));
+        assert_eq!(m.state, S::Idle);
+        // Cancel outside a take does nothing.
+        assert!(m.on(Input::Cancel, false).is_empty());
+    }
+
+    #[test]
+    fn time_limit_ends_any_take() {
+        let mut m = Machine::default();
+        m.on(Input::Toggle { at_ms: 0 }, false);
+        let a = m.on(Input::TimeLimit { at_ms: 300_000 }, false);
+        assert!(a.contains(&Action::FinishCapture));
+        assert_eq!(m.state, S::Transcribing);
+    }
+
+    #[test]
+    fn external_take_for_modules() {
+        let mut m = Machine::default();
+        m.on(Input::ExternalStart { at_ms: 0 }, false);
+        assert_eq!(m.state, S::Recording);
+        // The PTT key does not end it, the module or the toggle does.
+        assert!(m.on(Input::PttUp { at_ms: 900 }, false).is_empty());
+        m.on(Input::ExternalStop { at_ms: 1000 }, false);
+        assert_eq!(m.state, S::Transcribing);
+        // A module cannot end a push-to-talk take.
+        let mut m = Machine::default();
+        m.on(Input::PttDown { at_ms: 0 }, false);
+        assert!(m.on(Input::ExternalStop { at_ms: 1000 }, false).is_empty());
+        assert!(m.on(Input::ExternalStart { at_ms: 1000 }, false).is_empty());
+    }
+
+    #[test]
+    fn ids_count_up() {
+        let mut m = Machine::default();
+        for want in 1..=3 {
+            let a = ptt_run(&mut m, false, JFK);
+            assert_eq!(ready(&a).unwrap().4, want);
+            m.on(Input::Pasted(Ok(())), false);
+        }
+    }
+
+    #[test]
+    fn refused_thread_runs_the_fallback() {
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        worker_or(
+            |_| Err(std::io::Error::other("no threads")),
+            "test",
+            || panic!("must not run"),
+            || ran.store(true, std::sync::atomic::Ordering::SeqCst),
+        );
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+        let (tx, rx) = channel();
+        worker_or(
+            |f| {
+                f();
+                Ok(())
+            },
+            "test",
+            move || tx.send(1).unwrap(),
+            || panic!("spawned fine"),
+        );
+        assert_eq!(rx.recv().unwrap(), 1);
     }
 
     #[test]

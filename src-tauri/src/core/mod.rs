@@ -13,6 +13,15 @@ pub mod platform;
 pub mod settings;
 
 use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Core services that modules may use (see `ModuleContext`).
+#[derive(Clone)]
+pub struct CoreHandles {
+    pub pipeline: Arc<pipeline::Pipeline>,
+    pub engine: Arc<engine::Engine>,
+    pub capture: Arc<audio::Capture>,
+}
 
 /// `%LOCALAPPDATA%\TrisprFlowLite`, or `TFL_DATA_DIR` when set (tests, measurements).
 pub fn data_dir() -> PathBuf {

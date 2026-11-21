@@ -2,8 +2,9 @@
 //! The frontend receives every event on one channel, `FRONTEND_EVENT`.
 
 use crate::core::pipeline::PipelineState;
+use crate::core::CoreHandles;
 use serde::Serialize;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 pub const FRONTEND_EVENT: &str = "tfl:event";
 
@@ -20,6 +21,19 @@ pub enum Event {
     /// Final text of one dictation, before the paste.
     TextReady {
         raw: String,
+        text: String,
+        /// Counts up from 1 per app run.
+        id: u64,
+        /// Key held (or toggle on), without pre-roll and grace.
+        duration_ms: u64,
+        /// Language code from settings ("de", "en"); `None` when set to auto.
+        language: Option<String>,
+        /// Unix time in ms when the take started.
+        at_ms: u64,
+    },
+    /// Preview text while recording (live transcript module).
+    #[allow(dead_code)] // module API, used from wave 3 on
+    Partial {
         text: String,
     },
     Pasted {
@@ -44,9 +58,21 @@ type Listener = Arc<dyn Fn(&Event) + Send + Sync>;
 #[derive(Default)]
 pub struct EventBus {
     listeners: RwLock<Vec<Listener>>,
+    /// The app's core services, reachable from every module through the bus
+    /// (`ModuleContext::pipeline()` and friends). Unset in tests and the
+    /// self-test.
+    handles: OnceLock<CoreHandles>,
 }
 
 impl EventBus {
+    pub fn attach(&self, handles: CoreHandles) {
+        let _ = self.handles.set(handles);
+    }
+
+    pub fn handles(&self) -> Option<&CoreHandles> {
+        self.handles.get()
+    }
+
     pub fn subscribe(&self, f: impl Fn(&Event) + Send + Sync + 'static) {
         self.listeners
             .write()
