@@ -255,7 +255,14 @@ mod tests {
         let c = ctx("flow", json!({}));
         History.init(&c).unwrap();
         History.on_event(&c, &ready(1, "ähm hallo", "Hallo."));
-        History.on_event(&c, &Event::Pasted { chars: 6 });
+        History.on_event(
+            &c,
+            &Event::Pasted {
+                chars: 6,
+                id: 1,
+                target: None,
+            },
+        );
         History.on_event(&c, &ready(2, "zwei", "Zwei."));
         History.on_event(&c, &ready(3, "  ", "  ")); // empty text: not kept
         let v = call(&c, "list", json!({"limit": 1}));

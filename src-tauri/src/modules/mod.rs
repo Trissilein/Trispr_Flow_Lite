@@ -35,7 +35,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -46,6 +46,8 @@ const EVENT_QUEUE: usize = 256;
 const MISS_LIMIT: u32 = 3;
 /// ... for this many dictations.
 const SKIP_AFTER_MISSES: u32 = 3;
+/// At exit, modules get this long to handle their queued events.
+const SHUTDOWN_FLUSH: Duration = Duration::from_millis(1500);
 
 /// What a module may use. `app` is `None` in the headless self-test.
 #[derive(Clone)]
@@ -74,6 +76,34 @@ impl ModuleContext {
     pub fn capture(&self) -> Option<Arc<Capture>> {
         self.bus.handles().map(|h| h.capture.clone())
     }
+
+    /// The user's Documents folder (Windows Known Folder, follows OneDrive
+    /// redirection); `<data>\exports` when there is none.
+    pub fn documents_dir(&self) -> PathBuf {
+        crate::core::platform::documents_dir()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.data_dir.join("exports"))
+    }
+}
+
+/// One entry a module adds to the tray menu. A click calls the module's
+/// `command(method, args)`; afterwards the menu is rebuilt.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TrayItem {
+    pub label: String,
+    /// `Some` shows a check mark state.
+    pub checked: Option<bool>,
+    pub method: String,
+    pub args: Value,
+}
+
+/// What one text stage did in one dictation (self-test output, logs).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StageTrace {
+    pub module: &'static str,
+    pub ms: f64,
+    /// `changed`, `unchanged`, `error`, `missed`, `skipped`.
+    pub outcome: &'static str,
 }
 
 pub trait Module: Send + Sync {
@@ -105,6 +135,20 @@ pub trait Module: Send + Sync {
     /// Words for Whisper's prompt (vocabulary), asked before every transcription.
     fn engine_prompt(&self, _ctx: &ModuleContext) -> Option<String> {
         None
+    }
+    /// Order of text stages: lower runs first; equal keeps the `all()` order.
+    fn stage_order(&self) -> i32 {
+        0
+    }
+    /// A stage that takes no noticeable time (a word replacement). It runs,
+    /// but alone it does not put the pipeline into `Refining`.
+    fn silent_stage(&self) -> bool {
+        false
+    }
+    /// Entries for the tray menu, asked whenever the menu is built (start,
+    /// settings change, `TrayChanged`, after a click).
+    fn tray_items(&self, _ctx: &ModuleContext) -> Vec<TrayItem> {
+        Vec::new()
     }
 }
 
@@ -142,10 +186,13 @@ struct StageState {
     skip_left: u32,
 }
 
+/// A module's event queue and the number of events not yet handled.
+type Queue = (SyncSender<Event>, Arc<AtomicUsize>);
+
 pub struct Registry {
     modules: Vec<Arc<dyn Module>>,
     active: Mutex<HashSet<&'static str>>,
-    queues: Mutex<HashMap<&'static str, SyncSender<Event>>>,
+    queues: Mutex<HashMap<&'static str, Queue>>,
     dropped: AtomicU64,
     stages: Mutex<HashMap<&'static str, StageState>>,
     ctx: OnceLock<ModuleContext>,
@@ -181,7 +228,7 @@ impl Registry {
         self.active.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn queues(&self) -> std::sync::MutexGuard<'_, HashMap<&'static str, SyncSender<Event>>> {
+    fn queues(&self) -> std::sync::MutexGuard<'_, HashMap<&'static str, Queue>> {
         self.queues.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -219,16 +266,19 @@ impl Registry {
     fn start_events(&self, m: &Arc<dyn Module>, ctx: &ModuleContext) {
         let (tx, rx) = sync_channel::<Event>(EVENT_QUEUE);
         let (m2, ctx2) = (m.clone(), ctx.clone());
+        let pending = Arc::new(AtomicUsize::new(0));
+        let left = pending.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("module-{}", m.name()))
             .spawn(move || {
                 while let Ok(e) = rx.recv() {
                     m2.on_event(&ctx2, &e);
+                    left.fetch_sub(1, Ordering::AcqRel);
                 }
             });
         match spawned {
             Ok(_) => {
-                self.queues().insert(m.name(), tx);
+                self.queues().insert(m.name(), (tx, pending));
             }
             Err(e) => log::error!("module {}: no event thread ({e}), events off", m.name()),
         }
@@ -243,8 +293,13 @@ impl Registry {
     /// Never blocks: a full queue drops the event for that module.
     fn dispatch(&self, event: &Event) {
         let queues = self.queues();
-        for (name, tx) in queues.iter() {
-            if let Err(TrySendError::Full(_)) = tx.try_send(event.clone()) {
+        for (name, (tx, pending)) in queues.iter() {
+            pending.fetch_add(1, Ordering::AcqRel);
+            if let Err(e) = tx.try_send(event.clone()) {
+                pending.fetch_sub(1, Ordering::AcqRel);
+                if matches!(e, TrySendError::Disconnected(_)) {
+                    continue;
+                }
                 let n = self.dropped.fetch_add(1, Ordering::Relaxed);
                 if n.is_multiple_of(100) {
                     log::warn!(
@@ -279,13 +334,133 @@ impl Registry {
         m.command(ctx, method, args)
     }
 
+    /// Wait until every module handled its queued events, at most `limit`.
+    /// Returns false when time ran out. Polls only while it waits.
+    pub fn flush(&self, limit: Duration) -> bool {
+        let until = std::time::Instant::now() + limit;
+        loop {
+            let busy = self
+                .queues()
+                .values()
+                .any(|(_, n)| n.load(Ordering::Acquire) > 0);
+            if !busy {
+                return true;
+            }
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// App exit: let modules finish their queued events (History writes the
+    /// last entry), then shut them down.
     pub fn shutdown_all(&self) {
         let Some(ctx) = self.ctx.get() else { return };
+        if !self.flush(SHUTDOWN_FLUSH) {
+            log::warn!("modules: events still queued at exit, shutting down anyway");
+        }
         for m in &self.modules {
             if self.is_active(m.name()) {
                 self.stop(m, ctx);
             }
         }
+    }
+
+    /// The bus the registry was started with.
+    pub fn bus(&self) -> Option<Arc<EventBus>> {
+        self.ctx.get().map(|c| c.bus.clone())
+    }
+
+    /// Tray entries of enabled modules, with the module name for the click.
+    pub fn tray_items(&self) -> Vec<(&'static str, TrayItem)> {
+        let Some(ctx) = self.ctx.get() else {
+            return Vec::new();
+        };
+        self.modules
+            .iter()
+            .filter(|m| self.is_active(m.name()))
+            .flat_map(|m| m.tray_items(ctx).into_iter().map(|i| (m.name(), i)))
+            .collect()
+    }
+
+    /// Enabled text stages in run order: `stage_order`, then `all()` order.
+    fn stages_in_order(&self) -> Vec<(Arc<dyn Module>, Duration)> {
+        let mut v: Vec<_> = self
+            .modules
+            .iter()
+            .filter(|m| self.is_active(m.name()))
+            .filter_map(|m| m.text_stage().map(|d| (m.clone(), d)))
+            .collect();
+        v.sort_by_key(|(m, _)| m.stage_order());
+        v
+    }
+
+    /// Run the stages and say what each did.
+    pub fn run_traced(&self, text: &str) -> (String, Vec<StageTrace>) {
+        let mut traces = Vec::new();
+        let Some(ctx) = self.ctx.get() else {
+            return (text.to_string(), traces);
+        };
+        let mut current = text.to_string();
+        for (m, deadline) in self.stages_in_order() {
+            let t = std::time::Instant::now();
+            let trace = |outcome| StageTrace {
+                module: m.name(),
+                ms: (t.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
+                outcome,
+            };
+            let Some(running) = self.stage_begin(m.name()) else {
+                traces.push(trace("skipped"));
+                continue;
+            };
+            let (tx, rx) = channel();
+            let (m2, ctx2, input) = (m.clone(), ctx.clone(), current.clone());
+            let flag = running.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("stage-{}", m.name()))
+                .spawn(move || {
+                    let _ = tx.send(m2.transform_text(&ctx2, &input));
+                    flag.store(false, Ordering::Release);
+                });
+            if let Err(e) = spawned {
+                running.store(false, Ordering::Release);
+                log::error!("module {}: cannot spawn the stage ({e})", m.name());
+                traces.push(trace("error"));
+                continue;
+            }
+            let result = rx.recv_timeout(deadline);
+            self.stage_end(m.name(), result.is_err());
+            let outcome = match result {
+                Ok(Ok(out)) if !out.trim().is_empty() => {
+                    let changed = out != current;
+                    current = out;
+                    if changed {
+                        "changed"
+                    } else {
+                        "unchanged"
+                    }
+                }
+                Ok(Ok(_)) => {
+                    log::warn!("module {}: empty result, keeping text", m.name());
+                    "error"
+                }
+                Ok(Err(e)) => {
+                    log::warn!("module {}: {e}, keeping text", m.name());
+                    "error"
+                }
+                Err(_) => {
+                    log::warn!(
+                        "module {}: missed its {} ms deadline, keeping text",
+                        m.name(),
+                        deadline.as_millis()
+                    );
+                    "missed"
+                }
+            };
+            traces.push(trace(outcome));
+        }
+        (current, traces)
     }
 
     /// Decide whether a stage runs now; returns its "running" flag if so.
@@ -325,54 +500,17 @@ impl Registry {
 
 impl TextStages for Registry {
     fn has_stage(&self) -> bool {
-        self.modules
+        !self.stages_in_order().is_empty()
+    }
+
+    fn visible_stage(&self) -> bool {
+        self.stages_in_order()
             .iter()
-            .any(|m| m.text_stage().is_some() && self.is_active(m.name()))
+            .any(|(m, _)| !m.silent_stage())
     }
 
     fn run(&self, text: &str) -> String {
-        let Some(ctx) = self.ctx.get() else {
-            return text.to_string();
-        };
-        let mut current = text.to_string();
-        for m in &self.modules {
-            let Some(deadline) = m.text_stage() else {
-                continue;
-            };
-            if !self.is_active(m.name()) {
-                continue;
-            }
-            let Some(running) = self.stage_begin(m.name()) else {
-                continue;
-            };
-            let (tx, rx) = channel();
-            let (m2, ctx2, input) = (m.clone(), ctx.clone(), current.clone());
-            let flag = running.clone();
-            let spawned = std::thread::Builder::new()
-                .name(format!("stage-{}", m.name()))
-                .spawn(move || {
-                    let _ = tx.send(m2.transform_text(&ctx2, &input));
-                    flag.store(false, Ordering::Release);
-                });
-            if let Err(e) = spawned {
-                running.store(false, Ordering::Release);
-                log::error!("module {}: cannot spawn the stage ({e})", m.name());
-                continue;
-            }
-            let result = rx.recv_timeout(deadline);
-            self.stage_end(m.name(), result.is_err());
-            match result {
-                Ok(Ok(out)) if !out.trim().is_empty() => current = out,
-                Ok(Ok(_)) => log::warn!("module {}: empty result, keeping text", m.name()),
-                Ok(Err(e)) => log::warn!("module {}: {e}, keeping text", m.name()),
-                Err(_) => log::warn!(
-                    "module {}: missed its {} ms deadline, keeping text",
-                    m.name(),
-                    deadline.as_millis()
-                ),
-            }
-        }
-        current
+        self.run_traced(text).0
     }
 
     fn engine_prompt(&self) -> Option<String> {
@@ -585,6 +723,97 @@ mod tests {
         assert_eq!(r.engine_prompt().as_deref(), Some("Trispr Codex"));
         r.shutdown_all();
         assert_eq!(r.engine_prompt(), None);
+    }
+
+    /// A stage with a fixed order and kind that appends its tag.
+    struct Tag(&'static str, i32, bool);
+    impl Module for Tag {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn default_enabled(&self) -> bool {
+            true
+        }
+        fn text_stage(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+        fn stage_order(&self) -> i32 {
+            self.1
+        }
+        fn silent_stage(&self) -> bool {
+            self.2
+        }
+        fn transform_text(&self, _: &ModuleContext, t: &str) -> Result<String, String> {
+            Ok(format!("{t}>{}", self.0))
+        }
+        fn tray_items(&self, _: &ModuleContext) -> Vec<TrayItem> {
+            vec![TrayItem {
+                label: format!("{} item", self.0),
+                checked: Some(self.2),
+                method: "x".into(),
+                args: Value::Null,
+            }]
+        }
+    }
+
+    fn tagged(mods: Vec<Arc<dyn Module>>) -> Arc<Registry> {
+        let r = Registry::new(mods);
+        r.start(ModuleContext {
+            app: None,
+            settings: Arc::new(SettingsStore::in_memory(Settings::default())),
+            bus: Arc::new(EventBus::default()),
+            data_dir: std::env::temp_dir(),
+        });
+        r
+    }
+
+    #[test]
+    fn stage_order_beats_list_position() {
+        // Listed refinement first, vocab second: vocab still runs first.
+        let r = tagged(vec![
+            Arc::new(Tag("refinement", 0, false)),
+            Arc::new(Tag("vocab", -10, true)),
+        ]);
+        let (out, traces) = r.run_traced("t");
+        assert_eq!(out, "t>vocab>refinement");
+        let names: Vec<_> = traces.iter().map(|t| (t.module, t.outcome)).collect();
+        assert_eq!(names, vec![("vocab", "changed"), ("refinement", "changed")]);
+    }
+
+    #[test]
+    fn silent_stage_alone_is_not_visible() {
+        let r = tagged(vec![Arc::new(Tag("vocab", -10, true))]);
+        assert!(r.has_stage());
+        assert!(!r.visible_stage());
+        let r = tagged(vec![
+            Arc::new(Tag("vocab", -10, true)),
+            Arc::new(Tag("refinement", 0, false)),
+        ]);
+        assert!(r.visible_stage());
+    }
+
+    #[test]
+    fn tray_items_come_from_enabled_modules() {
+        let r = tagged(vec![Arc::new(Tag("vad", 0, true))]);
+        let items = r.tray_items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].0, "vad");
+        r.shutdown_all();
+        assert!(r.tray_items().is_empty());
+    }
+
+    #[test]
+    fn flush_waits_for_queued_events() {
+        let (r, m, bus) = counted(1000, 0, true);
+        bus.publish(Event::SettingsChanged);
+        bus.publish(Event::SettingsChanged);
+        assert!(!r.flush(Duration::from_millis(100)), "still working");
+        assert!(r.flush(Duration::from_secs(3)));
+        assert_eq!(m.events.load(Ordering::SeqCst), 2);
+        // Exit flushes before shutdown.
+        bus.publish(Event::SettingsChanged);
+        r.shutdown_all();
+        assert_eq!(m.events.load(Ordering::SeqCst), 3);
     }
 
     #[test]
