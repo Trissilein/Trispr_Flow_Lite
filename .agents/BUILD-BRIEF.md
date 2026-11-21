@@ -77,4 +77,15 @@ If the hand-back is refused, send the report with SendMessage to "main".
 
 ## Findings (append after each wave)
 
-- (none yet)
+Wave 1 (accepted by the orchestrator 2026-11-21: `npm run check` exit 0, 53 tests per feature set, self-test hits the JFK sentence):
+
+- One command for everything: `npm run check` (build, typecheck, fmt, clippy for both feature sets, tests). Use it as proof.
+- The frontend is embedded at compile time. Always `npm run build` before `cargo build`, or the exe carries an old `dist/`.
+- Never create a window from a sync Tauri command (deadlock on Windows). Use `async` commands.
+- Module commands go through the generic `module_call`; do not add Tauri commands, do not touch `generate_handler!`, `build.rs` or the core capability file.
+- `Ctrl+Alt+Space` is taken on the home PC. Probe hotkey candidates with `RegisterHotKey` before choosing a default.
+- A Tauri app owns two 16x16 `WS_VISIBLE` message windows (`Tao Thread Event Target`, `<identifier>-siw`). A "no visible window" check must exclude them by class.
+- With `windows_subsystem = "windows"` console output needs `AttachConsole(ATTACH_PARENT_PROCESS)`; the self-test does that.
+- First Vulkan request after a cold driver shader cache took 2.8 s instead of 0.1 s. The engine sends a warm-up request at start. Compare first-request times only after one warmed run.
+- Run the app for tests with `TFL_DATA_DIR` pointing into the scratchpad, never the real data folder. End it with `trispr-flow-lite.exe --quit`.
+- A test once overwrote the user's clipboard. Any test or run that touches the clipboard must snapshot and restore it.
