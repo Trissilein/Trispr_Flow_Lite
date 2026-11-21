@@ -4499,6 +4499,7 @@ dependencies = [
  "tauri-plugin-global-shortcut",
  "tauri-plugin-single-instance",
  "ureq",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
 ]
 

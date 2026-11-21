@@ -14,7 +14,8 @@ overlay = []
 refinement = []
 vad = []
 history = []
-vocab = []
+# vocab: `windows` (COM UI Automation + keyboard hook, only for the learning window).
+vocab = ["dep:windows"]
 live_transcript = []
 updater = []
 
@@ -44,6 +45,14 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Ole",
   "Win32_System_Threading",
   "Win32_UI_Input_KeyboardAndMouse",
+] }
+# vocab only: UI Automation interfaces are COM and not in windows-sys. Same
+# version Tauri already locks (0.62.2), so nothing new is downloaded.
+windows = { version = "0.62", optional = true, features = [
+  "Win32_System_Com",
+  "Win32_System_Threading",
+  "Win32_UI_Accessibility",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]
