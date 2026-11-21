@@ -77,6 +77,12 @@ impl ModuleContext {
         self.bus.handles().map(|h| h.capture.clone())
     }
 
+    /// The prompt every dictation request gets (vocabulary terms of enabled
+    /// modules), so a preview request can use the same one.
+    pub fn engine_prompt(&self) -> Option<String> {
+        self.bus.stages().and_then(|s| s.engine_prompt())
+    }
+
     /// The user's Documents folder (Windows Known Folder, follows OneDrive
     /// redirection); `<data>\exports` when there is none.
     pub fn documents_dir(&self) -> PathBuf {
@@ -218,6 +224,7 @@ impl Registry {
         }
         let _ = ctx.settings.save();
         let bus = ctx.bus.clone();
+        bus.set_stages(self.clone());
         let _ = self.ctx.set(ctx);
         let me = self.clone();
         bus.subscribe(move |e| me.dispatch(e));
@@ -800,6 +807,20 @@ mod tests {
         assert_eq!(items[0].0, "vad");
         r.shutdown_all();
         assert!(r.tray_items().is_empty());
+    }
+
+    #[test]
+    fn context_offers_the_joined_engine_prompt() {
+        let (r, _, bus) = counted(1000, 0, false);
+        let ctx = ModuleContext {
+            app: None,
+            settings: Arc::new(SettingsStore::in_memory(Settings::default())),
+            bus,
+            data_dir: std::env::temp_dir(),
+        };
+        assert_eq!(ctx.engine_prompt().as_deref(), Some("Trispr Codex"));
+        r.shutdown_all();
+        assert_eq!(ctx.engine_prompt(), None);
     }
 
     #[test]

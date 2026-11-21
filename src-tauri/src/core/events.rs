@@ -2,6 +2,7 @@
 //! The frontend receives every event on one channel, `FRONTEND_EVENT`.
 
 use crate::core::pipeline::PipelineState;
+use crate::core::pipeline::TextStages;
 use crate::core::CoreHandles;
 use serde::Serialize;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -68,6 +69,9 @@ pub struct EventBus {
     /// (`ModuleContext::pipeline()` and friends). Unset in tests and the
     /// self-test.
     handles: OnceLock<CoreHandles>,
+    /// The module hooks (registry), so a module can ask for the joined
+    /// engine prompt (`ModuleContext::engine_prompt`).
+    stages: OnceLock<Arc<dyn TextStages>>,
 }
 
 impl EventBus {
@@ -77,6 +81,14 @@ impl EventBus {
 
     pub fn handles(&self) -> Option<&CoreHandles> {
         self.handles.get()
+    }
+
+    pub fn set_stages(&self, stages: Arc<dyn TextStages>) {
+        let _ = self.stages.set(stages);
+    }
+
+    pub fn stages(&self) -> Option<&Arc<dyn TextStages>> {
+        self.stages.get()
     }
 
     pub fn subscribe(&self, f: impl Fn(&Event) + Send + Sync + 'static) {
