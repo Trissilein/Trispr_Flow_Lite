@@ -1,7 +1,7 @@
 // Settings state of the window: the last stored settings, the controls that
 // show them, and the one save path (merge patch, errors shown at the field).
 import { getSettings, updateSettings } from "../core/ipc";
-import type { Settings } from "../core/types";
+import type { FieldError, Settings } from "../core/types";
 import { errText } from "./dom";
 
 type Sync = (s: Settings) => void;
@@ -38,13 +38,21 @@ export async function reload(): Promise<void> {
   apply(await getSettings());
 }
 
-/** Save a merge patch right away. On failure nothing changed: show the error at `key` and restore the controls. */
+/** Row that shows an error for `field` ("modules.vad.enabled" belongs to the switch of that module). */
+function slotFor(field: string | null | undefined, fallback: string): string {
+  if (field && errSlots.has(field)) return field;
+  const mod = /^modules\.([^.]+)/.exec(field ?? "");
+  return mod ? `module:${mod[1]}` : fallback;
+}
+
+/** Save a merge patch right away. On failure nothing changed: show the error at its field (else at `key`) and restore the controls. */
 export async function save(patch: Record<string, unknown>, key: string): Promise<void> {
   try {
     apply(await updateSettings(patch));
     setError(key, null);
   } catch (e) {
-    setError(key, errText(e));
+    const err = (typeof e === "object" && e ? e : {}) as Partial<FieldError>;
+    setError(slotFor(err.field, key), errText(e));
     apply(current);
   }
 }

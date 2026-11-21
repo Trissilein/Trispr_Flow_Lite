@@ -42,8 +42,14 @@ export interface HotkeyField {
   show(value: string): void;
 }
 
-/** `onPick` returns after saving; the field shows the stored value again via `show`. */
-export function hotkeyField(id: string, onPick: (combo: string) => void, onReject: (msg: string) => void): HotkeyField {
+/** `onPick` gets a combination that passed the client check (the caller probes and saves it, the field then shows the stored value via `show`).
+ * `onCapture(true)` fires when recording starts, `onCapture(false)` however it ends (key, Esc, blur). */
+export function hotkeyField(
+  id: string,
+  onPick: (combo: string) => void,
+  onReject: (msg: string) => void,
+  onCapture: (on: boolean) => void,
+): HotkeyField {
   let value = "";
   let capturing = false;
   const button = h("button", { type: "button", id, class: "keys" });
@@ -59,6 +65,7 @@ export function hotkeyField(id: string, onPick: (combo: string) => void, onRejec
   };
   const stop = (): void => {
     capturing = false;
+    onCapture(false);
     button.classList.remove("recording");
     render(value.split("+"));
   };
@@ -66,6 +73,7 @@ export function hotkeyField(id: string, onPick: (combo: string) => void, onRejec
   button.addEventListener("click", () => {
     if (capturing) return;
     capturing = true;
+    onCapture(true);
     onReject("");
     button.classList.add("recording");
     render([], "Press keys");

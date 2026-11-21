@@ -27,8 +27,12 @@ export function h<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
-/** Error from `invoke` arrives as a string; keep the text, drop noise. */
-export const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+/** Text of whatever `invoke` rejected with: a string, an Error or `{ message }`. Never "[object Object]". */
+export function errText(e: unknown): string {
+  if (typeof e === "string") return e;
+  const m = (e as { message?: unknown } | null)?.message;
+  return typeof m === "string" ? m : "Unknown error";
+}
 
 /** "snake_name" -> "Snake name". */
 export const titleCase = (s: string): string => {
