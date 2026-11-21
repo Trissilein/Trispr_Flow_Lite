@@ -3,3 +3,4 @@ dist/
 target/
 .env.local
 spikes/
+src-tauri/gen/
