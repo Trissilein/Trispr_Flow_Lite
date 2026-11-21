@@ -1,15 +1,901 @@
-//! Stub registered in wave 3; the updater agent owns this folder and `src/modules/updater/`.
+//! Components: speech engine, models and the refinement runtime, installed
+//! and kept current from `components/manifest.json` (docs/TECH-CHECK.md T11).
+//! Default ON: without it a fresh machine has no way to the engine. Off,
+//! or removed from the build, the manual paths in settings still work.
+//!
+//! When it works (no timer at idle):
+//! - App start: one check (manifest, GPU, installed versions).
+//! - Later checks only when the last one is a day old, decided on an event
+//!   that happens anyway (a dictation ending, the engine stopping, a
+//!   settings change). A PC that dictates daily is checked daily; one that
+//!   sits idle does nothing.
+//! - Switching a module on that needs components (refinement) installs them.
+//! - The first install of the speech engine and model waits for the user's
+//!   click on "Download" (setup card), because it is 1.6 GB.
+//!
+//! Downloaded versions are switched in only while the pipeline is idle and
+//! the engine is stopped: on the engine's own stop event, or at once when
+//! the user asked (then the idle engine is stopped first).
+//!
+//! `module_call` methods: `status`, `check`, `install`, `cancel`,
+//! `opt_in {id, on}`, `rollback {id}`.
+//!
+//! Test hooks: `TFL_MANIFEST` (path or URL of a dev manifest that may use
+//! `file://`), `TFL_UPDATER_AUTO=1` (start installs what setup needs, as if
+//! the user clicked Download).
 
-use super::Module;
+mod fetch;
+mod gpu;
+mod install;
+mod manifest;
+
+use super::{Module, ModuleContext};
+use crate::core::events::Event;
+use crate::core::pipeline::PipelineState;
+use install::{Layout, State};
+use manifest::{Component, Manifest, Source};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const NAME: &str = "updater";
+const DAY_MS: u64 = 24 * 3600 * 1000;
+/// Frontend channel for status and progress.
+const EVENT: &str = "tfl:updater";
+/// Manifest in the public releases repository (T9). `None` until it exists:
+/// then the manifest built into the exe is the only source.
+const MANIFEST_URL: Option<&str> = None;
+
+#[derive(Clone, Debug, Default, Serialize)]
+struct Live {
+    /// `idle`, `checking`, `downloading`, `testing`.
+    phase: &'static str,
+    title: String,
+    done: u64,
+    total: u64,
+    error: Option<String>,
+    note: Option<String>,
+}
+
+#[derive(Default)]
+struct Runtime {
+    busy: AtomicBool,
+    cancel: AtomicBool,
+    last_check_ms: AtomicU64,
+    has_pending: AtomicBool,
+    live: Mutex<Live>,
+    manifest: Mutex<Option<(Manifest, Source)>>,
+    gpu: Mutex<Option<gpu::Gpu>>,
+    last_emit: Mutex<Option<Instant>>,
+}
+
+fn rt() -> &'static Runtime {
+    static R: OnceLock<Runtime> = OnceLock::new();
+    R.get_or_init(Runtime::default)
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn embedded() -> Manifest {
+    manifest::parse(manifest::EMBEDDED, Source::Embedded).expect("tested in manifest::tests")
+}
+
+/// The manifest to follow. `network`: also ask the releases repository.
+/// Any failure falls back to the embedded one and says why.
+fn load_manifest(st: &mut State, network: bool) -> (Manifest, Source, Option<String>) {
+    let base = embedded();
+    let (url, source) = match std::env::var("TFL_MANIFEST") {
+        Ok(u) if !u.trim().is_empty() => (u, Source::Dev),
+        _ => match MANIFEST_URL {
+            Some(u) if network => (u.to_string(), Source::Remote),
+            _ => return (base, Source::Embedded, None),
+        },
+    };
+    let got = fetch::fetch_text(&url).and_then(|text| {
+        if let (Some(key), Source::Remote) = (manifest::PUBLIC_KEY, source) {
+            let sig = fetch::fetch_text(&format!("{url}.minisig"))?;
+            manifest::verify_signature(key, text.as_bytes(), &sig)?;
+        }
+        let m = manifest::parse(&text, source)?;
+        manifest::check_sequence(m.sequence, base.sequence, st.last_sequence)?;
+        Ok(m)
+    });
+    match got {
+        Ok(m) => {
+            st.last_sequence = st.last_sequence.max(m.sequence);
+            (m, source, None)
+        }
+        Err(e) => {
+            log::warn!("updater: {e}; using the built-in manifest");
+            (
+                base,
+                Source::Embedded,
+                Some(format!("Manifest not loaded: {e}")),
+            )
+        }
+    }
+}
+
+fn current_manifest() -> (Manifest, Source) {
+    lock(&rt().manifest).clone().unwrap_or_else(|| {
+        let (m, s, _) = load_manifest(&mut State::default(), false);
+        (m, s)
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct Item {
+    id: String,
+    title: String,
+    version: String,
+    installed: Option<String>,
+    /// `current`, `update`, `unsafe`, `missing`, `pending`, `failed`, `external`,
+    /// `unavailable`, `blocked`, `off`.
+    state: &'static str,
+    reason: Option<String>,
+    size: u64,
+    when: String,
+}
+
+fn needed(c: &Component, st: &State, s: &crate::core::settings::Settings) -> bool {
+    match c.when.as_str() {
+        "always" => true,
+        "opt_in" => st.opt_in.contains(&c.id),
+        w => w
+            .strip_prefix("module:")
+            .is_some_and(|m| s.module_enabled(m, false)),
+    }
+}
+
+/// A path outside our folder already serves this component (manual
+/// setting, env variable or the development default).
+fn external(c: &Component, l: &Layout, s: &crate::core::settings::Settings) -> bool {
+    let core = crate::core::engine::resolve_paths(s);
+    let v = serde_json::to_value(s).unwrap_or(Value::Null);
+    !c.provides.is_empty()
+        && c.provides.iter().all(|p| {
+            let path = match p.setting.as_str() {
+                "engine_dir" => Some(core.exe.clone()),
+                "model_path" => Some(core.model.clone()),
+                other => install::get_path(&v, other)
+                    .and_then(Value::as_str)
+                    .map(std::path::PathBuf::from),
+            };
+            path.is_some_and(|p| p.exists() && !l.owns(&p))
+        })
+}
+
+/// Requirements with the compute capability read only when it can matter.
+fn meets(c: &Component, g: &gpu::Gpu) -> Result<(), String> {
+    let r = &c.requires;
+    if r.min_compute_capability.is_none() {
+        return gpu::meets(r, g);
+    }
+    let without = manifest::Requires {
+        min_compute_capability: None,
+        ..r.clone()
+    };
+    gpu::meets(&without, g)?;
+    static CC: OnceLock<Option<(i32, i32)>> = OnceLock::new();
+    let g2 = gpu::Gpu {
+        compute_capability: *CC.get_or_init(gpu::compute_capability),
+        ..g.clone()
+    };
+    gpu::meets(r, &g2)
+}
+
+fn plan(
+    m: &Manifest,
+    st: &State,
+    l: &Layout,
+    s: &crate::core::settings::Settings,
+    g: &gpu::Gpu,
+) -> Vec<Item> {
+    m.components
+        .iter()
+        .map(|c| {
+            let installed = l
+                .active_dir(st, &c.id)
+                .map(|_| st.active[&c.id].version.clone());
+            let need = needed(c, st, s);
+            let mut reason = None;
+            let state = if !need {
+                "off"
+            } else if st.pending.get(&c.id) == Some(&c.version) {
+                "pending"
+            } else if let Err(r) = meets(c, g) {
+                reason = Some(r);
+                "blocked"
+            } else if st.failed.get(&c.id) == Some(&c.version)
+                && installed.as_ref() != Some(&c.version)
+            {
+                reason = Some(format!("{} failed its self-test", c.version));
+                "failed"
+            } else {
+                match &installed {
+                    Some(v) if *v == c.version => "current",
+                    Some(v) if manifest::compare_versions(v, &c.min_safe_version).is_lt() => {
+                        "unsafe"
+                    }
+                    Some(_) if c.available => "update",
+                    Some(_) => "current",
+                    None if external(c, l, s) => "external",
+                    None if !c.available => "unavailable",
+                    None => "missing",
+                }
+            };
+            Item {
+                id: c.id.clone(),
+                title: c.title.clone(),
+                version: c.version.clone(),
+                installed,
+                state,
+                reason,
+                size: c.files.iter().map(|f| f.size).sum(),
+                when: c.when.clone(),
+            }
+        })
+        .collect()
+}
+
+/// What a run installs: updates always, missing module components (the
+/// user switched the module on), missing setup components only on `install`,
+/// a version that failed its self-test only when the user asked.
+fn to_install(items: &[Item], install: bool, asked: bool) -> Vec<String> {
+    items
+        .iter()
+        .filter(|i| match i.state {
+            "update" | "unsafe" => true,
+            "failed" => asked,
+            "missing" => install || i.when != "always",
+            _ => false,
+        })
+        .map(|i| i.id.clone())
+        .collect()
+}
+
+fn gpu_now(refresh: bool) -> gpu::Gpu {
+    let mut g = lock(&rt().gpu);
+    if refresh || g.is_none() {
+        *g = Some(gpu::detect());
+    }
+    g.clone().unwrap_or_default()
+}
+
+fn set_live(ctx: &ModuleContext, f: impl FnOnce(&mut Live), force: bool) {
+    f(&mut lock(&rt().live));
+    let mut last = lock(&rt().last_emit);
+    if force || last.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
+        *last = Some(Instant::now());
+        drop(last);
+        if let Some(app) = &ctx.app {
+            use tauri::Emitter;
+            let _ = app.emit(EVENT, status(ctx));
+        }
+    }
+}
+
+/// Pipeline idle and the engine stopped. `interactive`: stop an idle engine.
+fn swap_allowed(ctx: &ModuleContext, interactive: bool) -> bool {
+    if ctx
+        .pipeline()
+        .is_some_and(|p| p.state() != PipelineState::Idle)
+    {
+        return false;
+    }
+    match ctx.engine() {
+        Some(e) if e.is_running() => {
+            if interactive && e.is_idle() {
+                e.stop();
+                true
+            } else {
+                false
+            }
+        }
+        _ => true,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Job {
+    /// Startup, daily or settings change: updates and module components.
+    Check,
+    /// The user asked ("Check now"): the same, and an idle engine is stopped.
+    CheckNow,
+    /// "Download" on the setup card: also the missing setup components.
+    Install,
+    /// Only switch in what is pending.
+    Activate,
+}
+
+fn spawn(ctx: &ModuleContext, job: Job) {
+    if rt().busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    rt().cancel.store(false, Ordering::Relaxed);
+    let ctx = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("updater".into())
+        .spawn(move || {
+            run(&ctx, job);
+            rt().busy.store(false, Ordering::Release);
+            set_live(&ctx, |l| l.phase = "idle", true);
+        });
+    if spawned.is_err() {
+        rt().busy.store(false, Ordering::Release);
+    }
+}
+
+fn run(ctx: &ModuleContext, job: Job) {
+    let l = Layout::new(&ctx.data_dir);
+    let mut st = l.load();
+    if job != Job::Activate {
+        set_live(
+            ctx,
+            |x| {
+                *x = Live {
+                    phase: "checking",
+                    ..Live::default()
+                };
+            },
+            true,
+        );
+        let (m, src, note) = load_manifest(&mut st, true);
+        *lock(&rt().manifest) = Some((m, src));
+        st.last_check_ms = now_ms();
+        rt().last_check_ms
+            .store(st.last_check_ms, Ordering::Relaxed);
+        let _ = l.save(&st);
+        set_live(ctx, |x| x.note = note, false);
+    }
+    let (m, _) = current_manifest();
+    let items = plan(
+        &m,
+        &st,
+        &l,
+        &ctx.settings.get(),
+        &gpu_now(job != Job::Activate),
+    );
+    let todo = if job == Job::Activate {
+        Vec::new()
+    } else {
+        to_install(&items, job == Job::Install, job != Job::Check)
+    };
+    for c in m.components.iter().filter(|c| todo.contains(&c.id)) {
+        set_live(
+            ctx,
+            |x| {
+                x.phase = "downloading";
+                x.title = c.title.clone();
+                x.done = 0;
+                x.total = c.files.iter().map(|f| f.size).sum();
+            },
+            true,
+        );
+        match install::prepare(c, &l, &rt().cancel, &mut |done, total| {
+            set_live(ctx, |x| (x.done, x.total) = (done, total), false)
+        }) {
+            Ok(_) => {
+                let mut st = l.load();
+                st.pending.insert(c.id.clone(), c.version.clone());
+                let _ = l.save(&st);
+                rt().has_pending.store(true, Ordering::Relaxed);
+                log::info!("updater: {} {} downloaded and unpacked", c.id, c.version);
+            }
+            Err(e) => {
+                log::warn!("updater: {}: {e}", c.id);
+                set_live(ctx, |x| x.error = Some(format!("{}: {e}", c.title)), true);
+                if rt().cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+        }
+    }
+    activate_pending(ctx, &m, &l, job != Job::Check && job != Job::Activate);
+    if job == Job::Install || job == Job::CheckNow {
+        log::info!("updater: done");
+    }
+}
+
+/// Test and switch in every pending version, in manifest order, each one
+/// only while swapping is allowed.
+fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: bool) {
+    for c in &m.components {
+        let st = l.load();
+        if st.pending.get(&c.id) != Some(&c.version) {
+            continue;
+        }
+        if !swap_allowed(ctx, interactive) {
+            log::info!(
+                "updater: {} {} waits until dictation is idle",
+                c.id,
+                c.version
+            );
+            return;
+        }
+        let dir = l.version_dir(&c.id, &c.version);
+        set_live(
+            ctx,
+            |x| {
+                x.phase = "testing";
+                x.title = c.title.clone();
+            },
+            true,
+        );
+        let r = install::test(c, &dir, &ctx.settings.get(), &ctx.data_dir.join("logs"))
+            .and_then(|()| install::activate(c, l, &ctx.settings));
+        match r {
+            Ok(kept) if !kept.is_empty() => set_live(
+                ctx,
+                |x| {
+                    x.note = Some(format!(
+                        "{} installed; your own path for {} was kept.",
+                        c.title,
+                        kept.join(", ")
+                    ))
+                },
+                true,
+            ),
+            Ok(_) => {}
+            Err(e) => {
+                let mut st = l.load();
+                st.pending.remove(&c.id);
+                st.failed.insert(c.id.clone(), c.version.clone());
+                let _ = l.save(&st);
+                set_live(ctx, |x| x.error = Some(e), true);
+            }
+        }
+    }
+    rt().has_pending
+        .store(!l.load().pending.is_empty(), Ordering::Relaxed);
+}
+
+/// Bring settings in line with `state.json` (a crash between the two, an
+/// opt-out) and remove leftovers of interrupted runs. When two active
+/// components provide the same setting, the later one in the manifest wins
+/// (CUDA after Vulkan).
+fn reconcile(ctx: &ModuleContext) {
+    let l = Layout::new(&ctx.data_dir);
+    let st = l.load();
+    let (m, _) = current_manifest();
+    let s = ctx.settings.get();
+    let live: Vec<&Component> = m
+        .components
+        .iter()
+        .filter(|c| needed(c, &st, &s) && l.active_dir(&st, &c.id).is_some())
+        .collect();
+    for (i, c) in live.iter().enumerate() {
+        let later = &live[i + 1..];
+        let shadowed = c.provides.iter().all(|p| {
+            later
+                .iter()
+                .any(|o| o.provides.iter().any(|q| q.setting == p.setting))
+        });
+        if shadowed && !c.provides.is_empty() {
+            continue;
+        }
+        let mut c2 = (*c).clone();
+        c2.version = st.active[&c.id].version.clone();
+        let dir = l.version_dir(&c.id, &c2.version);
+        if let Err(e) = install::apply_settings(&c2, &dir, &l, &ctx.settings) {
+            log::warn!("updater: {}: {e}", c.id);
+        }
+    }
+    for c in &m.components {
+        install::cleanup(&l, &c.id, &st);
+    }
+    rt().last_check_ms
+        .store(st.last_check_ms, Ordering::Relaxed);
+    rt().has_pending
+        .store(!st.pending.is_empty(), Ordering::Relaxed);
+}
+
+fn status(ctx: &ModuleContext) -> Value {
+    let l = Layout::new(&ctx.data_dir);
+    let st = l.load();
+    let s = ctx.settings.get();
+    let (m, src) = current_manifest();
+    let g = gpu_now(false);
+    let items = plan(&m, &st, &l, &s, &g);
+    let live = lock(&rt().live).clone();
+    let setup_needed =
+        crate::core::engine::check_paths(&crate::core::engine::resolve_paths(&s)).is_err();
+    let setup: Vec<&Item> = items
+        .iter()
+        .filter(|i| i.when == "always" && i.state != "current" && i.state != "external")
+        .collect();
+    let setup_size: u64 = setup
+        .iter()
+        .filter(|i| i.state == "missing")
+        .map(|i| i.size)
+        .sum();
+    // Shown only when the pack is published and card and driver fit.
+    let cuda = m
+        .components
+        .iter()
+        .find(|c| c.when == "opt_in" && c.available && meets(c, &g).is_ok());
+    let line = status_line(&live, setup_needed, &setup, &items);
+    json!({
+        "line": line,
+        "busy": rt().busy.load(Ordering::Relaxed),
+        "live": live,
+        "setup_needed": setup_needed,
+        "setup_ready": setup_needed && !setup.is_empty() && setup.iter().all(|i| i.state == "missing" || i.state == "pending"),
+        "setup_size": setup_size,
+        "components": items,
+        "cuda_offer": cuda.map(|c| json!({
+            "id": c.id, "title": c.title, "text": c.offer, "size": c.files.iter().map(|f| f.size).sum::<u64>(),
+            "selected": st.opt_in.contains(&c.id),
+        })),
+        "manifest": { "source": format!("{src:?}").to_lowercase(), "sequence": m.sequence, "signed": manifest::PUBLIC_KEY.is_some() && src == Source::Remote },
+        "trust": if manifest::PUBLIC_KEY.is_some() { "Downloads are checked by signature and checksum." } else { "Downloads are checked by checksum over HTTPS. The component list is not signed yet." },
+        "last_check_ms": st.last_check_ms,
+        "gpu": g,
+    })
+}
+
+fn status_line(live: &Live, setup_needed: bool, setup: &[&Item], items: &[Item]) -> String {
+    match live.phase {
+        "checking" => return "Checking for updates.".into(),
+        "downloading" if live.total > 0 => {
+            return format!(
+                "Downloading {}: {} %.",
+                live.title,
+                live.done * 100 / live.total
+            )
+        }
+        "testing" => return format!("Testing {}.", live.title),
+        _ => {}
+    }
+    if let Some(e) = &live.error {
+        return format!("Error: {e}");
+    }
+    if setup_needed {
+        if let Some(b) = setup.iter().find(|i| i.state == "blocked") {
+            return format!("Setup needed: {}", b.reason.clone().unwrap_or_default());
+        }
+        if setup.iter().any(|i| i.state == "unavailable") {
+            return "Setup needed: the speech engine is not published for download yet. Set its folder by hand.".into();
+        }
+        return "Setup needed: the speech engine and model are not installed.".into();
+    }
+    if let Some(i) = items.iter().find(|i| i.state == "pending") {
+        return format!(
+            "{} {} is ready and is switched in when dictation is idle.",
+            i.title, i.version
+        );
+    }
+    if let Some(i) = items
+        .iter()
+        .find(|i| matches!(i.state, "update" | "unsafe" | "missing"))
+    {
+        return format!("{} {} is waiting to download.", i.title, i.version);
+    }
+    if let Some(i) = items.iter().find(|i| i.state == "failed") {
+        return format!(
+            "{} {} failed its self-test; {} stays active. Check now tries again.",
+            i.title,
+            i.version,
+            i.installed.as_deref().unwrap_or("the previous version")
+        );
+    }
+    if let Some(i) = items.iter().find(|i| i.state == "blocked") {
+        return format!("{}: {}", i.title, i.reason.clone().unwrap_or_default());
+    }
+    "Everything is current.".into()
+}
 
 pub struct Updater;
 
 impl Module for Updater {
     fn name(&self) -> &'static str {
-        "updater"
+        NAME
     }
 
     fn default_enabled(&self) -> bool {
-        false
+        true
     }
+
+    fn init(&self, ctx: &ModuleContext) -> Result<(), String> {
+        // Self-test and unit tests run without the app: no checks there.
+        if ctx.app.is_none() {
+            return Ok(());
+        }
+        reconcile(ctx);
+        let auto = std::env::var_os("TFL_UPDATER_AUTO").is_some();
+        spawn(ctx, if auto { Job::Install } else { Job::Check });
+        Ok(())
+    }
+
+    fn on_event(&self, ctx: &ModuleContext, event: &Event) {
+        if ctx.app.is_none() {
+            return;
+        }
+        let quiet = match event {
+            Event::Engine { running: false } => true,
+            Event::StateChanged { state } => *state == PipelineState::Idle,
+            Event::SettingsChanged => {
+                // A module that needs components was switched on.
+                let l = Layout::new(&ctx.data_dir);
+                let st = l.load();
+                let s = ctx.settings.get();
+                let (m, _) = current_manifest();
+                if plan(&m, &st, &l, &s, &gpu_now(false))
+                    .iter()
+                    .any(|i| i.state == "missing" && i.when.starts_with("module:"))
+                {
+                    spawn(ctx, Job::Check);
+                    return;
+                }
+                true
+            }
+            _ => false,
+        };
+        if !quiet {
+            return;
+        }
+        let day_old = now_ms().saturating_sub(rt().last_check_ms.load(Ordering::Relaxed)) >= DAY_MS;
+        if day_old {
+            spawn(ctx, Job::Check);
+        } else if rt().has_pending.load(Ordering::Relaxed) {
+            spawn(ctx, Job::Activate);
+        }
+    }
+
+    fn command(&self, ctx: &ModuleContext, method: &str, args: Value) -> Result<Value, String> {
+        let l = Layout::new(&ctx.data_dir);
+        match method {
+            "status" => {}
+            "check" => spawn(ctx, Job::CheckNow),
+            "install" => spawn(ctx, Job::Install),
+            "cancel" => rt().cancel.store(true, Ordering::Relaxed),
+            "opt_in" => {
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or("opt_in needs `id`")?;
+                let on = args
+                    .get("on")
+                    .and_then(Value::as_bool)
+                    .ok_or("opt_in needs `on`")?;
+                let mut st = l.load();
+                st.opt_in.retain(|x| x != id);
+                if on {
+                    st.opt_in.push(id.to_string());
+                }
+                l.save(&st)?;
+                if on {
+                    spawn(ctx, Job::CheckNow);
+                } else if swap_allowed(ctx, true) {
+                    // The standard engine takes the settings back.
+                    reconcile(ctx);
+                }
+            }
+            "rollback" => {
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or("rollback needs `id`")?;
+                let (m, _) = current_manifest();
+                let c = m
+                    .components
+                    .iter()
+                    .find(|c| c.id == id)
+                    .ok_or("unknown component")?;
+                if !swap_allowed(ctx, true) {
+                    return Err("Dictation is running; try again when it is done.".into());
+                }
+                install::rollback(c, &l, &ctx.settings)?;
+            }
+            _ => return Err(format!("{NAME}: unknown method '{method}'")),
+        }
+        Ok(status(ctx))
+    }
+
+    fn shutdown(&self, _ctx: &ModuleContext) {
+        rt().cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::events::EventBus;
+    use crate::core::settings::{Settings, SettingsStore};
+    use std::sync::Arc;
+
+    fn ctx(data: &std::path::Path) -> ModuleContext {
+        ModuleContext {
+            app: None,
+            settings: Arc::new(SettingsStore::in_memory(Settings::default())),
+            bus: Arc::new(EventBus::default()),
+            data_dir: data.to_path_buf(),
+        }
+    }
+
+    fn item(id: &str, state: &'static str, when: &str) -> Item {
+        Item {
+            id: id.into(),
+            title: id.into(),
+            version: "1".into(),
+            installed: None,
+            state,
+            reason: None,
+            size: 1,
+            when: when.into(),
+        }
+    }
+
+    #[test]
+    fn default_on_and_quiet_without_the_app() {
+        assert!(Updater.default_enabled());
+        let d = fetch::tests::tmp("quiet");
+        let c = ctx(&d);
+        Updater.init(&c).unwrap();
+        Updater.on_event(&c, &Event::Engine { running: false });
+        Updater.on_event(&c, &Event::SettingsChanged);
+        assert!(!d.join("components").exists(), "no job, nothing written");
+    }
+
+    #[test]
+    fn what_a_run_installs() {
+        let items = vec![
+            item("model", "missing", "always"),
+            item("engine", "update", "always"),
+            item("llama", "missing", "module:refinement"),
+            item("cuda", "unavailable", "opt_in"),
+            item("x", "current", "always"),
+        ];
+        assert_eq!(to_install(&items, false, false), vec!["engine", "llama"]);
+        assert_eq!(
+            to_install(&items, true, true),
+            vec!["model", "engine", "llama"]
+        );
+        let failed = vec![item("engine", "failed", "always")];
+        assert!(
+            to_install(&failed, false, false).is_empty(),
+            "not again on its own"
+        );
+        assert_eq!(
+            to_install(&failed, false, true),
+            vec!["engine"],
+            "again when asked"
+        );
+    }
+
+    #[test]
+    fn plan_of_the_shipped_manifest_on_a_fresh_machine() {
+        let d = fetch::tests::tmp("plan");
+        let l = Layout::new(&d);
+        let m = embedded();
+        // A path that exists nowhere: nothing is "external".
+        let mut s = Settings {
+            engine_dir: Some(r"Z:\none".into()),
+            model_path: Some(r"Z:\none.bin".into()),
+            ..Settings::default()
+        };
+        let g = gpu::Gpu {
+            vulkan: true,
+            ..gpu::Gpu::default()
+        };
+        let items = plan(&m, &State::default(), &l, &s, &g);
+        let st = |id: &str| items.iter().find(|i| i.id == id).unwrap().state;
+        assert_eq!(st("whisper-model-large-v3-turbo"), "missing");
+        assert_eq!(
+            st("whisper-vulkan"),
+            "unavailable",
+            "engine pack not published yet"
+        );
+        assert_eq!(st("whisper-cuda"), "off");
+        assert_eq!(
+            st("llama-server-vulkan"),
+            "off",
+            "refinement is off by default"
+        );
+        // No Vulkan: one clear reason instead of a download.
+        let items = plan(&m, &State::default(), &l, &s, &gpu::Gpu::default());
+        let e = items.iter().find(|i| i.id == "whisper-vulkan").unwrap();
+        assert_eq!(e.state, "blocked");
+        assert!(e.reason.as_ref().unwrap().contains("Vulkan"));
+        // Refinement on: its two components are wanted.
+        s.modules
+            .insert("refinement".into(), json!({"enabled": true}));
+        let items = plan(&m, &State::default(), &l, &s, &g);
+        assert_eq!(
+            items
+                .iter()
+                .find(|i| i.id == "llama-server-vulkan")
+                .unwrap()
+                .state,
+            "missing"
+        );
+    }
+
+    #[test]
+    fn installed_versions_below_min_safe_must_update() {
+        let d = fetch::tests::tmp("unsafe");
+        let l = Layout::new(&d);
+        let mut m = embedded();
+        let c = &mut m.components[0];
+        assert_eq!(c.id, "whisper-model-large-v3-turbo");
+        c.version = "3".into();
+        c.min_safe_version = "2".into();
+        let id = c.id.clone();
+        let mut st = State::default();
+        for (v, want) in [("1", "unsafe"), ("2", "update"), ("3", "current")] {
+            std::fs::create_dir_all(l.version_dir(&id, v)).unwrap();
+            st.active.insert(
+                id.clone(),
+                install::Active {
+                    version: v.into(),
+                    previous: None,
+                },
+            );
+            let items = plan(&m, &st, &l, &Settings::default(), &gpu::Gpu::default());
+            assert_eq!(items[0].state, want, "installed {v}");
+        }
+    }
+
+    #[test]
+    fn status_line_texts() {
+        let live = Live::default();
+        assert_eq!(
+            status_line(&live, false, &[], &[]),
+            "Everything is current."
+        );
+        let u = item("Speech model", "update", "always");
+        assert!(status_line(&live, false, &[], std::slice::from_ref(&u))
+            .contains("waiting to download"));
+        let un = item("engine", "unavailable", "always");
+        assert!(status_line(&live, true, &[&un], &[]).contains("not published"));
+        let busy = Live {
+            phase: "downloading",
+            title: "Model".into(),
+            done: 50,
+            total: 200,
+            ..Live::default()
+        };
+        assert_eq!(
+            status_line(&busy, true, &[], &[]),
+            "Downloading Model: 25 %."
+        );
+    }
+
+    /// Replay through `load_manifest`: an older dev manifest falls back to
+    /// the built-in one; a newer one is taken and remembered.
+    #[test]
+    fn dev_manifest_and_replay() {
+        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let d = fetch::tests::tmp("replay");
+        let mut m = embedded();
+        m.sequence = 0;
+        let old = d.join("old.json");
+        std::fs::write(&old, serde_json::to_string(&m).unwrap()).unwrap();
+        m.sequence = 999;
+        let new = d.join("new.json");
+        std::fs::write(&new, serde_json::to_string(&m).unwrap()).unwrap();
+        let mut st = State::default();
+        std::env::set_var("TFL_MANIFEST", &new);
+        let (got, src, note) = load_manifest(&mut st, true);
+        assert_eq!((got.sequence, src, note), (999, Source::Dev, None));
+        assert_eq!(st.last_sequence, 999);
+        std::env::set_var("TFL_MANIFEST", &old);
+        let (got, src, note) = load_manifest(&mut st, true);
+        assert_eq!((got.sequence, src), (embedded().sequence, Source::Embedded));
+        assert!(note.unwrap().contains("replay"));
+        std::env::remove_var("TFL_MANIFEST");
+    }
+
+    static ENV: Mutex<()> = Mutex::new(());
 }

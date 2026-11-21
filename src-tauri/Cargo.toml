@@ -17,7 +17,22 @@ history = []
 # vocab: `windows` (COM UI Automation + keyboard hook, only for the learning window).
 vocab = ["dep:windows"]
 live_transcript = []
-updater = []
+# updater: zip (unpack packs), sha2 (already in the lock via tauri), native-tls
+# (Windows' own TLS for ureq: system certificate store, no root bundle to keep
+# current), minisign-verify (manifest signature, no dependencies), DXGI and
+# LibraryLoader of the `windows` crate vocab already locks (GPU detection).
+updater = [
+  "dep:zip",
+  "dep:sha2",
+  "dep:native-tls",
+  "dep:minisign-verify",
+  "ureq/native-tls",
+  "ureq/proxy-from-env",
+  "dep:windows",
+  "windows/Win32_Foundation",
+  "windows/Win32_Graphics_Dxgi",
+  "windows/Win32_System_LibraryLoader",
+]
 
 [build-dependencies]
 tauri-build = { version = "=2.7.6", features = [] }
@@ -33,6 +48,10 @@ log = { version = "0.4", features = ["std"] }
 cpal = "0.15"
 hound = "3.5"
 ureq = { version = "2.12", default-features = false, features = ["json"] }
+zip = { version = "9.8", optional = true, default-features = false, features = ["deflate-flate2"] }
+sha2 = { version = "0.10", optional = true }
+native-tls = { version = "0.2", optional = true }
+minisign-verify = { version = "0.3", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
