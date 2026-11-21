@@ -1,0 +1,27 @@
+# CLAUDE.md
+
+Trispr Flow Lite: local dictation for Windows (Tauri 2, Rust backend, plain TypeScript frontend). Read `docs/STATUS.md` first, then `.agents/BUILD-BRIEF.md` (working rules, decisions, findings). Same rules for every agent: see `AGENTS.md`.
+
+## Architecture rules
+
+- `src-tauri/src/core/` is what dictation cannot work without. `src-tauri/src/modules/<name>/` is optional: one Cargo feature plus an `enabled` setting each, one `Module` trait, registered in one place. Core never names a module. `--no-default-features` must still build a working app.
+- Frontend mirrors this: `src/core/`, `src/modules/<name>/`. Module commands go through `module_call`; do not add Tauri commands.
+- No periodic timers at idle. Budgets: Rust 8,000 lines, TypeScript 4,000, stylesheet 800 (`npm run budget`). Add a setting only when a real user needs it.
+- UI strings are English only, sentence case, no emoji.
+
+## Commands
+
+```
+npm run build    # frontend (always before cargo build: dist/ is embedded)
+npm run check    # build + lint + tests; this is the proof
+npm run app      # release exe
+npm run budget   # line counts, report only
+```
+
+Build with `-j 4`. Never `cargo fmt` the whole crate while others work: `rustfmt <own files>`.
+
+## Git
+
+- Branch `build/mvp-1` until main exists. Imperative subject under 72 characters, body says why. Commit only your own paths (`git add <path>`, never `-A`). Pushing is the orchestrator's job.
+- Every user-visible change: a line in `CHANGELOG.md` and a version bump. Keep `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT.md`, `docs/STATUS.md` current.
+- CI runs on pull requests into `main`, pushes to `main` and by hand (Windows minutes cost double in a private repo).
