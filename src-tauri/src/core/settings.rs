@@ -41,6 +41,11 @@ pub struct Settings {
     /// Longest take; a take that reaches it ends as if the key was released.
     pub max_take_s: u32,
     pub accent_color: String,
+    /// Start with Windows (per-user Run entry).
+    pub autostart: bool,
+    /// The first-run card was finished. Until then the settings window opens
+    /// by itself at app start.
+    pub first_run_done: bool,
     pub modules: BTreeMap<String, Value>,
 }
 
@@ -65,6 +70,8 @@ impl Default for Settings {
             // of 48 kHz audio.
             max_take_s: 300,
             accent_color: "#17bedb".into(),
+            autostart: false,
+            first_run_done: false,
             modules: BTreeMap::new(),
         }
     }
@@ -299,7 +306,18 @@ pub fn parse_tolerant(text: &str) -> Option<Settings> {
 }
 
 /// Schema migrations. Schema 1 is the first; later versions add steps here.
-fn migrate(value: Value) -> Value {
+fn migrate(mut value: Value) -> Value {
+    // 0.2.0: the first-run marker moves from the settings window's makeshift
+    // `modules.settings_window.first_run_done` to its own field.
+    let old = value
+        .pointer("/modules/settings_window/first_run_done")
+        .and_then(Value::as_bool);
+    if let (Some(done), Some(obj)) = (old, value.as_object_mut()) {
+        obj.entry("first_run_done").or_insert(Value::Bool(done));
+        if let Some(m) = obj.get_mut("modules").and_then(Value::as_object_mut) {
+            m.remove("settings_window");
+        }
+    }
     value
 }
 
@@ -444,6 +462,18 @@ mod tests {
             .preview(&json!({"modules": {"vad": {"enabled": true, "sensitivity": 3}}}))
             .unwrap();
         assert_eq!(good.check_modules(), Ok(()));
+    }
+
+    #[test]
+    fn old_first_run_marker_is_taken_over() {
+        let s = parse_tolerant(
+            r#"{"modules": {"settings_window": {"first_run_done": true}, "vad": {"enabled": false}}}"#,
+        )
+        .unwrap();
+        assert!(s.first_run_done);
+        assert!(!s.modules.contains_key("settings_window"));
+        assert!(s.modules.contains_key("vad"));
+        assert!(!parse_tolerant("{}").unwrap().first_run_done);
     }
 
     #[test]

@@ -41,6 +41,26 @@ pub fn release_after_partial_paste(sent: u32) -> &'static [Key] {
     }
 }
 
+/// What to do with the autostart entry so that it matches the setting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Autostart {
+    Keep,
+    Write(String),
+    Delete,
+}
+
+/// `exe` is this program; the entry starts it quoted. An entry that points
+/// elsewhere (moved or reinstalled app) is rewritten.
+pub fn autostart_plan(want: bool, current: Option<&str>, exe: &str) -> Autostart {
+    let command = format!("\"{exe}\"");
+    match (want, current) {
+        (true, Some(c)) if c == command => Autostart::Keep,
+        (true, _) => Autostart::Write(command),
+        (false, Some(_)) => Autostart::Delete,
+        (false, None) => Autostart::Keep,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     VUp,
@@ -62,6 +82,24 @@ mod tests {
         assert!(snapshot_complete(&[8, 2, 9, 17], &[8, 17]));
         assert!(!snapshot_complete(&[2], &[]));
         assert!(snapshot_complete(&[], &[]));
+    }
+
+    #[test]
+    fn autostart_follows_the_setting_and_the_exe() {
+        let exe = r"C:\Users\x\AppData\Local\Trispr Flow Lite\trispr-flow-lite.exe";
+        let cmd = format!("\"{exe}\"");
+        assert_eq!(
+            autostart_plan(true, None, exe),
+            Autostart::Write(cmd.clone())
+        );
+        assert_eq!(autostart_plan(true, Some(&cmd), exe), Autostart::Keep);
+        assert_eq!(
+            autostart_plan(true, Some(r"D:\old\trispr-flow-lite.exe"), exe),
+            Autostart::Write(cmd.clone()),
+            "moved app: entry follows"
+        );
+        assert_eq!(autostart_plan(false, Some(&cmd), exe), Autostart::Delete);
+        assert_eq!(autostart_plan(false, None, exe), Autostart::Keep);
     }
 
     #[test]

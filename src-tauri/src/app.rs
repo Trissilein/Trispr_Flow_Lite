@@ -2,7 +2,7 @@
 //! tray with no window. Commands are listed in docs/ARCHITECTURE.md.
 
 use crate::core::audio::{self, AudioConfig, Capture, MicInfo};
-use crate::core::engine::{self, Engine};
+use crate::core::engine::Engine;
 use crate::core::events::{Event, EventBus, FRONTEND_EVENT};
 use crate::core::hotkey::{self, FieldError, HotkeyEvent, PluginHost};
 use crate::core::pipeline::{Deps, Input, Pipeline, PipelineState};
@@ -70,7 +70,9 @@ pub fn run() {
             module_call,
             probe_hotkey,
             pause_hotkeys,
-            resume_hotkeys
+            resume_hotkeys,
+            mic_test_start,
+            mic_test_stop
         ])
         .build(tauri::generate_context!())
         .expect("cannot build the app");
@@ -162,15 +164,37 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> Result<(), Box<dyn std::error::E
         data_dir,
     });
     let s = core.settings.get();
+    apply_autostart(s.autostart);
     if let Err(e) = register_hotkeys(app, &core, &s, None) {
         core.bus.publish(Event::Error {
             stage: "hotkey".into(),
             message: e.message,
         });
     }
+    let first_start = !s.first_run_done;
     app.manage(core);
+    // First start: the settings window shows the first-run card.
+    if first_start {
+        open_settings_window(app);
+    }
     log::info!("ready");
     Ok(())
+}
+
+/// Bring the per-user Run entry in line with the setting (and this exe's path).
+fn apply_autostart(want: bool) {
+    use crate::core::platform::{autostart_get, autostart_plan, autostart_set, Autostart};
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let r = match autostart_plan(want, autostart_get().as_deref(), &exe.display().to_string()) {
+        Autostart::Keep => Ok(()),
+        Autostart::Write(cmd) => autostart_set(Some(&cmd)),
+        Autostart::Delete => autostart_set(None),
+    };
+    if let Err(e) = r {
+        log::warn!("{e}");
+    }
 }
 
 /// Register the pair from `s`; on failure `old` comes back (if given).
@@ -439,6 +463,7 @@ pub fn open_settings_window(app: &AppHandle) {
         if matches!(e, WindowEvent::Destroyed) {
             if let Some(core) = handle.try_state::<Arc<Core>>() {
                 resume(&handle, &core);
+                mic_test(&core, false);
             }
         }
     });
@@ -518,7 +543,10 @@ async fn update_settings(
     if audio_config(&before) != audio_config(&after) {
         core.capture.configure(audio_config(&after));
     }
-    if engine::resolve_paths(&before) != engine::resolve_paths(&after) {
+    if before.autostart != after.autostart {
+        apply_autostart(after.autostart);
+    }
+    if core.engine.paths(&before) != core.engine.paths(&after) {
         core.engine.stop();
     }
     core.registry.sync();
@@ -595,6 +623,45 @@ async fn pause_hotkeys(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<(),
             .map_err(|e| e.to_string())?;
         log::info!("hotkeys: paused");
     }
+    Ok(())
+}
+
+/// Microphone test while the settings window is open: `level` events
+/// without a take, 20 per second. Ends with the window at the latest.
+fn mic_test(core: &Arc<Core>, on: bool) {
+    let was = core.capture.metering();
+    core.capture.meter(on);
+    if on && !was {
+        let (capture, bus, pipeline) = (
+            core.capture.clone(),
+            core.bus.clone(),
+            core.pipeline.clone(),
+        );
+        let _ = std::thread::Builder::new()
+            .name("mic-test".into())
+            .spawn(move || {
+                while capture.metering() {
+                    // While recording the pipeline sends the level itself.
+                    if pipeline.state() != PipelineState::Recording {
+                        bus.publish(Event::Level {
+                            rms: capture.level(),
+                        });
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            });
+    }
+}
+
+#[tauri::command]
+async fn mic_test_start(core: State<'_, Arc<Core>>) -> Result<(), String> {
+    mic_test(core.inner(), true);
+    Ok(())
+}
+
+#[tauri::command]
+async fn mic_test_stop(core: State<'_, Arc<Core>>) -> Result<(), String> {
+    mic_test(core.inner(), false);
     Ok(())
 }
 

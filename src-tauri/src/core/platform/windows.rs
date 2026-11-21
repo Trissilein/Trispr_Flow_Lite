@@ -354,6 +354,74 @@ pub fn documents_dir() -> Option<std::path::PathBuf> {
     path
 }
 
+// ------------------------------------------------------------------- autostart
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "TrisprFlowLite";
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The command in `HKCU\...\Run\TrisprFlowLite`, if the value exists.
+pub fn autostart_get() -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let (key, value) = (wide(RUN_KEY), wide(RUN_VALUE));
+    let mut buf = vec![0u16; 1024];
+    let mut bytes = (buf.len() * 2) as u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut _,
+            &mut bytes,
+        )
+    };
+    if r != 0 {
+        return None;
+    }
+    let len = (bytes as usize / 2).saturating_sub(1);
+    Some(String::from_utf16_lossy(&buf[..len.min(buf.len())]))
+}
+
+/// Write (`Some(command)`) or delete (`None`) the Run value. Per user, no
+/// administrator rights.
+pub fn autostart_set(command: Option<&str>) -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::{
+        RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ,
+    };
+    let (key, value) = (wide(RUN_KEY), wide(RUN_VALUE));
+    let r = match command {
+        Some(c) => {
+            let data = wide(c);
+            unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    key.as_ptr(),
+                    value.as_ptr(),
+                    REG_SZ,
+                    data.as_ptr() as *const _,
+                    (data.len() * 2) as u32,
+                )
+            }
+        }
+        None => {
+            match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr()) } {
+                2 => 0, // ERROR_FILE_NOT_FOUND: already gone
+                e => e,
+            }
+        }
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(format!("autostart: registry error {r}"))
+    }
+}
+
 // -------------------------------------------------------------------- console
 
 /// Release builds have no console; the self-test attaches to the caller's.
