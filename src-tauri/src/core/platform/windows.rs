@@ -313,6 +313,47 @@ fn send(inputs: &[INPUT]) -> u32 {
     }
 }
 
+// ------------------------------------------------------------ windows, folders
+
+/// The foreground window, unless it belongs to this app or there is none.
+/// Read just before the paste: it is the window the text goes to.
+pub fn foreground_window() -> Option<isize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    (pid != 0 && pid != std::process::id()).then_some(hwnd as isize)
+}
+
+/// The user's Documents folder (Known Folder, follows OneDrive redirection).
+pub fn documents_dir() -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_Documents, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+    };
+    let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_Documents,
+            KF_FLAG_DEFAULT as u32,
+            std::ptr::null_mut(),
+            &mut raw,
+        )
+    };
+    let path = (hr >= 0 && !raw.is_null()).then(|| {
+        let len = (0..).take_while(|&i| unsafe { *raw.add(i) } != 0).count();
+        let wide = unsafe { std::slice::from_raw_parts(raw, len) };
+        std::path::PathBuf::from(String::from_utf16_lossy(wide))
+    });
+    unsafe { CoTaskMemFree(raw as *const _) };
+    path
+}
+
 // -------------------------------------------------------------------- console
 
 /// Release builds have no console; the self-test attaches to the caller's.
