@@ -58,6 +58,31 @@ pub struct State {
     pub failed: BTreeMap<String, String>,
 }
 
+impl State {
+    /// Every id and version must be a plain folder name: a state file that
+    /// names `..` or a path is treated as broken (quarantine, rebuild).
+    fn check(&self) -> Result<(), String> {
+        let names = self
+            .active
+            .iter()
+            .flat_map(|(k, a)| [Some(k), Some(&a.version), a.previous.as_ref()])
+            .chain(
+                self.pending
+                    .iter()
+                    .chain(&self.failed)
+                    .flat_map(|(k, v)| [Some(k), Some(v)]),
+            )
+            .chain(self.opt_in.iter().map(Some))
+            .flatten();
+        for n in names {
+            if !super::manifest::safe_name(n) {
+                return Err(format!("unsafe name {n:?}"));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct Layout {
     pub root: PathBuf,
 }
@@ -86,7 +111,10 @@ impl Layout {
     pub fn load_checked(&self) -> (State, bool) {
         let file = self.state_file();
         match std::fs::read_to_string(&file) {
-            Ok(t) => match serde_json::from_str::<State>(&t) {
+            Ok(t) => match serde_json::from_str::<State>(&t)
+                .map_err(|e| e.to_string())
+                .and_then(|s| s.check().map(|()| s))
+            {
                 Ok(s) => (s, false),
                 Err(e) => {
                     log::warn!("updater: state.json unreadable ({e}); kept as state.json.bad, rebuilt from the folders");
@@ -160,10 +188,22 @@ impl Layout {
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, self.state_file()).map_err(|e| e.to_string())
     }
-    /// The active, unpacked folder of `id`, if any.
+    /// The active, unpacked folder of `id`, if any (see `checked_dir`).
     pub fn active_dir(&self, s: &State, id: &str) -> Option<PathBuf> {
         let a = s.active.get(id)?;
-        Some(self.version_dir(id, &a.version)).filter(|d| d.is_dir())
+        self.checked_dir(id, &a.version)
+    }
+    /// A version folder that is really ours: plain names, inside the
+    /// components folder after links are resolved, self-test passed.
+    pub fn checked_dir(&self, id: &str, version: &str) -> Option<PathBuf> {
+        use super::manifest::safe_name;
+        if !safe_name(id) || !safe_name(version) {
+            return None;
+        }
+        let dir = self.version_dir(id, version);
+        let real = dir.canonicalize().ok()?;
+        let root = self.root.canonicalize().ok()?;
+        (real.starts_with(&root) && real.join(TESTED).is_file()).then_some(dir)
     }
     pub fn owns(&self, p: &Path) -> bool {
         p.starts_with(&self.root)
@@ -589,10 +629,9 @@ pub fn rollback(c: &Component, l: &Layout, settings: &SettingsStore) -> Result<S
     let mut st = l.load();
     let a = st.active.get(&c.id).cloned().ok_or("not installed")?;
     let prev = a.previous.clone().ok_or("no previous version kept")?;
-    let dir = l.version_dir(&c.id, &prev);
-    if !dir.is_dir() {
-        return Err(format!("previous version {prev} is gone"));
-    }
+    let dir = l
+        .checked_dir(&c.id, &prev)
+        .ok_or_else(|| format!("previous version {prev} is gone"))?;
     st.active.insert(
         c.id.clone(),
         Active {
@@ -811,6 +850,45 @@ mod tests {
         s.update(&json!({"engine_dir": ours}), |_| Ok(())).unwrap();
         apply_settings(&c, &l.version_dir("eng", "1.0"), &l, &s).unwrap();
         assert_eq!(s.get().engine_dir, None);
+    }
+
+    /// A tampered state.json must not hand the core a folder outside the
+    /// components folder (its whisper-server.exe would run unchecked).
+    #[test]
+    fn state_cannot_point_outside_the_components_folder() {
+        let data = tmp("escape");
+        let l = Layout::new(&data);
+        let outside = data.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("whisper-server.exe"), b"evil").unwrap();
+        std::fs::write(outside.join(".tfl-tested"), b"ok").unwrap();
+        std::fs::create_dir_all(l.root.join("eng")).unwrap();
+        let state = r#"{"active": {"eng": {"version": "../../outside"}}}"#;
+        std::fs::write(l.root.join("state.json"), state).unwrap();
+        let c = zip_component("eng", "1.0", "https://x", b"x");
+        assert_eq!(provided(&[&c], &l.load(), &l, "engine_dir"), None);
+        assert!(
+            l.root.join("state.json.bad").is_file(),
+            "tampered state quarantined"
+        );
+        // A real version without a passed self-test is not handed out either.
+        let untested = l.version_dir("eng", "1.0");
+        std::fs::create_dir_all(&untested).unwrap();
+        l.save(&State {
+            active: [(
+                "eng".to_string(),
+                Active {
+                    version: "1.0".into(),
+                    previous: None,
+                },
+            )]
+            .into(),
+            ..State::default()
+        })
+        .unwrap();
+        assert_eq!(provided(&[&c], &l.load(), &l, "engine_dir"), None);
+        std::fs::write(untested.join(".tfl-tested"), b"ok").unwrap();
+        assert_eq!(provided(&[&c], &l.load(), &l, "engine_dir"), Some(untested));
     }
 
     #[test]

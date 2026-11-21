@@ -961,6 +961,7 @@ mod tests {
         let mut st = State::default();
         for (v, want) in [("1", "unsafe"), ("2", "update"), ("3", "current")] {
             std::fs::create_dir_all(l.version_dir(&id, v)).unwrap();
+            std::fs::write(l.version_dir(&id, v).join(".tfl-tested"), b"ok").unwrap();
             st.active.insert(
                 id.clone(),
                 install::Active {
