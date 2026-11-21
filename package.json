@@ -1,7 +1,7 @@
 {
   "name": "trispr-flow-lite",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "engines": {
     "node": ">=24.11.1"
@@ -15,12 +15,15 @@
     "app": "npm run build && cargo build --manifest-path src-tauri/Cargo.toml --release -j 4",
     "check": "npm run build && npm run lint && npm run test",
     "budget": "node tools/check-budgets.mjs",
-    "audit": "npm audit --audit-level=high && cargo audit --file src-tauri/Cargo.lock"
+    "audit": "npm audit --audit-level=high && cargo audit --file src-tauri/Cargo.lock",
+    "bundle": "tauri build --ci -- -j 4 --no-default-features --features overlay,refinement,vad,history,vocab,live_transcript,updater",
+    "tauri": "tauri"
   },
   "dependencies": {
     "@tauri-apps/api": "2.12.5"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "2.12.4",
     "typescript": "7.0.2",
     "vite": "8.3.8"
   }
