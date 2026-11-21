@@ -80,8 +80,16 @@ export type AppEvent =
       at_ms: number;
     }
   | { type: "partial"; text: string }
-  | { type: "pasted"; chars: number }
+  | {
+      type: "pasted";
+      chars: number;
+      /** `id` of the `text_ready` this paste belongs to. */
+      id: number;
+      /** Window the text went to (HWND as a number), if known. */
+      target: number | null;
+    }
   | { type: "dropped"; reason: string }
   | { type: "error"; stage: string; message: string }
   | { type: "settings_changed" }
+  | { type: "tray_changed" }
   | { type: "engine"; running: boolean };

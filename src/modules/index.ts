@@ -16,8 +16,20 @@ export interface FrontendModule {
   title?: string;
   /** One line under the heading: what the module does. */
   description?: string;
-  /** Renders the module's settings group into `host`. Optional. */
+  /**
+   * Renders the module's settings group into `host`. Optional.
+   *
+   * Called for every module compiled into the build, also while the module
+   * is switched off (`get_status().modules[i].enabled === false`): the group
+   * must show its switch and stay usable without the module running, so
+   * `moduleCall` answers "switched off" until it is enabled.
+   */
   mountSettings?(host: HTMLElement): void | Promise<void>;
+  /**
+   * Called by the settings window after the module was switched on or off,
+   * so the group can refresh without being mounted again. Optional.
+   */
+  onEnabledChange?(enabled: boolean): void;
 }
 
 export const frontendModules: FrontendModule[] = [
