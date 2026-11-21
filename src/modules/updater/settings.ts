@@ -1,7 +1,206 @@
+// Updates section: one status line, the components with version and state,
+// "Check now", progress, and the CUDA option when card, driver and a
+// published pack allow it. `mountSetupCard` is the first-run card ("setup
+// needed" -> Download -> progress -> ready) for the top of the settings
+// window. No timer: the section listens to `tfl:updater`, which the module
+// sends on every change and at most four times a second while downloading.
+import { listen } from "@tauri-apps/api/event";
+import { moduleCall } from "../../core/ipc";
 import type { FrontendModule } from "../index";
+import "./updater.css";
+
+type ItemState =
+  | "current" | "update" | "unsafe" | "missing" | "pending" | "failed"
+  | "external" | "unavailable" | "blocked" | "off";
+
+interface Item {
+  id: string;
+  title: string;
+  version: string;
+  installed: string | null;
+  state: ItemState;
+  reason: string | null;
+  size: number;
+  when: string;
+}
+
+export interface UpdaterStatus {
+  line: string;
+  busy: boolean;
+  live: { phase: "idle" | "checking" | "downloading" | "testing"; title: string; done: number; total: number; error: string | null; note: string | null };
+  setup_needed: boolean;
+  setup_ready: boolean;
+  setup_size: number;
+  components: Item[];
+  cuda_offer: { id: string; title: string; text: string; size: number; selected: boolean } | null;
+  trust: string;
+  last_check_ms: number;
+}
+
+const STATE_TEXT: Record<ItemState, string> = {
+  current: "Current",
+  update: "Update waiting",
+  unsafe: "Update required",
+  missing: "Not installed",
+  pending: "Ready, switched in when idle",
+  failed: "Self-test failed, previous kept",
+  external: "Uses your own folder",
+  unavailable: "Not published yet",
+  blocked: "Not possible here",
+  off: "Not needed",
+};
+
+const call = (method: string, args: unknown = null) => moduleCall<UpdaterStatus>("updater", method, args);
+
+/** Status pushes from Rust; `fn` gets every new status. */
+function onStatus(fn: (s: UpdaterStatus) => void): void {
+  void listen<UpdaterStatus>("tfl:updater", (e) => fn(e.payload));
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  props: Partial<HTMLElementTagNameMap[K]> & { class?: string } = {},
+  ...kids: (Node | string)[]
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  const { class: cls, ...rest } = props;
+  if (cls) node.className = cls;
+  Object.assign(node, rest);
+  node.append(...kids);
+  return node;
+}
+
+function button(text: string, onClick: () => Promise<unknown>): HTMLButtonElement {
+  const b = el("button", { type: "button", class: "up-btn" }, text);
+  b.addEventListener("click", () => {
+    b.disabled = true;
+    void onClick().catch(() => undefined).finally(() => (b.disabled = false));
+  });
+  return b;
+}
+
+const gb = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`);
+
+/** Progress bar plus text; hidden unless a download or test runs. */
+function progress(): { node: HTMLElement; show(s: UpdaterStatus): void } {
+  const bar = el("progress", { class: "up-progress", max: 1, value: 0 });
+  const text = el("span", { class: "hint" });
+  const cancel = button("Cancel", () => call("cancel"));
+  const node = el("div", { class: "up-live", hidden: true }, bar, text, cancel);
+  return {
+    node,
+    show(s) {
+      const { phase, done, total, title } = s.live;
+      node.hidden = !s.busy || phase === "idle";
+      cancel.hidden = phase !== "downloading";
+      if (phase === "downloading" && total > 0) {
+        bar.max = total;
+        bar.value = done;
+        text.textContent = `${title}: ${gb(done)} of ${gb(total)}`;
+      } else {
+        bar.removeAttribute("value"); // indeterminate while checking or testing
+        text.textContent = phase === "testing" ? `Testing ${title}` : "Checking";
+      }
+    },
+  };
+}
+
+async function mountSettings(host: HTMLElement): Promise<void> {
+  const line = el("p", { class: "up-line", role: "status" });
+  const trust = el("p", { class: "hint" });
+  const bar = progress();
+  const list = el("ul", { class: "up-list" });
+  const check = button("Check now", () => call("check").then(render));
+  const cuda = el("div", { class: "up-cuda", hidden: true });
+
+  function render(s: UpdaterStatus): void {
+    line.textContent = s.line;
+    line.dataset.kind = s.live.error ? "error" : s.setup_needed ? "setup" : "";
+    trust.textContent = [s.live.note, s.trust].filter(Boolean).join(" ");
+    bar.show(s);
+    check.disabled = s.busy;
+    list.replaceChildren(
+      ...s.components
+        .filter((c) => c.state !== "off" || c.installed)
+        .map((c) =>
+          el(
+            "li",
+            { class: "up-item" },
+            el("span", {}, c.title),
+            el("span", { class: "val mono" }, c.installed ?? c.version),
+            el("span", { class: "hint", title: c.reason ?? "" }, c.reason ?? STATE_TEXT[c.state]),
+          ),
+        ),
+    );
+    // CUDA: shown only when the module offers it (card, driver and pack fit).
+    const offer = s.cuda_offer;
+    cuda.hidden = !offer;
+    if (offer) {
+      const box = el("input", { type: "checkbox", class: "switch", checked: offer.selected, id: "up-cuda" });
+      box.addEventListener("change", () => void call("opt_in", { id: offer.id, on: box.checked }).then(render));
+      cuda.replaceChildren(
+        el(
+          "div",
+          { class: "row" },
+          el("div", { class: "row-text" }, el("label", { htmlFor: "up-cuda" }, offer.title), el("p", { class: "hint" }, offer.text)),
+          el("div", { class: "row-control" }, box),
+        ),
+      );
+    }
+  }
+
+  host.append(
+    el("div", { class: "up" }, line, trust, bar.node, list, el("div", { class: "up-actions" }, check)),
+    cuda,
+  );
+  render(await call("status"));
+  onStatus(render);
+}
+
+/**
+ * First-run card: renders into `host` only while the speech engine or model
+ * is missing. One "Download" button, progress, then "Ready". Returns false
+ * when nothing is needed (the caller may then remove `host`).
+ */
+export async function mountSetupCard(host: HTMLElement): Promise<boolean> {
+  let s: UpdaterStatus;
+  try {
+    s = await call("status");
+  } catch {
+    return false; // module switched off or not in this build: manual paths apply
+  }
+  if (!s.setup_needed) return false;
+  const title = el("h2", {}, "Setup needed");
+  const text = el("p", { class: "hint" });
+  const bar = progress();
+  const go = button("Download", () => call("install").then(render));
+  const card = el("section", { class: "card up-setup" }, title, text, bar.node, el("div", { class: "up-actions" }, go));
+
+  function render(n: UpdaterStatus): void {
+    s = n;
+    if (!n.setup_needed) {
+      title.textContent = "Ready";
+      text.textContent = "Speech engine and model are installed. Hold the dictation key and speak.";
+      go.hidden = true;
+      bar.node.hidden = true;
+      return;
+    }
+    text.textContent = n.setup_ready
+      ? `The speech engine and model are not installed yet. One download of ${gb(n.setup_size)}; everything stays on this computer.`
+      : n.line;
+    go.hidden = !n.setup_ready || n.busy;
+    bar.show(n);
+  }
+
+  host.append(card);
+  render(s);
+  onStatus(render);
+  return true;
+}
 
 export const updater: FrontendModule = {
   name: "updater",
   title: "Updates",
-  description: "Checks for newer versions of the app and its speech components.",
+  description: "Installs the speech engine and models and keeps them at the tested versions.",
+  mountSettings,
 };
