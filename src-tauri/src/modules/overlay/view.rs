@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 pub const DROPPED_FLASH: Duration = Duration::from_millis(1500);
 pub const ERROR_FLASH: Duration = Duration::from_millis(4000);
-const ERROR_CHARS: usize = 64;
+const ERROR_CHARS: usize = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -220,7 +220,7 @@ fn dropped_text(reason: &str) -> &'static str {
     }
 }
 
-/// "microphone" + "no input device" -> "Microphone: no input device", one line, cut at 64 characters.
+/// "microphone" + "no input device" -> "Microphone: no input device", one line, cut at 48 characters.
 fn error_text(stage: &str, message: &str) -> String {
     let mut stage = stage.trim().to_string();
     if let Some(first) = stage.get(..1) {

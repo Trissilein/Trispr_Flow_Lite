@@ -78,6 +78,8 @@ body {
 
 .label {
   overflow: hidden;
+  /* Taller than the pill's line-height of 1, or the descenders of g and q are cut. */
+  line-height: 1.35;
   text-overflow: ellipsis;
   color: var(--text);
 }
