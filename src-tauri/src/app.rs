@@ -7,15 +7,15 @@ use crate::core::events::{Event, EventBus, FRONTEND_EVENT};
 use crate::core::hotkey::{self, FieldError, HotkeyEvent, PluginHost};
 use crate::core::pipeline::{Deps, Input, Pipeline, PipelineState};
 use crate::core::settings::{Settings, SettingsStore};
-use crate::core::{data_dir, logging, CoreHandles};
-use crate::modules::{self, ModuleContext, ModuleInfo, Registry};
+use crate::core::{data_dir, logging, paste, CoreHandles};
+use crate::modules::{self, ModuleContext, ModuleInfo, Registry, TrayItem};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, State, WebviewUrl,
@@ -102,6 +102,7 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> Result<(), Box<dyn std::error::E
         settings: settings.clone(),
         bus: bus.clone(),
         stages: registry.clone(),
+        paste: Arc::new(paste::paste),
     });
     bus.attach(CoreHandles {
         pipeline: pipeline.clone(),
@@ -140,14 +141,14 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> Result<(), Box<dyn std::error::E
         }
     });
 
-    setup_tray(app, &bus)?;
-
     registry.start(ModuleContext {
         app: Some(app.clone()),
         settings: settings.clone(),
         bus: bus.clone(),
         data_dir: data_dir.clone(),
     });
+
+    setup_tray(app, &bus, &registry, &last_error)?;
 
     let core = Arc::new(Core {
         settings,
@@ -217,21 +218,102 @@ fn tray_image(state: PipelineState) -> Image<'static> {
     Image::from_bytes(bytes).expect("embedded tray icon")
 }
 
-fn setup_tray(app: &AppHandle, bus: &Arc<EventBus>) -> tauri::Result<()> {
+/// Module tray entries with the module each belongs to.
+type TrayEntries = Vec<(&'static str, TrayItem)>;
+
+/// Core entries, then the entries enabled modules add, then Settings and Quit.
+/// Module entry ids are `module:<index>`; `items` keeps what they call.
+fn build_menu(
+    app: &AppHandle,
+    status: &MenuItem<tauri::Wry>,
+    registry: &Registry,
+) -> tauri::Result<(Menu<tauri::Wry>, TrayEntries)> {
+    let menu = Menu::new(app)?;
+    menu.append(status)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    let items = registry.tray_items();
+    for (i, (_, item)) in items.iter().enumerate() {
+        let id = format!("module:{i}");
+        match item.checked {
+            Some(on) => menu.append(&CheckMenuItem::with_id(
+                app,
+                id,
+                &item.label,
+                true,
+                on,
+                None::<&str>,
+            )?)?,
+            None => menu.append(&MenuItem::with_id(
+                app,
+                id,
+                &item.label,
+                true,
+                None::<&str>,
+            )?)?,
+        }
+    }
+    if !items.is_empty() {
+        menu.append(&PredefinedMenuItem::separator(app)?)?;
+    }
+    menu.append(&MenuItem::with_id(
+        app,
+        "settings",
+        "Settings",
+        true,
+        None::<&str>,
+    )?)?;
+    menu.append(&MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?)?;
+    Ok((menu, items))
+}
+
+/// Tray icon per state (design/icons/final has idle, recording and a busy
+/// variant; there is no error icon, an error shows in the tooltip and the
+/// status line).
+fn setup_tray(
+    app: &AppHandle,
+    bus: &Arc<EventBus>,
+    registry: &Arc<Registry>,
+    last_error: &Arc<Mutex<Option<String>>>,
+) -> tauri::Result<()> {
     let status = MenuItem::with_id(app, "status", "Status: idle", false, None::<&str>)?;
-    let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&status, &sep, &settings, &quit])?;
+    let (menu, items) = build_menu(app, &status, registry)?;
+    let items = Arc::new(Mutex::new(items));
+    let (reg, its) = (registry.clone(), items.clone());
     let tray = TrayIconBuilder::with_id("main")
         .icon(tray_image(PipelineState::Idle))
-        .tooltip("Trispr Flow Lite")
+        .tooltip("Trispr Flow Lite: idle")
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .on_menu_event(|app, e| match e.id().as_ref() {
+        .on_menu_event(move |app, e| match e.id().as_ref() {
             "settings" => open_settings_window(app),
             "quit" => app.exit(0),
-            _ => {}
+            id => {
+                let picked = id
+                    .strip_prefix("module:")
+                    .and_then(|i| i.parse::<usize>().ok())
+                    .and_then(|i| {
+                        its.lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(i)
+                            .cloned()
+                    });
+                if let Some((module, item)) = picked {
+                    let reg = reg.clone();
+                    // Module code never runs on the main thread.
+                    let _ =
+                        std::thread::Builder::new()
+                            .name("tray-click".into())
+                            .spawn(move || {
+                                if let Err(e) = reg.command(module, &item.method, item.args.clone())
+                                {
+                                    log::warn!("tray: {module}.{}: {e}", item.method);
+                                }
+                                if let Some(ctx_bus) = reg.bus() {
+                                    ctx_bus.publish(Event::TrayChanged);
+                                }
+                            });
+                }
+            }
         })
         .on_tray_icon_event(|tray, e| {
             if let TrayIconEvent::Click {
@@ -244,6 +326,7 @@ fn setup_tray(app: &AppHandle, bus: &Arc<EventBus>) -> tauri::Result<()> {
             }
         })
         .build(app)?;
+    let (handle, reg, errors) = (app.clone(), registry.clone(), last_error.clone());
     bus.subscribe(move |e| match e {
         Event::StateChanged { state } => {
             let _ = tray.set_icon(Some(tray_image(*state)));
@@ -252,9 +335,34 @@ fn setup_tray(app: &AppHandle, bus: &Arc<EventBus>) -> tauri::Result<()> {
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_default();
             let _ = status.set_text(format!("Status: {label}"));
+            let tip = match errors.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+                Some(err) if *state == PipelineState::Idle => format!("Trispr Flow Lite: {err}"),
+                _ => format!("Trispr Flow Lite: {label}"),
+            };
+            let _ = tray.set_tooltip(Some(tip));
         }
-        Event::Error { stage, .. } => {
+        Event::Error { stage, message } => {
             let _ = status.set_text(format!("Status: {stage} error, see settings"));
+            let _ = tray.set_tooltip(Some(format!("Trispr Flow Lite: {stage} error: {message}")));
+        }
+        Event::SettingsChanged | Event::TrayChanged => {
+            let (handle, reg, tray, status, items) = (
+                handle.clone(),
+                reg.clone(),
+                tray.clone(),
+                status.clone(),
+                items.clone(),
+            );
+            // Module `tray_items` run off the publishing thread.
+            let _ = std::thread::Builder::new()
+                .name("tray-menu".into())
+                .spawn(move || match build_menu(&handle, &status, &reg) {
+                    Ok((menu, new_items)) => {
+                        *items.lock().unwrap_or_else(|p| p.into_inner()) = new_items;
+                        let _ = tray.set_menu(Some(menu));
+                    }
+                    Err(e) => log::warn!("tray: menu not rebuilt: {e}"),
+                });
         }
         _ => {}
     });
@@ -389,6 +497,9 @@ async fn update_settings(
         .preview(&patch)
         .map_err(|m| FieldError::new(None, m))?;
     hotkey::validate(&after.hotkey_ptt, &after.hotkey_toggle)?;
+    after.check_modules().map_err(|field| {
+        FieldError::new(Some(&field), "This must be on or off (true or false).")
+    })?;
     let hotkeys_changed =
         (&before.hotkey_ptt, &before.hotkey_toggle) != (&after.hotkey_ptt, &after.hotkey_toggle);
     let paused = core.hotkeys_paused.load(Ordering::Acquire);
