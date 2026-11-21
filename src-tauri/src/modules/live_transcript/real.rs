@@ -13,6 +13,8 @@
 
 use super::*;
 use crate::core::settings::Settings;
+use crate::modules::ModuleContext;
+use serde_json::json;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::sync_channel;
@@ -214,5 +216,219 @@ dictation behind a background request of the whole clip (no grace):"
         "  dictation alone: {alone:?}
   dictation behind a request: {behind:?}"
     );
+    engine.stop();
+}
+
+/// The whole chain: fed `Capture` (mic mode A) -> `Pipeline` -> engine, with the
+/// module on or off. The take is started and ended like the toggle key does it.
+/// Prints, per run, the take length the pipeline recorded, the audio the preview
+/// saw, the partial texts with time since the start of the take, the time from
+/// release to the final text, and the final text.
+#[test]
+#[ignore = "needs the engine pack, model and jfk.wav; run by hand"]
+fn pipeline_end_to_end() {
+    use crate::core::audio::{AudioConfig, Capture};
+    use crate::core::pipeline::{Deps, Pipeline};
+    use crate::core::settings::MicMode;
+    use crate::core::CoreHandles;
+    use crate::modules::Registry;
+
+    let wav = load(&std::env::var("TFL_JFK").expect("TFL_JFK=<path to jfk.wav>"));
+    let dir = std::env::temp_dir().join("tfl-live-e2e");
+    let engine_bus = Arc::new(EventBus::default());
+    let engine = Engine::new(engine_bus, dir.join("logs"));
+    // TFL_MIC_MODE=b: push-to-talk mode (no pre-roll, stream open during the take only).
+    let mode = if std::env::var("TFL_MIC_MODE").is_ok_and(|v| v == "b") {
+        MicMode::PushToTalk
+    } else {
+        MicMode::AlwaysOpen
+    };
+    let runs: usize = std::env::var("TFL_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
+    let mut base = Settings {
+        mic_mode: mode,
+        ..Settings::default()
+    };
+    for m in crate::modules::all() {
+        base.modules
+            .insert(m.name().into(), json!({ "enabled": false }));
+    }
+    engine.ensure_running(&base).expect("engine");
+    for _ in 0..2 {
+        final_ms(&engine, &base, &wav);
+    }
+
+    println!(
+        "\nrun | module | take_ms | preview saw ms | requests | release->text ms | final text"
+    );
+    for run in 0..runs {
+        let on = run % 2 == 1;
+        let mut s = base.clone();
+        s.modules.insert(NAME.into(), json!({ "enabled": on }));
+        let settings = Arc::new(SettingsStore::in_memory(s.clone()));
+        let bus = Arc::new(EventBus::default());
+        let (capture, fed) = Capture::spawn_fed(
+            AudioConfig {
+                mode,
+                device: None,
+                preroll_ms: s.preroll_ms,
+            },
+            wav.clone(),
+            16_000,
+        );
+        let registry = Registry::new(crate::modules::all());
+        let pipeline = Pipeline::spawn(Deps {
+            capture: capture.clone(),
+            engine: engine.clone(),
+            settings: settings.clone(),
+            bus: bus.clone(),
+            stages: registry.clone(),
+            paste: Arc::new(|_| Ok(None)),
+        });
+        bus.attach(CoreHandles {
+            pipeline: pipeline.clone(),
+            engine: engine.clone(),
+            capture: capture.clone(),
+        });
+        let log: Arc<Mutex<Vec<(Instant, Event)>>> = Arc::new(Mutex::new(Vec::new()));
+        let l2 = log.clone();
+        bus.subscribe(move |e| {
+            if matches!(e, Event::Partial { .. } | Event::TextReady { .. }) {
+                lock(&l2).push((Instant::now(), e.clone()));
+            }
+        });
+        registry.start(ModuleContext {
+            app: None,
+            settings,
+            bus: bus.clone(),
+            data_dir: dir.clone(),
+        });
+        PUBLISHED.store(false, Ordering::Relaxed);
+        TOO_SLOW.store(false, Ordering::Relaxed);
+        // The feed starts now; so does the take.
+        let t0 = Instant::now();
+        // TFL_START_DELAY_MS: the key is pressed this long after the speech
+        // began; in mode A the ring (pre-roll) holds that part.
+        let delay: u64 = std::env::var("TFL_START_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        std::thread::sleep(Duration::from_millis(delay));
+        pipeline.start_take();
+        let _ = fed.recv_timeout(Duration::from_secs(20));
+        // Feed done (11 s): release.
+        let released = Instant::now();
+        pipeline.stop_take();
+        let until = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < until
+            && !lock(&log)
+                .iter()
+                .any(|(_, e)| matches!(e, Event::TextReady { .. }))
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let log = lock(&log).clone();
+        let (text, take_ms, text_at) = log
+            .iter()
+            .find_map(|(at, e)| match e {
+                Event::TextReady {
+                    text, duration_ms, ..
+                } => Some((text.clone(), *duration_ms, *at)),
+                _ => None,
+            })
+            .expect("no final text");
+        let (saw, requests) = match lock(&CURRENT).as_ref() {
+            Some(t) if on => {
+                let s = lock(&t.session);
+                (s.audio_ms(), s.stats.requests)
+            }
+            _ => (0, 0),
+        };
+        println!(
+            "{run:3} | {:6} | {take_ms:7} | {saw:14} | {requests:8} | {:16} | {text:?}",
+            if on { "on" } else { "off" },
+            text_at.duration_since(released).as_millis()
+        );
+        for (at, e) in &log {
+            if let Event::Partial { text } = e {
+                println!(
+                    "      partial +{:5} ms: {text:?}",
+                    at.duration_since(t0).as_millis()
+                );
+            }
+        }
+        registry.flush(Duration::from_secs(5));
+        registry.shutdown_all();
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    engine.stop();
+}
+
+/// A take longer than the window: the clip three times with a second of silence
+/// between. Prints the preview as it grows and compares its last text with the
+/// engine's answer for the whole take.
+#[test]
+#[ignore = "needs the engine pack, model and jfk.wav; run by hand"]
+fn long_take_slides() {
+    let wav = load(&std::env::var("TFL_JFK").expect("TFL_JFK=<path to jfk.wav>"));
+    let mut take = Vec::new();
+    for _ in 0..3 {
+        take.extend_from_slice(&wav);
+        take.extend(std::iter::repeat_n(0.0f32, 16_000));
+    }
+    let dir = std::env::temp_dir().join("tfl-live-long");
+    let bus = Arc::new(EventBus::default());
+    let engine = Engine::new(bus.clone(), dir.join("logs"));
+    let settings = Settings::default();
+    engine.ensure_running(&settings).expect("engine");
+    final_ms(&engine, &settings, &wav);
+    let seen: Arc<Mutex<Vec<(Instant, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    bus.subscribe(move |e| {
+        if let Event::Partial { text } = e {
+            lock(&s2).push((Instant::now(), text.clone()));
+        }
+    });
+    let backend: Arc<dyn Backend> = Arc::new(EngineBackend {
+        engine: engine.clone(),
+        settings: Arc::new(SettingsStore::in_memory(settings.clone())),
+    });
+    PUBLISHED.store(false, Ordering::Relaxed);
+    TOO_SLOW.store(false, Ordering::Relaxed);
+    let (tx, rx) = sync_channel::<Arc<[f32]>>(256);
+    let t0 = Instant::now();
+    on_state(PipelineState::Recording, &bus, || {
+        Some((rx, backend.clone()))
+    });
+    for (i, c) in take.chunks(160).enumerate() {
+        let due = t0 + Duration::from_millis(10 * i as u64);
+        if let Some(w) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(w);
+        }
+        tx.send(Arc::from(c)).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    on_state(PipelineState::Transcribing, &bus, || None);
+    let (st, interval) = {
+        let t = lock(&CURRENT).clone().unwrap();
+        let s = lock(&t.session);
+        (s.stats.clone(), s.interval_ms())
+    };
+    println!(
+        "take {:.1} s: {} requests, {} answers, {} skipped, mean {} ms, last {} ms, interval {interval} ms",
+        take.len() as f64 / 16000.0,
+        st.requests,
+        st.answers,
+        st.skipped,
+        st.total_ms / st.answers.max(1) as u64,
+        st.last_ms
+    );
+    for (at, text) in lock(&seen).iter() {
+        println!("  +{:5} ms: {text:?}", at.duration_since(t0).as_millis());
+    }
+    let whole = engine.transcribe(&settings, &take, None).unwrap().text;
+    println!("engine, whole take: {whole:?}");
     engine.stop();
 }

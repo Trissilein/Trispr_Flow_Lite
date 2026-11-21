@@ -107,7 +107,7 @@ impl Session {
         ((self.stats.ema_ms * INTERVAL_FACTOR) as u64).clamp(MIN_INTERVAL_MS, MAX_INTERVAL_MS)
     }
 
-    fn audio_ms(&self) -> u64 {
+    pub(super) fn audio_ms(&self) -> u64 {
         self.total * 1000 / RATE as u64
     }
 

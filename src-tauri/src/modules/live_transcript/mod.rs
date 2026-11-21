@@ -435,6 +435,10 @@ mod tests {
         wait("tap dropped", || tx.send(loud(10).remove(0)).is_err());
         assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
         assert_eq!(partials(&seen), ["Hello there friend"]);
+        // Nothing of the take is left running: the collector and the request
+        // thread are gone, only the status slot holds the take.
+        let take = lock(&CURRENT).clone().unwrap();
+        wait("no thread holds the take", || Arc::strong_count(&take) == 2);
     }
 
     #[test]
