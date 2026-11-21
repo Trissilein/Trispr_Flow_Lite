@@ -180,4 +180,9 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   });
 }
 
-export const refinement: FrontendModule = { name: "refinement", mountSettings };
+export const refinement: FrontendModule = {
+  name: "refinement",
+  title: "Refinement",
+  description: "Tidies the text with a local language model before it is pasted. Results that translate or rewrite are discarded.",
+  mountSettings,
+};
