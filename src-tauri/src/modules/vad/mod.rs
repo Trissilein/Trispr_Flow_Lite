@@ -8,8 +8,13 @@
 //! paste work as for the hotkeys. It needs the microphone mode "always open":
 //! in mode B no frames flow between takes, so nothing could be heard.
 //!
-//! No timers: the worker thread blocks on the tap. With the module off the
-//! thread is gone and the audio callback does no extra work.
+//! No timers: the worker thread blocks on the tap. It exists only while the
+//! module is on AND the mode is "always open" (`sync_worker`): a worker in
+//! mode B could not be woken (a blocked `recv` sees the stop flag only with
+//! the next frame) and would pile up with every on/off. With the module off
+//! the thread is gone and the audio callback does no extra work. Core wish:
+//! a tap handle with `close()`, so that even a worker that was running when
+//! the mode switched could be woken at once.
 //!
 //! `module_call` methods: `status`, `pause` (`{ on: bool }`, not persisted).
 
@@ -26,7 +31,7 @@ use control::{Act, Controller, Env};
 use detect::Tuning;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -60,6 +65,25 @@ struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self { sensitivity: 3 }
+    }
+}
+
+/// Worker threads that exist (one per live tap); the test counts them.
+static WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts a worker thread for as long as it lives.
+struct Live;
+
+impl Live {
+    fn new() -> Self {
+        WORKERS.fetch_add(1, Ordering::SeqCst);
+        Live
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        WORKERS.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -228,6 +252,44 @@ fn check_mode(ctx: &ModuleContext, sh: &Shared) {
     }
 }
 
+/// Make the listener match the mic mode: one worker with its tap while the
+/// mode is "always open", none in mode B. A worker that is running when the
+/// mode switches to B is flagged and leaves with the next frame (the next
+/// take, or the switch back); none is started in B, so on/off cannot pile up.
+fn sync_worker(ctx: &ModuleContext) -> Result<(), String> {
+    let st = state();
+    let mut slot = st.worker.lock().unwrap_or_else(|e| e.into_inner());
+    if !st.shared.mode_a.load(Ordering::Relaxed) {
+        if let Some(stop) = slot.take() {
+            stop.store(true, Ordering::Release);
+        }
+        return Ok(());
+    }
+    if slot.is_some() {
+        return Ok(());
+    }
+    // No core handles in unit tests and the self-test: nothing to listen to.
+    let (Some(capture), Some(pipeline)) = (ctx.capture(), ctx.pipeline()) else {
+        return Ok(());
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (rx, sh, stop2, live) = (
+        capture.tap(TAP_FRAMES),
+        st.shared.clone(),
+        stop.clone(),
+        Live::new(),
+    );
+    std::thread::Builder::new()
+        .name("vad".into())
+        .spawn(move || {
+            let _live = live;
+            run_worker(rx, pipeline, sh, stop2)
+        })
+        .map_err(|e| format!("cannot start the hands-free listener: {e}"))?;
+    *slot = Some(stop);
+    Ok(())
+}
+
 pub struct Vad;
 
 impl Module for Vad {
@@ -240,33 +302,13 @@ impl Module for Vad {
     }
 
     fn init(&self, ctx: &ModuleContext) -> Result<(), String> {
-        let st = state();
-        let sh = st.shared.clone();
+        let sh = &state().shared;
         sh.refresh(&ctx.settings.get());
         sh.paused.store(false, Ordering::Relaxed);
         sh.hearing.store(false, Ordering::Relaxed);
         sh.last_frame_ms.store(sh.now_ms(), Ordering::Relaxed);
-        check_mode(ctx, &sh);
-        // No core handles in unit tests and the self-test: nothing to listen to.
-        let (Some(capture), Some(pipeline)) = (ctx.capture(), ctx.pipeline()) else {
-            return Ok(());
-        };
-        let stop = Arc::new(AtomicBool::new(false));
-        let rx = capture.tap(TAP_FRAMES);
-        let stop2 = stop.clone();
-        std::thread::Builder::new()
-            .name("vad".into())
-            .spawn(move || run_worker(rx, pipeline, sh, stop2))
-            .map_err(|e| format!("cannot start the hands-free listener: {e}"))?;
-        if let Some(old) = st
-            .worker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(stop)
-        {
-            old.store(true, Ordering::Release);
-        }
-        Ok(())
+        check_mode(ctx, sh);
+        sync_worker(ctx)
     }
 
     fn on_event(&self, ctx: &ModuleContext, event: &Event) {
@@ -278,6 +320,9 @@ impl Module for Vad {
             Event::SettingsChanged => {
                 sh.refresh(&ctx.settings.get());
                 check_mode(ctx, sh);
+                if let Err(e) = sync_worker(ctx) {
+                    log::warn!("vad: {e}");
+                }
             }
             _ => {}
         }
@@ -604,5 +649,99 @@ mod tests {
             Vad.command(&c2, "status", Value::Null).unwrap()["preroll_short"],
             true
         );
+    }
+
+    /// A context with the real core handles and a capture fed with silence
+    /// (10 ms per frame, as a microphone in mode A would deliver it).
+    fn core_ctx(mode: MicMode) -> ModuleContext {
+        use crate::core::audio::{AudioConfig, Capture};
+        use crate::core::engine::Engine;
+        use crate::core::pipeline::{Deps, Pipeline};
+        use crate::core::CoreHandles;
+        let mut c = ctx(json!({}), mode);
+        let config = AudioConfig {
+            mode,
+            device: None,
+            preroll_ms: 1500,
+        };
+        let (capture, _fed) = Capture::spawn_fed(config, vec![0.0; 16_000 * 20], 16_000);
+        let engine = Engine::new(c.bus.clone(), std::env::temp_dir().join("tfl-vad-test"));
+        let pipeline = Pipeline::spawn(Deps {
+            capture: capture.clone(),
+            engine: engine.clone(),
+            settings: c.settings.clone(),
+            bus: c.bus.clone(),
+            stages: crate::modules::Registry::new(Vec::new()),
+            paste: Arc::new(|_| Ok(None)),
+        });
+        c.bus.attach(CoreHandles {
+            pipeline,
+            engine,
+            capture,
+        });
+        c.data_dir = std::env::temp_dir();
+        c
+    }
+
+    fn workers_settle_to(n: usize) {
+        for _ in 0..400 {
+            if WORKERS.load(Ordering::SeqCst) == n {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("workers: {} instead of {n}", WORKERS.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn switching_on_and_off_in_mode_b_starts_no_worker() {
+        let _g = serial();
+        workers_settle_to(0);
+        let c = core_ctx(MicMode::PushToTalk);
+        for _ in 0..20 {
+            Vad.init(&c).unwrap();
+            Vad.shutdown(&c);
+        }
+        // Mode B has no frames between takes: a worker started here would
+        // block in its first recv for good, and 20 of them pile up.
+        assert_eq!(WORKERS.load(Ordering::SeqCst), 0, "a worker was started");
+    }
+
+    #[test]
+    fn switching_on_and_off_in_mode_a_leaves_no_worker() {
+        let _g = serial();
+        workers_settle_to(0);
+        let c = core_ctx(MicMode::AlwaysOpen);
+        for _ in 0..20 {
+            Vad.init(&c).unwrap();
+            workers_settle_to(1);
+            Vad.shutdown(&c);
+            workers_settle_to(0); // it leaves with the next frame, 10 ms
+        }
+    }
+
+    #[test]
+    fn mode_switches_start_and_end_the_worker() {
+        let _g = serial();
+        workers_settle_to(0);
+        let a = core_ctx(MicMode::AlwaysOpen);
+        Vad.init(&a).unwrap();
+        assert_eq!(WORKERS.load(Ordering::SeqCst), 1);
+        // The user switches the microphone to push-to-talk: the worker is flagged
+        // and leaves with the next frame; none is started for mode B.
+        let mut b = a.clone();
+        b.settings = Arc::new(SettingsStore::in_memory(Settings {
+            mic_mode: MicMode::PushToTalk,
+            ..a.settings.get()
+        }));
+        Vad.on_event(&b, &Event::SettingsChanged);
+        workers_settle_to(0);
+        // ... and back: one new worker.
+        Vad.on_event(&a, &Event::SettingsChanged);
+        assert_eq!(WORKERS.load(Ordering::SeqCst), 1);
+        Vad.on_event(&a, &Event::SettingsChanged);
+        assert_eq!(WORKERS.load(Ordering::SeqCst), 1, "not started twice");
+        Vad.shutdown(&a);
+        workers_settle_to(0);
     }
 }
