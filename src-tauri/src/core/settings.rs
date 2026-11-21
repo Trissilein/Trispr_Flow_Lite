@@ -8,7 +8,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 pub const SCHEMA: u32 = 1;
 
@@ -38,6 +38,8 @@ pub struct Settings {
     pub engine_dir: Option<String>,
     pub model_path: Option<String>,
     pub engine_idle_timeout_s: u32,
+    /// Longest take; a take that reaches it ends as if the key was released.
+    pub max_take_s: u32,
     pub accent_color: String,
     pub modules: BTreeMap<String, Value>,
 }
@@ -58,6 +60,10 @@ impl Default for Settings {
             engine_dir: None,
             model_path: None,
             engine_idle_timeout_s: 300,
+            // A forgotten toggle must not record for hours: 5 min is far above a
+            // dictation (whisper handles it in about 1 s) and holds about 58 MB
+            // of 48 kHz audio.
+            max_take_s: 300,
             accent_color: "#17bedb".into(),
             modules: BTreeMap::new(),
         }
@@ -71,6 +77,7 @@ impl Settings {
         self.preroll_ms = self.preroll_ms.min(5000);
         self.grace_ms = self.grace_ms.min(2000);
         self.engine_idle_timeout_s = self.engine_idle_timeout_s.clamp(10, 86_400);
+        self.max_take_s = self.max_take_s.clamp(10, 3600);
         if self.language.trim().is_empty() {
             self.language = "auto".into();
         }
@@ -144,6 +151,7 @@ pub fn merge_patch(target: &mut Value, patch: &Value) {
 pub struct SettingsStore {
     path: PathBuf,
     inner: RwLock<Settings>,
+    writer: Mutex<()>,
 }
 
 impl SettingsStore {
@@ -153,6 +161,7 @@ impl SettingsStore {
         let store = Self {
             path,
             inner: RwLock::new(settings),
+            writer: Mutex::new(()),
         };
         if let Err(e) = store.save() {
             log::warn!("settings: cannot write {}: {e}", store.path.display());
@@ -166,6 +175,7 @@ impl SettingsStore {
         Self {
             path: PathBuf::new(),
             inner: RwLock::new(settings),
+            writer: Mutex::new(()),
         }
     }
 
@@ -175,22 +185,41 @@ impl SettingsStore {
 
     /// Apply a merge patch strictly: a wrong type is an error, nothing changes.
     /// `validate` sees the candidate before it is stored.
+    #[allow(dead_code)] // used by modules (overlay position, refinement)
     pub fn update(
         &self,
         patch: &Value,
         validate: impl FnOnce(&Settings) -> Result<(), String>,
     ) -> Result<Settings, String> {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let mut value = serde_json::to_value(&*guard).map_err(|e| e.to_string())?;
+        let _serial = self.write_lock();
+        let next = self.preview(patch)?;
+        validate(&next)?;
+        self.commit(next.clone())?;
+        Ok(next)
+    }
+
+    /// One writer at a time across `preview` and `commit`.
+    pub fn write_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.writer.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The settings a merge patch would give, strictly parsed and normalized.
+    /// Changes nothing.
+    pub fn preview(&self, patch: &Value) -> Result<Settings, String> {
+        let mut value = serde_json::to_value(self.get()).map_err(|e| e.to_string())?;
         merge_patch(&mut value, patch);
         let mut next: Settings =
             serde_json::from_value(value).map_err(|e| format!("invalid settings: {e}"))?;
         next.normalize();
-        validate(&next)?;
-        *guard = next.clone();
-        drop(guard);
-        self.save()?;
         Ok(next)
+    }
+
+    /// Write the file first, then take the new values. A failed write keeps
+    /// memory and file in step (both old).
+    pub fn commit(&self, next: Settings) -> Result<(), String> {
+        self.write_file(&next)?;
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = next;
+        Ok(())
     }
 
     /// Insert `modules.<name>.enabled` when missing, so the file shows every module.
@@ -213,8 +242,14 @@ impl SettingsStore {
         if self.path.as_os_str().is_empty() {
             return Ok(());
         }
-        let settings = self.get();
-        let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+        self.write_file(&self.get())
+    }
+
+    fn write_file(&self, settings: &Settings) -> Result<(), String> {
+        if self.path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
@@ -359,6 +394,35 @@ mod tests {
                 x: 0
             }
         );
+    }
+
+    #[test]
+    fn failed_write_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("tfl-settings-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The parent "folder" is a file: every write fails.
+        std::fs::write(dir.join("blocker"), b"x").unwrap();
+        let store = SettingsStore {
+            path: dir.join("blocker").join("settings.json"),
+            inner: RwLock::new(Settings::default()),
+            writer: Mutex::new(()),
+        };
+        assert!(store.update(&json!({"grace_ms": 10}), |_| Ok(())).is_err());
+        assert_eq!(
+            store.get().grace_ms,
+            300,
+            "memory must stay in step with the file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_changes_nothing() {
+        let store = SettingsStore::in_memory(Settings::default());
+        let next = store.preview(&json!({"max_take_s": 99999})).unwrap();
+        assert_eq!(next.max_take_s, 3600);
+        assert_eq!(store.get().max_take_s, 300);
     }
 
     #[test]
