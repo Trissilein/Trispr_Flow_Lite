@@ -68,19 +68,28 @@ fn chain(path: &str) -> Result<Value, String> {
 
     let bus = Arc::new(EventBus::default());
     let engine = Engine::new(bus.clone(), dir.join("logs"));
+    let registry = Registry::new(modules::all());
+    registry.start(ModuleContext {
+        app: None,
+        settings,
+        bus,
+        data_dir: dir.clone(),
+    });
     let t = Instant::now();
     let started = engine.ensure_running(&s);
     let engine_start_ms = ms(t);
     let port = started?;
 
     let t = Instant::now();
-    let raw = engine.transcribe(&s, &captured.samples);
+    let prompt = registry.engine_prompt();
+    let raw = engine.transcribe(&s, &captured.samples, prompt.as_deref());
     let transcribe_ms = ms(t);
     let t = Instant::now();
-    let raw2 = engine.transcribe(&s, &captured.samples);
+    let raw2 = engine.transcribe(&s, &captured.samples, prompt.as_deref());
     let transcribe_warm_ms = ms(t);
     engine.stop();
-    let raw = raw?;
+    let transcript = raw?;
+    let raw = transcript.text;
 
     let t = Instant::now();
     let text = cleanup::clean(&raw);
@@ -93,13 +102,6 @@ fn chain(path: &str) -> Result<Value, String> {
     );
     let cleanup_ms = ms(t);
 
-    let registry = Registry::new(modules::all());
-    registry.start(ModuleContext {
-        app: None,
-        settings,
-        bus,
-        data_dir: dir.clone(),
-    });
     let (text, refine_ms) = if registry.has_stage() && dropped.is_none() {
         let t = Instant::now();
         let out = registry.run(&text);
@@ -117,7 +119,8 @@ fn chain(path: &str) -> Result<Value, String> {
         "raw": raw,
         "text": text,
         "dropped": dropped,
-        "deterministic": raw2.as_deref() == Ok(raw.as_str()),
+        "deterministic": raw2.as_ref().map(|t| t.text.as_str()) == Ok(raw.as_str()),
+        "language": transcript.language,
         "ms": {
             "load_wav": load_ms,
             "resample": resample_ms,

@@ -1,22 +1,26 @@
 //! Tauri wiring: tray, single instance, windows, commands. Starts to the
 //! tray with no window. Commands are listed in docs/ARCHITECTURE.md.
 
-use crate::core::audio::{self, AudioConfig, Capture};
+use crate::core::audio::{self, AudioConfig, Capture, MicInfo};
 use crate::core::engine::{self, Engine};
 use crate::core::events::{Event, EventBus, FRONTEND_EVENT};
-use crate::core::hotkey::{self, HotkeyEvent};
+use crate::core::hotkey::{self, FieldError, HotkeyEvent, PluginHost};
 use crate::core::pipeline::{Deps, Input, Pipeline, PipelineState};
 use crate::core::settings::{Settings, SettingsStore};
-use crate::core::{data_dir, logging};
+use crate::core::{data_dir, logging, CoreHandles};
 use crate::modules::{self, ModuleContext, ModuleInfo, Registry};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, State, WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
+};
 
 pub struct Core {
     settings: Arc<SettingsStore>,
@@ -26,6 +30,7 @@ pub struct Core {
     pipeline: Arc<Pipeline>,
     registry: Arc<Registry>,
     last_error: Arc<Mutex<Option<String>>>,
+    hotkeys_paused: AtomicBool,
     data_dir: PathBuf,
 }
 
@@ -60,8 +65,12 @@ pub fn run() {
             update_settings,
             get_status,
             list_input_devices,
+            list_input_devices_detailed,
             open_settings,
-            module_call
+            module_call,
+            probe_hotkey,
+            pause_hotkeys,
+            resume_hotkeys
         ])
         .build(tauri::generate_context!())
         .expect("cannot build the app");
@@ -94,6 +103,11 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> Result<(), Box<dyn std::error::E
         bus: bus.clone(),
         stages: registry.clone(),
     });
+    bus.attach(CoreHandles {
+        pipeline: pipeline.clone(),
+        engine: engine.clone(),
+        capture: capture.clone(),
+    });
     let last_error = Arc::new(Mutex::new(None));
 
     let handle = app.clone();
@@ -108,6 +122,22 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> Result<(), Box<dyn std::error::E
             _ => {}
         }
         let _ = handle.emit(FRONTEND_EVENT, e);
+    });
+
+    // Esc cancels a take; registered only while recording. The plugin waits
+    // for the main thread, so this runs off the pipeline thread.
+    let (handle, p) = (app.clone(), pipeline.clone());
+    bus.subscribe(move |e| {
+        if let Event::StateChanged { state } = e {
+            let (handle, p, on) = (
+                handle.clone(),
+                p.clone(),
+                *state == PipelineState::Recording,
+            );
+            let _ = std::thread::Builder::new()
+                .name("esc".into())
+                .spawn(move || hotkey::set_escape(&handle, on, move || p.cancel_take()));
+        }
     });
 
     setup_tray(app, &bus)?;
@@ -127,16 +157,28 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> Result<(), Box<dyn std::error::E
         pipeline,
         registry,
         last_error,
+        hotkeys_paused: AtomicBool::new(false),
         data_dir,
     });
-    register_hotkeys(app, &core);
+    let s = core.settings.get();
+    if let Err(e) = register_hotkeys(app, &core, &s, None) {
+        core.bus.publish(Event::Error {
+            stage: "hotkey".into(),
+            message: e.message,
+        });
+    }
     app.manage(core);
     log::info!("ready");
     Ok(())
 }
 
-fn register_hotkeys(app: &AppHandle, core: &Arc<Core>) {
-    let s = core.settings.get();
+/// Register the pair from `s`; on failure `old` comes back (if given).
+fn register_hotkeys(
+    app: &AppHandle,
+    core: &Arc<Core>,
+    s: &Settings,
+    old: Option<&Settings>,
+) -> Result<(), FieldError> {
     let pipeline = core.pipeline.clone();
     let sink = move |e: HotkeyEvent| {
         let at_ms = pipeline.now_ms();
@@ -146,20 +188,24 @@ fn register_hotkeys(app: &AppHandle, core: &Arc<Core>) {
             HotkeyEvent::Toggle => Input::Toggle { at_ms },
         });
     };
-    match hotkey::register(app, &s.hotkey_ptt, &s.hotkey_toggle, sink) {
+    let host = PluginHost {
+        app: app.clone(),
+        sink,
+    };
+    let r = hotkey::register_pair(
+        &host,
+        (&s.hotkey_ptt, &s.hotkey_toggle),
+        old.map(|o| (o.hotkey_ptt.as_str(), o.hotkey_toggle.as_str())),
+    );
+    match &r {
         Ok(()) => log::info!(
             "hotkeys: {} (hold), {} (toggle)",
             s.hotkey_ptt,
             s.hotkey_toggle
         ),
-        Err(message) => {
-            log::warn!("hotkeys: {message}");
-            core.bus.publish(Event::Error {
-                stage: "hotkey".into(),
-                message,
-            })
-        }
+        Err(e) => log::warn!("hotkeys: {}", e.message),
     }
+    r
 }
 
 fn tray_image(state: PipelineState) -> Image<'static> {
@@ -215,6 +261,31 @@ fn setup_tray(app: &AppHandle, bus: &Arc<EventBus>) -> tauri::Result<()> {
     Ok(())
 }
 
+/// `TFL_WINDOW_POS=x,y`: place the window there, unfocused (agent tests).
+fn test_position() -> Option<(i32, i32)> {
+    let v = std::env::var("TFL_WINDOW_POS").ok()?;
+    let (x, y) = v.split_once(',')?;
+    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+}
+
+/// Centre of the monitor under the mouse pointer, for a window of `size`.
+fn centered_on_pointer(
+    app: &AppHandle,
+    size: tauri::PhysicalSize<u32>,
+) -> Option<PhysicalPosition<i32>> {
+    let cursor = app.cursor_position().ok()?;
+    let monitor = app
+        .monitor_from_point(cursor.x, cursor.y)
+        .ok()
+        .flatten()
+        .or_else(|| app.primary_monitor().ok().flatten())?;
+    let (pos, area) = (monitor.position(), monitor.size());
+    Some(PhysicalPosition::new(
+        pos.x + (area.width as i32 - size.width as i32) / 2,
+        pos.y + (area.height as i32 - size.height as i32) / 2,
+    ))
+}
+
 pub fn open_settings_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("settings") {
         let _ = w.unminimize();
@@ -222,18 +293,58 @@ pub fn open_settings_window(app: &AppHandle) {
         let _ = w.set_focus();
         return;
     }
+    let test = test_position();
     // Destroyed on close (default), so its memory returns (M6).
-    let built = WebviewWindowBuilder::new(
+    let mut builder = WebviewWindowBuilder::new(
         app,
         "settings",
         WebviewUrl::App("settings/index.html".into()),
     )
     .title("Trispr Flow Lite")
     .inner_size(720.0, 680.0)
-    .min_inner_size(480.0, 400.0)
-    .build();
-    if let Err(e) = built {
-        log::error!("settings window: {e}");
+    .min_inner_size(480.0, 400.0);
+    builder = match test {
+        Some((x, y)) => builder.position(x as f64, y as f64).focused(false),
+        None => builder.visible(false),
+    };
+    let w = match builder.build() {
+        Ok(w) => w,
+        Err(e) => {
+            log::error!("settings window: {e}");
+            return;
+        }
+    };
+    if test.is_none() {
+        if let Some(p) = w
+            .outer_size()
+            .ok()
+            .and_then(|size| centered_on_pointer(app, size))
+        {
+            let _ = w.set_position(p);
+        }
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+    // Hotkeys paused for recording a new combination come back on close.
+    let handle = app.clone();
+    w.on_window_event(move |e| {
+        if matches!(e, WindowEvent::Destroyed) {
+            if let Some(core) = handle.try_state::<Arc<Core>>() {
+                resume(&handle, &core);
+            }
+        }
+    });
+}
+
+fn resume(app: &AppHandle, core: &Arc<Core>) {
+    if core.hotkeys_paused.swap(false, Ordering::AcqRel) {
+        let s = core.settings.get();
+        if let Err(e) = register_hotkeys(app, core, &s, None) {
+            core.bus.publish(Event::Error {
+                stage: "hotkey".into(),
+                message: e.message,
+            });
+        }
     }
 }
 
@@ -247,6 +358,14 @@ struct Status {
     last_error: Option<String>,
     data_dir: String,
     modules: Vec<ModuleInfo>,
+    microphone: MicInfo,
+    hotkeys_paused: bool,
+}
+
+#[derive(Serialize)]
+struct InputDevice {
+    name: String,
+    is_default: bool,
 }
 
 #[tauri::command]
@@ -254,18 +373,36 @@ fn get_settings(core: State<'_, Arc<Core>>) -> Settings {
     core.settings.get()
 }
 
+/// Strict merge patch. A hotkey that cannot be registered is refused and the
+/// old pair stays active; errors are `{ field, message }`.
 #[tauri::command]
 async fn update_settings(
     app: AppHandle,
     core: State<'_, Arc<Core>>,
     patch: Value,
-) -> Result<Settings, String> {
+) -> Result<Settings, FieldError> {
+    let core = core.inner().clone();
+    let _serial = core.settings.write_lock();
     let before = core.settings.get();
-    let after = core.settings.update(&patch, |s| {
-        hotkey::validate(&s.hotkey_ptt, &s.hotkey_toggle)
-    })?;
-    if (&before.hotkey_ptt, &before.hotkey_toggle) != (&after.hotkey_ptt, &after.hotkey_toggle) {
-        register_hotkeys(&app, &core);
+    let after = core
+        .settings
+        .preview(&patch)
+        .map_err(|m| FieldError::new(None, m))?;
+    hotkey::validate(&after.hotkey_ptt, &after.hotkey_toggle)?;
+    let hotkeys_changed =
+        (&before.hotkey_ptt, &before.hotkey_toggle) != (&after.hotkey_ptt, &after.hotkey_toggle);
+    let paused = core.hotkeys_paused.load(Ordering::Acquire);
+    if hotkeys_changed && !paused {
+        register_hotkeys(&app, &core, &after, Some(&before))?;
+    }
+    if let Err(m) = core.settings.commit(after.clone()) {
+        if hotkeys_changed && !paused {
+            let _ = register_hotkeys(&app, &core, &before, None);
+        }
+        return Err(FieldError::new(
+            None,
+            format!("Settings could not be saved: {m}"),
+        ));
     }
     if audio_config(&before) != audio_config(&after) {
         core.capture.configure(audio_config(&after));
@@ -291,12 +428,27 @@ fn get_status(core: State<'_, Arc<Core>>) -> Status {
             .clone(),
         data_dir: core.data_dir.display().to_string(),
         modules: core.registry.infos(),
+        microphone: core.capture.mic_info(),
+        hotkeys_paused: core.hotkeys_paused.load(Ordering::Acquire),
     }
 }
 
 #[tauri::command]
 async fn list_input_devices() -> Vec<String> {
     audio::input_device_names()
+}
+
+/// Like `list_input_devices`, with the Windows default marked.
+#[tauri::command]
+async fn list_input_devices_detailed() -> Vec<InputDevice> {
+    let default = audio::default_input_device_name();
+    audio::input_device_names()
+        .into_iter()
+        .map(|name| InputDevice {
+            is_default: Some(&name) == default.as_ref(),
+            name,
+        })
+        .collect()
 }
 
 /// Async: creating a window from a sync command deadlocks on Windows.
@@ -313,4 +465,30 @@ async fn module_call(
     args: Value,
 ) -> Result<Value, String> {
     core.registry.command(&module, &method, args)
+}
+
+/// True when `combo` is free (or already ours). Takes nothing over.
+#[tauri::command]
+async fn probe_hotkey(app: AppHandle, combo: String) -> Result<bool, String> {
+    hotkey::probe(&app, &combo)
+}
+
+/// While the settings window records a new combination. Closing the window
+/// resumes automatically.
+#[tauri::command]
+async fn pause_hotkeys(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<(), String> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    if !core.hotkeys_paused.swap(true, Ordering::AcqRel) {
+        app.global_shortcut()
+            .unregister_all()
+            .map_err(|e| e.to_string())?;
+        log::info!("hotkeys: paused");
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn resume_hotkeys(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<(), String> {
+    resume(&app, core.inner());
+    Ok(())
 }
