@@ -58,13 +58,17 @@ impl View {
     /// no transparent margin that would swallow clicks.
     pub fn size(&self) -> (f64, f64) {
         const H: f64 = 32.0;
-        // Padding, grip, dot and gaps; 12 px system font is about 6.6 px per character.
-        const FIXED: f64 = 58.0;
-        const CHAR: f64 = 6.6;
+        // Padding, border, dot and gaps. Segoe UI at 12 px measures about 5.3 px per
+        // character; 5.6 leaves room for wider fonts. Measured 2026-11-21.
+        const FIXED: f64 = 44.0;
+        const CHAR: f64 = 5.6;
+        const GRIP: f64 = 14.0;
         match self.kind {
             Kind::Hidden | Kind::Idle => (52.0, H),
-            Kind::Recording => (FIXED + text_px(&self.text, CHAR) + 64.0, H),
-            Kind::Move => (FIXED + text_px(&self.text, CHAR) + 56.0, H),
+            // + gap and the 48 px meter
+            Kind::Recording => (FIXED + text_px(&self.text, CHAR) + 56.0, H),
+            // + gap and the Done button
+            Kind::Move => (FIXED + GRIP + text_px(&self.text, CHAR) + 60.0, H),
             _ => ((FIXED + text_px(&self.text, CHAR)).clamp(96.0, 440.0), H),
         }
     }
@@ -394,8 +398,8 @@ mod tests {
         let rec = m.view().size().0;
         state(&mut m, PipelineState::Transcribing, t0);
         let tr = m.view().size().0;
-        assert!(rec > tr && rec < 260.0, "recording {rec}");
-        assert!(tr > 120.0 && tr < 200.0, "transcribing {tr}");
+        assert!(rec > tr && rec < 200.0, "recording {rec}");
+        assert!(tr > 100.0 && tr < 160.0, "transcribing {tr}");
         state(&mut m, PipelineState::Idle, t0);
         m.on_event(
             &Event::Error {
