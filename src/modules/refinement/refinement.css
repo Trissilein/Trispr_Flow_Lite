@@ -1,0 +1,108 @@
+/* Refinement settings group. Tokens come from core/base.css. */
+.rf {
+  display: grid;
+  gap: calc(var(--space) * 2);
+  max-width: 640px;
+}
+.rf h2 {
+  margin: 0;
+  font-size: 1.1rem;
+  font-weight: 600;
+}
+.rf p {
+  margin: 0;
+}
+.rf-hint {
+  display: block;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+.rf-switch,
+.rf-preset {
+  display: flex;
+  gap: var(--space);
+  align-items: flex-start;
+  cursor: pointer;
+}
+.rf-preset-text {
+  display: grid;
+  gap: 2px;
+}
+.rf-presets {
+  display: grid;
+  gap: var(--space);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.rf-presets legend,
+.rf-label {
+  padding: 0;
+  font-weight: 600;
+}
+.rf-field {
+  display: grid;
+  gap: 4px;
+}
+.rf input[type="checkbox"],
+.rf input[type="radio"] {
+  accent-color: var(--accent);
+  margin-top: 3px;
+}
+.rf textarea,
+.rf input[type="number"] {
+  width: 100%;
+  padding: var(--space);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+.rf input[type="number"] {
+  max-width: 10ch;
+}
+.rf textarea {
+  resize: vertical;
+}
+.rf textarea:focus-visible,
+.rf input:focus-visible,
+.rf-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.rf-status[data-state="running"],
+.rf-status[data-state="starting"] {
+  color: var(--accent);
+}
+.rf-status[data-state="error"],
+.rf-error {
+  color: var(--danger);
+}
+.rf-button {
+  padding: var(--space) calc(var(--space) * 2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+.rf-button:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.rf-button:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+.rf-result {
+  display: grid;
+  gap: var(--space);
+  padding: var(--space) calc(var(--space) * 1.5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.rf-result[hidden] {
+  display: none;
+}
