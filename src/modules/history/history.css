@@ -1,6 +1,7 @@
 /* History section. Rows, .text, .select, .hint, .empty come from the settings page. */
 .hs-export { gap: 8px; }
-.hs-note:empty { display: none; }
+.hs-note:empty, .hs-warn:empty { display: none; }
+.hs-warn { color: var(--danger); }
 .hs .text { width: 100%; }
 .hs .empty { padding: 16px 0 0; }
 .hs-list { margin-top: 12px; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }

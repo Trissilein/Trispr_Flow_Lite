@@ -17,6 +17,8 @@ interface Entry {
 interface Page {
   total: number;
   entries: Entry[];
+  /** Dictations in the list that the history file does not hold yet (disk write failed). */
+  unsaved: number;
 }
 
 const PAGE = 50;
@@ -77,6 +79,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   const settings = await getSettings();
   let items: Entry[] = [];
   let total = 0;
+  let unsaved = 0;
   let query = "";
   let seq = 0;
   const open = new Set<number>();
@@ -89,6 +92,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     void updateSettings({ modules: { history: { export_format: format.value } } }),
   );
   const note = el("p", { class: "hint hs-note", role: "status" });
+  const warn = el("p", { class: "hint hs-warn", role: "status" });
   const exportBtn = btn("Export", async (b) => {
     b.disabled = true;
     try {
@@ -126,6 +130,9 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   const foot = el("div", { class: "hs-foot" });
 
   function render(error?: string): void {
+    warn.textContent = unsaved
+      ? `${unsaved} dictation${unsaved === 1 ? " is" : "s are"} not saved to the history file yet (disk full or file locked). They stay in this list and are saved with the next dictation.`
+      : "";
     list.replaceChildren();
     list.hidden = !items.length;
     for (const e of items) {
@@ -203,11 +210,13 @@ async function mountSettings(host: HTMLElement): Promise<void> {
       if (mine !== seq) return;
       items = next ? [...items, ...page.entries] : page.entries;
       total = page.total;
+      unsaved = page.unsaved;
       render();
     } catch (e) {
       if (mine !== seq) return;
       items = [];
       total = 0;
+      unsaved = 0;
       render(`History is not available: ${errText(e)}`);
     }
   }
@@ -219,13 +228,14 @@ async function mountSettings(host: HTMLElement): Promise<void> {
 
   let pending: number | undefined;
   void onAppEvent((e) => {
-    if (e.type !== "text_ready" && e.type !== "pasted" && e.type !== "settings_changed") return;
+    const mine = e.type === "error" && e.stage === "history";
+    if (!mine && e.type !== "text_ready" && e.type !== "pasted" && e.type !== "settings_changed") return;
     // The module writes on its own thread; give it a moment.
     clearTimeout(pending);
     pending = window.setTimeout(() => host.isConnected && void load(), 250);
   });
 
-  host.replaceChildren(exportRow, note, wrap);
+  host.replaceChildren(exportRow, note, warn, wrap);
   render();
   await load();
 }

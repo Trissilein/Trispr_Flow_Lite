@@ -5,6 +5,12 @@
 //! that does not parse (a crash can tear the last one). The file is rewritten
 //! (temp file, then rename) only when it is opened and dirty, and on delete or
 //! clear: never on a timer, never per dictation.
+//!
+//! A line that cannot be appended (disk full, file locked, no rights) is not
+//! lost and not rolled back: the entry stays in memory, where the user can see
+//! and copy it, and its line waits in `pending`. The next append writes the
+//! waiting lines first, in order, so the file catches up; a delete or clear
+//! rewrites the whole file and ends the wait. `unsaved()` tells the UI.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -41,6 +47,8 @@ pub struct Store {
     needs_newline: bool,
     /// (pipeline id of the last `text_ready`, our id for it).
     last_run: Option<(u64, u64)>,
+    /// Lines the disk has not taken yet: (is an entry, the line), oldest first.
+    pending: Vec<(bool, String)>,
 }
 
 /// What loading found.
@@ -81,6 +89,18 @@ fn parse(bytes: &[u8]) -> Loaded {
             dirty = true;
         }
     }
+    // A retry after a write that went half through can repeat a line: keep the last.
+    let mut seen = std::collections::HashSet::new();
+    let before = entries.len();
+    entries = entries
+        .into_iter()
+        .rev()
+        .filter(|e| seen.insert(e.id))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    dirty |= entries.len() != before;
     Loaded {
         entries,
         dirty,
@@ -131,6 +151,7 @@ impl Store {
             next_id,
             needs_newline: !loaded.ends_clean,
             last_run: None,
+            pending: Vec::new(),
         };
         if loaded.dirty || over > 0 || !loaded.ends_clean {
             match rewrite(&store.path, &store.entries) {
@@ -156,25 +177,51 @@ impl Store {
         self.entries.drain(..over);
     }
 
-    fn append_line(&mut self, line: &str) -> Result<(), String> {
+    /// Queue `line` and write everything that waits. On failure the lines
+    /// stay queued (at most `2 * cap`: a disk that is gone for good must not
+    /// grow memory without end).
+    fn append_line(&mut self, entry: bool, line: String) -> Result<(), String> {
+        self.pending.push((entry, line));
+        let over = self.pending.len().saturating_sub(self.cap * 2);
+        self.pending.drain(..over);
+        self.write_pending()
+    }
+
+    /// Try to write the waiting lines (also at shutdown: one last chance).
+    pub fn write_pending(&mut self) -> Result<(), String> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut buf = String::new();
+        if self.needs_newline {
+            buf.push('\n');
+        }
+        for (_, l) in &self.pending {
+            buf.push_str(l);
+            buf.push('\n');
+        }
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
             .map_err(|e| format!("history open: {e}"))?;
-        let mut buf = String::new();
-        if self.needs_newline {
-            buf.push('\n');
+        if let Err(e) = f.write_all(buf.as_bytes()) {
+            // Part of it may be on disk: the retry starts on a fresh line.
+            self.needs_newline = true;
+            return Err(format!("history write: {e}"));
         }
-        buf.push_str(line);
-        buf.push('\n');
-        f.write_all(buf.as_bytes())
-            .map_err(|e| format!("history write: {e}"))?;
+        self.pending.clear();
         self.needs_newline = false;
         Ok(())
     }
 
-    /// Add one dictation. It stays in memory even when the disk write fails.
+    /// Dictations that are in memory but not yet in the file.
+    pub fn unsaved(&self) -> usize {
+        self.pending.iter().filter(|(entry, _)| *entry).count()
+    }
+
+    /// Add one dictation. It stays in memory even when the disk write fails
+    /// (see the top of the file).
     pub fn add(
         &mut self,
         run_id: u64,
@@ -198,7 +245,7 @@ impl Store {
         let line = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
         self.entries.push(entry);
         self.trim();
-        self.append_line(&line)
+        self.append_line(true, line)
     }
 
     /// The paste of the newest dictation went through.
@@ -210,7 +257,7 @@ impl Store {
             return Ok(());
         };
         e.pasted = true;
-        self.append_line(&format!("{{\"id\":{id},\"pasted\":true}}"))
+        self.append_line(false, format!("{{\"id\":{id},\"pasted\":true}}"))
     }
 
     /// Newest first. `query` is a case-insensitive substring of text or raw
@@ -252,6 +299,7 @@ impl Store {
         rewrite(&self.path, &rest)?;
         self.entries = rest;
         self.needs_newline = false;
+        self.pending.clear(); // the file now holds what memory holds
         Ok(true)
     }
 
@@ -259,6 +307,7 @@ impl Store {
     pub fn clear(&mut self) -> Result<usize, String> {
         rewrite(&self.path, &[])?;
         self.needs_newline = false;
+        self.pending.clear();
         self.last_run = None;
         Ok(std::mem::take(&mut self.entries).len())
     }
@@ -436,5 +485,65 @@ mod tests {
         // a directory where the file should be: read fails with something other than NotFound
         std::fs::create_dir_all(d.join(FILE)).unwrap();
         assert!(Store::open(d.join(FILE), 10).is_err());
+    }
+
+    #[test]
+    fn lines_that_could_not_be_written_wait_and_follow_in_order() {
+        let d = dir("pending");
+        let p = d.join(FILE);
+        let mut s = Store::open(p.clone(), 10).unwrap();
+        add(&mut s, 1, "eins");
+        let kept = d.join("kept.jsonl");
+        std::fs::rename(&p, &kept).unwrap();
+        std::fs::create_dir(&p).unwrap(); // not writable now
+        let fails = s.add(2, 2000, 900, None, "raw".into(), "zwei".into());
+        assert!(fails.is_err());
+        assert!(s
+            .add(3, 3000, 900, None, "raw".into(), "drei".into())
+            .is_err());
+        assert!(s.mark_pasted().is_err());
+        assert_eq!(
+            (s.len(), s.unsaved()),
+            (3, 2),
+            "memory has all, disk lacks two"
+        );
+        std::fs::remove_dir(&p).unwrap();
+        std::fs::rename(&kept, &p).unwrap();
+        add(&mut s, 4, "vier");
+        assert_eq!(s.unsaved(), 0);
+        drop(s);
+        let s = Store::open(p, 10).unwrap();
+        let t: Vec<_> = s.all().iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(t, ["eins", "zwei", "drei", "vier"]);
+        assert!(s.all()[2].pasted, "the marker waited too");
+    }
+
+    #[test]
+    fn delete_ends_the_wait_and_a_repeated_line_loads_once() {
+        let d = dir("repeat");
+        let p = d.join(FILE);
+        let line = |id: u64| {
+            format!("{{\"id\":{id},\"at_ms\":1,\"duration_ms\":2,\"language\":null,\"raw\":\"r\",\"text\":\"t{id}\",\"pasted\":false}}
+")
+        };
+        // a write that went half through and was retried
+        std::fs::write(&p, format!("{}{}{}{}", line(1), line(2), line(1), line(2))).unwrap();
+        let mut s = Store::open(p.clone(), 10).unwrap();
+        assert_eq!(s.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap().lines().count(),
+            2,
+            "tidied"
+        );
+        let kept = d.join("kept.jsonl");
+        std::fs::rename(&p, &kept).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        assert!(s.add(3, 3, 1, None, "r".into(), "drei".into()).is_err());
+        std::fs::remove_dir(&p).unwrap();
+        std::fs::rename(&kept, &p).unwrap();
+        let id = s.page("t1", 0, 1).1[0].id;
+        assert!(s.delete(id).unwrap());
+        assert_eq!(s.unsaved(), 0, "the rewrite wrote the entry that waited");
+        assert_eq!(std::fs::read_to_string(&p).unwrap().lines().count(), 2);
     }
 }

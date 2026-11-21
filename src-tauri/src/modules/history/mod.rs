@@ -13,6 +13,7 @@ use export::Format;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use store::{Store, DEFAULT_CAP, FILE};
 
@@ -48,6 +49,8 @@ fn config(ctx: &ModuleContext) -> Config {
 
 /// `Module` has no per-instance state in the registry, so the open file lives here.
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
+/// The last write failed (and was reported): the next failure stays quiet.
+static FAILING: AtomicBool = AtomicBool::new(false);
 
 fn store() -> MutexGuard<'static, Option<Store>> {
     STORE.lock().unwrap_or_else(|e| e.into_inner())
@@ -99,7 +102,7 @@ fn list(s: &Store, args: &Value) -> Value {
     let limit = (num(args, "limit").unwrap_or(PAGE as u64) as usize).clamp(1, PAGE_MAX);
     let offset = num(args, "offset").unwrap_or(0) as usize;
     let (total, entries) = s.page(text(args, "query"), offset, limit);
-    json!({ "total": total, "entries": entries })
+    json!({ "total": total, "entries": entries, "unsaved": s.unsaved() })
 }
 
 impl Module for History {
@@ -120,6 +123,7 @@ impl Module for History {
     fn on_event(&self, ctx: &ModuleContext, event: &Event) {
         let mut guard = store();
         let Some(s) = guard.as_mut() else { return };
+        let writes = matches!(event, Event::TextReady { .. } | Event::Pasted { .. });
         let result = match event {
             Event::TextReady {
                 raw,
@@ -143,8 +147,23 @@ impl Module for History {
             }
             _ => Ok(()),
         };
-        if let Err(e) = result {
-            log::warn!("history: {e}");
+        let clean = s.unsaved() == 0;
+        drop(guard);
+        if !writes {
+            return;
+        }
+        // Say it once per failure streak; the section shows the count.
+        match result {
+            Err(e) if !FAILING.swap(true, Ordering::Relaxed) => {
+                log::warn!("history: {e}");
+                ctx.bus.publish(Event::Error {
+                    stage: NAME.into(),
+                    message: "The dictation could not be saved to the history file. It stays in the list and is saved with the next dictation.".into(),
+                });
+            }
+            Err(_) => {}
+            Ok(()) if clean => FAILING.store(false, Ordering::Relaxed),
+            Ok(()) => {}
         }
     }
 
@@ -186,7 +205,13 @@ impl Module for History {
     }
 
     fn shutdown(&self, _ctx: &ModuleContext) {
+        if let Some(s) = store().as_mut() {
+            if let Err(e) = s.write_pending() {
+                log::warn!("history: {e}; {} dictations not saved", s.unsaved());
+            }
+        }
         *store() = None;
+        FAILING.store(false, Ordering::Relaxed);
     }
 }
 
@@ -322,6 +347,62 @@ mod tests {
         let v = call(&c, "list", json!({"limit": 500}));
         assert_eq!(v["total"], 10);
         assert_eq!(v["entries"][9]["text"], "t5");
+        History.shutdown(&c);
+    }
+
+    #[test]
+    fn a_failed_write_is_reported_once_and_made_up_for() {
+        let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let c = ctx("unsaved", json!({}));
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let e2 = errors.clone();
+        c.bus.subscribe(move |e| {
+            if let Event::Error { stage, message } = e {
+                e2.lock().unwrap().push((stage.clone(), message.clone()));
+            }
+        });
+        History.init(&c).unwrap();
+        History.on_event(&c, &ready(1, "eins", "Eins."));
+        // The file is not writable: a directory in its place.
+        let file = c.data_dir.join(FILE);
+        let kept = c.data_dir.join("kept.jsonl");
+        std::fs::rename(&file, &kept).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        History.on_event(&c, &ready(2, "zwei", "Zwei."));
+        History.on_event(&c, &ready(3, "drei", "Drei."));
+        {
+            let seen = errors.lock().unwrap();
+            assert_eq!(seen.len(), 1, "once per streak: {seen:?}");
+            assert_eq!(seen[0].0, "history");
+        }
+        let v = call(&c, "list", Value::Null);
+        assert_eq!(v["total"], 3, "the entries stay visible");
+        assert_eq!(v["unsaved"], 2);
+        // The disk is back: the next dictation writes the waiting ones first.
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&kept, &file).unwrap();
+        History.on_event(&c, &ready(4, "vier", "Vier."));
+        assert_eq!(call(&c, "list", Value::Null)["unsaved"], 0);
+        History.shutdown(&c);
+        History.init(&c).unwrap();
+        let v = call(&c, "list", json!({"limit": 10}));
+        let texts: Vec<&str> = v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts, ["Vier.", "Drei.", "Zwei.", "Eins."], "nothing lost");
+        // A new streak is reported again.
+        std::fs::rename(&file, &kept).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        History.on_event(&c, &ready(5, "fünf", "Fünf."));
+        assert_eq!(errors.lock().unwrap().len(), 2);
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&kept, &file).unwrap();
+        History.shutdown(&c); // one last try: the file is writable again
+        History.init(&c).unwrap();
+        assert_eq!(call(&c, "list", Value::Null)["total"], 5);
         History.shutdown(&c);
     }
 }
