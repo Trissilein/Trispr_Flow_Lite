@@ -498,7 +498,8 @@ fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: 
 /// (CUDA after Vulkan).
 fn reconcile(ctx: &ModuleContext) {
     let l = Layout::new(&ctx.data_dir);
-    let st = l.load();
+    // Cleanup only on a state that was read as written, never on a rebuilt one.
+    let (st, rebuilt) = l.load_checked();
     let (m, _) = current_manifest();
     let s = ctx.settings.get();
     let live: Vec<&Component> = m
@@ -523,7 +524,7 @@ fn reconcile(ctx: &ModuleContext) {
             log::warn!("updater: {}: {e}", c.id);
         }
     }
-    for c in &m.components {
+    for c in m.components.iter().filter(|_| !rebuilt) {
         install::cleanup(&l, &c.id, &st);
     }
     rt().last_check_ms
@@ -1049,6 +1050,35 @@ mod tests {
         assert_eq!(src, if dev { Source::Dev } else { Source::Embedded });
         assert_eq!(note, None);
         assert_eq!(auto, dev, "TFL_UPDATER_AUTO only in dev builds");
+    }
+
+    /// A cut-off state.json must not make installed versions look like
+    /// leftovers: nothing is deleted, the file goes to quarantine and the
+    /// active version comes back from the markers in its folder.
+    #[test]
+    fn broken_state_file_deletes_nothing() {
+        let d = fetch::tests::tmp("badstate");
+        let l = Layout::new(&d);
+        let dir = l.version_dir("whisper-vulkan", "1.9.5");
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in [".tfl-tested", ".tfl-active", "whisper-server.exe"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        std::fs::write(
+            l.root.join("state.json"),
+            br#"{"active": {"whisper-vulkan": {"vers"#,
+        )
+        .unwrap();
+        reconcile(&ctx(&d));
+        assert!(
+            dir.join("whisper-server.exe").is_file(),
+            "installed version deleted"
+        );
+        assert!(
+            l.root.join("state.json.bad").is_file(),
+            "broken file kept for a look"
+        );
+        assert_eq!(l.load().active["whisper-vulkan"].version, "1.9.5");
     }
 
     static ENV: Mutex<()> = Mutex::new(());

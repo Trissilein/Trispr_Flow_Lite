@@ -6,7 +6,11 @@
 //! <data>\components\<id>\<version>.staging  unpacking; deleted when found later
 //! <data>\components\<id>\<version>\         unpacked and verified (the rename is the commit)
 //! <data>\components\<id>\<version>\.tfl-tested   self-test passed
+//! <data>\components\<id>\<version>\.tfl-active   last activated here
 //! ```
+//!
+//! A `state.json` that cannot be read goes to `state.json.bad`; the state
+//! is then rebuilt from the markers, and nothing is deleted in that run.
 //!
 //! A version becomes active only after its self-test passed. Activation
 //! writes `state.json` first (tmp + rename), then the settings it provides.
@@ -27,6 +31,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 const TESTED: &str = ".tfl-tested";
+const ACTIVE: &str = ".tfl-active";
 /// Unpacked size cap per archive (zip bomb guard): the biggest pack, CUDA, is 0.7 GB.
 const MAX_UNPACKED: u64 = 4 * 1024 * 1024 * 1024;
 
@@ -73,10 +78,80 @@ impl Layout {
         self.root.join("state.json")
     }
     pub fn load(&self) -> State {
-        std::fs::read_to_string(self.state_file())
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        self.load_checked().0
+    }
+    /// The state, and `true` when it had to be rebuilt from the folders (a
+    /// broken or missing file next to installed versions). After a rebuild
+    /// nothing may be cleaned up in the same run.
+    pub fn load_checked(&self) -> (State, bool) {
+        let file = self.state_file();
+        match std::fs::read_to_string(&file) {
+            Ok(t) => match serde_json::from_str::<State>(&t) {
+                Ok(s) => (s, false),
+                Err(e) => {
+                    log::warn!("updater: state.json unreadable ({e}); kept as state.json.bad, rebuilt from the folders");
+                    let _ = std::fs::rename(&file, file.with_extension("json.bad"));
+                    self.rebuild()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !self.any_versions() => {
+                (State::default(), false)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.rebuild(),
+            // Locked or unreadable for now: use nothing, delete nothing.
+            Err(_) => (State::default(), true),
+        }
+    }
+    fn any_versions(&self) -> bool {
+        std::fs::read_dir(&self.root).is_ok_and(|mut d| {
+            d.any(|e| e.is_ok_and(|e| e.path().is_dir() && e.file_name() != "downloads"))
+        })
+    }
+    /// Active and previous version per component from the markers: the
+    /// newest `.tfl-active`, else the highest tested version.
+    fn rebuild(&self) -> (State, bool) {
+        let mut st = State::default();
+        for e in std::fs::read_dir(&self.root)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let id = e.file_name().to_string_lossy().to_string();
+            if id == "downloads" || !e.path().is_dir() {
+                continue;
+            }
+            let mut tested: Vec<(Option<std::time::SystemTime>, String)> =
+                std::fs::read_dir(e.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|v| v.path().join(TESTED).is_file())
+                    .map(|v| {
+                        let mark = std::fs::metadata(v.path().join(ACTIVE))
+                            .and_then(|m| m.modified())
+                            .ok();
+                        (mark, v.file_name().to_string_lossy().to_string())
+                    })
+                    .collect();
+            tested.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| super::manifest::compare_versions(&b.1, &a.1))
+            });
+            let mut it = tested.into_iter().map(|(_, v)| v);
+            if let Some(version) = it.next() {
+                st.active.insert(
+                    id,
+                    Active {
+                        version,
+                        previous: it.next(),
+                    },
+                );
+            }
+        }
+        if let Err(e) = self.save(&st) {
+            log::warn!("updater: cannot write the rebuilt state: {e}");
+        }
+        (st, true)
     }
     pub fn save(&self, s: &State) -> Result<(), String> {
         std::fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
@@ -384,7 +459,7 @@ pub fn activate(
     l: &Layout,
     settings: &SettingsStore,
 ) -> Result<Vec<String>, String> {
-    let mut st = l.load();
+    let (mut st, rebuilt) = l.load_checked();
     let prev = st.active.get(&c.id).map(|a| a.version.clone());
     if prev.as_deref() != Some(c.version.as_str()) {
         st.active.insert(
@@ -399,7 +474,10 @@ pub fn activate(
     st.failed.remove(&c.id);
     l.save(&st)?;
     let kept = apply_settings(c, &l.version_dir(&c.id, &c.version), l, settings)?;
-    cleanup(l, &c.id, &st);
+    mark_active(l, &c.id, &c.version);
+    if !rebuilt {
+        cleanup(l, &c.id, &st);
+    }
     log::info!("updater: {} {} active", c.id, c.version);
     Ok(kept)
 }
@@ -478,6 +556,11 @@ pub fn apply_settings(
     Ok(kept)
 }
 
+/// `.tfl-active` in the version that is now active (state rebuild).
+fn mark_active(l: &Layout, id: &str, version: &str) {
+    let _ = std::fs::write(l.version_dir(id, version).join(ACTIVE), b"");
+}
+
 /// Delete versions other than the active and the previous one, and
 /// leftovers of interrupted runs. A folder in use stays until next time.
 pub fn cleanup(l: &Layout, id: &str, st: &State) {
@@ -521,6 +604,7 @@ pub fn rollback(c: &Component, l: &Layout, settings: &SettingsStore) -> Result<S
     let mut c2 = c.clone();
     c2.version = prev.clone();
     apply_settings(&c2, &dir, l, settings)?;
+    mark_active(l, &c.id, &prev);
     Ok(prev)
 }
 
