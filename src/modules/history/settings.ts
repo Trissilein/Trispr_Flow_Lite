@@ -246,4 +246,5 @@ export const history: FrontendModule & { title: string; description: string } = 
   description:
     "Keeps your dictations so you can search, copy and export them. They stay on this device and are never sent anywhere.",
   mountSettings,
+  placement: "group",
 };

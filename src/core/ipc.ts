@@ -31,6 +31,11 @@ export const probeHotkey = (combo: string) => invoke<boolean>("probe_hotkey", { 
 export const pauseHotkeys = () => invoke<void>("pause_hotkeys");
 export const resumeHotkeys = () => invoke<void>("resume_hotkeys");
 
+/** Microphone test: `level` events without a take while it runs. Stops by
+ * itself when the settings window closes. In mic mode B it opens the stream. */
+export const micTestStart = () => invoke<void>("mic_test_start");
+export const micTestStop = () => invoke<void>("mic_test_stop");
+
 export const openSettings = () => invoke<void>("open_settings");
 
 /** Generic entry point into a module (`Module::command` in Rust). */

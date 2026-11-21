@@ -30,6 +30,17 @@ export interface FrontendModule {
    * so the group can refresh without being mounted again. Optional.
    */
   onEnabledChange?(enabled: boolean): void;
+  /**
+   * Where the settings window puts the module's settings: inside the
+   * Modules card (default) or as a group of its own (long content), with
+   * its switch staying in the Modules card.
+   */
+  placement?: "card" | "group";
+  /**
+   * A card above all groups when something must be done first (the
+   * updater's "setup needed" card). Resolves true when the card is shown.
+   */
+  mountSetup?(host: HTMLElement): Promise<boolean>;
 }
 
 export const frontendModules: FrontendModule[] = [

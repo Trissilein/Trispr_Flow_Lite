@@ -4,7 +4,6 @@ import "./settings.css";
 import { getStatus, onAppEvent, resumeHotkeys } from "../core/ipc";
 import type { AppEvent, MicMode, PipelineState, Status } from "../core/types";
 import { frontendModules } from "../modules";
-import { mountSetupCard } from "../modules/updater/settings";
 import { card, group, row, select, slider, textField, toggle, uid } from "./controls";
 import { errText, h, titleCase } from "./dom";
 import { firstRunCard } from "./firstrun";
@@ -146,9 +145,6 @@ function micGroup(): HTMLElement {
   );
 }
 
-/** Modules whose content is long get a group of their own; their switch stays in the Modules card. */
-const OWN_GROUP = new Set(["history"]);
-
 async function modulesGroup(status: Status): Promise<HTMLElement[]> {
   const body: HTMLElement[] = [];
   const own: HTMLElement[] = [];
@@ -157,7 +153,8 @@ async function modulesGroup(status: Status): Promise<HTMLElement[]> {
     const mod = known.get(info.name);
     const title = mod?.title ?? titleCase(info.name);
     const desc = mod?.description ?? "Optional module.";
-    const standalone = OWN_GROUP.has(info.name);
+    // Long content gets a group of its own; the switch stays in the Modules card.
+    const standalone = mod?.placement === "group";
     const host = h("div", { class: standalone ? "module-body own" : "module-body" });
     const wrap = standalone ? group(title, null, card(host)) : null;
     let was: boolean | undefined;
@@ -298,7 +295,11 @@ async function main(): Promise<void> {
 
   // Cards on top only when there is something to do; both are settled before anything is shown, so the page does not jump.
   const setup = h("div", { class: "setup" });
-  const setupNeeded = status.modules.some((m) => m.name === "updater") && (await mountSetupCard(setup).catch(() => false));
+  const compiled = new Set(status.modules.map((m) => m.name));
+  let setupNeeded = false;
+  for (const m of frontendModules) {
+    if (compiled.has(m.name) && m.mountSetup && (await m.mountSetup(setup).catch(() => false))) setupNeeded = true;
+  }
   const welcome = firstRunCard(status.modules.some((m) => m.name === "refinement"));
   const [modules, ...own] = await modulesGroup(status);
   const groups = [dictationGroup(), micGroup(), modules, engine.el, appearanceGroup(), about.el, ...own];

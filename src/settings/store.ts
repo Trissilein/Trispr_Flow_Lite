@@ -31,8 +31,8 @@ export function setError(key: string, msg: string | null): void {
  * First-run marker. The core has no such field yet, so it lives where the
  * core keeps arbitrary per-name objects: `modules.settings_window`.
  */
-export const firstRunDone = (s: Settings): boolean => s.modules.settings_window?.first_run_done === true;
-export const markFirstRunDone = (): Promise<void> => save({ modules: { settings_window: { first_run_done: true } } }, "first_run");
+export const firstRunDone = (s: Settings): boolean => s.first_run_done === true;
+export const markFirstRunDone = (): Promise<void> => save({ first_run_done: true }, "first_run");
 
 /** Show stored settings in every control. Controls skip the field the user is typing in. */
 export function apply(s: Settings): void {

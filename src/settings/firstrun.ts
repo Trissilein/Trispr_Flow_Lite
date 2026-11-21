@@ -14,12 +14,12 @@ export function firstRunCard(hasRefinement: boolean): HTMLElement | null {
 
   const check = row("Microphone check", "", levelMeter("wide"));
   const hint = check.el.querySelector(".hint");
-  bind((s) => hint && (hint.textContent = `Hold ${s.hotkey_ptt} and say a few words. The bar moves while you speak.`));
+  bind((s) => hint && (hint.textContent = `Say a few words: the bar moves while you speak. To try dictation, hold ${s.hotkey_ptt}.`));
 
   const refine = hasRefinement
     ? row(
         "Refinement",
-        "Tidies punctuation and wording with a local language model. Switching it on starts a download of about 2.7 GB, and it uses graphics memory while it works. If the model translates or rewrites too much, the plain text is pasted instead.",
+        "Tidies punctuation and wording with a local language model. It needs a download of about 2.7 GB, which starts only when you click Download in Updates, and it uses graphics memory while it works. If the model translates or rewrites too much, the plain text is pasted instead.",
         toggle(
           (s) => s.modules.refinement?.enabled === true,
           (on) => ({ modules: { refinement: { enabled: on } } }),

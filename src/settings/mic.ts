@@ -1,6 +1,6 @@
 // Microphone pieces that appear twice (microphone group and first-run card):
 // level bars and the device select with its "silence" warning. One shared state.
-import { getStatus, listInputDevicesDetailed } from "../core/ipc";
+import { getStatus, listInputDevicesDetailed, micTestStart, micTestStop } from "../core/ipc";
 import type { InputDevice } from "../core/types";
 import { fillSelect, row, type Row, uid } from "./controls";
 import { h } from "./dom";
@@ -49,6 +49,12 @@ export async function refreshMic(): Promise<void> {
 }
 
 window.addEventListener("focus", () => void refreshMic());
+
+// Microphone test: the bars move without a held key while this window has
+// the focus. Rust stops it when the window closes.
+window.addEventListener("focus", () => void micTestStart().catch(() => undefined));
+window.addEventListener("blur", () => void micTestStop().catch(() => undefined));
+if (document.hasFocus()) void micTestStart().catch(() => undefined);
 
 export function deviceRow(): Row {
   const sel = h("select", { class: "select", id: uid("device") });
