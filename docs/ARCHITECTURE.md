@@ -236,7 +236,23 @@ New trait methods always get a default implementation, so existing modules do no
 | `overlay`, `refinement`, `vad`, `history`, `vocab`, `live_transcript`, `updater` | yes | one module each |
 | `dev-paths` | yes, until the engine pack is published | the build PC's paths (`spikes/rt195/vulkan`, `D:\GIT\whisper.cpp\models\...`, `spikes/llama/...`) as the last fallback. Take it out of `default` before the first external release |
 
-`npm run bundle` builds the NSIS installer without `dev-paths` (all modules on): per-user install, English, no extra pages, WebView2 through the download bootstrapper (Windows 11 has the runtime; the embedded bootstrapper of T14 needs a download at bundle time and is left for CI). No engine or model is inside; the updater fetches them.
+`npm run bundle` builds the NSIS installer without `dev-paths` (all modules on) into `src-tauri/target/installer/release/bundle/nsis/`, English, WebView2 through the download bootstrapper (Windows 11 has the runtime; the embedded bootstrapper of T14 needs a download at bundle time and is left for CI). No engine or model is inside; the updater fetches them.
+
+Install mode is `both` (`tauri.conf.json`, NSIS `installMode`; Tauri uses NSIS MultiUser with `RequestExecutionLevel highest`):
+
+| | Administrator account | Standard account |
+|---|---|---|
+| Start | one UAC prompt at the start of setup | no prompt |
+| Mode page | shown; "all users" preselected | skipped, current user |
+| All users | `C:\Program Files\Trispr Flow Lite`, registry in `HKLM`, shortcuts for all users | not possible |
+| Current user | `%LOCALAPPDATA%\Programs\Trispr Flow Lite`, registry in `HKCU` | same |
+
+- A previous install decides the preselection on the next run (value `CurrentUser` under the uninstall key). The folder page always follows; the user may pick any folder.
+- The exe is always `$INSTDIR\trispr-flow-lite.exe` (the root, no sub-folder); next to it only `uninstall.exe`. Settings, logs, history, components and models live in `%LOCALAPPDATA%\TrisprFlowLite` per user, the WebView2 profile in `%LOCALAPPDATA%\com.trispr.flow.lite` (Tauri default). The app never writes next to the exe, which Program Files forbids.
+- Autostart is a per-user `HKCU\...\Run` entry that holds the quoted path of the running exe, so it stays correct per user in both modes. The uninstaller deletes that value for the user who runs it; other users keep a dangling entry that does nothing.
+- The uninstaller finds its mode in the registry (`HKLM` or `HKCU`) and removes the exe, `uninstall.exe`, shortcuts and its own key. With "Delete app data" it removes `%LOCALAPPDATA%\com.trispr.flow.lite` only, not `TrisprFlowLite` (settings, models), and not other users' data.
+- Single instance is per Windows session; `--quit` ends only the instance of the calling session. Two users logged in at once each run their own copy.
+- Consequence: an app self-update (T9, not built) under Program Files needs elevation each time; component updates (engine, model) go to the data folder and need none.
 
 ## Decisions taken in wave 1
 

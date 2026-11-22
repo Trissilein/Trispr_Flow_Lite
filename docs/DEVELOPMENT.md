@@ -20,11 +20,11 @@ The app embeds the built frontend (`dist/`) at compile time, so the frontend is 
 |---|---|
 | Frontend | `npm run build` |
 | App, release | `npm run app` (same as `npm run build` then `cargo build --manifest-path src-tauri/Cargo.toml --release -j 4`) |
-| Installer (NSIS, per-user, without `dev-paths`) | `npm run bundle` → `src-tauri/target/release/bundle/nsis/Trispr Flow Lite_<version>_x64-setup.exe` (about 2 MB; set `CARGO_TARGET_DIR` to move it) |
+| Installer (NSIS, all users or current user, without `dev-paths`) | `npm run bundle` → `src-tauri/target/installer/release/bundle/nsis/Trispr Flow Lite_<version>_x64-setup.exe` (about 2 MB) |
 | App without optional modules | `cargo build --manifest-path src-tauri/Cargo.toml --release -j 4 --no-default-features --target-dir src-tauri/target/nodef` |
 | Frontend while editing | `npm run dev` (rebuilds `dist/` on change), then rebuild or rerun the app |
 
-Output: `src-tauri/target/release/trispr-flow-lite.exe` (about 7 MB). No installer yet (wave 4).
+Output: `src-tauri/target/release/trispr-flow-lite.exe` (about 7 MB, with `dev-paths`: the test exe for the build PC). `npm run bundle` builds into its own folder `src-tauri/target/installer` (`--target-dir`, relative to `src-tauri`), so it never overwrites that exe. Do not run the installer for a test on a PC you care about without reading "Installer" in `docs/ARCHITECTURE.md`; it asks for administrator rights and writes into Program Files.
 
 Release builds have no console. Logs go to `%LOCALAPPDATA%\TrisprFlowLite\logs\app.log`; the engine writes `whisper-server.log` next to it.
 

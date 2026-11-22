@@ -4,6 +4,11 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+### Changed
+
+- Installer: choose "all users" (Program Files, one administrator prompt) or "only me" (no administrator rights needed for that choice on a standard account); the folder can still be changed. The exe sits in the root of the install folder. Before, it was current user only.
+- `npm run bundle` builds into `src-tauri/target/installer` and no longer overwrites the developer test exe in `target/release`.
+
 ### Security
 
 - The updater ignores developer overrides (`TFL_MANIFEST`, `TFL_UPDATER_AUTO`, `file://` and local HTTP) in release builds; only the built-in or a signed HTTPS manifest counts.

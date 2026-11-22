@@ -8,7 +8,7 @@ Last update: 2026-11-21, home PC (build 0.2.0).
 
 Version 0.2.0 is built on branch `build/mvp-1` (PLAN steps 1 to 10 in a first form). Next, in this order:
 
-1. Manual checks by the owner on the home PC (the agents have no interactive desktop): hold `Ctrl+Alt+D`, speak, release into Notepad, a browser field and a terminal; toggle `Ctrl+Alt+Shift+D`; Esc during a take; overlay position and drag; settings window, first-run card, microphone bars without a key; refinement and hands-free on; tray menu; autostart on and off (check `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Trispr Flow Lite`; the uninstaller must remove it); install `Trispr Flow Lite_0.2.0_x64-setup.exe` once and uninstall it.
+1. Manual checks by the owner on the home PC (the agents have no interactive desktop): hold `Ctrl+Alt+D`, speak, release into Notepad, a browser field and a terminal; toggle `Ctrl+Alt+Shift+D`; Esc during a take; overlay position and drag; settings window, first-run card, microphone bars without a key; refinement and hands-free on; tray menu; autostart on and off (check `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Trispr Flow Lite`; the uninstaller must remove it); install `src-tauri\target\installer\release\bundle\nsis\Trispr Flow Lite_0.2.0_x64-setup.exe` once and uninstall it, in both modes (all users, only me; check the install folder, `uninstall.exe`, the start menu entry, autostart and that the uninstall removes them again).
 2. Publish the engine pack (`whisper-vulkan` in `components/manifest.json` is `available: false`) in the public releases repository, then take `dev-paths` out of the Cargo `default` features. Until then only `npm run app` (with `dev-paths`) reaches a dictation on this PC; the installer build reports "Setup needed".
 3. Decide the line budget (see "Budget" below).
 4. Open measurements: M2 (Vulkan on an AMD GPU), M3 (preview model on mixed German and English), M7 (hooks only after a paste), M8 (installer on clean virtual machines), M10 (refinement prompt and model on real dictations).
@@ -115,6 +115,7 @@ The PLAN budget of 8,000 Rust lines is exceeded with the full scope. Decision fo
 - Hands-free uses an energy detector in the app, not the VAD of whisper.cpp (which needs a Silero model and works only on finished takes).
 - Microphone mode A (always open, 1.5 s pre-roll) is the default.
 - No component over 200 MB is downloaded without a click.
+- Installer (the owner, 2026-11-22): the setup offers "all users" (`C:\Program Files\Trispr Flow Lite`, one administrator prompt) or "only me" (no administrator rights, `%LOCALAPPDATA%\Programs`); the folder is changeable; the exe is always in the install root. Preselection: all users when the account is an administrator. This replaces the "unsigned per-user install" of T9 (TECH-CHECK is not rewritten). Consequence: app self-update under Program Files needs elevation; components (engine, model) update without, they live in the data folder.
 
 ## Where things are
 
