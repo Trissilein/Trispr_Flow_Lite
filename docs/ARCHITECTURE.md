@@ -236,7 +236,7 @@ New trait methods always get a default implementation, so existing modules do no
 | `overlay`, `refinement`, `vad`, `history`, `vocab`, `live_transcript`, `updater` | yes | one module each |
 | `dev-paths` | yes, until the engine pack is published | the build PC's paths (`spikes/rt195/vulkan`, `D:\GIT\whisper.cpp\models\...`, `spikes/llama/...`) as the last fallback. Take it out of `default` before the first external release |
 
-`npm run bundle` builds the NSIS installer without `dev-paths` (all modules on) into `src-tauri/target/installer/release/bundle/nsis/`, English, WebView2 through the download bootstrapper (Windows 11 has the runtime; the embedded bootstrapper of T14 needs a download at bundle time and is left for CI). No engine or model is inside; the updater fetches them.
+`npm run bundle` builds the NSIS installer without `dev-paths` (all modules on) and copies it to `out\` (build intermediate: `src-tauri/target/installer/release/bundle/nsis/`), English, WebView2 through the download bootstrapper (Windows 11 has the runtime; the embedded bootstrapper of T14 needs a download at bundle time and is left for CI). No engine or model is inside; the updater fetches them.
 
 Install mode is `both` (`tauri.conf.json`, NSIS `installMode`; Tauri uses NSIS MultiUser with `RequestExecutionLevel highest`):
 

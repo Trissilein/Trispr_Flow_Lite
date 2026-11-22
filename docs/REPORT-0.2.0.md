@@ -7,7 +7,7 @@ Date: 2026-11-21. Branch `build/mvp-1`, pushed, 92 commits ahead of `main`. Writ
 Close the old Trispr Flow first if you want clean hotkeys and timings. Both apps can run side by side.
 
 ```
-D:\GIT\Trispr_Flow_Lite\src-tauri\target\release\trispr-flow-lite.exe
+D:\GIT\Trispr_Flow_Lite\out\trispr-flow-lite-dev.exe
 ```
 
 1. Start the exe. A tray icon appears and the settings window opens once (first run). Pick the microphone: your Windows default is the virtual "SteelSeries Sonar" device, which delivered silence in the measurements. The level bar moves while the window has focus.

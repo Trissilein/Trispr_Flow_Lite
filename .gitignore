@@ -4,3 +4,4 @@ target/
 .env.local
 spikes/
 src-tauri/gen/
+out/

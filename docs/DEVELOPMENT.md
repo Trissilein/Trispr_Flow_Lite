@@ -19,12 +19,14 @@ The app embeds the built frontend (`dist/`) at compile time, so the frontend is 
 | What | Command |
 |---|---|
 | Frontend | `npm run build` |
-| App, release | `npm run app` (same as `npm run build` then `cargo build --manifest-path src-tauri/Cargo.toml --release -j 4`) |
-| Installer (NSIS, all users or current user, without `dev-paths`) | `npm run bundle` → `src-tauri/target/installer/release/bundle/nsis/Trispr Flow Lite_<version>_x64-setup.exe` (about 2 MB) |
+| App, release | `npm run app` (same as `npm run build` then `cargo build --manifest-path src-tauri/Cargo.toml --release -j 4`), then `out\trispr-flow-lite-dev.exe` |
+| Installer (NSIS, all users or current user, without `dev-paths`) | `npm run bundle` → `out\Trispr Flow Lite_<version>_x64-setup.exe` (about 2 MB) |
 | App without optional modules | `cargo build --manifest-path src-tauri/Cargo.toml --release -j 4 --no-default-features --target-dir src-tauri/target/nodef` |
 | Frontend while editing | `npm run dev` (rebuilds `dist/` on change), then rebuild or rerun the app |
 
-Output: `src-tauri/target/release/trispr-flow-lite.exe` (about 7 MB, with `dev-paths`: the test exe for the build PC). `npm run bundle` builds into its own folder `src-tauri/target/installer` (`--target-dir`, relative to `src-tauri`), so it never overwrites that exe. Do not run the installer for a test on a PC you care about without reading "Installer" in `docs/ARCHITECTURE.md`; it asks for administrator rights and writes into Program Files.
+Output: everything lands in one flat folder `out\` in the repository root. `npm run app` copies the exe to `out\trispr-flow-lite-dev.exe` (about 7 MB, with `dev-paths`: the test exe for the build PC); `npm run bundle` copies the installer to `out\Trispr Flow Lite_<version>_x64-setup.exe` and removes installers of other versions from `out\`. The copy is made by `tools/collect-out.mjs` (`node tools/collect-out.mjs app|bundle`), which prints the full target path and exits non-zero when the build output is missing. `out\` is in `.gitignore`.
+
+The deep paths are build intermediates only: `src-tauri/target/release/trispr-flow-lite.exe` (the `app` source) and `src-tauri/target/installer/release/bundle/nsis/` (the `bundle` source; `--target-dir` is relative to `src-tauri`, so it never overwrites the app exe). Do not run the installer for a test on a PC you care about without reading "Installer" in `docs/ARCHITECTURE.md`; it asks for administrator rights and writes into Program Files.
 
 Release builds have no console. Logs go to `%LOCALAPPDATA%\TrisprFlowLite\logs\app.log`; the engine writes `whisper-server.log` next to it.
 
@@ -49,7 +51,7 @@ Locally the same audits: `npm run audit` (needs `cargo install cargo-audit --loc
 Runs the dictation chain without hotkey, paste or window and prints JSON (text, ms per stage, engine paths):
 
 ```
-src-tauri\target\release\trispr-flow-lite.exe --selftest D:\GIT\whisper.cpp\samples\jfk.wav
+out\trispr-flow-lite-dev.exe --selftest D:\GIT\whisper.cpp\samples\jfk.wav
 ```
 
 Exit code 0 when text came out and was not dropped. Text stages run in their real order and are listed under `stages` with ms and outcome; then `text_ready` goes over the bus and the module queues are drained, so History writes an entry. Modules are on or off as in `settings.json` of the data folder (`TFL_DATA_DIR`).
@@ -57,7 +59,7 @@ Exit code 0 when text came out and was not dropped. Text stages run in their rea
 The whole running chain without a microphone:
 
 ```
-src-tauri\target\release\trispr-flow-lite.exe --selftest D:\GIT\whisper.cpp\samples\jfk.wav --live
+out\trispr-flow-lite-dev.exe --selftest D:\GIT\whisper.cpp\samples\jfk.wav --live
 ```
 
 The WAV with 2 s of silence before and after is fed in real time into the capture (`Capture::spawn_fed`), mic mode "always open" and hands-free on (in memory only, settings.json is not changed). Capture tap, hands-free detector, pipeline, engine, cleanup and stages run as in the app; the paste only records the text. Exit code 0 for exactly one take whose text starts with the first words. Takes about the length of the WAV plus 5 s. Timings are only valid when no game, no old Trispr Flow and no other GPU-heavy program runs.
