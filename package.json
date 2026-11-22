@@ -16,7 +16,7 @@
     "check": "npm run build && npm run lint && npm run test",
     "budget": "node tools/check-budgets.mjs",
     "audit": "npm audit --audit-level=high && cargo audit --file src-tauri/Cargo.lock",
-    "bundle": "tauri build --ci -- -j 4 --no-default-features --features overlay,refinement,vad,history,vocab,live_transcript,updater",
+    "bundle": "tauri build --ci -- -j 4 --target-dir target/installer --no-default-features --features overlay,refinement,vad,history,vocab,live_transcript,updater",
     "tauri": "tauri"
   },
   "dependencies": {
