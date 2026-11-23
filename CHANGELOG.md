@@ -7,9 +7,18 @@ All user-visible changes. Newest first.
 ### Added
 
 - "Free memory" (command `free_memory`): stops the speech engine and the refinement runtime between dictations so their graphics memory is free; the next dictation starts them again. Refused while a dictation runs. Returns the same figures as `system_stats`.
+- Footer strip in the settings and history windows: video memory, app memory and a "Free memory" button. Read when the window gets focus, after each dictation and after the button; no timer.
 
 ### Changed
 
+- Folds with a switch in their title (Hands-free, Live transcript, Updates) always show their options; switched off they are greyed out and disabled instead of empty.
+- Overlay section: the live text options (width, size, colour) sit in the Live transcript fold; "Colours" holds the accent and the refinement pulse colour.
+- Refinement, "Runtime and model files": shows what runs now (runtime build, model file and where it comes from: default, picked in Engine, own path).
+- Engine: the picker rows carry the file name of the model in use; each path is changed in one place (speech engine and model under Engine, Advanced; refinement runtime and model under Refinement) and shown read-only with a link elsewhere; the Memory row is gone (see the footer).
+- Updates: explained (what a component is, "Your own folder", "Not needed", "Check now"), one row per component with name, state and action.
+- Flow line: a refinement that ran and changed nothing shows "Unchanged" instead of "Raw". "Raw" means refinement did not run, was rejected, failed or took too long.
+- Overlay: moving the opacity, live text or pulse sliders shows a preview of the overlay as it looks while recording for about a second instead of opening move mode.
+- Overlay move mode: Done is the accent button and always fully opaque, whatever the opacity setting; the frame text too.
 - Overlay: it looks for the mouse cursor every 250 ms (was once a second) while a take records and while the idle marker is on screen, so it follows the cursor to another monitor without a noticeable delay. With the marker hidden and no take running there is still no timer.
 
 ### Fixed
