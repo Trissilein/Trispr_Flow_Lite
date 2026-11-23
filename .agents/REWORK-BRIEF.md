@@ -45,4 +45,18 @@ He uses the tool and likes it: dictation works, Vulkan feels as fast as CUDA. Hi
 
 ## Findings (append after each wave)
 
-- (none yet)
+Wave R1 (2026-11-23):
+
+- Read "New in core" in `docs/ARCHITECTURE.md`. For history and the flow line, the one event that matters is `dictation_done` (raw, cleaned, text, `stages[{module, outcome, reason, ms, model}]`, `transcribe_ms`, `refine_ms`, `outcome` pasted | cancelled | dropped | failed, `stats`). It arrives before `state_changed(idle)`. `id` is null for cancelled and too-short takes.
+- Stage outcomes are `changed`, `unchanged`, `rejected`, `failed`, `timeout`, `skipped`. A module returns `Err(modules::rejected(reason))` or `Err(modules::skipped(reason))` from `transform_text`.
+- A module gets its own window with `Module::window()`; the page is `src/modules/<name>/window.html`, Vite picks it up, the tray gets the entry. Module windows may not use the folder dialog (capability `dialog.json` is for `settings` only); the core agent adds a window there on request.
+- `systemStats()` only on demand and only while a window is visible. The first call of a process run takes about 0.5 s; never block the header on it.
+- `engineInfo()` reports whisper.cpp version "unknown": the packs carry no version. The updater should supply it through `Module::info()` from its state.
+- `FrontendModule` has `order` and `section`; `placement` is gone.
+- Hotkeys: the frontend stores the character of the key by layout. Allowed symbol keys are - , . =. The OEM keys (umlauts, #, <, ^) differ per layout and are refused. `NumpadEqual` is blocked (library bug).
+- `navigator.keyboard.getLayoutMap()` is not yet verified inside the real WebView2 window. Whoever first runs the real app checks it.
+- Overlay: `style` card | dot | bar, `anchor` in percent of the work area, follow check every 250 ms only while visible, cursor through `core::platform::cursor_position()` (13 times cheaper than Tauri's call). Dot and bar use the old app's sizes, level curve and smoothing; flat, no gradient, no glow.
+- UI tests are Node tests named `*.test.mjs` next to the code; `npm run check` runs them through `test:ui`.
+- The shared tree did not compile for a while because one agent's work in progress was uncommitted. Prove in a `git worktree` on HEAD when that happens, and keep your own work in progress short.
+- `python3` in the Bash tool hangs (Store stub). Use Node for scripts.
+- No agent could open a real window in R1: the owner's instance was running. Everything visual was checked in a browser against a mocked Tauri. The first real-window run is still owed.
