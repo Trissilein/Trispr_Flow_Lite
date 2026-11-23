@@ -30,11 +30,16 @@ const ERROR_MAX_LINES: usize = 2;
 /// The line under a meter: about 300 px of 11 px text.
 const NOTE_CHARS: usize = 44;
 const NOTE_W: f64 = 320.0;
-/// The grey line is 24 px tall and sits 6 px under the meter itself (overlay.css), which
-/// may be as low as the bottom of the largest meter: the window has this much more room.
+/// The grey line is 24 px tall and sits 6 px under the meter's bottom edge, which never moves
+/// with the level (overlay.css): the dot grows upwards, the bar sideways.
 const NOTE_LINE: f64 = 24.0;
 const NOTE_GAP: f64 = 6.0;
-const NOTE_H: f64 = NOTE_LINE + NOTE_GAP;
+/// In move mode the anchor snaps to the horizontal centre within this many percent.
+pub const SNAP_PCT: f64 = 2.0;
+/// The idle marker shows at this share of the chosen opacity (old app: 0.97 active, 0.1 idle).
+const IDLE_SHARE: f64 = 0.4;
+pub const OPACITY_DEFAULT: u8 = 90;
+pub const OPACITY_MIN: u8 = 20;
 
 pub const LIVE_MIN: u32 = 240;
 pub const LIVE_MAX: u32 = 640;
@@ -74,26 +79,41 @@ pub enum Style {
 /// box holds the largest meter and the refinement pulse (rings up to 1.2 times
 /// their size, see overlay.css). It is click-through: the whole window ignores
 /// the mouse, however wide it is.
+///
+/// `bottom` is the meter's bottom edge, measured from the top of the box. It stays put
+/// at every level (the dot grows upwards from it), so the grey line under it never moves.
+/// The anchor is the centre of the smallest meter: the idle marker sits where it always sat.
 struct Meter {
     w: f64,
     h: f64,
     min: f64,
     max: f64,
+    bottom: f64,
+    /// Centre of the smallest meter, from the top of the box.
+    rest_y: f64,
 }
 
+/// Room under the dot for the refinement rings (56 px times 1.14, around the smallest dot)
+/// and for the grey line (6 px gap, 24 px): the window keeps its height when the line appears.
 const DOT: Meter = Meter {
     w: 136.0,
-    h: 136.0,
+    h: 158.0,
     min: 16.0,
     max: 128.0,
+    bottom: 128.0,
+    rest_y: 120.0,
 };
-/// The bar is 13 px tall (CSS); `min` and `max` are its width.
+/// The bar is 13 px tall (CSS), centred in its box; `min` and `max` are its width.
 const BAR: Meter = Meter {
     w: 708.0,
     h: 40.0,
     min: 20.0,
     max: 700.0,
+    bottom: 26.5,
+    rest_y: 20.0,
 };
+// The largest dot fits above its bottom edge, and the anchor is the resting dot's centre.
+const _: () = assert!(DOT.bottom >= DOT.max && DOT.rest_y == DOT.bottom - DOT.min / 2.0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -103,6 +123,8 @@ pub struct Options {
     pub live: bool,
     /// Logical px, always inside `LIVE_MIN..=LIVE_MAX`.
     pub live_width: u32,
+    /// Percent, `OPACITY_MIN..=100`, for every style; the idle marker shows at a share of it.
+    pub opacity: u8,
 }
 
 impl Options {
@@ -112,6 +134,14 @@ impl Options {
             style,
             live,
             live_width: live_width.clamp(LIVE_MIN, LIVE_MAX),
+            opacity: OPACITY_DEFAULT,
+        }
+    }
+
+    pub fn with_opacity(self, percent: u8) -> Self {
+        Self {
+            opacity: percent.clamp(OPACITY_MIN, 100),
+            ..self
         }
     }
 }
@@ -150,6 +180,10 @@ pub struct View {
     /// Meters: width (bar) or diameter (dot) range in px; 0 for the card.
     pub min: f64,
     pub max: f64,
+    /// 0..1 for the whole overlay.
+    pub opacity: f64,
+    /// Move mode: the overlay is in the horizontal snap zone and will land in the centre.
+    pub centred: bool,
     /// The point of the window that sits on the anchor, logical px: the centre
     /// of the meter, or of the card's status dot.
     #[serde(skip)]
@@ -177,7 +211,7 @@ impl View {
     fn meter(m: &Meter, style: Style, kind: Kind, text: &str, note: &str) -> Self {
         let has_note = !note.is_empty();
         let (w, h) = if has_note {
-            (m.w.max(NOTE_W), m.h + NOTE_H)
+            (m.w.max(NOTE_W), m.h.max(m.bottom + NOTE_GAP + NOTE_LINE))
         } else {
             (m.w, m.h)
         };
@@ -192,7 +226,9 @@ impl View {
             h,
             min: m.min,
             max: m.max,
-            origin: (w / 2.0, m.h / 2.0),
+            opacity: f64::from(OPACITY_DEFAULT) / 100.0,
+            centred: false,
+            origin: (w / 2.0, m.rest_y),
         }
     }
 
@@ -223,6 +259,8 @@ impl View {
             h,
             min: 0.0,
             max: 0.0,
+            opacity: f64::from(OPACITY_DEFAULT) / 100.0,
+            centred: false,
             origin: (CARD_DOT.0 + if grip { GRIP_SHIFT } else { 0.0 }, CARD_DOT.1),
         }
     }
@@ -291,6 +329,7 @@ pub struct Model {
     busy: Kind,
     opts: Options,
     move_mode: bool,
+    centred: bool,
     flash: Option<Flash>,
     /// Preview of the running take and the most lines it has needed so far.
     partial: String,
@@ -304,6 +343,7 @@ impl Model {
             busy: Kind::Transcribing,
             opts,
             move_mode: false,
+            centred: false,
             flash: None,
             partial: String::new(),
             lines_seen: 0,
@@ -316,6 +356,7 @@ impl Model {
 
     pub fn set_move_mode(&mut self, on: bool) {
         self.move_mode = on;
+        self.centred = false;
     }
 
     #[cfg(test)]
@@ -390,7 +431,26 @@ impl Model {
         self.flash.as_ref().and_then(|f| f.until)
     }
 
+    /// Move mode: whether the window is in the snap zone (the worker measures it while dragged).
+    pub fn set_centred(&mut self, on: bool) {
+        self.centred = on;
+    }
+
     pub fn view(&self) -> View {
+        let mut v = self.look();
+        if v.visible() {
+            let share = if v.kind == Kind::Idle {
+                IDLE_SHARE
+            } else {
+                1.0
+            };
+            v.opacity = (f64::from(self.opts.opacity) / 100.0 * share).max(0.1);
+            v.centred = v.kind == Kind::Move && self.centred;
+        }
+        v
+    }
+
+    fn look(&self) -> View {
         let (style, w) = (self.opts.style, self.opts.live_width);
         let card = style == Style::Card;
         let plain = |kind: Kind, text: &str| View::build(style, kind, text, "", 0, w);
@@ -548,6 +608,7 @@ mod tests {
             style,
             live,
             live_width: LIVE_DEFAULT,
+            opacity: OPACITY_DEFAULT,
         }
     }
     const COMPACT: Options = opts(Style::Card, false);
@@ -938,8 +999,11 @@ mod tests {
     fn meter_box_holds_the_largest_meter_and_the_pulse() {
         // rings reach 1.2 times their size: dot 56 px, bar 132 x 30 px (overlay.css)
         let d = View::build(Style::Dot, Kind::Refining, "", "", 0, LIVE_DEFAULT);
-        assert_eq!(d.size(), (136.0, 136.0));
+        assert_eq!(d.size(), (136.0, 158.0));
         assert!(d.max <= d.w && 56.0 * 1.2 <= d.w);
+        // the dot grows upwards from its bottom edge; the rings sit around the resting dot
+        assert!(DOT.rest_y + 56.0 * 1.14 / 2.0 <= d.h, "rings fit below");
+        assert_eq!(DOT.rest_y, DOT.bottom - DOT.min / 2.0);
         let b = View::build(Style::Bar, Kind::Refining, "", "", 0, LIVE_DEFAULT);
         assert_eq!(b.size(), (708.0, 40.0));
         assert!(b.max <= b.w && 132.0 * 1.2 <= b.w && 30.0 * 1.2 <= b.h);
@@ -973,16 +1037,22 @@ mod tests {
     }
 
     #[test]
-    fn the_grey_line_fits_under_the_largest_meter() {
-        // overlay.css puts it 6 px under the meter: centre + half the meter + gap
-        for (m, tall) in [(&DOT, DOT.max), (&BAR, 13.0)] {
-            let bottom = m.h / 2.0 + tall / 2.0 + NOTE_GAP + NOTE_LINE;
+    fn the_grey_line_sits_under_the_fixed_bottom_edge() {
+        // overlay.css: --bot = h - bottom, --ny = bottom + 6 (dot 30 / 134, bar 13.5 / 32.5).
+        // The meter never reaches below `bottom`, so the line never moves with the level.
+        for m in [&DOT, &BAR] {
+            let v = View::meter(m, Style::Dot, Kind::Recording, "", "text");
             assert!(
-                bottom <= m.h + NOTE_H,
-                "{bottom} px for a window of {}",
-                m.h + NOTE_H
+                m.bottom + NOTE_GAP + NOTE_LINE <= v.h,
+                "line inside the window"
             );
         }
+        assert_eq!(
+            BAR.bottom,
+            BAR.h / 2.0 + 13.0 / 2.0,
+            "the bar is centred in its box"
+        );
+        assert_eq!(DOT.h - DOT.bottom, 30.0);
     }
 
     #[test]
@@ -992,12 +1062,12 @@ mod tests {
             let mut m = Model::new(o);
             state(&mut m, PipelineState::Recording, t0);
             let plain = m.view();
-            assert_eq!(plain.origin, (plain.w / 2.0, plain.h / 2.0));
+            assert_eq!(plain.origin.0, plain.w / 2.0);
             partial(&mut m, "hello world", t0);
             let text = m.view();
             assert_eq!((text.preview.as_str(), text.lines), ("hello world", 1));
             assert_eq!(text.w, plain.w.max(320.0), "at least 320 wide for the line");
-            assert_eq!(text.h, plain.h + NOTE_H);
+            assert!(text.h >= plain.h);
             // the meter itself does not move when the line appears
             assert_eq!(text.origin.1, plain.origin.1);
             assert_eq!(text.origin.0, text.w / 2.0);
@@ -1096,14 +1166,59 @@ mod tests {
             live.origin, card.origin,
             "the dot stays put when the card grows"
         );
+        // the resting dot: its centre, 8 px over the bottom edge the dot grows up from
         assert_eq!(
             View::build(Style::Dot, Kind::Recording, "", "", 0, 360).origin,
-            (68.0, 68.0)
+            (68.0, 120.0)
         );
         assert_eq!(
             View::build(Style::Bar, Kind::Idle, "", "", 0, 360).origin,
             (354.0, 20.0)
         );
+    }
+
+    #[test]
+    fn one_opacity_for_every_style_and_a_fixed_share_at_idle() {
+        let t0 = Instant::now();
+        for style in [Style::Card, Style::Dot, Style::Bar] {
+            let o = Options::new(true, style, false, LIVE_DEFAULT);
+            let mut m = Model::new(o);
+            assert_eq!(m.view().kind, Kind::Idle);
+            assert!((m.view().opacity - 0.36).abs() < 1e-9, "90 % x 0.4");
+            state(&mut m, PipelineState::Recording, t0);
+            assert!(
+                (m.view().opacity - 0.9).abs() < 1e-9,
+                "the default is clearly visible"
+            );
+            m.set_options(o.with_opacity(50));
+            assert!((m.view().opacity - 0.5).abs() < 1e-9);
+            state(&mut m, PipelineState::Idle, t0);
+            assert!((m.view().opacity - 0.2).abs() < 1e-9);
+            m.set_options(o.with_opacity(0));
+            assert!(
+                (m.view().opacity - 0.1).abs() < 1e-9,
+                "20 % at least, idle never below 0.1"
+            );
+            assert_eq!(o.with_opacity(250).opacity, 100);
+        }
+        assert_eq!(
+            Model::new(COMPACT).view(),
+            View::hidden(),
+            "hidden is hidden"
+        );
+    }
+
+    #[test]
+    fn centred_shows_only_in_move_mode() {
+        let mut m = Model::new(Options::new(true, Style::Bar, false, LIVE_DEFAULT));
+        m.set_centred(true);
+        assert!(!m.view().centred, "idle shows no guide");
+        m.set_move_mode(true);
+        assert!(!m.view().centred, "a new move starts off centre");
+        m.set_centred(true);
+        assert!(m.view().centred);
+        m.set_move_mode(false);
+        assert!(!m.view().centred);
     }
 
     #[test]

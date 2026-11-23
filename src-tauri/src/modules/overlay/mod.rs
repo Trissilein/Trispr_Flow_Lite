@@ -38,7 +38,9 @@ use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
-use view::{Kind, Model, Options, Style, View, LIVE_DEFAULT, LIVE_MAX, LIVE_MIN};
+use view::{
+    Kind, Model, Options, Style, View, LIVE_DEFAULT, LIVE_MAX, LIVE_MIN, OPACITY_DEFAULT, SNAP_PCT,
+};
 
 const NAME: &str = "overlay";
 /// Rust to the overlay webview: the current `View`.
@@ -48,7 +50,7 @@ const SAVE_DELAY: Duration = Duration::from_millis(400);
 /// The most often the overlay looks for the cursor on another monitor while a
 /// take records. A take lasts seconds and the move is seen the moment
 /// the meter reappears, so one look a second is not noticed; it rides on the
-/// level events (20 a second) and costs a time comparison for the 19 others.
+/// level events (40 a second) and costs a time comparison for the 39 others.
 const CHECK_EVERY: Duration = Duration::from_secs(1);
 /// After a window move by the user, the overlay does not jump back for this long.
 const DRAG_HOLD: Duration = Duration::from_millis(1500);
@@ -65,6 +67,8 @@ struct Config {
     live_width: u32,
     /// Percent of a monitor's work area; `None` = bottom centre.
     anchor: Option<Anchor>,
+    /// Percent, for every style; the idle marker shows at a fixed share of it (view.rs).
+    opacity: u8,
 }
 
 impl Default for Config {
@@ -74,6 +78,7 @@ impl Default for Config {
             show_idle: false,
             live_width: LIVE_DEFAULT,
             anchor: None,
+            opacity: OPACITY_DEFAULT,
         }
     }
 }
@@ -85,6 +90,8 @@ enum Msg {
     /// Look where the cursor is (throttled, from level events).
     Check,
     MoveMode(bool),
+    /// The opacity slider moves: show it at once, saved later by the settings page.
+    Opacity(u8),
     Stop,
 }
 
@@ -132,7 +139,7 @@ impl Module for Overlay {
             app,
             window,
             settings,
-            model: Model::new(Options::new(cfg.show_idle, cfg.style, live, cfg.live_width)),
+            model: Model::new(options(&cfg, live)),
             cfg,
             live,
             shown: View::hidden(),
@@ -151,7 +158,7 @@ impl Module for Overlay {
     }
 
     fn on_event(&self, _ctx: &ModuleContext, event: &Event) {
-        // Level (20 per second) goes to the webview on the shared event channel; the
+        // Level (40 per second) goes to the webview on the shared event channel; the
         // model does not need it, but it paces the cursor look while recording.
         // Partial text (a few per second) is the live preview.
         let now = Instant::now();
@@ -186,6 +193,15 @@ impl Module for Overlay {
             "move_mode" => {
                 let on = args.get("on").and_then(Value::as_bool).unwrap_or(true);
                 send(Msg::MoveMode(on));
+                Ok(Value::Null)
+            }
+            // The settings page while its opacity slider moves: move mode at that opacity.
+            "preview_opacity" => {
+                let v = args
+                    .get("opacity")
+                    .and_then(Value::as_u64)
+                    .ok_or("opacity")?;
+                send(Msg::Opacity(v.min(100) as u8));
                 Ok(Value::Null)
             }
             // Test hooks, off unless TFL_OVERLAY_TEST is set. `inject`: publish an
@@ -361,21 +377,35 @@ impl Worker {
                 if self.shown.visible() {
                     self.save_at = Some(now + SAVE_DELAY);
                 }
+                if self.shown.kind == Kind::Move {
+                    let centred = self
+                        .dropped_anchor()
+                        .is_some_and(|a| place::snap_centre(a, SNAP_PCT).1);
+                    self.model.set_centred(centred);
+                }
             }
             Msg::Check => self.follow_tick(now),
             Msg::MoveMode(on) => self.model.set_move_mode(on),
+            Msg::Opacity(v) => {
+                self.cfg.opacity = v;
+                self.model.set_options(self.options());
+                if self.shown.kind != Kind::Move {
+                    self.model.set_move_mode(true);
+                }
+            }
             Msg::Stop => return false,
         }
         true
     }
 
     fn options(&self) -> Options {
-        Options::new(
-            self.cfg.show_idle,
-            self.cfg.style,
-            self.live,
-            self.cfg.live_width,
-        )
+        options(&self.cfg, self.live)
+    }
+
+    /// The anchor of where the window is now, if it is on a monitor.
+    fn dropped_anchor(&self) -> Option<Anchor> {
+        let pos = self.window.outer_position().ok()?;
+        place::to_anchor(pos.x, pos.y, self.shown.origin, &self.mons)
     }
 
     /// A 0.2.0 position and preset become the anchor and the live transcript switch.
@@ -409,13 +439,19 @@ impl Worker {
             if v.interactive != self.shown.interactive || !was_visible {
                 let _ = self.window.set_ignore_cursor_events(!v.interactive);
             }
+            // Same state in the same box (new text, opacity, the snap guide while dragged):
+            // no window call, or a drag would be pulled back to the stored anchor.
+            let same_box = was_visible
+                && v.kind == self.shown.kind
+                && v.size() == self.shown.size()
+                && v.origin == self.shown.origin;
             // A bigger window first, so the new content is not clipped; a smaller one after.
             let grows = v.w * v.h >= self.shown.w * self.shown.h;
-            if grows {
+            if grows && !same_box {
                 self.place(&v);
             }
             let _ = self.app.emit_to(NAME, VIEW_EVENT, &v);
-            if !grows {
+            if !grows && !same_box {
                 self.place(&v);
             }
             if !was_visible {
@@ -582,9 +618,15 @@ impl Worker {
             return;
         }
         if let Some(a) = place::to_anchor(pos.x, pos.y, self.shown.origin, &self.mons) {
+            // Near the middle: exactly the middle, and the window jumps there.
+            let (a, snapped) = place::snap_centre(a, SNAP_PCT);
             self.applied = Some((pos.x, pos.y));
             self.store(json!({ "anchor": a }));
             self.cfg.anchor = Some(a);
+            if snapped {
+                let v = self.shown.clone();
+                self.place(&v);
+            }
             // The card is dropped where wanted: move mode is over.
             // The live card stays until "Done", because it may still need its width.
             if !live_card {
@@ -608,6 +650,11 @@ fn without_alt_tab(ex_style: isize) -> isize {
     const WS_EX_TOOLWINDOW: isize = 0x80;
     const WS_EX_APPWINDOW: isize = 0x4_0000;
     (ex_style | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW
+}
+
+/// Display options from the stored config.
+fn options(cfg: &Config, live: bool) -> Options {
+    Options::new(cfg.show_idle, cfg.style, live, cfg.live_width).with_opacity(cfg.opacity)
 }
 
 /// Set that style on the (still hidden) overlay window; the other styles Tauri gave it stay.
@@ -683,6 +730,13 @@ mod tests {
         assert_eq!(c.anchor, Some(Anchor { x: 12.5, y: 80.0 }));
         assert_eq!(Config::default().anchor, None);
         assert_eq!(c.live_width, LIVE_DEFAULT);
+        assert_eq!(c.opacity, OPACITY_DEFAULT);
+        let o: Config =
+            crate::core::settings::tolerant_from_value(Config::default(), &json!({"opacity": 35}));
+        assert_eq!(options(&o, false).opacity, 35);
+        let o: Config =
+            crate::core::settings::tolerant_from_value(Config::default(), &json!({"opacity": 5}));
+        assert_eq!(options(&o, false).opacity, 20, "never invisible");
         let bar: Config = crate::core::settings::tolerant_from_value(
             Config::default(),
             &json!({"style": "bar", "live_width": 9000}),

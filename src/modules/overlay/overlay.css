@@ -120,7 +120,7 @@ body {
   display: none;
 }
 
-/* Level meter, recording only. The fill is scaled, never resized. */
+/* Level meter, recording only. The fill is scaled, never resized; main.ts moves it every frame. */
 .meter {
   display: none;
   width: 48px;
@@ -140,7 +140,9 @@ body {
   background: var(--accent);
   transform-origin: left;
   transform: scaleX(0);
-  transition: transform 60ms linear;
+}
+.pill[data-centred] .dot {
+  background: var(--accent);
 }
 
 .done {
@@ -149,7 +151,7 @@ body {
   padding: 3px 8px;
   font: inherit;
   color: var(--text);
-  background: transparent;
+  background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
   cursor: pointer;
@@ -162,33 +164,33 @@ body {
   display: block;
 }
 
-/* Dot and bar: no capsule, no background, 50 % opaque. Sizes and rings are the old app's HAL and KITT.
-   Rust sizes the window; the meter is --s px (set from the level) in the middle of .stage (--bh tall, the
-   room for the largest meter). The grey line sits 6 px under the meter itself (--sh tall): a small dot
-   or the bar keeps it close, a loud dot pushes it down, the window never changes with the level. */
+/* Dot and bar: no capsule, no background. Sizes and rings are the old app's HAL and KITT. Rust sizes the
+   window to a fixed box (view.rs `DOT`, `BAR`; keep the numbers in step). The meter's bottom edge sits
+   --bot above the box's bottom and never moves: the dot grows upwards, the bar sideways, so the grey
+   line (--ny from the top) stays put at every level. While recording, .live is drawn at its largest
+   size and scaled per frame (main.ts): a transform, no layout, no repaint. .core is the still meter of
+   every other state, sized once per state through --s. */
 .hal {
-  --bh: 136px;
-  --sh: var(--s, 16px);
+  --bh: 158px;
+  --bot: 30px;
+  --cy: 38px; /* centre of the smallest meter, from the bottom: the anchor */
+  --ny: 134px;
   position: relative;
   height: 100%;
   font-size: 11px;
 }
 .hal[data-style="bar"] {
   --bh: 40px;
-  --sh: 13px;
+  --bot: 13.5px;
+  --cy: 20px;
+  --ny: 32.5px;
 }
 .hal[hidden] {
   display: none;
 }
 .stage {
   position: relative;
-  display: grid;
   height: var(--bh);
-  place-items: center;
-  opacity: 0.5;
-}
-.hal[data-kind="error"] .stage {
-  opacity: 0.85;
 }
 .hal[data-kind="move"] {
   outline: 1px dashed var(--muted);
@@ -197,53 +199,107 @@ body {
 .hal[data-drag] {
   cursor: grab;
 }
+.core,
+.live,
+.cap {
+  position: absolute;
+  left: 50%;
+  bottom: var(--bot);
+  background: var(--accent);
+}
 .core {
   width: var(--s, 16px);
   height: var(--s, 16px);
+  margin-left: calc(var(--s, 16px) / -2);
   border-radius: 50%;
-  background: var(--accent);
-  transition: width 40ms linear, height 40ms linear;
 }
 .hal[data-style="bar"] .core {
   height: 13px;
   border-radius: 4px;
+}
+.live,
+.cap {
+  display: none;
+  will-change: transform;
+}
+.live {
+  width: var(--max);
+  height: var(--max);
+  margin-left: calc(var(--max) / -2);
+  border-radius: 50%;
+  transform-origin: 50% 100%;
+}
+.hal[data-style="bar"] .live {
+  height: 13px;
+  border-radius: 0;
+  transform-origin: 50% 50%;
+}
+/* The bar's rounded ends, moved instead of scaled so the radius stays round. */
+.cap {
+  width: 8px;
+  height: 13px;
+  margin-left: -4px;
+  border-radius: 4px;
+}
+.hal[data-kind="recording"] .core {
+  display: none;
+}
+.hal[data-kind="recording"] .live,
+.hal[data-kind="recording"][data-style="bar"] .cap {
+  display: block;
 }
 .hal[data-kind="transcribing"] .core {
   background: transparent;
   border: 2px solid var(--accent);
   animation: breathe 1.6s ease-in-out infinite;
 }
-.hal[data-kind="dropped"] .core,
-.hal[data-kind="move"] .core {
+.hal[data-kind="dropped"] .core {
   background: var(--muted);
 }
 .hal[data-kind="error"] .core {
   background: var(--danger);
 }
 
-/* Refinement: two rings spread from the meter and fade (the old app pulse, one fixed setting). */
+/* Move mode: a line through the meter's centre; solid accent where the overlay snaps to the centre. */
+.hal[data-kind="move"] .stage::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  border-left: 1px dashed var(--muted);
+}
+.hal[data-centred] .stage::before {
+  border-left: 1px solid var(--accent);
+}
+
+/* Refinement: two rings spread from the resting meter and fade (the old app pulse, one fixed setting). */
 .hal[data-kind="refining"] .stage::before,
 .hal[data-kind="refining"] .stage::after {
   content: "";
   position: absolute;
-  width: 38px;
-  height: 38px;
+  --rw: 38px;
+  --rh: 38px;
+  width: var(--rw);
+  height: var(--rh);
+  left: calc(50% - var(--rw) / 2);
+  bottom: calc(var(--cy) - var(--rh) / 2);
   border: 2px solid var(--accent);
   border-radius: 999px;
   animation: pulse-a 1150ms ease-out infinite;
 }
 .hal[data-kind="refining"] .stage::after {
-  width: 56px;
-  height: 56px;
+  --rw: 56px;
+  --rh: 56px;
   animation-name: pulse-b;
 }
 .hal[data-style="bar"][data-kind="refining"] .stage::before {
-  width: 96px;
-  height: 22px;
+  --rw: 96px;
+  --rh: 22px;
 }
 .hal[data-style="bar"][data-kind="refining"] .stage::after {
-  width: 132px;
-  height: 30px;
+  --rw: 132px;
+  --rh: 30px;
 }
 @keyframes pulse-a {
   from { transform: scale(0.78); opacity: 0.9; }
@@ -256,14 +312,14 @@ body {
   to { transform: scale(1.14); opacity: 0; }
 }
 
-/* The grey line: live text, a short message, the move hint. */
+/* The grey line: live text, a short message, the move hint. On a small capsule, so it stays
+   readable on a light background. */
 .note {
   display: none;
   position: absolute;
   left: 0;
   right: 0;
-  top: calc(var(--bh) / 2 + var(--sh) / 2 + 6px);
-  transition: top 40ms linear;
+  top: var(--ny);
   align-items: center;
   justify-content: center;
   gap: 8px;
@@ -278,6 +334,10 @@ body {
 .note span {
   overflow: hidden;
   text-overflow: ellipsis;
+  padding: 0 8px;
+  line-height: 20px;
+  background: var(--surface);
+  border-radius: 8px;
 }
 .hal[data-kind="error"] .note {
   color: var(--danger);

@@ -193,6 +193,15 @@ pub fn to_anchor(x: i32, y: i32, origin: (f64, f64), mons: &[Mon]) -> Option<Anc
     })
 }
 
+/// Within `zone` percent of the horizontal centre: exactly the centre, and `true`.
+pub fn snap_centre(a: Anchor, zone: f64) -> (Anchor, bool) {
+    if (a.x - 50.0).abs() <= zone {
+        (Anchor { x: 50.0, y: a.y }, true)
+    } else {
+        (a, false)
+    }
+}
+
 /// A 0.2.0 position as an anchor. `origin` is where the anchor sits in the
 /// window (the status dot of the card). `None` when its monitor is gone.
 pub fn migrate(old: &Saved, origin: (f64, f64), mons: &[Mon]) -> Option<Anchor> {
@@ -503,5 +512,14 @@ mod tests {
             y: 2,
         };
         assert_eq!(migrate(&old, (15.0, 16.0), &home()), None);
+    }
+
+    #[test]
+    fn snaps_to_the_centre_within_the_zone() {
+        let at = |x| Anchor { x, y: 80.0 };
+        assert_eq!(snap_centre(at(51.9), 2.0), (at(50.0), true));
+        assert_eq!(snap_centre(at(48.0), 2.0), (at(50.0), true));
+        assert_eq!(snap_centre(at(47.9), 2.0), (at(47.9), false));
+        assert_eq!(snap_centre(at(10.0), 2.0).0.y, 80.0, "only x snaps");
     }
 }

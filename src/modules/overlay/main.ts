@@ -1,13 +1,18 @@
 // Entry of the overlay window (label "overlay"). A dumb renderer: Rust decides
 // what to show (`view.rs`) and pushes it as `overlay:view`; this file only
-// draws it and feeds the level meter. No timers, no animation frames: the page
-// does work only when an event arrives, so a hidden overlay is silent.
+// draws it and feeds the level meter. No timers. Animation frames only while a
+// take records and the meter is still moving towards its last level: a hidden
+// overlay, an idle one and a silent take cost nothing.
+//
+// The meter moves by `transform` on every frame (rAF), smoothed between the level
+// events. It ignores "reduce motion" on purpose: it shows data (your voice), and
+// with CSS transitions switched off by that setting it jumped once per event (R4).
 import "../../core/base.css";
 import "./overlay.css";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getSettings, moduleCall, onAppEvent } from "../../core/ipc";
-import { capFor, cardUnit, levelUnit, meterSize, smooth } from "./meter";
+import { capFor, cardUnit, frame, levelUnit, meterSize } from "./meter";
 
 /** Mirror of `view::View` in Rust. */
 interface View {
@@ -20,6 +25,8 @@ interface View {
   /** Dot and bar: size range in px. */
   min: number;
   max: number;
+  opacity: number;
+  centred: boolean;
 }
 
 const byId = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -29,41 +36,74 @@ const meter = byId("meter");
 const preview = byId("preview");
 const hal = byId("hal");
 const note = byId("note");
+const live = byId("live");
+const capl = byId("capl");
+const capr = byId("capr");
 
 let view: View | null = null;
+/** Shown level and the one the last event asked for, 0..1. */
 let level = 0;
-/** Time of the last level event of this take; 0 = none yet. */
-let lastLevelAt = 0;
+let target = 0;
+let lastFrame = 0;
+let raf = 0;
 
-/** The meter at the current level: the card's bar, or the size of the dot or bar. */
+/** The recording meter at `level`: the card's bar, or the dot or bar scaled from its largest size. */
 function draw(): void {
-  if (!view) return;
-  if (view.style === "card") meter.style.transform = `scaleX(${level.toFixed(3)})`;
-  else {
-    const cap = capFor(view.style, screen.width, screen.height); // the monitor the window is on now
-    hal.style.setProperty("--s", `${meterSize(view.kind, level, view.min, view.max, cap).toFixed(1)}px`);
+  if (view?.kind !== "recording") return;
+  if (view.style === "card") {
+    meter.style.transform = `scaleX(${level.toFixed(4)})`;
+    return;
   }
+  const cap = capFor(view.style, screen.width, screen.height); // the monitor the window is on now
+  const s = meterSize("recording", level, view.min, view.max, cap);
+  if (view.style === "dot") {
+    live.style.transform = `scale(${(s / view.max).toFixed(4)})`;
+  } else {
+    const end = s / 2 - 4; // centre of each 8 px end cap
+    live.style.transform = `scaleX(${((s - 8) / view.max).toFixed(4)})`;
+    capl.style.transform = `translateX(${(-end).toFixed(1)}px)`;
+    capr.style.transform = `translateX(${end.toFixed(1)}px)`;
+  }
+}
+
+function tick(now: number): void {
+  raf = 0;
+  if (view?.kind !== "recording") return;
+  const [next, more] = frame(level, target, now - lastFrame);
+  level = next;
+  lastFrame = now;
+  draw();
+  if (more) raf = requestAnimationFrame(tick);
 }
 
 function onLevel(rms: number): void {
   if (view?.kind !== "recording") return;
-  const now = performance.now();
-  const target = view.style === "card" ? cardUnit(rms) : levelUnit(rms);
-  level = lastLevelAt ? smooth(level, target, Math.min(250, now - lastLevelAt)) : target;
-  lastLevelAt = now;
-  draw();
+  target = view.style === "card" ? cardUnit(rms) : levelUnit(rms);
+  if (!raf && target !== level) {
+    lastFrame = performance.now();
+    raf = requestAnimationFrame(tick);
+  }
+}
+
+function stopMeter(): void {
+  if (raf) cancelAnimationFrame(raf);
+  raf = 0;
+  level = target = 0;
 }
 
 function render(v: View): void {
   // The level survives a new view of the same take (text appeared), or the meter would twitch.
-  if (v.kind !== "recording" || view?.kind !== "recording") level = lastLevelAt = 0;
+  if (v.kind !== "recording" || view?.kind !== "recording" || v.style !== view.style) stopMeter();
   view = v;
   const card = v.style === "card";
   pill.hidden = !card || v.kind === "hidden";
   hal.hidden = card || v.kind === "hidden";
+  const box = card ? pill : hal;
+  box.dataset.kind = v.kind;
+  box.toggleAttribute("data-drag", v.interactive);
+  box.toggleAttribute("data-centred", v.centred);
+  box.style.opacity = String(v.opacity);
   if (card) {
-    pill.dataset.kind = v.kind;
-    pill.toggleAttribute("data-drag", v.interactive);
     label.textContent = v.text;
     preview.textContent = v.preview;
     pill.style.setProperty("--lines", String(v.lines));
@@ -71,12 +111,13 @@ function render(v: View): void {
     // Newest text last: keep the end in view. Only runs while a card is on screen.
     if (v.lines > 0) preview.scrollTop = preview.scrollHeight;
   } else {
-    hal.dataset.kind = v.kind;
     hal.dataset.style = v.style;
-    hal.toggleAttribute("data-drag", v.interactive);
     hal.toggleAttribute("data-note", v.lines > 0);
     hal.setAttribute("aria-label", v.text);
     note.textContent = v.preview;
+    const cap = capFor(v.style, screen.width, screen.height);
+    hal.style.setProperty("--s", `${meterSize(v.kind, 0, v.min, v.max, cap).toFixed(1)}px`);
+    hal.style.setProperty("--max", `${v.max}px`);
   }
   draw();
 }

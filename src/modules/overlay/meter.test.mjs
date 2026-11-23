@@ -1,7 +1,7 @@
 // Run: node --test src/modules/overlay/meter.test.mjs (Node 24 runs the .ts file as it is).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { capFor, cardUnit, levelUnit, meterSize, smooth } from "./meter.ts";
+import { FALL_MS, RISE_MS, capFor, cardUnit, frame, levelUnit, meterSize, smooth } from "./meter.ts";
 
 const db = (x) => 10 ** (x / 20);
 
@@ -39,19 +39,39 @@ test("the card's bar keeps its dB scale", () => {
   assert.ok(Math.abs(cardUnit(db(-27)) - 0.5) < 1e-9);
 });
 
-test("smoothing: rise 69 ms, fall 147 ms, one step over dt", () => {
-  const rise = smooth(0, 1, 50);
-  const fall = 1 - smooth(1, 0, 50);
-  assert.ok(Math.abs(rise - (1 - Math.exp(-50 / 69))) < 1e-12);
-  assert.ok(Math.abs(fall - (1 - Math.exp(-50 / 147))) < 1e-12);
+test("smoothing: rise 12 ms, fall 45 ms, one step over dt", () => {
+  const rise = smooth(0, 1, 16);
+  const fall = 1 - smooth(1, 0, 16);
+  assert.ok(Math.abs(rise - (1 - Math.exp(-16 / RISE_MS))) < 1e-12);
+  assert.ok(Math.abs(fall - (1 - Math.exp(-16 / FALL_MS))) < 1e-12);
   assert.ok(rise > fall, "up is faster than down");
   assert.equal(smooth(0.3, 0.3, 50), 0.3);
   assert.equal(smooth(0.2, 0.9, 0), 0.2, "no time, no change");
-  // two steps of 25 ms equal one of 50 ms (a different event rate does not change the feel)
-  assert.ok(Math.abs(smooth(smooth(0, 1, 25), 1, 25) - rise) < 1e-12);
-  let v = 1;
-  for (let i = 0; i < 40; i++) v = smooth(v, 0, 50);
-  assert.ok(v < 0.001, "silence ends at the minimum");
+  assert.equal(smooth(0.2, 0.9, -5), 0.2, "a frame time before the event is no time");
+  // 60 Hz and 240 Hz screens end up at the same place (the frame rate does not change the feel)
+  let a = 0, b = 0;
+  for (let i = 0; i < 6; i++) a = smooth(a, 1, 1000 / 60);
+  for (let i = 0; i < 24; i++) b = smooth(b, 1, 1000 / 240);
+  assert.ok(Math.abs(a - b) < 1e-9);
+});
+
+test("R4 target: 90 % of a step within 40 ms up and 120 ms down, at 60 frames a second", () => {
+  const ms = (from, to) => {
+    let v = from, t = 0;
+    while (Math.abs(to - v) > 0.1 * Math.abs(to - from)) { v = smooth(v, to, 1000 / 60); t += 1000 / 60; }
+    return t;
+  };
+  assert.ok(ms(0, 1) <= 40, `rise ${ms(0, 1)} ms`);
+  assert.ok(ms(1, 0) <= 120, `fall ${ms(1, 0)} ms`);
+});
+
+test("the frame loop stops when the meter has settled", () => {
+  let [v, more] = frame(0, 0.5, 16);
+  assert.ok(more && v > 0 && v < 0.5);
+  for (let i = 0; i < 100 && more; i++) [v, more] = frame(v, 0.5, 16);
+  assert.equal(more, false, "settles");
+  assert.equal(v, 0.5, "and lands exactly on the target");
+  assert.deepEqual(frame(0, 0, 16), [0, false], "silence asks for no frame");
 });
 
 test("size follows the level while recording, between minimum and maximum", () => {

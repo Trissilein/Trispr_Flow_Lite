@@ -1,13 +1,17 @@
 // Level to meter size. Pure: no DOM, no clock, so meter.test.mjs runs it with `node --test`.
-// Fixed values, no settings. Dot and bar take the old app's way (audio.rs `emit_level`):
-// amplitude 2.5 x rms, then ^0.62, smoothed with rise 60 ms and fall 140 ms (the old code
-// multiplies them by 1.15 and 1.05). Speech sits at rms 0.03 to 0.1, which is 0.2 to 0.45 of the
+// Fixed values, no settings. Dot and bar take the old app's curve (audio.rs `emit_level`):
+// amplitude 2.5 x rms, then ^0.62. Speech sits at rms 0.03 to 0.1, which is 0.2 to 0.45 of the
 // range: it moves the meter clearly and only a loud shout (rms 0.4) reaches the end.
+// Smoothing runs per animation frame (main.ts), not per level event, so the meter moves on every
+// frame the screen shows. Time constants: 90 % of a step in 28 ms up and 104 ms down (2.3 tau).
+// The old app used 69 and 147 ms per 33 ms event; the owner found that laggy (R4).
 
 const GAIN = 2.5;
 const CURVE = 0.62;
-const RISE_MS = 60 * 1.15;
-const FALL_MS = 140 * 1.05;
+export const RISE_MS = 12;
+export const FALL_MS = 45;
+/** The frame loop stops once the meter is this close to its target. */
+const SETTLED = 0.002;
 
 /** rms 0..1 to 0..1 for dot and bar. */
 export function levelUnit(rms: number): number {
@@ -24,6 +28,13 @@ export function cardUnit(rms: number): number {
 export function smooth(prev: number, next: number, dtMs: number): number {
   const tau = next > prev ? RISE_MS : FALL_MS;
   return prev + (next - prev) * (1 - Math.exp(-Math.max(0, dtMs) / tau));
+}
+
+/** One animation frame: the new level, and whether another frame is needed. A settled meter
+ *  snaps to its target and asks for none, so silence costs no frames. */
+export function frame(level: number, target: number, dtMs: number): [number, boolean] {
+  const next = smooth(level, target, dtMs);
+  return Math.abs(target - next) < SETTLED ? [target, false] : [next, true];
 }
 
 /** The old app's cap: a bar at most half the monitor's width, a dot half its smaller side. */
