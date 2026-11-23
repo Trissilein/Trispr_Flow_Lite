@@ -148,9 +148,11 @@ export function onDone(flow: Flow, d: Done): Flow {
   const ran = d.stages.find((t) => t.module === REFINING)?.outcome;
   const refined = ran === "changed";
   const bad = d.stages.find((t) => t.outcome === "rejected" || t.outcome === "failed" || t.outcome === "timeout");
+  // "Unchanged": refinement kept the text and no other stage changed it or failed.
+  const unchanged = ran === "unchanged" && !bad && !d.stages.some((t) => t.outcome === "changed");
   const result: Flow["result"] =
     d.outcome === "pasted"
-      ? { kind: refined ? "refined" : ran === "unchanged" ? "unchanged" : "raw", why: ran === "unchanged" ? "Refinement ran and kept your text as it was." : bad ? `Raw text was pasted: ${titleCase(bad.module)} ${bad.outcome === "rejected" ? "was rejected" : bad.outcome === "timeout" ? "took too long" : "failed"}.` : undefined, short: bad && SHORT[bad.outcome] }
+      ? { kind: refined ? "refined" : unchanged ? "unchanged" : "raw", why: unchanged ? "Refinement ran and kept your text as it was." : bad ? `Raw text was pasted: ${titleCase(bad.module)} ${bad.outcome === "rejected" ? "was rejected" : bad.outcome === "timeout" ? "took too long" : "failed"}.` : undefined, short: bad && SHORT[bad.outcome] }
       : { kind: d.outcome, why: reasonText, short: d.outcome === "failed" ? (d.reason ?? "").split(":")[0] || undefined : SHORT[d.reason ?? ""] };
   return { steps, result };
 }

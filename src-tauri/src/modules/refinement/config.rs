@@ -108,12 +108,10 @@ pub struct Paths {
     pub model: PathBuf,
 }
 
-/// Env (`TFL_REFINE_DIR`, `TFL_REFINE_MODEL`) beats settings beats the dev default.
+/// Env (`TFL_REFINE_DIR`, `TFL_REFINE_MODEL`; dev builds only, `core::dev_env`) beats settings beats the dev default.
 pub fn resolve_paths(c: &Config) -> Paths {
     let pick = |env: &str, setting: &Option<String>, dev: &str| -> PathBuf {
-        std::env::var(env)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
+        crate::core::dev_env(env)
             .or_else(|| setting.clone().filter(|v| !v.trim().is_empty()))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(dev))
@@ -128,13 +126,13 @@ pub fn resolve_paths(c: &Config) -> Paths {
 pub fn check_paths(p: &Paths) -> Result<(), String> {
     if !p.exe.is_file() {
         return Err(format!(
-            "Refinement runtime not found at {}. Set server_dir in the refinement settings or TFL_REFINE_DIR.",
+            "Refinement runtime not found at {}. Set server_dir in the refinement settings.",
             p.exe.display()
         ));
     }
     if !p.model.is_file() {
         return Err(format!(
-            "Refinement model not found at {}. Set model_path in the refinement settings or TFL_REFINE_MODEL.",
+            "Refinement model not found at {}. Set model_path in the refinement settings.",
             p.model.display()
         ));
     }

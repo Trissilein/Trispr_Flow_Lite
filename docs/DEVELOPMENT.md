@@ -91,6 +91,8 @@ Until the downloader exists (wave 4) the engine and the model are found like thi
 
 `TFL_DATA_DIR` moves the data folder (settings, logs), useful for tests that must not touch the real settings.
 
+Developer overrides: `TFL_ENGINE_DIR`, `TFL_MODEL`, `TFL_REFINE_DIR`, `TFL_REFINE_MODEL`, `TFL_WINDOW_POS`, `TFL_DATA_DIR` and `TRISPR_DATA_DIR` are read only in debug builds and in builds with the `dev-paths` feature (`core::dev_env`). `npm run app` and `cargo test` have it; `npm run bundle` (no `dev-paths`, release) ignores all of them.
+
 `TFL_WINDOW_POS=x,y` opens the settings window at that screen position without taking focus (agent tests: put it on the monitor without the game, e.g. `3540,100`). Without it the window opens centred on the monitor under the mouse pointer.
 
 Several agents building at once: give each its own `CARGO_TARGET_DIR` (for example `src-tauri/target/<agent>`); `npm run check` passes it on to cargo. The app is single-instance, so app starts of different agents must not overlap.

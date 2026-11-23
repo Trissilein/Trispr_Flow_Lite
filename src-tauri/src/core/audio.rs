@@ -315,6 +315,10 @@ struct Shared {
     tapping: AtomicBool,
     /// Microphone test: level without a take.
     metering: AtomicBool,
+    /// Bumped by every take start and every `meter` call: a reader loop
+    /// holds the number it began with and ends when a newer one began.
+    take_gen: AtomicU64,
+    meter_gen: AtomicU64,
     tap_tx: Mutex<Option<SyncSender<RateChunk>>>,
     subscribers: Mutex<Vec<Subscriber>>,
     /// Chunks counted under the recorder lock: a `tap_take` backlog ends exactly here.
@@ -505,10 +509,18 @@ impl Capture {
         self.send(Cmd::Configure(config));
     }
 
-    pub fn start(&self) -> Result<(), String> {
+    /// Starts a take; returns its number (`is_take`).
+    pub fn start(&self) -> Result<u64, String> {
+        let gen = self.shared.take_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let (tx, rx) = channel();
         self.send(Cmd::Start(tx));
-        rx.recv().map_err(|_| "audio thread gone".to_string())?
+        rx.recv().map_err(|_| "audio thread gone".to_string())??;
+        Ok(gen)
+    }
+
+    /// True while `gen` (from `start`) is the newest take.
+    pub fn is_take(&self, gen: u64) -> bool {
+        self.shared.take_gen.load(Ordering::Acquire) == gen
     }
 
     /// Records `grace_ms` more, then returns the take resampled to 16 kHz.
@@ -524,9 +536,12 @@ impl Capture {
 
     /// Microphone test: `level` follows the microphone without a take. In
     /// mode B the stream opens for the test and closes when it ends.
-    pub fn meter(&self, on: bool) {
+    /// Returns the number of this call for `metering`.
+    pub fn meter(&self, on: bool) -> u64 {
+        let gen = self.shared.meter_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.shared.metering.store(on, Ordering::Relaxed);
         self.send(Cmd::Meter(on));
+        gen
     }
 
     /// Microphone boost for everything from the next buffer on (level,
@@ -535,8 +550,10 @@ impl Capture {
         self.shared.gain_db.store(db, Ordering::Relaxed);
     }
 
-    pub fn metering(&self) -> bool {
+    /// True while the test started by the `meter(true)` call `gen` runs.
+    pub fn metering(&self, gen: u64) -> bool {
         self.shared.metering.load(Ordering::Relaxed)
+            && self.shared.meter_gen.load(Ordering::Acquire) == gen
     }
 
     /// Loudest 10 ms RMS since the previous call (while recording or
@@ -1165,9 +1182,9 @@ mod tests {
         );
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(cap.level(), 0.0, "mode B, no take: stream closed, no level");
-        cap.meter(true);
+        let g = cap.meter(true);
         std::thread::sleep(Duration::from_millis(150));
-        assert!(cap.metering());
+        assert!(cap.metering(g));
         assert!(cap.level() > 0.2, "{}", cap.level());
         assert!(cap.mic_info().open);
         cap.meter(false);
@@ -1177,6 +1194,30 @@ mod tests {
             "mode B: the test closed the stream again"
         );
         assert_eq!(cap.level(), 0.0);
+    }
+
+    /// A reader started for an earlier test or take must see that a newer
+    /// one began (blur and focus within 50 ms, a new take within 25 ms).
+    #[test]
+    fn a_newer_test_or_take_ends_the_older_reader() {
+        let (cap, _fed) = Capture::spawn_fed(
+            AudioConfig {
+                mode: MicMode::AlwaysOpen,
+                device: None,
+                preroll_ms: 0,
+            },
+            Vec::new(),
+            16_000,
+        );
+        let first = cap.meter(true);
+        cap.meter(false);
+        let second = cap.meter(true);
+        assert!(!cap.metering(first), "the first reader must end");
+        assert!(cap.metering(second));
+        cap.meter(false);
+        assert!(!cap.metering(second));
+        let (a, b) = (cap.start().unwrap(), cap.start().unwrap());
+        assert!(!cap.is_take(a) && cap.is_take(b));
     }
 
     #[test]

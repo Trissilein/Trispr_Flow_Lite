@@ -1,6 +1,6 @@
 // Hotkey field: a keycap button that records a key combination when clicked.
 // Strings follow the Rust side (`global-hotkey` names): "Ctrl+Alt+Shift+Super+<Key>". The key is read by keyboard layout (keymap.ts).
-import { pauseHotkeys, probeHotkey, resumeHotkeys } from "../core/ipc";
+import { holdHotkeys, probeHotkey } from "../core/ipc";
 import { row, type Row, uid } from "./controls";
 import { h } from "../ui/dom";
 import { captureKey, type Layout, MODIFIER_KEYS, modifierNames } from "./keymap";
@@ -111,7 +111,7 @@ export function hotkeyRow(key: "hotkey_ptt" | "hotkey_toggle", label: string, hi
     },
     (msg) => setError(key, msg),
     // Hotkeys are off while a combination is recorded, so pressing a current one is recorded, not run.
-    (on) => void (on ? pauseHotkeys() : resumeHotkeys()).catch(() => undefined),
+    (on) => void holdHotkeys(on).catch(() => undefined),
   );
   bind((s) => f.show(s[key]));
   return row(label, hint, f.button, key);

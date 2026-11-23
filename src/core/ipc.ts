@@ -18,9 +18,7 @@ export const updateSettings = (patch: Record<string, unknown>) =>
 
 export const getStatus = () => invoke<Status>("get_status");
 
-export const listInputDevices = () => invoke<string[]>("list_input_devices");
-
-/** Same list, with the Windows default device marked. */
+/** The input devices, with the Windows default device marked. */
 export const listInputDevicesDetailed = () =>
   invoke<InputDevice[]>("list_input_devices_detailed");
 
@@ -31,6 +29,15 @@ export const probeHotkey = (combo: string) => invoke<boolean>("probe_hotkey", { 
  * settings window resumes them automatically. */
 export const pauseHotkeys = () => invoke<void>("pause_hotkeys");
 export const resumeHotkeys = () => invoke<void>("resume_hotkeys");
+
+let hotkeyCalls: Promise<unknown> = Promise.resolve();
+/** `pauseHotkeys` (true) or `resumeHotkeys` (false), one call after the other: the host may run
+ * commands in any order, and a resume that overtakes its pause leaves the hotkeys off. */
+export const holdHotkeys = (on: boolean): Promise<void> => {
+  const p = hotkeyCalls.then(() => (on ? pauseHotkeys() : resumeHotkeys()));
+  hotkeyCalls = p.catch(() => undefined);
+  return p;
+};
 
 /** Microphone test: `level` events without a take while it runs. Stops by
  * itself when the settings window closes. In mic mode B it opens the stream. */

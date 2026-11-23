@@ -40,6 +40,7 @@ export function mountFooter(host: HTMLElement): void {
     share.textContent = m.share;
     app.textContent = m.app;
     strip.title = m.title;
+    err.hidden = true; // a refusal shows until the next reading
   };
   const read = (): void => void systemStats().then(paint, () => undefined);
   void onAppEvent((e) => e.type === "dictation_done" && read());

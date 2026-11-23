@@ -55,13 +55,42 @@ pub struct CoreHandles {
     pub capture: Arc<audio::Capture>,
 }
 
-/// `%LOCALAPPDATA%\TrisprFlowLite`, or `TFL_DATA_DIR` when set (tests, measurements).
+/// A developer override from the environment (`TFL_ENGINE_DIR`, `TFL_DATA_DIR`,
+/// ...): only in debug builds and builds with `dev-paths`. A build for others
+/// ignores them, or whoever can set the environment could start a program of
+/// their own.
+pub fn dev_env(name: &str) -> Option<String> {
+    if !cfg!(any(debug_assertions, feature = "dev-paths")) {
+        return None;
+    }
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// `%LOCALAPPDATA%\TrisprFlowLite`, or `TFL_DATA_DIR` when set (`dev_env`).
 pub fn data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("TFL_DATA_DIR") {
+    if let Some(dir) = dev_env("TFL_DATA_DIR") {
         return PathBuf::from(dir);
     }
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join("TrisprFlowLite")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Debug builds and `dev-paths` read the environment; a release build
+    /// without the feature (`cargo test --release --no-default-features`)
+    /// must not, whatever the variable holds.
+    #[test]
+    fn env_overrides_exist_only_in_dev_builds() {
+        std::env::set_var("TFL_DEV_ENV_PROBE", "x");
+        std::env::set_var("TFL_DEV_ENV_BLANK", "  ");
+        let dev = cfg!(any(debug_assertions, feature = "dev-paths"));
+        assert_eq!(dev_env("TFL_DEV_ENV_PROBE").is_some(), dev);
+        assert_eq!(dev_env("TFL_DEV_ENV_BLANK"), None, "blank counts as unset");
+        assert_eq!(dev_env("TFL_DEV_ENV_UNSET"), None);
+    }
 }

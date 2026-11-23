@@ -44,20 +44,24 @@ pub fn clean(raw: &str) -> String {
     capitalize(trimmed.trim_end())
 }
 
-/// Remove `[...]` and `*...*` spans (Whisper's non-speech annotations).
+/// Remove `[...]` and `*...*` spans (Whisper's non-speech annotations). An
+/// opener without a closer is dictated text ("the * operator"): it stays.
 fn strip_tags(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut close: Option<char> = None;
-    for c in s.chars() {
-        match close {
-            Some(end) if c == end => close = None,
-            Some(_) => {}
-            None if c == '[' => close = Some(']'),
-            None if c == '*' => close = Some('*'),
-            None => out.push(c),
+    let mut rest = s;
+    while let Some(i) = rest.find(['[', '*']) {
+        out.push_str(&rest[..i]);
+        let end = if rest[i..].starts_with('[') { ']' } else { '*' };
+        let after = &rest[i + 1..];
+        match after.find(end) {
+            Some(j) => rest = &after[j + 1..],
+            None => {
+                out.push_str(&rest[i..i + 1]);
+                rest = after;
+            }
         }
     }
-    out
+    out + rest
 }
 
 /// Upper-case the first letter and the first letter after `. ! ?` (not after "..").
@@ -138,6 +142,15 @@ mod tests {
     fn spacing_and_whitespace() {
         assert_eq!(clean("  hallo ,  welt  !  ja ? "), "Hallo, welt! Ja?");
         assert_eq!(clean("Zahl 3.5 bleibt"), "Zahl 3.5 bleibt");
+    }
+
+    #[test]
+    fn an_unclosed_tag_keeps_the_rest_of_the_dictation() {
+        assert_eq!(clean("Use the * operator"), "Use the * operator");
+        assert_eq!(clean("Index [0 is the first"), "Index [0 is the first");
+        // A later complete span is still removed.
+        assert_eq!(clean("a * b [noise] c"), "A * b c");
+        assert_eq!(clean("Hi *music* there [BLANK_AUDIO]"), "Hi there");
     }
 
     #[test]

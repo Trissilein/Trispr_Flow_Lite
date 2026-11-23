@@ -59,7 +59,6 @@ pub fn run() {
             get_settings,
             update_settings,
             get_status,
-            list_input_devices,
             list_input_devices_detailed,
             open_settings,
             module_call,
@@ -123,15 +122,9 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> tauri::Result<()> {
             Event::Pasted { .. } => *errors.locked() = None,
             // Esc cancels a take; registered only while recording. The plugin
             // waits for the main thread, so this runs off the pipeline thread.
-            Event::StateChanged { state } => {
-                let (handle, p, on) = (
-                    handle.clone(),
-                    p.clone(),
-                    *state == PipelineState::Recording,
-                );
-                let _ = spawn("esc", move || {
-                    hotkey::set_escape(&handle, on, move || p.cancel_take())
-                });
+            Event::StateChanged { .. } => {
+                let esc = hotkey::PluginEscape(handle.clone(), p.clone());
+                let _ = spawn("esc", move || hotkey::sync_escape(&esc));
             }
             _ => {}
         }
@@ -456,6 +449,7 @@ async fn update_settings(
     if before.autostart != after.autostart {
         apply_autostart(after.autostart);
     }
+    core.engine.set_idle_timeout(after.engine_idle_timeout_s);
     if core.engine.paths(&before) != core.engine.paths(&after) {
         core.engine.stop();
     }
@@ -498,8 +492,10 @@ pub fn free_memory_now(
     }
     // ponytail: no lock against a take that starts in this very moment; it
     // restarts what it needs, as after the idle stop.
-    engine.stop();
+    // Modules first: `engine.stop()` publishes, and what the settings window
+    // reads then must already show their runtimes stopped.
     registry.free_memory();
+    engine.stop();
     log::info!("memory: speech engine and module runtimes stopped on request");
     Ok(())
 }
@@ -535,11 +531,6 @@ async fn open_module_window(app: AppHandle, module: String) -> Result<(), String
             "module '{module}' has no window or is switched off"
         )),
     }
-}
-
-#[tauri::command]
-async fn list_input_devices() -> Vec<String> {
-    audio::input_device_names()
 }
 
 #[tauri::command]
@@ -594,16 +585,16 @@ async fn resume_hotkeys(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<()
 /// Microphone test while the settings window is open: `level` events
 /// without a take, 20 per second. Ends with the window at the latest.
 fn mic_test(core: &Core, on: bool) {
-    let was = core.capture.metering();
-    core.capture.meter(on);
-    if on && !was {
+    // Each call has its own number: a loop of an earlier call ends at once.
+    let n = core.capture.meter(on);
+    if on {
         let (capture, bus, pipeline) = (
             core.capture.clone(),
             core.bus.clone(),
             core.pipeline.clone(),
         );
         let _ = spawn("mic-test", move || {
-            while capture.metering() {
+            while capture.metering(n) {
                 // While recording the pipeline sends the level itself.
                 if pipeline.state() != PipelineState::Recording {
                     bus.publish(Event::Level {

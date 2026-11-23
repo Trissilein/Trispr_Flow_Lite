@@ -55,7 +55,7 @@ pub fn normalize(p: &Path) -> PathBuf {
 /// The old app's (Trispr Flow) settings file, when there is one, for the
 /// imports. Asked at run time: a tool process sees a virtualised AppData.
 pub fn old_app_settings() -> Option<PathBuf> {
-    let dir = match std::env::var_os("TRISPR_DATA_DIR") {
+    let dir = match crate::core::dev_env("TRISPR_DATA_DIR") {
         Some(d) => PathBuf::from(d),
         None => PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Trispr Flow"),
     };

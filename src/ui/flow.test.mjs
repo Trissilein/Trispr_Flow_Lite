@@ -80,6 +80,13 @@ test("unchanged: the refinement ran and kept the text, the result is Unchanged, 
   assert.equal(resultText(skipped.result), "Raw", "a skipped refinement is raw");
 });
 
+test("unchanged only when no other stage changed the text or failed", () => {
+  const tag = (stages) => resultText(onDone(idleFlow(both), done({ stages })).result);
+  assert.equal(tag([trace("vocab", "changed"), trace("refinement", "unchanged")]), "Raw", "vocab changed the text");
+  assert.equal(tag([trace("vocab", "failed"), trace("refinement", "unchanged")]), "Raw · failed", "vocab failed");
+  assert.equal(tag([trace("vocab", "unchanged"), trace("refinement", "unchanged")]), "Unchanged");
+});
+
 test("rejected: the guard threw the answer away, raw was pasted", () => {
   const f = onDone(idleFlow(both), done({ stages: [trace("refinement", "rejected", { reason: "answer is shorter than 45 % of the words" })] }));
   const s = f.steps.find((x) => x.id === "refinement");

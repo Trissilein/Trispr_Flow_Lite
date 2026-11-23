@@ -447,6 +447,31 @@ fn worker(name: &str, tx: &Sender<Input>, f: impl FnOnce() + Send + 'static, fai
     });
 }
 
+/// Level meter (40 a second: the overlay animates between them) and time
+/// limit of take `take`. Ends with the take, or when a newer one began: it
+/// must not inherit the old loop's start time.
+fn level_loop(
+    capture: &Capture,
+    bus: &EventBus,
+    st: &Mutex<PipelineState>,
+    tx: &Sender<Input>,
+    epoch: Instant,
+    limit: Duration,
+    take: u64,
+) {
+    let started = Instant::now();
+    while *st.locked() == PipelineState::Recording && capture.is_take(take) {
+        if started.elapsed() >= limit {
+            let _ = tx.send(Input::TimeLimit(epoch.elapsed().as_millis() as u64));
+            return;
+        }
+        bus.publish(Event::Level {
+            rms: capture.level(),
+        });
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn execute(
     action: Action,
     d: &Deps,
@@ -457,31 +482,20 @@ fn execute(
     let no_thread = |what: &str| format!("could not start the {what} (system out of threads)");
     match action {
         Action::StartCapture => {
-            if let Err(e) = d.capture.start() {
-                let _ = tx.send(Input::CaptureFailed(e));
-                return;
-            }
+            let take = match d.capture.start() {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = tx.send(Input::CaptureFailed(e));
+                    return;
+                }
+            };
             let settings = d.settings.get();
             let limit = Duration::from_secs(settings.max_take_s as u64);
             d.engine.warm_async(settings);
-            // Level meter (40 a second: the overlay animates between them) and time limit,
-            // only while recording.
+            // Level meter and time limit, only while recording.
             let (capture, bus, st, tx2) =
                 (d.capture.clone(), d.bus.clone(), state.clone(), tx.clone());
-            let started = Instant::now();
-            let level = move || {
-                while *st.locked() == PipelineState::Recording {
-                    if started.elapsed() >= limit {
-                        let at_ms = epoch.elapsed().as_millis() as u64;
-                        let _ = tx2.send(Input::TimeLimit(at_ms));
-                        return;
-                    }
-                    bus.publish(Event::Level {
-                        rms: capture.level(),
-                    });
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-            };
+            let level = move || level_loop(&capture, &bus, &st, &tx2, epoch, limit, take);
             worker_or(os_spawn("level"), "level", level, || {
                 log::warn!("pipeline: no level meter and no time limit for this take");
             });
@@ -623,6 +637,34 @@ mod tests {
         all.extend(m.on(Input::Captured(loud(16)), stage));
         all.extend(m.on(Input::Transcribed(Ok(tr(text))), stage));
         all
+    }
+
+    /// A loop of an earlier take must neither publish levels for the new
+    /// one nor end it by its own, older time limit.
+    #[test]
+    fn the_level_loop_belongs_to_its_take() {
+        use crate::core::audio::AudioConfig;
+        use crate::core::settings::MicMode;
+        let (cap, _fed) = Capture::spawn_fed(
+            AudioConfig {
+                mode: MicMode::AlwaysOpen,
+                device: None,
+                preroll_ms: 0,
+            },
+            Vec::new(),
+            16_000,
+        );
+        let (bus, st) = (EventBus::default(), Mutex::new(S::Recording));
+        let (tx, rx) = channel();
+        let (old, new) = (cap.start().unwrap(), cap.start().unwrap());
+        let run = |take| level_loop(&cap, &bus, &st, &tx, Instant::now(), Duration::ZERO, take);
+        run(old);
+        assert!(
+            rx.try_recv().is_err(),
+            "the old take's loop ended the new take"
+        );
+        run(new);
+        assert!(matches!(rx.try_recv(), Ok(Input::TimeLimit(_))));
     }
 
     #[test]

@@ -72,13 +72,13 @@ fn pick(
         .unwrap_or_default()
 }
 
-/// Env (`TFL_ENGINE_DIR`, `TFL_MODEL`), settings, a module's answer (the
+/// Env (`TFL_ENGINE_DIR`, `TFL_MODEL`; dev builds only), settings, a module's answer (the
 /// updater's components), the development default: the first that exists.
 pub fn resolve_paths_with(s: &Settings, hooks: Option<&Arc<dyn TextStages>>) -> EnginePaths {
     let hook = |key: &str| hooks.and_then(|h| h.resolve_path(key));
     let dir = pick(
         [
-            non_empty(std::env::var("TFL_ENGINE_DIR").ok()),
+            non_empty(crate::core::dev_env("TFL_ENGINE_DIR")),
             non_empty(s.engine_dir.clone()),
             hook(KEY_ENGINE_DIR),
             DEV.map(|d| d.0.into()),
@@ -87,7 +87,7 @@ pub fn resolve_paths_with(s: &Settings, hooks: Option<&Arc<dyn TextStages>>) -> 
     );
     let model = pick(
         [
-            non_empty(std::env::var("TFL_MODEL").ok()),
+            non_empty(crate::core::dev_env("TFL_MODEL")),
             non_empty(s.model_path.clone()),
             hook(KEY_MODEL_PATH),
             DEV.map(|d| d.1.into()),
@@ -116,13 +116,13 @@ pub fn check_paths(p: &EnginePaths) -> Result<(), String> {
     }
     if !p.exe.is_file() {
         return Err(format!(
-            "Speech engine not found at {}. Set engine_dir in settings or TFL_ENGINE_DIR.",
+            "Speech engine not found at {}. Set engine_dir in settings.",
             p.exe.display()
         ));
     }
     if !p.model.is_file() {
         return Err(format!(
-            "Speech model not found at {}. Set model_path in settings or TFL_MODEL.",
+            "Speech model not found at {}. Set model_path in settings.",
             p.model.display()
         ));
     }
@@ -189,6 +189,8 @@ struct Inner {
     paths: Option<EnginePaths>,
     port: u16,
     last_used: Option<Instant>,
+    /// Seconds without a request until the idle watcher stops the server.
+    idle_s: u32,
     /// Dictation requests in progress or waiting for the engine.
     busy: usize,
     /// One background request (live transcript) in flight.
@@ -365,11 +367,12 @@ impl Engine {
             Ok(()) => {
                 g.phase = Phase::Running;
                 g.last_used = Some(Instant::now());
+                g.idle_s = settings.engine_idle_timeout_s;
                 drop(g);
                 self.wake.notify_all();
                 log::info!("engine: ready after {} ms", started.elapsed().as_millis());
                 self.bus.publish(Event::Engine { running: true });
-                self.spawn_idle_watch(generation, settings.engine_idle_timeout_s);
+                self.spawn_idle_watch(generation);
                 Ok(port)
             }
             Err(e) => {
@@ -431,15 +434,15 @@ impl Engine {
     }
 
     /// Wakes only at the idle deadline; ends with the server.
-    fn spawn_idle_watch(self: &Arc<Self>, generation: u64, timeout_s: u32) {
+    fn spawn_idle_watch(self: &Arc<Self>, generation: u64) {
         let me = self.clone();
-        let timeout = Duration::from_secs(timeout_s as u64);
         let spawned = spawn("engine-idle", move || {
             let mut g = me.lock();
             loop {
                 if g.generation != generation || g.phase != Phase::Running {
                     return;
                 }
+                let timeout = Duration::from_secs(g.idle_s as u64);
                 let idle = g.last_used.map_or(Duration::ZERO, |t| t.elapsed());
                 if g.busy == 0 && !g.background && idle >= timeout {
                     log::info!("engine: idle for {} s, stopping", idle.as_secs());
@@ -503,6 +506,12 @@ impl Engine {
         if let Some(c) = self.lock().child.as_mut() {
             let _ = c.kill();
         }
+    }
+
+    /// `engine_idle_timeout_s` changed: a running engine follows it at once.
+    pub fn set_idle_timeout(&self, s: u32) {
+        self.lock().idle_s = s;
+        self.wake.notify_all();
     }
 
     /// Stops a running or starting server. Never waits for a start to finish.
@@ -1173,6 +1182,24 @@ mod tests {
             .unwrap()
             .iter()
             .all(|l| *l == Duration::from_secs(16)));
+    }
+
+    /// A changed `engine_idle_timeout_s` reaches the running engine: the
+    /// watcher started with 300 s, a shorter value stops it at once.
+    #[test]
+    fn a_shorter_idle_timeout_reaches_the_running_engine() {
+        let Some(r) = rig("idle", 30, vec![]) else {
+            return;
+        };
+        assert_eq!(r.settings.engine_idle_timeout_s, 300);
+        assert!(r.dictate().0.is_ok());
+        assert!(r.engine.is_running());
+        r.engine.set_idle_timeout(1);
+        let until = Instant::now() + Duration::from_secs(6);
+        while r.engine.is_running() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!r.engine.is_running(), "stopped under the new timeout");
     }
 
     /// (b) as the engine sees it: the request ran into its time limit.

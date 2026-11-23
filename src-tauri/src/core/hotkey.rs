@@ -4,12 +4,13 @@
 //! late, covered by the grace time). Re-registration is all or nothing: if
 //! a new pair fails, the old pair comes back and the error names the field.
 
-use crate::core::pipeline::{Input, Pipeline};
+use crate::core::pipeline::{Input, Pipeline, PipelineState};
+use crate::core::Lock;
 use serde::Serialize;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tauri::AppHandle;
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -131,22 +132,50 @@ pub fn probe(app: &AppHandle, combo: &str) -> Result<bool, String> {
     }
 }
 
-/// Esc cancels a take. Registered only while recording, so Esc works
-/// normally in every app the rest of the time.
-pub fn set_escape(app: &AppHandle, on: bool, cancel: impl Fn() + Send + Sync + 'static) {
-    let gs = app.global_shortcut();
-    let esc = Shortcut::new(None, tauri_plugin_global_shortcut::Code::Escape);
-    if on && !gs.is_registered(esc) {
-        let r = gs.on_shortcut(esc, move |_, _, ev| {
+/// Esc while recording: the plugin in the app, a fake in tests.
+pub trait EscapeHost {
+    fn wanted(&self) -> bool;
+    fn registered(&self) -> bool;
+    fn set(&self, on: bool);
+}
+
+static ESCAPE: Mutex<()> = Mutex::new(());
+
+/// Esc cancels a take; registered only while recording, so it works normally
+/// in every app otherwise. The wish is read inside the lock: a thread started
+/// for Recording cannot run after the one for the Idle that followed.
+pub fn sync_escape(host: &impl EscapeHost) {
+    let _one = ESCAPE.locked();
+    let on = host.wanted();
+    if on != host.registered() {
+        host.set(on);
+    }
+}
+
+pub struct PluginEscape(pub AppHandle, pub Arc<Pipeline>);
+
+impl EscapeHost for PluginEscape {
+    fn wanted(&self) -> bool {
+        self.1.state() == PipelineState::Recording
+    }
+
+    fn registered(&self) -> bool {
+        let esc = Shortcut::new(None, Code::Escape);
+        self.0.global_shortcut().is_registered(esc)
+    }
+
+    fn set(&self, on: bool) {
+        let (gs, p) = (self.0.global_shortcut(), self.1.clone());
+        let esc = Shortcut::new(None, Code::Escape);
+        if !on {
+            let _ = gs.unregister(esc);
+        } else if let Err(e) = gs.on_shortcut(esc, move |_, _, ev| {
             if ev.state == ShortcutState::Pressed {
-                cancel();
+                p.cancel_take();
             }
-        });
-        if let Err(e) = r {
+        }) {
             log::info!("hotkeys: Esc not available while recording ({e})");
         }
-    } else if !on && gs.is_registered(esc) {
-        let _ = gs.unregister(esc);
     }
 }
 
@@ -156,6 +185,45 @@ mod tests {
     use crate::core::settings::Settings;
     use std::cell::RefCell;
     use std::collections::HashSet;
+
+    /// Esc as the plugin has it; registering takes a while (the main thread).
+    struct FakeEsc {
+        recording: std::sync::atomic::AtomicBool,
+        on: std::sync::atomic::AtomicBool,
+    }
+
+    impl EscapeHost for FakeEsc {
+        fn wanted(&self) -> bool {
+            self.recording.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn registered(&self) -> bool {
+            self.on.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn set(&self, on: bool) {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            self.on.store(on, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Recording, then Idle a few ms later (microphone failed, key too short):
+    /// the thread for Idle must not finish before the one for Recording.
+    #[test]
+    fn esc_is_off_when_the_take_ended_before_it_was_registered() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let host = Arc::new(FakeEsc {
+            recording: true.into(),
+            on: false.into(),
+        });
+        let h = host.clone();
+        let first = std::thread::spawn(move || sync_escape(&*h));
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        host.recording.store(false, SeqCst);
+        let h = host.clone();
+        let second = std::thread::spawn(move || sync_escape(&*h));
+        first.join().unwrap();
+        second.join().unwrap();
+        assert!(!host.on.load(SeqCst), "Esc stayed registered at idle");
+    }
 
     #[test]
     fn defaults_parse_and_differ_from_old_app() {

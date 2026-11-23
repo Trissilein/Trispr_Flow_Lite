@@ -547,6 +547,15 @@ impl Registry {
     }
 }
 
+/// Frees a stage's `running` flag when its thread ends, also by a panic.
+struct Release(Arc<AtomicBool>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl TextStages for Registry {
     fn has_stage(&self) -> bool {
         !self.stages_in_order().is_empty()
@@ -583,10 +592,10 @@ impl TextStages for Registry {
             };
             let (tx, rx) = channel();
             let (m2, ctx2, input) = (m.clone(), ctx.clone(), current.clone());
-            let flag = running.clone();
+            let flag = Release(running.clone());
             let spawned = spawn(&format!("stage-{}", m.name()), move || {
+                let _flag = flag;
                 let _ = tx.send(m2.transform_text(&ctx2, &input));
-                flag.store(false, Ordering::Release);
             });
             if let Err(e) = spawned {
                 running.store(false, Ordering::Release);
@@ -936,6 +945,38 @@ mod tests {
             data_dir: std::env::temp_dir(),
         });
         r
+    }
+
+    struct Panics(Arc<std::sync::atomic::AtomicUsize>);
+    impl Module for Panics {
+        fn name(&self) -> &'static str {
+            "panics"
+        }
+        fn default_enabled(&self) -> bool {
+            true
+        }
+        fn text_stage(&self) -> Option<Duration> {
+            Some(Duration::from_secs(2))
+        }
+        fn transform_text(&self, _: &ModuleContext, t: &str) -> Result<String, String> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("stage bug");
+            }
+            Ok(t.to_uppercase())
+        }
+    }
+
+    #[test]
+    fn a_panicking_stage_does_not_block_the_next_dictation() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let r = tagged(vec![Arc::new(Panics(calls.clone()))]);
+        let (out, _) = r.run_traced("one");
+        assert_eq!(out, "one", "the panic keeps the text");
+        // The flag must be free again; without a guard it says "still busy".
+        std::thread::sleep(Duration::from_millis(50));
+        let (out, traces) = r.run_traced("two");
+        assert_eq!(traces[0].outcome, "changed", "{traces:?}");
+        assert_eq!(out, "TWO");
     }
 
     #[test]

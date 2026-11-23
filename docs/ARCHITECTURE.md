@@ -108,7 +108,7 @@ One JSON file `%LOCALAPPDATA%\TrisprFlowLite\settings.json` (`TFL_DATA_DIR` over
 | `input_device` | null | part of the device name; null = Windows default |
 | `mic_gain_db` | 0 | microphone boost, whole dB from -12 to +24 (clamped). `audio::apply_gain` on every buffer before ring, take, level and tap, so the meter, the microphone test and Whisper all get it; 0 dB leaves the samples bit for bit. Hard clipping at full scale, counted per take and logged as a warning (linear below full scale, and Whisper gets 16-bit PCM anyway). Changes apply from the next buffer, without reopening the stream |
 | `language` | `auto` | Whisper language code |
-| `engine_dir`, `model_path` | null | the user's own paths. Resolution (`engine::resolve_paths_with`): env `TFL_ENGINE_DIR`/`TFL_MODEL`, this setting, what an enabled module answers through `Module::resolve_path` (the updater's installed components), then the development default (only with the `dev-paths` feature). The first that exists wins; none at all gives "Setup needed" |
+| `engine_dir`, `model_path` | null | the user's own paths. Resolution (`engine::resolve_paths_with`): env `TFL_ENGINE_DIR`/`TFL_MODEL` (debug and `dev-paths` builds only, `core::dev_env`), this setting, what an enabled module answers through `Module::resolve_path` (the updater's installed components), then the development default (only with the `dev-paths` feature). The first that exists wins; none at all gives "Setup needed" |
 | `engine_idle_timeout_s` | 300 | engine stops after this, VRAM returns |
 | `autostart` | false | per-user Run entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Trispr Flow Lite` (the name the generated uninstaller removes); follows a moved exe |
 | `first_run_done` | false | until true the settings window opens by itself at start (first-run card); takes over the old `modules.settings_window.first_run_done` marker |
@@ -144,7 +144,6 @@ Rust `core::events::Event`, sent to every enabled module (on its own thread, que
 | `get_settings` | | `Settings` |
 | `update_settings` | `patch` (merge patch) | saved `Settings`; re-registers hotkeys, reconfigures audio, restarts the engine on path change, switches modules. Error: `{ field, message }` (`field` null when no single field is to blame). Every `modules.<name>` must be an object and its `enabled` a boolean (`field` names the path) |
 | `get_status` | | `{ version, state, engine_running, last_error, data_dir, modules: [{name, enabled}], microphone: { device, rate, open, silent }, hotkeys_paused, stats: { dictations, pasted, dropped, cancelled, failed, engine_restarts, avg_transcribe_ms, avg_refine_ms, window } }`; averages over the last `window` (20) dictations, null before the first |
-| `list_input_devices` | | device names |
 | `list_input_devices_detailed` | | `[{ name, is_default }]` |
 | `open_settings` | | opens or focuses the settings window (880 x 640, between 720 x 480 and 1280 x 960), centred on the monitor under the mouse pointer |
 | `open_module_window` | `module` | opens or focuses the window of an enabled module (`Module::window`) |

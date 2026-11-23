@@ -4,6 +4,9 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- Fixes: Esc no longer stays registered system-wide after a take that ended within milliseconds; an unclosed `*` or `[` in dictation ("the * operator") no longer deletes the rest of the text; a refinement or vocabulary stage that crashes no longer stays skipped until restart; "Free memory" shows the refinement runtime stopped at once; the error under "Free memory" clears on the next reading; the microphone test no longer doubles its level loop after quick blur and focus, and a new take no longer inherits the previous take's time limit; a changed idle time reaches a running speech engine; `--selftest` no longer writes settings or History; the result tag no longer says "Unchanged" when another stage changed the text or failed; recording a new hotkey no longer risks leaving the hotkeys off.
+- Security: developer overrides (`TFL_ENGINE_DIR`, `TFL_MODEL`, `TFL_REFINE_DIR`, `TFL_REFINE_MODEL`, `TFL_WINDOW_POS`, `TFL_DATA_DIR`, `TRISPR_DATA_DIR`) now work only in debug builds and builds with the `dev-paths` feature, like the updater's.
+- Removed the unused command `list_input_devices` (`list_input_devices_detailed` stays).
 - Windows: settings and History get a size range (settings 720 x 480 to 1280 x 960, History 480 x 400 to 1280 x 960; no maximise button). The settings content now fills the width with an even margin instead of sticking left at 640 px.
 
 ## 0.4.0 (2026-11-23)

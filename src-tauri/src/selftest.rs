@@ -16,7 +16,7 @@ use crate::core::events::{Event, EventBus};
 use crate::core::pipeline::{
     Action, Deps, Input, Machine, Pipeline, PipelineState, StageKind, TextStages,
 };
-use crate::core::settings::{MicMode, SettingsStore};
+use crate::core::settings::{parse_tolerant, MicMode, Settings, SettingsStore};
 use crate::core::{data_dir, logging, platform, CoreHandles, Lock};
 use crate::modules::{self, ModuleContext, Registry};
 use serde_json::{json, Value};
@@ -66,6 +66,24 @@ pub fn run(path: Option<&str>, live: bool, kill_engine: bool, free: bool) -> i32
     i32::from(out["ok"] != Value::Bool(true))
 }
 
+/// The user's settings read into memory: `settings.json` is not written
+/// (`SettingsStore::load` would) and History is off, so a self-test never
+/// lands in the real history.
+fn user_settings(dir: &Path) -> Settings {
+    let text = std::fs::read_to_string(dir.join("settings.json")).unwrap_or_default();
+    let mut s = parse_tolerant(&text).unwrap_or_default();
+    enable(&mut s, "history", false);
+    s
+}
+
+fn enable(s: &mut Settings, module: &str, on: bool) {
+    let m = s.modules.entry(module.into()).or_insert_with(|| json!({}));
+    if !m.is_object() {
+        *m = json!({});
+    }
+    m["enabled"] = json!(on);
+}
+
 fn context(settings: &Arc<SettingsStore>, bus: &Arc<EventBus>, dir: &Path) -> ModuleContext {
     ModuleContext {
         app: None,
@@ -83,7 +101,7 @@ fn free_and_again(
     registry: &Registry,
     bus: &EventBus,
     captured: &Captured,
-    s: &crate::core::settings::Settings,
+    s: &Settings,
 ) -> Value {
     let names = |st: &platform::SystemStats| -> Vec<String> {
         st.processes.iter().map(|p| p.name.clone()).collect()
@@ -116,8 +134,8 @@ fn chain(path: &str, kill_engine: bool, free: bool) -> Result<Value, String> {
     let total = Instant::now();
     let dir = data_dir();
     logging::init(&dir.join("logs"));
-    let settings = Arc::new(SettingsStore::load(dir.join("settings.json")));
-    let s = settings.get();
+    let s = user_settings(&dir);
+    let settings = Arc::new(SettingsStore::in_memory(s.clone()));
 
     let t = Instant::now();
     let (mut mono, rate, channels) = read_wav(path)?;
@@ -236,13 +254,9 @@ fn live_chain(path: &str) -> Result<Value, String> {
         return Err("this build has no hands-free module (vad)".into());
     }
     // The user's settings, with mic mode A and hands-free on, in memory only.
-    let mut s = SettingsStore::load(dir.join("settings.json")).get();
+    let mut s = user_settings(&dir);
     s.mic_mode = MicMode::AlwaysOpen;
-    let vad = s.modules.entry("vad".into()).or_insert_with(|| json!({}));
-    if !vad.is_object() {
-        *vad = json!({});
-    }
-    vad["enabled"] = json!(true);
+    enable(&mut s, "vad", true);
     let settings = Arc::new(SettingsStore::in_memory(s.clone()));
 
     let (mono, rate, _) = read_wav(path)?;
@@ -328,4 +342,27 @@ fn live_chain(path: &str) -> Result<Value, String> {
         "ms": { "engine_start": engine_start_ms, "total": ms(total) },
         "modules": modules,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_selftest_reads_the_settings_but_writes_nothing_and_keeps_history_off() {
+        let dir = std::env::temp_dir().join(format!("tfl-selftest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        let text = r#"{"mic_gain_db": 3, "modules": {"history": {"enabled": true}}}"#;
+        std::fs::write(&file, text).unwrap();
+        let s = user_settings(&dir);
+        assert_eq!(s.mic_gain_db, 3, "the user's settings are used");
+        assert_eq!(s.modules["history"]["enabled"], false);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            text,
+            "file untouched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

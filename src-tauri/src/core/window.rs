@@ -16,7 +16,7 @@ pub fn module_window(module: &str) -> (String, String) {
 
 /// `TFL_WINDOW_POS=x,y`: place the window there, unfocused (agent tests).
 fn test_position() -> Option<(i32, i32)> {
-    let v = std::env::var("TFL_WINDOW_POS").ok()?;
+    let v = crate::core::dev_env("TFL_WINDOW_POS")?;
     let (x, y) = v.split_once(',')?;
     Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
 }
