@@ -1,6 +1,6 @@
 # Architecture
 
-Trispr Flow Lite is a Tauri 2 tray app. Rust does all the work; the frontend is plain TypeScript for the settings window, the overlay and module windows. State of this file: rework wave R4 (reduction pass, `core::child`, theme and microphone boost, overlay options, model picker, review fixes), version 0.3.0, 2026-11-23.
+Trispr Flow Lite is a Tauri 2 tray app. Rust does all the work; the frontend is plain TypeScript for the settings window, the overlay and module windows. State of this file: rework waves R4 to R6 (reduction pass, `core::child`, theme and microphone boost, overlay options and move mode, model picker, memory footer, review fixes), version 0.4.0, 2026-11-23.
 
 ## Folders
 
