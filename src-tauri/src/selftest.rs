@@ -1,18 +1,14 @@
-//! Headless self-tests. No hotkey, no paste, no window; one JSON object out.
+//! Headless self-tests: no hotkey, no paste, no window; one JSON object out.
 //!
-//! `--selftest <wav>`: WAV -> mono -> 16 kHz -> engine, then the real state
-//! machine (`pipeline::Machine`: cleanup, enabled text stages in their real
-//! order, a paste that does nothing). Its events except state and level go
-//! on the bus so modules (History) react as in the app; module queues are
-//! drained before the end. The JSON carries the `dictation_done` protocol.
-//!
-//! `--selftest <wav> --live`: the whole running chain without a microphone.
-//! The WAV, with 2 s of silence before and after, is fed in real time into
-//! `Capture` (`spawn_fed`), mic mode "always open", hands-free (`vad`) on in
-//! memory. Tap -> VAD -> pipeline -> engine -> cleanup -> stages -> a paste
-//! that only records the text. Reports takes, texts and timings.
+//! `--selftest <wav>`: WAV -> 16 kHz -> engine, then the real state machine
+//! (cleanup, enabled text stages in order, a paste that does nothing); its
+//! events except state and level go on the bus, so modules (History) react
+//! as in the app. `--kill-engine` ends the engine after its warm-up: the
+//! text must still come with one restart. `--live`: the WAV with 2 s of
+//! silence around it is fed in real time into `Capture` (mode A, hands-free
+//! on in memory): tap -> VAD -> pipeline -> engine -> stages -> paste.
 
-use crate::core::audio::{AudioConfig, Capture, Captured};
+use crate::core::audio::{apply_gain, AudioConfig, Capture, Captured};
 use crate::core::dictation::Dictation;
 use crate::core::engine::Engine;
 use crate::core::events::{Event, EventBus};
@@ -20,11 +16,12 @@ use crate::core::pipeline::{
     Action, Deps, Input, Machine, Pipeline, PipelineState, StageKind, TextStages,
 };
 use crate::core::settings::{MicMode, SettingsStore};
-use crate::core::Lock;
-use crate::core::{data_dir, logging, platform, CoreHandles};
+use crate::core::{data_dir, logging, platform, CoreHandles, Lock};
 use crate::modules::{self, ModuleContext, Registry};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -43,47 +40,37 @@ pub fn read_wav(path: &str) -> Result<(Vec<f32>, u32, u16), String> {
         hound::SampleFormat::Float => r.samples::<f32>().filter_map(Result::ok).collect(),
         hound::SampleFormat::Int => {
             let scale = 1.0 / (1i64 << (spec.bits_per_sample - 1)) as f32;
-            r.samples::<i32>()
-                .filter_map(Result::ok)
-                .map(|s| s as f32 * scale)
-                .collect()
+            let s = r.samples::<i32>().filter_map(Result::ok);
+            s.map(|s| s as f32 * scale).collect()
         }
     };
     let mono = interleaved
         .chunks(ch)
-        .map(|f| f.iter().sum::<f32>() / ch as f32)
-        .collect();
-    Ok((mono, spec.sample_rate, spec.channels))
+        .map(|f| f.iter().sum::<f32>() / ch as f32);
+    Ok((mono.collect(), spec.sample_rate, spec.channels))
 }
 
-/// `kill_engine` (`--kill-engine`): end the engine process hard after its
-/// warm-up, before the transcription; the text must still come (one restart).
 pub fn run(path: Option<&str>, live: bool, kill_engine: bool) -> i32 {
     platform::attach_parent_console();
     let out = match path {
-        Some(p) if live => live_chain(p).unwrap_or_else(|e| json!({ "ok": false, "error": e })),
-        Some(p) => chain(p, kill_engine).unwrap_or_else(|e| json!({ "ok": false, "error": e })),
+        Some(p) if live => live_chain(p),
+        Some(p) => chain(p, kill_engine),
         None => {
-            json!({ "ok": false, "error": "usage: trispr-flow-lite --selftest <file.wav> [--live | --kill-engine]" })
+            Err("usage: trispr-flow-lite --selftest <file.wav> [--live | --kill-engine]".into())
         }
-    };
+    }
+    .unwrap_or_else(|e| json!({ "ok": false, "error": e }));
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     i32::from(out["ok"] != Value::Bool(true))
 }
 
-fn start_modules(
-    settings: &Arc<SettingsStore>,
-    bus: &Arc<EventBus>,
-    dir: &std::path::Path,
-) -> Arc<Registry> {
-    let registry = Registry::new(modules::all());
-    registry.start(ModuleContext {
+fn context(settings: &Arc<SettingsStore>, bus: &Arc<EventBus>, dir: &Path) -> ModuleContext {
+    ModuleContext {
         app: None,
         settings: settings.clone(),
         bus: bus.clone(),
         data_dir: dir.to_path_buf(),
-    });
-    registry
+    }
 }
 
 fn chain(path: &str, kill_engine: bool) -> Result<Value, String> {
@@ -96,28 +83,26 @@ fn chain(path: &str, kill_engine: bool) -> Result<Value, String> {
     let t = Instant::now();
     let (mut mono, rate, channels) = read_wav(path)?;
     let load_ms = ms(t);
-    // The microphone boost, as the capture applies it.
-    crate::core::audio::apply_gain(&mut mono, s.mic_gain_db);
-
+    apply_gain(&mut mono, s.mic_gain_db); // the microphone boost, as the capture applies it
     let t = Instant::now();
     let captured = Captured::from_device(&mono, rate);
     let resample_ms = ms(t);
 
     let bus = Arc::new(EventBus::default());
     let engine = Engine::new(bus.clone(), dir.join("logs"));
-    let registry = start_modules(&settings, &bus, &dir);
+    let registry = Registry::new(modules::all());
+    registry.start(context(&settings, &bus, &dir));
     let paths = engine.paths(&s);
     let t = Instant::now();
     let started = engine.ensure_running(&s);
     let engine_start_ms = ms(t);
     let port = started?;
-
     if kill_engine {
         engine.kill_child_for_test();
     }
-    let restarts = std::sync::atomic::AtomicU32::new(0);
+    let restarts = AtomicU32::new(0);
     let count = || {
-        restarts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        restarts.fetch_add(1, Ordering::Relaxed);
     };
     let t = Instant::now();
     let prompt = registry.engine_prompt();
@@ -146,9 +131,7 @@ fn chain(path: &str, kill_engine: bool) -> Result<Value, String> {
         for action in machine.on(input, kind) {
             match action {
                 Action::Transcribe(_) => {
-                    for _ in 0..restarts {
-                        inputs.push_back(Input::EngineRestarted);
-                    }
+                    inputs.extend((0..restarts).map(|_| Input::EngineRestarted));
                     inputs.push_back(Input::Transcribed(Ok(transcript.clone())))
                 }
                 Action::Refine(text) => {
@@ -170,38 +153,26 @@ fn chain(path: &str, kill_engine: bool) -> Result<Value, String> {
     }
     let d = done.ok_or("the state machine ended without dictation_done")?;
     let flushed = registry.flush(FLUSH);
-    let registry_tech = registry.tech_info();
-    let modules = registry.infos();
+    let (tech, modules) = (registry.tech_info(), registry.infos());
     registry.shutdown_all();
-
+    let stages_state = match kind {
+        StageKind::Silent => "silent (no Refining)",
+        StageKind::None => "none",
+        StageKind::Visible => "Refining",
+    };
     Ok(json!({
         "ok": d.outcome == "pasted" && d.text.as_deref().is_some_and(|t| !t.is_empty()),
         "file": path,
         "audio": { "rate": rate, "channels": channels, "duration_ms": captured.duration_ms(), "peak_rms": captured.peak_rms, "voiced_ms": captured.voiced_ms },
-        "raw": d.raw,
-        "text": d.text,
+        "raw": d.raw, "text": d.text, "language": d.language, "prompt": prompt,
         "dropped": (d.outcome == "dropped").then_some(&d.reason),
-        "language": d.language,
-        "deterministic": deterministic,
-        "prompt": prompt,
-        "stages": d.stages,
-        "stages_state": match kind { StageKind::Silent => "silent (no Refining)", StageKind::None => "none", StageKind::Visible => "Refining" },
-        "dictation": d,
-        "modules_flushed": flushed,
-        "ms": {
-            "load_wav": load_ms,
-            "resample": resample_ms,
-            "engine_start": engine_start_ms,
-            "transcribe_first": transcribe_ms,
-            "transcribe_warm": transcribe_warm_ms,
-            "stages": stages_ms,
-            "total": ms(total),
-        },
-        "engine_killed": kill_engine,
+        "deterministic": deterministic, "stages": d.stages, "stages_state": stages_state,
+        "dictation": d, "modules_flushed": flushed, "engine_killed": kill_engine,
+        "ms": { "load_wav": load_ms, "resample": resample_ms, "engine_start": engine_start_ms,
+            "transcribe_first": transcribe_ms, "transcribe_warm": transcribe_warm_ms,
+            "stages": stages_ms, "total": ms(total) },
         "engine": { "exe": paths.exe, "model": paths.model, "port": port, "info": engine.info(&s) },
-        "modules": modules,
-        "tech": registry_tech,
-        "system": system,
+        "modules": modules, "tech": tech, "system": system,
     }))
 }
 
@@ -219,41 +190,32 @@ fn live_chain(path: &str) -> Result<Value, String> {
     let total = Instant::now();
     let dir = data_dir();
     logging::init(&dir.join("logs"));
-    // The user's settings, with mic mode A and hands-free on, in memory only.
-    let file = SettingsStore::load(dir.join("settings.json"));
-    let mut s = file.get();
-    s.mic_mode = MicMode::AlwaysOpen;
-    let mut vad = s
-        .modules
-        .get("vad")
-        .cloned()
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    vad["enabled"] = json!(true);
-    s.modules.insert("vad".into(), vad);
-    let settings = Arc::new(SettingsStore::in_memory(s.clone()));
     if !modules::all().iter().any(|m| m.name() == "vad") {
         return Err("this build has no hands-free module (vad)".into());
     }
+    // The user's settings, with mic mode A and hands-free on, in memory only.
+    let mut s = SettingsStore::load(dir.join("settings.json")).get();
+    s.mic_mode = MicMode::AlwaysOpen;
+    let vad = s.modules.entry("vad".into()).or_insert_with(|| json!({}));
+    if !vad.is_object() {
+        *vad = json!({});
+    }
+    vad["enabled"] = json!(true);
+    let settings = Arc::new(SettingsStore::in_memory(s.clone()));
 
     let (mono, rate, _) = read_wav(path)?;
     let pad = vec![0.0f32; rate as usize * 2];
-    let mut fed = pad.clone();
-    fed.extend_from_slice(&mono);
-    fed.extend_from_slice(&pad);
+    let fed = [&pad[..], &mono, &pad].concat();
     let audio_ms = fed.len() as u64 * 1000 / rate as u64;
 
     let bus = Arc::new(EventBus::default());
     let engine = Engine::new(bus.clone(), dir.join("logs"));
-    let (capture, done) = Capture::spawn_fed(
-        AudioConfig {
-            mode: MicMode::AlwaysOpen,
-            device: None,
-            preroll_ms: s.preroll_ms,
-        },
-        fed,
-        rate,
-    );
+    let config = AudioConfig {
+        mode: MicMode::AlwaysOpen,
+        device: None,
+        preroll_ms: s.preroll_ms,
+    };
+    let (capture, done) = Capture::spawn_fed(config, fed, rate);
     capture.set_gain_db(s.mic_gain_db);
     let registry = Registry::new(modules::all());
     let pasted = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -280,9 +242,7 @@ fn live_chain(path: &str) -> Result<Value, String> {
         let mut s = log.locked();
         match e {
             Event::StateChanged { state } => {
-                if *state == PipelineState::Recording {
-                    s.takes += 1;
-                }
+                s.takes += usize::from(*state == PipelineState::Recording);
                 s.states.push(*state);
             }
             Event::TextReady { text, .. } => s.texts.push(text.clone()),
@@ -292,12 +252,7 @@ fn live_chain(path: &str) -> Result<Value, String> {
             _ => {}
         }
     });
-    registry.start(ModuleContext {
-        app: None,
-        settings: settings.clone(),
-        bus: bus.clone(),
-        data_dir: dir.clone(),
-    });
+    registry.start(context(&settings, &bus, &dir));
     // Load the model before the speech starts, as a warm app would have it.
     let t = Instant::now();
     engine.ensure_running(&s)?;
@@ -306,15 +261,10 @@ fn live_chain(path: &str) -> Result<Value, String> {
     let _ = done.recv_timeout(Duration::from_millis(audio_ms + 10_000));
     // Then wait until the pipeline has been idle for a second (max 60 s).
     let until = Instant::now() + Duration::from_secs(60);
-    let mut idle_since: Option<Instant> = None;
-    while Instant::now() < until {
-        if pipeline.state() == PipelineState::Idle {
-            let since = *idle_since.get_or_insert_with(Instant::now);
-            if since.elapsed() > Duration::from_secs(1) {
-                break;
-            }
-        } else {
-            idle_since = None;
+    let mut idle_since = Instant::now();
+    while Instant::now() < until && idle_since.elapsed() <= Duration::from_secs(1) {
+        if pipeline.state() != PipelineState::Idle {
+            idle_since = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -329,19 +279,10 @@ fn live_chain(path: &str) -> Result<Value, String> {
     let starts_complete = first.starts_with("and so");
     Ok(json!({
         "ok": seen.takes == 1 && pasted.len() == 1 && starts_complete && seen.errors.is_empty(),
-        "file": path,
-        "fed_ms": audio_ms,
-        "silence_around_ms": 2000,
-        "takes": seen.takes,
-        "pasted": pasted,
-        "texts": seen.texts,
-        "dropped": seen.dropped,
-        "errors": seen.errors,
-        "first_words_kept": starts_complete,
-        "states": seen.states,
-        "dictations": seen.dictations,
-        "stats": pipeline.stats(),
-        "modules_flushed": flushed,
+        "file": path, "fed_ms": audio_ms, "silence_around_ms": 2000,
+        "takes": seen.takes, "pasted": pasted, "texts": seen.texts, "dropped": seen.dropped,
+        "errors": seen.errors, "first_words_kept": starts_complete, "states": seen.states,
+        "dictations": seen.dictations, "stats": pipeline.stats(), "modules_flushed": flushed,
         "ms": { "engine_start": engine_start_ms, "total": ms(total) },
         "modules": modules,
     }))

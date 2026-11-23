@@ -1,8 +1,7 @@
-//! Settings file: one JSON object, defaults only here in Rust.
-//!
-//! Loading is tolerant: a field with a wrong type falls back to its default,
-//! unknown fields are dropped, a broken file is kept as `settings.json.bad`.
-//! Module settings live under `modules.<name>` and are owned by the module.
+//! Settings file: one JSON object, defaults only here. Loading is tolerant
+//! (wrong type: default; unknown: dropped; broken file: `settings.json.bad`);
+//! updates are strict. `modules.<name>` belongs to the module. Fields:
+//! docs/ARCHITECTURE.md, "Settings".
 
 use crate::core::Lock;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -18,7 +17,6 @@ pub const SCHEMA: u32 = 1;
 pub enum MicMode {
     /// Mode A: stream stays open, ring buffer gives pre-roll.
     AlwaysOpen,
-    /// Mode B: stream opens on key press.
     PushToTalk,
 }
 
@@ -26,7 +24,6 @@ pub enum MicMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Theme {
-    /// Follow the Windows setting.
     #[default]
     System,
     Light,
@@ -47,22 +44,15 @@ pub struct Settings {
     pub grace_ms: u32,
     /// Part of the device name; `None` = Windows default input.
     pub input_device: Option<String>,
-    /// Input boost in dB (`MIC_GAIN_DB`), applied before everything else.
     pub mic_gain_db: i32,
-    /// Whisper language code or "auto".
     pub language: String,
-    /// `None` = development default (see `engine::resolve_paths`).
     pub engine_dir: Option<String>,
     pub model_path: Option<String>,
     pub engine_idle_timeout_s: u32,
-    /// Longest take; a take that reaches it ends as if the key was released.
     pub max_take_s: u32,
     pub accent_color: String,
     pub theme: Theme,
-    /// Start with Windows (per-user Run entry).
     pub autostart: bool,
-    /// The first-run card was finished. Until then the settings window opens
-    /// by itself at app start.
     pub first_run_done: bool,
     pub modules: BTreeMap<String, Value>,
 }
@@ -84,9 +74,7 @@ impl Default for Settings {
             engine_dir: None,
             model_path: None,
             engine_idle_timeout_s: 300,
-            // A forgotten toggle must not record for hours: 5 min is far above a
-            // dictation (whisper handles it in about 1 s) and holds about 58 MB
-            // of 48 kHz audio.
+            // A forgotten toggle must not record for hours; 5 min is about 58 MB.
             max_take_s: 300,
             accent_color: "#17bedb".into(),
             theme: Theme::System,
@@ -111,16 +99,17 @@ impl Settings {
         if self.language.trim().is_empty() {
             self.language = "auto".into();
         }
-        if let Some(d) = &self.input_device {
-            if d.trim().is_empty() {
-                self.input_device = None;
-            }
+        if self
+            .input_device
+            .as_deref()
+            .is_some_and(|d| d.trim().is_empty())
+        {
+            self.input_device = None;
         }
     }
 
-    /// Strict check for `update_settings`: every `modules.<name>` is an
-    /// object and its `enabled`, when present, is true or false. Returns the
-    /// field path that is wrong. (Loading stays tolerant.)
+    /// `update_settings`: every `modules.<name>` is an object and its
+    /// `enabled` a boolean; `Err(field path)`.
     pub fn check_modules(&self) -> Result<(), String> {
         for (name, value) in &self.modules {
             let Some(obj) = value.as_object() else {
@@ -141,12 +130,9 @@ impl Settings {
             .unwrap_or(default)
     }
 
-    /// Typed view of a module's settings (for modules, from wave 2 on); missing or wrong fields take the type's defaults.
+    /// Typed view of a module's settings; missing or wrong fields: defaults.
     pub fn module_config<T: DeserializeOwned + Default + Serialize>(&self, name: &str) -> T {
-        match self.modules.get(name) {
-            Some(v) => tolerant_from_value(T::default(), v),
-            None => T::default(),
-        }
+        tolerant_from_value(T::default(), self.modules.get(name).unwrap_or(&Value::Null))
     }
 }
 
@@ -201,22 +187,19 @@ pub struct SettingsStore {
 impl SettingsStore {
     /// Load from disk; never fails. Writes the file back so it lists every field.
     pub fn load(path: PathBuf) -> Self {
-        let settings = read_file(&path);
-        let store = Self {
-            path,
-            inner: RwLock::new(settings),
-            writer: Mutex::new(()),
-        };
-        if let Err(e) = store.save() {
-            log::warn!("settings: cannot write {}: {e}", store.path.display());
-        }
+        let store = Self::with(read_file(&path), path);
+        let _ = store.save();
         store
     }
 
     /// In-memory store: tests and the self-test (never written to disk).
     pub fn in_memory(settings: Settings) -> Self {
+        Self::with(settings, PathBuf::new())
+    }
+
+    fn with(settings: Settings, path: PathBuf) -> Self {
         Self {
-            path: PathBuf::new(),
+            path,
             inner: RwLock::new(settings),
             writer: Mutex::new(()),
         }
@@ -246,7 +229,6 @@ impl SettingsStore {
     }
 
     /// The settings a merge patch would give, strictly parsed and normalized.
-    /// Changes nothing.
     pub fn preview(&self, patch: &Value) -> Result<Settings, String> {
         let mut value = serde_json::to_value(self.get()).map_err(|e| e.to_string())?;
         merge_patch(&mut value, patch);
@@ -256,8 +238,7 @@ impl SettingsStore {
         Ok(next)
     }
 
-    /// Write the file first, then take the new values. A failed write keeps
-    /// memory and file in step (both old).
+    /// File first, then memory: a failed write keeps both at the old values.
     pub fn commit(&self, next: Settings) -> Result<(), String> {
         self.write_file(&next)?;
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = next;
@@ -281,9 +262,6 @@ impl SettingsStore {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        if self.path.as_os_str().is_empty() {
-            return Ok(());
-        }
         self.write_file(&self.get())
     }
 
@@ -292,7 +270,6 @@ impl SettingsStore {
             return Ok(());
         }
         let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-        // The cause in English for the window; the system text only to the log.
         let cause = |e: std::io::Error| {
             log::warn!("settings: cannot write {}: {e}", self.path.display());
             crate::core::errors::io_reason(&e).to_string()
@@ -307,9 +284,8 @@ impl SettingsStore {
 }
 
 fn read_file(path: &Path) -> Settings {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(_) => return Settings::default(),
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Settings::default();
     };
     parse_tolerant(&text).unwrap_or_else(|| {
         let bad = path.with_extension("json.bad");
