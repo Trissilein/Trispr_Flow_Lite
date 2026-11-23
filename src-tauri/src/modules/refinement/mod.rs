@@ -118,8 +118,10 @@ fn failure_reason(e: &str) -> &'static str {
         "refinement runtime did not start in time"
     } else if starts("runtime start used up") {
         "model start used up the time limit"
-    } else if starts("refinement request failed") {
+    } else if starts("refinement request timed out") {
         "model did not answer in time"
+    } else if starts("refinement request failed") {
+        "model server not reachable"
     } else if starts("refinement HTTP") {
         "model server returned an error"
     } else {
@@ -298,7 +300,7 @@ impl Module for Refinement {
         match run(ctx, &cfg, text, until) {
             Ok(Outcome::Skipped(why)) => Err(super::skipped(why)),
             Ok(Outcome::Accepted(out)) => Ok(out),
-            Ok(Outcome::Rejected { reason, .. }) => Err(super::rejected(reason)),
+            Ok(Outcome::Rejected { reason, output }) => Err(super::rejected_with(reason, &output)),
             Err(e) => {
                 log::warn!("refinement: {e}");
                 Err(failure_reason(&e).into())
@@ -326,6 +328,16 @@ impl Module for Refinement {
                 format!("{} ({})", preset.name, kind_word(preset.kind)),
             ),
         ]
+    }
+
+    /// The active preset and its kind, e.g. "Summary (rewrite)".
+    fn stage_detail(&self, ctx: &ModuleContext) -> Option<String> {
+        let p = config(ctx).active();
+        let kind = match p.kind {
+            presets::Kind::Clean => "clean",
+            presets::Kind::Rewrite => "rewrite",
+        };
+        Some(format!("{} ({kind})", p.name))
     }
 
     fn model(&self, ctx: &ModuleContext) -> Option<String> {
@@ -1024,7 +1036,7 @@ mod tests {
         }));
         let t = one(&c, TEXT);
         assert_eq!(t.outcome, "failed");
-        assert_eq!(t.reason.as_deref(), Some("model did not answer in time"));
+        assert_eq!(t.reason.as_deref(), Some("model server not reachable"));
         clean(&t.reason);
         set_override(None);
 
@@ -1080,8 +1092,12 @@ ope"}));
                 "model start used up the time limit",
             ),
             (
-                "refinement request failed: http://127.0.0.1:8232/v1: timed out",
+                "refinement request timed out",
                 "model did not answer in time",
+            ),
+            (
+                "refinement request failed: http://127.0.0.1:8232/v1: connection refused",
+                "model server not reachable",
             ),
             ("refinement HTTP 500", "model server returned an error"),
             (

@@ -22,8 +22,21 @@ use std::time::{Duration, Instant};
 const PREFERRED_PORT: u16 = 8232;
 /// Cold start loads the model from disk; the first start after a reboot is the slow one.
 const START_TIMEOUT: Duration = Duration::from_secs(120);
-/// Failures in a row after which the server is restarted (old app: recovery ladder).
+/// Time-outs in a row after which the server is restarted (old app: recovery
+/// ladder). A time-out alone proves little: a cold model or a long text may
+/// miss the deadline on a healthy server.
 const RESTART_AFTER_FAILURES: u32 = 3;
+
+/// A failure that a healthy server does not produce: refused or broken
+/// connection, a 5xx answer, an unreadable answer. After a graphics driver
+/// update (GPU device lost) the server stays up but answers like this, so it
+/// is restarted at once instead of after three dictations; the dictation
+/// itself falls back to the raw text as before.
+fn broken_server(e: &str) -> bool {
+    e.starts_with("refinement request failed")
+        || e.starts_with("refinement HTTP 5")
+        || e.starts_with("refinement answer:")
+}
 
 /// Where a running server answers.
 #[derive(Clone, Debug, PartialEq)]
@@ -246,7 +259,11 @@ impl Server {
             Ok(_) => g.failures = 0,
             Err(e) => {
                 g.failures += 1;
-                if g.failures >= RESTART_AFTER_FAILURES {
+                if broken_server(e) {
+                    log::warn!("refinement: server broken ({e}), restarting it at the next use");
+                    g.failures = 0;
+                    Self::kill(&mut g);
+                } else if g.failures >= RESTART_AFTER_FAILURES {
                     log::warn!(
                         "refinement: {} failures in a row ({e}), restarting server",
                         g.failures
@@ -341,6 +358,17 @@ fn log_tail(path: &Path) -> String {
     lines[lines.len().saturating_sub(3)..].join(" | ")
 }
 
+fn timed_out(t: &ureq::Transport) -> bool {
+    std::error::Error::source(t)
+        .and_then(|s| s.downcast_ref::<std::io::Error>())
+        .is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            )
+        })
+}
+
 /// OpenAI-style chat request, temperature 0, thinking off. Returns the raw answer text.
 pub fn chat(
     conn: &Conn,
@@ -375,6 +403,10 @@ pub fn chat(
         // The body of an error answer may echo the request (the dictated text):
         // the error text reaches app.log, so only the code goes into it.
         Err(ureq::Error::Status(code, _)) => return Err(format!("refinement HTTP {code}")),
+        // Own words: the system text is localized ("os error 10060").
+        Err(ureq::Error::Transport(t)) if timed_out(&t) => {
+            return Err("refinement request timed out".into())
+        }
         Err(e) => return Err(format!("refinement request failed: {e}")),
     };
     value["choices"][0]["message"]["content"]
@@ -490,7 +522,7 @@ pub mod tests {
             "{:?}",
             t.elapsed()
         );
-        assert!(e.starts_with("refinement request failed"), "{e}");
+        assert_eq!(e, "refinement request timed out");
     }
 
     #[test]
@@ -534,6 +566,93 @@ pub mod tests {
             "counter restarts after the restart"
         );
         assert_eq!(server.state(), RunState::Stopped);
+    }
+
+    /// A server that stays up but answers 500, as after a GPU reset: `chat`
+    /// against it, with a live child in the state.
+    fn running_with_child(server: &Server) {
+        let mut c = Command::new("ping");
+        c.args(["-n", "30", "127.0.0.1"]);
+        platform::hide_console(&mut c);
+        let mut g = server.lock();
+        g.child = Some(c.spawn().unwrap());
+        g.ready = true;
+    }
+
+    fn answering_500() -> Conn {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut l = String::new();
+                    if reader.read_line(&mut l).unwrap_or(0) == 0 || l.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = l.to_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let _ = reader.read_exact(&mut vec![0u8; len]);
+                let mut s = stream;
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+            }
+        });
+        Conn {
+            port,
+            api_key: "k".into(),
+        }
+    }
+
+    /// Driver reset: the first broken answer restarts the server (at its
+    /// next use), not the third.
+    #[test]
+    fn a_broken_server_is_restarted_after_the_first_failure() {
+        let server: &'static Server = Box::leak(Box::default());
+        running_with_child(server);
+        assert_eq!(server.state(), RunState::Running);
+        let e = server
+            .request(&answering_500(), "s", "u", 4, Duration::from_secs(2))
+            .unwrap_err();
+        assert_eq!(e, "refinement HTTP 500");
+        assert_eq!(
+            server.state(),
+            RunState::Stopped,
+            "killed after one failure"
+        );
+    }
+
+    /// A time-out alone (slow model, long text) keeps the server: only three
+    /// in a row restart it.
+    #[test]
+    fn a_time_out_keeps_the_server() {
+        let server: &'static Server = Box::leak(Box::default());
+        running_with_child(server);
+        let (conn, _) = fake_server(Duration::from_millis(800), "x");
+        assert!(server
+            .request(&conn, "s", "u", 4, Duration::from_millis(100))
+            .is_err());
+        assert_eq!(server.state(), RunState::Running);
+        assert_eq!(server.lock().failures, 1);
+        server.stop();
+    }
+
+    #[test]
+    fn which_failures_mean_a_broken_server() {
+        assert!(broken_server("refinement HTTP 500"));
+        assert!(broken_server("refinement HTTP 503"));
+        assert!(broken_server(
+            "refinement request failed: Connection Failed: Connect error: connection refused"
+        ));
+        assert!(broken_server("refinement answer: expected value"));
+        assert!(!broken_server("refinement request timed out"));
+        assert!(!broken_server("refinement HTTP 401"));
+        assert!(!broken_server("refinement answer has no text"));
     }
 
     /// A server that answers 500 and puts `body` into the error, as a model
