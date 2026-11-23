@@ -24,8 +24,7 @@ pub struct Component {
     /// False: listed but not published yet (no download URL that works).
     #[serde(default = "yes")]
     pub available: bool,
-    /// `always`, `module:<name>` (needed while that module is enabled) or
-    /// `opt_in` (only when the user picked it).
+    /// `always` or `module:<name>` (needed while that module is enabled).
     pub when: String,
     #[serde(default)]
     pub requires: Requires,
@@ -38,9 +37,6 @@ pub struct Component {
     #[serde(default)]
     pub provides: Vec<Provide>,
     pub selftest: SelfTest,
-    /// Text shown for an opt-in offer (CUDA, docs/TECH-CHECK.md).
-    #[serde(default)]
-    pub offer: Option<String>,
     /// Weekly upstream check in CI (tools/ci/components-check.mjs).
     #[serde(default)]
     pub upstream: Option<serde_json::Value>,
@@ -74,15 +70,6 @@ pub struct Requires {
     /// A Vulkan loader must be present (`vulkan-1.dll`).
     #[serde(default)]
     pub vulkan: bool,
-    /// `nvidia`, `amd` or `intel`; empty = any.
-    #[serde(default)]
-    pub gpu_vendor: Option<String>,
-    /// Lowest driver version, e.g. "580" (NVIDIA numbering).
-    #[serde(default)]
-    pub min_driver: Option<String>,
-    /// Lowest CUDA compute capability, e.g. "7.5".
-    #[serde(default)]
-    pub min_compute_capability: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -174,7 +161,7 @@ pub fn validate(m: &Manifest, source: Source) -> Result<(), String> {
         if compare_versions(&c.version, &c.min_safe_version) == Ordering::Less {
             return bad("version is below its own min_safe_version");
         }
-        if !(c.when == "always" || c.when == "opt_in" || c.when.starts_with("module:")) {
+        if !(c.when == "always" || c.when.starts_with("module:")) {
             return bad("unknown `when`");
         }
         if c.files.is_empty() {
@@ -275,7 +262,6 @@ pub(crate) mod tests {
             contents: vec![],
             provides: vec![],
             selftest: SelfTest::File,
-            offer: None,
             upstream: None,
             choice: None,
         }
@@ -288,19 +274,11 @@ pub(crate) mod tests {
         for id in [
             "whisper-model-large-v3-turbo",
             "whisper-vulkan",
-            "whisper-cuda",
             "refine-model-qwen3.5-4b",
             "llama-server-vulkan",
         ] {
             assert!(ids.contains(&id), "{id} missing");
         }
-        let cuda = m
-            .components
-            .iter()
-            .find(|c| c.id == "whisper-cuda")
-            .unwrap();
-        assert!(!cuda.available && cuda.when == "opt_in");
-        assert_eq!(cuda.requires.min_compute_capability.as_deref(), Some("7.5"));
         // Models come before the engines that need them in their self-test.
         let pos = |id: &str| ids.iter().position(|x| *x == id).unwrap();
         assert!(pos("whisper-model-large-v3-turbo") < pos("whisper-vulkan"));

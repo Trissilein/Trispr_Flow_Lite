@@ -14,8 +14,7 @@
 //!
 //! `module_call` methods: `status`, `check`, `setup` (the setup card's
 //! Download: the missing speech engine and model), `install` (the Updates
-//! Download: what is over 200 MB and not setup), `cancel`, `opt_in {id, on}`,
-//! the model picker (docs/ARCHITECTURE.md):
+//! Download: what is over 200 MB and not setup), `cancel`; the model picker (docs/ARCHITECTURE.md):
 //! `download {id}`, `use {id}`, `reveal {id}`, `source {id}`.
 //!
 //! Developer hooks (only with the `dev-paths` feature, never in the installer
@@ -25,7 +24,6 @@
 //! exe; every download is pinned by size and sha256 in it.
 
 mod fetch;
-mod gpu;
 mod install;
 mod manifest;
 
@@ -73,7 +71,6 @@ struct Runtime {
     has_pending: AtomicBool,
     live: Mutex<Live>,
     manifest: Mutex<Option<(Manifest, Source)>>,
-    gpu: Mutex<Option<gpu::Gpu>>,
     last_emit: Mutex<Option<Instant>>,
 }
 
@@ -166,7 +163,6 @@ fn needed(m: &Manifest, c: &Component, st: &State, s: &crate::core::settings::Se
     }
     match c.when.as_str() {
         "always" => true,
-        "opt_in" => st.opt_in.contains(&c.id),
         w => w
             .strip_prefix("module:")
             .is_some_and(|m| s.module_enabled(m, false)),
@@ -243,23 +239,24 @@ fn folder_of(p: &std::path::Path) -> Option<std::path::PathBuf> {
     }
 }
 
-/// Requirements with the compute capability read only when it can matter.
-fn meets(c: &Component, g: &gpu::Gpu) -> Result<(), String> {
-    let r = &c.requires;
-    if r.min_compute_capability.is_none() {
-        return gpu::meets(r, g);
+/// A Vulkan loader is the only requirement a component can have.
+fn meets(c: &Component, vulkan: bool) -> Result<(), String> {
+    if c.requires.vulkan && !vulkan {
+        return Err(
+            "No Vulkan driver was found. Install the current driver for your graphics card.".into(),
+        );
     }
-    let without = manifest::Requires {
-        min_compute_capability: None,
-        ..r.clone()
-    };
-    gpu::meets(&without, g)?;
-    static CC: OnceLock<Option<(i32, i32)>> = OnceLock::new();
-    let g2 = gpu::Gpu {
-        compute_capability: *CC.get_or_init(gpu::compute_capability),
-        ..g.clone()
-    };
-    gpu::meets(r, &g2)
+    Ok(())
+}
+
+/// The loader file, not a device: a GPU without a Vulkan driver still fails
+/// at the engine self-test with the engine's own message.
+fn vulkan_present() -> bool {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    std::path::Path::new(&root)
+        .join("System32")
+        .join("vulkan-1.dll")
+        .is_file()
 }
 
 fn plan(
@@ -267,7 +264,7 @@ fn plan(
     st: &State,
     l: &Layout,
     s: &crate::core::settings::Settings,
-    g: &gpu::Gpu,
+    vulkan: bool,
     ask: Ask,
 ) -> Vec<Item> {
     m.components
@@ -283,7 +280,7 @@ fn plan(
                 "off"
             } else if st.pending.get(&c.id) == Some(&c.version) {
                 "pending"
-            } else if let Err(r) = meets(c, g) {
+            } else if let Err(r) = meets(c, vulkan) {
                 reason = Some(r);
                 "blocked"
             } else if st.failed.get(&c.id) == Some(&c.version)
@@ -374,14 +371,6 @@ fn to_install(items: &[Item], take: Take, asked: bool) -> Vec<String> {
         .iter()
         .map(|i| i.id.clone())
         .collect()
-}
-
-fn gpu_now(refresh: bool) -> gpu::Gpu {
-    let mut g = rt().gpu.locked();
-    if refresh || g.is_none() {
-        *g = Some(gpu::detect());
-    }
-    g.clone().unwrap_or_default()
 }
 
 fn set_live(ctx: &ModuleContext, f: impl FnOnce(&mut Live), force: bool) {
@@ -475,14 +464,9 @@ fn run(ctx: &ModuleContext, job: Job) {
         set_live(ctx, |x| x.note = note, false);
     }
     let (m, _) = current_manifest();
-    let items = plan(
-        &m,
-        &st,
-        &l,
-        &ctx.settings.get(),
-        &gpu_now(job != Job::Activate),
-        &|k| ctx.resolve_path(k),
-    );
+    let items = plan(&m, &st, &l, &ctx.settings.get(), vulkan_present(), &|k| {
+        ctx.resolve_path(k)
+    });
     let todo = match &job {
         Job::Activate => Vec::new(),
         Job::Fetch(id) => vec![id.clone()],
@@ -623,10 +607,8 @@ fn model_for_test(
         })
 }
 
-/// Bring settings in line with `state.json` (a crash between the two, an
-/// opt-out) and remove leftovers of interrupted runs. When two active
-/// components provide the same setting, the later one in the manifest wins
-/// (CUDA after Vulkan).
+/// Remove what older versions wrote into the settings and leftovers of
+/// interrupted runs.
 fn reconcile(ctx: &ModuleContext) {
     let l = Layout::new(&ctx.data_dir);
     // Cleanup only on a state that was read as written, never on a rebuilt one.
@@ -638,16 +620,7 @@ fn reconcile(ctx: &ModuleContext) {
         .iter()
         .filter(|c| needed(&m, c, &st, &s) && l.active_dir(&st, &c.id).is_some())
         .collect();
-    for (i, c) in live.iter().enumerate() {
-        let later = &live[i + 1..];
-        let shadowed = c.provides.iter().all(|p| {
-            later
-                .iter()
-                .any(|o| o.provides.iter().any(|q| q.setting == p.setting))
-        });
-        if shadowed && !c.provides.is_empty() {
-            continue;
-        }
+    for c in live {
         if let Err(e) = install::apply_settings(c, &l, &ctx.settings) {
             log::warn!("updater: {}: {e}", c.id);
         }
@@ -680,8 +653,7 @@ fn status(ctx: &ModuleContext) -> Value {
     let st = l.load();
     let s = ctx.settings.get();
     let (m, src) = current_manifest();
-    let g = gpu_now(false);
-    let items = plan(&m, &st, &l, &s, &g, &|k| ctx.resolve_path(k));
+    let items = plan(&m, &st, &l, &s, vulkan_present(), &|k| ctx.resolve_path(k));
     let live = rt().live.locked().clone();
     let setup_needed = crate::core::engine::check_paths(&crate::core::engine::resolve_paths_with(
         &s,
@@ -699,11 +671,6 @@ fn status(ctx: &ModuleContext) -> Value {
         .iter()
         .map(|i| i.size)
         .sum();
-    // Shown only when the pack is published and card and driver fit.
-    let cuda = m
-        .components
-        .iter()
-        .find(|c| c.when == "opt_in" && c.available && meets(c, &g).is_ok());
     let line = match consent.first() {
         Some(i) if live.phase == "idle" && live.error.is_none() && !setup_needed => format!(
             "{} needs a download ({:.1} GB). Click Download to get it.",
@@ -722,10 +689,6 @@ fn status(ctx: &ModuleContext) -> Value {
         "consent_size": consent_size,
         "models": models(&m, &st, &l, &s, &|k| ctx.resolve_path(k)),
         "components": items,
-        "cuda_offer": cuda.map(|c| json!({
-            "id": c.id, "title": c.title, "text": c.offer, "size": c.files.iter().map(|f| f.size).sum::<u64>(),
-            "selected": st.opt_in.contains(&c.id),
-        })),
         "check_note": check_note(&m, src),
     })
 }
@@ -983,7 +946,7 @@ impl Module for Updater {
                 let st = l.load();
                 let s = ctx.settings.get();
                 let (m, _) = current_manifest();
-                if plan(&m, &st, &l, &s, &gpu_now(false), &|k| ctx.resolve_path(k))
+                if plan(&m, &st, &l, &s, vulkan_present(), &|k| ctx.resolve_path(k))
                     .iter()
                     .any(|i| i.state == "missing" && i.when.starts_with("module:"))
                 {
@@ -1068,25 +1031,6 @@ impl Module for Updater {
                 let c = model(id()?).ok_or("unknown model")?;
                 crate::core::platform::open_url(&source_page(&c.files[0].url))?;
             }
-            "opt_in" => {
-                let id = id()?;
-                let on = args
-                    .get("on")
-                    .and_then(Value::as_bool)
-                    .ok_or("opt_in needs `on`")?;
-                l.edit(|st| {
-                    st.opt_in.retain(|x| x != id);
-                    if on {
-                        st.opt_in.push(id.to_string());
-                    }
-                })?;
-                if on {
-                    spawn(ctx, Job::CheckNow);
-                } else if swap_allowed(ctx, true) {
-                    // The standard engine takes the settings back.
-                    reconcile(ctx);
-                }
-            }
             _ => return Err(format!("{NAME}: unknown method '{method}'")),
         }
         Ok(status(ctx))
@@ -1097,8 +1041,7 @@ impl Module for Updater {
     }
 
     /// The core asks here for `engine_dir` and `model_path`, refinement for
-    /// its own keys: the installed components (a later one wins, CUDA after
-    /// Vulkan when opted in). Nothing is written into the settings for them.
+    /// its own keys: the installed components. Nothing is written into the settings for them.
     fn resolve_path(&self, ctx: &ModuleContext, key: &str) -> Option<std::path::PathBuf> {
         let l = Layout::new(&ctx.data_dir);
         let st = l.load();
@@ -1208,7 +1151,7 @@ mod tests {
             item("model", "missing", "always"),
             item("engine", "update", "always"),
             item("llama", "missing", "module:refinement"),
-            item("cuda", "unavailable", "opt_in"),
+            item("engine2", "unavailable", "always"),
             item("x", "current", "always"),
         ];
         assert_eq!(
@@ -1251,11 +1194,8 @@ mod tests {
             model_path: Some(r"Z:\none.bin".into()),
             ..Settings::default()
         };
-        let g = gpu::Gpu {
-            vulkan: true,
-            ..gpu::Gpu::default()
-        };
-        let items = plan(&m, &State::default(), &l, &s, &g, &|_| None);
+        let g = true; // a Vulkan loader is there
+        let items = plan(&m, &State::default(), &l, &s, g, &|_| None);
         let st = |id: &str| items.iter().find(|i| i.id == id).unwrap().state;
         // With `dev-paths` on the build PC the dev model exists: "external".
         if !crate::core::engine::resolve_paths(&s).model.is_file() {
@@ -1268,23 +1208,20 @@ mod tests {
                 "engine pack not published yet"
             );
         }
-        assert_eq!(st("whisper-cuda"), "off");
         assert_eq!(
             st("llama-server-vulkan"),
             "off",
             "refinement is off by default"
         );
         // No Vulkan: one clear reason instead of a download.
-        let items = plan(&m, &State::default(), &l, &s, &gpu::Gpu::default(), &|_| {
-            None
-        });
+        let items = plan(&m, &State::default(), &l, &s, false, &|_| None);
         let e = items.iter().find(|i| i.id == "whisper-vulkan").unwrap();
         assert_eq!(e.state, "blocked");
         assert!(e.reason.as_ref().unwrap().contains("Vulkan"));
         // Refinement on: its two components are wanted.
         s.modules
             .insert("refinement".into(), json!({"enabled": true}));
-        let items = plan(&m, &State::default(), &l, &s, &g, &|_| None);
+        let items = plan(&m, &State::default(), &l, &s, g, &|_| None);
         assert_eq!(
             items
                 .iter()
@@ -1305,13 +1242,10 @@ mod tests {
         let mut s = Settings::default();
         s.modules
             .insert("refinement".into(), json!({"enabled": true}));
-        let g = gpu::Gpu {
-            vulkan: true,
-            ..gpu::Gpu::default()
-        };
+        let g = true; // a Vulkan loader is there
         let here = d.clone();
         let ask = |k: &str| k.starts_with("modules.refinement.").then(|| here.clone());
-        let items = plan(&m, &State::default(), &l, &s, &g, &ask);
+        let items = plan(&m, &State::default(), &l, &s, g, &ask);
         for id in ["llama-server-vulkan", "refine-model-qwen3.5-4b"] {
             let i = items.iter().find(|i| i.id == id).unwrap();
             assert_eq!(i.state, "external", "{id}");
@@ -1321,7 +1255,7 @@ mod tests {
             .all(|id| !id.starts_with("llama") && !id.starts_with("refine")));
         // Without the module's answer the runtime is planned, the 2.7 GB model
         // only after the Download click.
-        let items = plan(&m, &State::default(), &l, &s, &g, &|_| None);
+        let items = plan(&m, &State::default(), &l, &s, g, &|_| None);
         let todo = to_install(&items, Take::Auto, false);
         assert!(todo.contains(&"llama-server-vulkan".to_string()));
         assert!(!todo.contains(&"refine-model-qwen3.5-4b".to_string()));
@@ -1343,14 +1277,7 @@ mod tests {
             std::fs::write(l.version_dir(&id, v).join(".tfl-tested"), b"ok").unwrap();
             st.active
                 .insert(id.clone(), install::Active { version: v.into() });
-            let items = plan(
-                &m,
-                &st,
-                &l,
-                &Settings::default(),
-                &gpu::Gpu::default(),
-                &|_| None,
-            );
+            let items = plan(&m, &st, &l, &Settings::default(), false, &|_| None);
             assert_eq!(items[0].state, want, "installed {v}");
         }
     }
@@ -1392,15 +1319,12 @@ mod tests {
             model_path: Some(model.display().to_string()),
             ..Settings::default()
         };
-        let g = gpu::Gpu {
-            vulkan: true,
-            ..gpu::Gpu::default()
-        };
-        // Env variables would win over the settings; leave them out of the test.
+        let g = true; // a Vulkan loader is there
+                      // Env variables would win over the settings; leave them out of the test.
         if std::env::var("TFL_ENGINE_DIR").is_ok() || std::env::var("TFL_MODEL").is_ok() {
             return;
         }
-        let items = plan(&m, &State::default(), &l, &s, &g, &|_| None);
+        let items = plan(&m, &State::default(), &l, &s, g, &|_| None);
         let e = items.iter().find(|i| i.id == "whisper-vulkan").unwrap();
         assert_eq!(e.state, "external");
         assert_eq!(e.path.as_deref(), Some(eng.display().to_string().as_str()));
@@ -1420,7 +1344,7 @@ mod tests {
 one"
             .into(),
         );
-        let items = plan(&m, &State::default(), &l, &s, &g, &|_| None);
+        let items = plan(&m, &State::default(), &l, &s, g, &|_| None);
         let e = items.iter().find(|i| i.id == "whisper-vulkan").unwrap();
         if e.state != "external" {
             assert_eq!(e.path, None);
@@ -1495,7 +1419,7 @@ one"
         assert_eq!(status_line(&live, false, &[], &[]), "Nothing to update.");
         let own = item("Speech model", "external", "always");
         let cur = item("Refinement runtime", "current", "module:refinement");
-        let off = item("CUDA", "off", "opt_in");
+        let off = item("Refinement model", "off", "module:refinement");
         assert_eq!(
             status_line(&live, false, &[], &[own.clone(), off.clone()]),
             "Using your own folders. Nothing to update."
@@ -1638,11 +1562,8 @@ one"
         };
         s.modules
             .insert("refinement".into(), json!({"enabled": true}));
-        let g = gpu::Gpu {
-            vulkan: true,
-            ..gpu::Gpu::default()
-        };
-        let items = plan(&m, &State::default(), &l, &s, &g, &|_| None);
+        let g = true; // a Vulkan loader is there
+        let items = plan(&m, &State::default(), &l, &s, g, &|_| None);
         let todo: Vec<String> = [Take::Auto, Take::Setup, Take::Consent]
             .into_iter()
             .flat_map(|t| to_install(&items, t, true))

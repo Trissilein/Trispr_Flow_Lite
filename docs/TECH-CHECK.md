@@ -113,7 +113,7 @@ Limits: three of four clips contain no speech, so they only show that both engin
 - `whisper-server` has no streaming output and handles one request at a time.
 - Upstream publishes no Windows CUDA 13 binaries. We keep our own build pipeline for the engine.
 
-## CUDA pack in the installer (decided 2026-11-21)
+## CUDA pack in the installer (decided 2026-11-21, withdrawn 2026-11-23: not built, code and manifest entry removed; kept as research)
 
 Decision by the owner: Vulkan is the standard. NVIDIA users are offered the CUDA pack in the installer, unticked. We deliver everything ourselves. The user never installs the CUDA Toolkit. Basis: research (sources below) and the measurements M1 and M1Q. Items marked "unverified" were not tried.
 

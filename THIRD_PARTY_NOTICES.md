@@ -42,6 +42,5 @@ Engine and models are taken from `spikes/` and a local path today. Downloader an
 | Whisper large-v3-turbo (ggml) | `ggml-large-v3-turbo.bin` | MIT (OpenAI Whisper) | https://huggingface.co/ggerganov/whisper.cpp | Not verified |
 | Qwen3.5-4B Q4_K_M (GGUF, unsloth) | `Qwen3.5-4B-Q4_K_M.gguf` | Apache-2.0 expected | https://huggingface.co/unsloth/Qwen3.5-4B-GGUF | Not verified; read the model card before shipping |
 | Gemma 4 E4B (measurement only, not default) | QAT Q4_0 GGUF | Gemma terms of use (not an OSI license) | https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf | Not verified; relevant only if it becomes a shipped model |
-| NVIDIA CUDA runtime and cuBLAS (optional pack, planned) | not built yet | NVIDIA CUDA EULA, Attachment A (redistribution conditions) | https://docs.nvidia.com/cuda/eula/index.html | Reading in `docs/TECH-CHECK.md`, not legal advice; license files from the archives not yet inspected |
 
 Open before any public release: read the license files inside each shipped archive and each model card, ship them with the installer, and replace the "from knowledge" entries.

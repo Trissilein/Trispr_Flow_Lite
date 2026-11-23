@@ -42,7 +42,7 @@ Local leftovers on the office PC, not in git: `spikes/` (11 GB: llama-server, tw
 - 2026-11-21: Built version 0.2.0: core loop, overlay, refinement, hands-free, history, vocabulary, live transcript, component updater, settings window with first run, NSIS installer (not run). Proof per wave in the commit messages and `.agents/BUILD-BRIEF.md` findings.
 
 - 2026-11-21: Measured M5 on the home PC (cold open 46 to 48 ms on RODE NT-USB; always-open stream with ring buffer under 0.2 % of one core, no dropouts) and decided T5 with the owner: two microphone modes, proposed default A, to be confirmed.
-- 2026-11-21: Decided with the owner: CUDA stays as an optional installer pack, off by default, delivered by us (pinned, CI-tested); the offer text promises neither speed nor quality.
+- 2026-11-21: Decided with the owner: CUDA stays as an optional installer pack, off by default, delivered by us (pinned, CI-tested); the offer text promises neither speed nor quality. Reversed 2026-11-23 (owner): no CUDA pack, no opt-in, no GPU or driver checks; the code and the manifest entry are removed.
 - 2026-11-21: Measured M1Q on the home PC: CUDA and Vulkan wrote identical text on 4 clips (one real speech clip; a sanity check, not an error rate).
 - 2026-11-21: Measured M1 on the home PC (RTX 5070 Ti): CUDA and Vulkan equally fast, also with a synthetic shared-GPU load.
 - 2026-11-20: Inventory of Trispr Flow 0.10.0 and MVP definition written ([PLAN.md](PLAN.md)).
@@ -127,7 +127,7 @@ R4b model picker (2026-11-23): Rust +185 (updater +166, core +19 for `open_url`)
 - The app installs only component versions that were merged into the manifest, never upstream "latest" directly.
 - The installer assumes a bare system.
 - The old repository stays untouched as a reference.
-- Vulkan is the standard engine. A GPU is required. CUDA is an optional installer pack for fitting NVIDIA cards and drivers, off by default, delivered by us; the offer text promises neither speed nor quality.
+- Vulkan is the standard engine. A GPU is required. There is no CUDA pack (removed 2026-11-23).
 - The overlay webview stays alive while the app runs.
 - Refinement runs on llama-server, not Ollama.
 - Updates come from a public repository that holds only releases.

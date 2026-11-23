@@ -8,7 +8,7 @@ pub use self::windows::*;
 #[cfg(windows)]
 mod stats;
 #[cfg(windows)]
-pub use self::stats::{gpu_adapters, system_stats};
+pub use self::stats::system_stats;
 
 use serde::Serialize;
 

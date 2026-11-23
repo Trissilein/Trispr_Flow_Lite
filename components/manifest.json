@@ -107,34 +107,6 @@
       "build": { "whisper_cpp_version": "v1.9.5", "compiler": "MSVC 19.51", "cpu_baseline": "AVX2/FMA/F16C/BMI2", "vulkan_sdk": "1.4.363.0" }
     },
     {
-      "id": "whisper-cuda",
-      "title": "CUDA engine for NVIDIA (optional)",
-      "version": "1.9.5",
-      "min_safe_version": "1.9.5",
-      "available": false,
-      "when": "opt_in",
-      "requires": { "gpu_vendor": "nvidia", "min_driver": "580", "min_compute_capability": "7.5" },
-      "offer": "Download size about 0.5 GB. In our tests, dictation was equally fast and wrote the same text as the standard engine. It may help if the standard engine misbehaves with your driver. It uses additional disk space and video memory. Requires an NVIDIA driver 580 or newer.",
-      "files": [
-        {
-          "url": "https://github.com/OWNER/trispr-flow-lite-releases/releases/download/whisper-runtime-v1.9.5/whisper-runtime-cuda-win64.zip",
-          "size": 509246371,
-          "sha256": "7eb328951a8362db0213feecede812928165eb2cafa331a85fe5c41af465f67c",
-          "unpack": "zip"
-        }
-      ],
-      "contents": [
-        { "name": "cublas64_13.dll", "size": 51870320, "sha256": "f1d500d0cd892f5b8c6b6cdbffd82d0c55d5f5427215668e7ceb55aeeccc1b63" },
-        { "name": "cublasLt64_13.dll", "size": 460301424, "sha256": "b592cd016d7673e9cb97716a22b27c4010ee635377a3ba28f37070a9bdb76a68" },
-        { "name": "cudart64_13.dll", "size": 551024, "sha256": "b00ca6f53699120da815bf3e06e2e4285fae2f201235b883dcbb50eec51e2a2a" },
-        { "name": "ggml-cuda.dll", "size": 130049024, "sha256": "1adf33e698ed6979b1a266b8147853de7a234ccf2d95959eb1be14a8600a08ee" },
-        { "name": "whisper-server.exe", "size": 726016, "sha256": "d107fc53e988283f788cf3b863457a7413f401c8337b91a7f65324ac7d551d78" }
-      ],
-      "provides": [{ "setting": "engine_dir", "path": "" }],
-      "selftest": { "kind": "whisper_server", "exe": "whisper-server.exe", "model_setting": "model_path" },
-      "build": { "whisper_cpp_version": "v1.9.5", "cuda_toolkit_build": "13.3", "cuda_major": 13, "archs": "75;89;120a", "license_files": "not in the pack yet, see docs/TECH-CHECK.md CUDA open point 3" }
-    },
-    {
       "id": "refine-model-qwen3.5-4b",
       "title": "Refinement model",
       "version": "1",

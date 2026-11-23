@@ -35,7 +35,7 @@ static STATE_LOCK: Mutex<()> = Mutex::new(());
 
 const TESTED: &str = ".tfl-tested";
 const ACTIVE: &str = ".tfl-active";
-/// Unpacked size cap per archive (zip bomb guard): the biggest pack, CUDA, is 0.7 GB.
+/// Unpacked size cap per archive (zip bomb guard): the biggest pack is 0.1 GB.
 const MAX_UNPACKED: u64 = 4 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -50,8 +50,6 @@ pub struct State {
     pub active: BTreeMap<String, Active>,
     /// Unpacked versions waiting for an idle moment (id -> version).
     pub pending: BTreeMap<String, String>,
-    /// Opt-in components the user picked (CUDA).
-    pub opt_in: Vec<String>,
     pub last_check_ms: u64,
     /// Versions whose self-test failed (id -> version): not fetched again
     /// automatically, only when the user asks or the manifest moves on.
@@ -64,18 +62,13 @@ impl State {
     /// Every id and version must be a plain folder name: a state file that
     /// names `..` or a path is treated as broken (quarantine, rebuild).
     fn check(&self) -> Result<(), String> {
-        let names = self
-            .active
-            .iter()
-            .flat_map(|(k, a)| [k, &a.version])
-            .chain(
-                self.pending
-                    .iter()
-                    .chain(&self.failed)
-                    .chain(&self.chosen)
-                    .flat_map(|(k, v)| [k, v]),
-            )
-            .chain(self.opt_in.iter());
+        let names = self.active.iter().flat_map(|(k, a)| [k, &a.version]).chain(
+            self.pending
+                .iter()
+                .chain(&self.failed)
+                .chain(&self.chosen)
+                .flat_map(|(k, v)| [k, v]),
+        );
         for n in names {
             if !super::manifest::safe_name(n) {
                 return Err(format!("unsafe name {n:?}"));
@@ -513,7 +506,7 @@ pub fn activate(
 }
 
 /// The path `key` gets from the active components in `comps`; a later
-/// component wins (CUDA after Vulkan). Only existing paths.
+/// component wins. Only existing paths.
 pub fn provided(comps: &[&Component], st: &State, l: &Layout, key: &str) -> Option<PathBuf> {
     comps
         .iter()
@@ -759,7 +752,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(TESTED), b"ok").unwrap();
         let old = r#"{"active": {"eng": {"version": "1.2", "previous": "1.1"}},
-            "pending": {}, "opt_in": ["whisper-cuda"], "last_check_ms": 7,
+            "pending": {}, "opt_in": ["old-component"], "last_check_ms": 7,
             "last_sequence": 3, "failed": {}, "chosen": {"model_path": "m"}}"#;
         std::fs::write(l.root.join("state.json"), old).unwrap();
         let (st, rebuilt) = l.load_checked();

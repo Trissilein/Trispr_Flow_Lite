@@ -24,17 +24,13 @@ vocab = ["dep:windows"]
 live_transcript = []
 # updater: zip (unpack packs), sha2 (already in the lock via tauri), native-tls
 # (Windows' own TLS for ureq: system certificate store, no root bundle to keep
-# current), DXGI and
-# LibraryLoader of the `windows` crate vocab already locks (GPU detection).
+# current).
 updater = [
   "dep:zip",
   "dep:sha2",
   "dep:native-tls",
   "ureq/native-tls",
   "ureq/proxy-from-env",
-  "dep:windows",
-  "windows/Win32_Foundation",
-  "windows/Win32_System_LibraryLoader",
 ]
 
 [build-dependencies]

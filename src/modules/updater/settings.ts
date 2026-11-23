@@ -1,7 +1,6 @@
 // Updates, a closed fold in the Engine section: what a component is, one status line with "Check now", one
 // row per component (name, state, action; an own folder: its path as tooltip and "Open folder"), what the
-// states mean, progress, and the CUDA option when
-// card, driver and a published pack allow it. `mountSetupCard` is the first-run card ("setup needed" ->
+// states mean and progress. `mountSetupCard` is the first-run card ("setup needed" ->
 // Download -> progress -> ready) for the top of the settings window. No timer: the section listens to
 // `tfl:updater`, which the module sends on every change and at most four times a second while downloading.
 import { listen } from "@tauri-apps/api/event";
@@ -38,7 +37,6 @@ export interface UpdaterStatus {
   components: Item[];
   /** The model picker's entries (manifest components with `choice`). */
   models: Model[];
-  cuda_offer: { id: string; title: string; text: string; size: number; selected: boolean } | null;
   /** Why "Check now" cannot find anything new yet; null when it can. */
   check_note: string | null;
 }
@@ -106,7 +104,6 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   const check = button("Check now", () => call("check").then(render), "btn sub sm");
   const fetchBig = button("Download", () => call("install").then(render));
   fetchBig.hidden = true;
-  const cuda = h("div", { hidden: true });
 
   /** Switched off: the options stay, disabled (fold rule); nothing to list. */
   const off = (): void => {
@@ -124,14 +121,6 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     fetchBig.hidden = !(s.consent_size > 0) || s.busy;
     fetchBig.textContent = `Download (${gb(s.consent_size)})`;
     list.replaceChildren(...s.components.filter((c) => c.state !== "off" || c.installed).map(item));
-    // CUDA: shown only when the module offers it (card, driver and pack fit).
-    const offer = s.cuda_offer;
-    cuda.hidden = !offer;
-    if (offer) {
-      const box = h("input", { type: "checkbox", class: "switch", checked: offer.selected, id: "up-cuda" });
-      box.addEventListener("change", () => void call("opt_in", { id: offer.id, on: box.checked }).then(render));
-      cuda.replaceChildren(h("div", { class: "row" }, h("div", { class: "row-text" }, h("label", { htmlFor: "up-cuda" }, offer.title), h("p", { class: "hint" }, offer.text)), h("div", { class: "row-control" }, box)));
-    }
   }
 
   const legend = h(
@@ -145,7 +134,6 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   );
   host.append(
     h("div", { class: "pad up" }, h("p", { class: "hint" }, "A component is a file the app needs: the speech engine, the refinement runtime or a model."), h("div", { class: "up-head" }, line, check, fetchBig), trust, bar.node, list, legend, note),
-    cuda,
   );
   const load = (): Promise<void> => call("status").then(render, off);
   await load();
