@@ -1,42 +1,27 @@
-//! `whisper-server` as a child process.
-//!
-//! Started lazily (first key press warms it), on its own port, tied to the
-//! app by a Job Object, stopped after `engine_idle_timeout_s` so VRAM returns
-//! to 0. The idle watcher thread exists only while the server runs.
-//!
-//! The lock is never held while the server starts or answers: `stop` always
-//! returns at once. A generation counter tells a start that it was cancelled.
-//!
-//! Self-healing (a graphics driver update resets the GPU under a running
-//! Vulkan server): a dictation request that fails (connection error, time
-//! out, HTTP error, broken answer) stops the server, starts it again and
-//! sends the same audio once more. A second failure stops the server and
-//! gives one clear message; the next key press starts fresh. A thread that
-//! blocks on the child's exit marks a server that ended by itself as
-//! stopped at once, without polling. Background requests never restart.
+//! `whisper-server` as a child process: started lazily (the key press warms
+//! it), stopped after `engine_idle_timeout_s` so VRAM returns to 0. The lock
+//! is never held while the server starts or answers; a generation counter
+//! tells a start that `stop` overtook it. Self-healing (docs/ARCHITECTURE.md,
+//! "Engine failures"): a failed dictation request restarts the server once
+//! and sends the same audio again; an exit watcher marks a server that ended
+//! by itself as stopped at once. Background requests never restart.
 
 use crate::core::audio::TARGET_RATE;
-use crate::core::errors;
 use crate::core::events::{Event, EventBus};
 use crate::core::pipeline::TextStages;
-use crate::core::platform;
 use crate::core::settings::Settings;
-use crate::core::Lock;
-use std::io::{Read, Write};
-use std::net::TcpListener;
+use crate::core::{child, errors, platform, Lock};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Preferred port. The old app uses 8178; both run side by side.
 pub const PREFERRED_PORT: u16 = 8231;
 const START_TIMEOUT: Duration = Duration::from_secs(90);
-/// Request time limit: this much plus the audio length, at most
-/// `REQUEST_MAX`. Measured: 11 s of audio take 0.13 s on an RTX 5070 Ti and
-/// a cold shader cache costs 2.8 s once, so a GPU 50 times slower still
-/// fits; a hung server is noticed after 15 s plus the audio length instead
-/// of the former fixed 120 s.
+/// Request time limit: this plus the audio length, at most `REQUEST_MAX`.
+/// 11 s of audio take 0.13 s on an RTX 5070 Ti, a cold shader cache 2.8 s.
 const REQUEST_BASE: Duration = Duration::from_secs(15);
 const REQUEST_MAX: Duration = Duration::from_secs(120);
 
@@ -49,21 +34,15 @@ pub fn request_timeout(samples: usize) -> Duration {
 /// The message after the restart did not help either.
 pub const RESTART_FAILED: &str = "The speech engine stopped working and could not be restarted. Try again; if it keeps failing, quit and restart Trispr Flow Lite.";
 
-/// Paths of this development machine, only with the `dev-paths` feature.
-/// The feature is in `default` for now (the engine pack is not published
-/// yet); take it out of `default` before the first external release. The
-/// release bundle (`npm run bundle`) is built without it.
+/// The build PC's paths (feature `dev-paths`, in `default` until the engine
+/// pack is published; `npm run bundle` is built without it).
 #[cfg(feature = "dev-paths")]
-const DEV_ENGINE_DIR: Option<&str> = Some(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../spikes/rt195/vulkan"
+const DEV: Option<(&str, &str)> = Some((
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../spikes/rt195/vulkan"),
+    r"D:\GIT\whisper.cpp\models\ggml-large-v3-turbo.bin",
 ));
-#[cfg(feature = "dev-paths")]
-const DEV_MODEL: Option<&str> = Some(r"D:\GIT\whisper.cpp\models\ggml-large-v3-turbo.bin");
 #[cfg(not(feature = "dev-paths"))]
-const DEV_ENGINE_DIR: Option<&str> = None;
-#[cfg(not(feature = "dev-paths"))]
-const DEV_MODEL: Option<&str> = None;
+const DEV: Option<(&str, &str)> = None;
 
 /// Keys a module can answer through `TextStages::resolve_path`.
 pub const KEY_ENGINE_DIR: &str = "engine_dir";
@@ -93,9 +72,8 @@ fn pick(
         .unwrap_or_default()
 }
 
-/// Env (`TFL_ENGINE_DIR`, `TFL_MODEL`), then settings (the user's own
-/// choice), then what a module provides (`hooks`: the updater's installed
-/// components), then the development default. The first that exists wins.
+/// Env (`TFL_ENGINE_DIR`, `TFL_MODEL`), settings, a module's answer (the
+/// updater's components), the development default: the first that exists.
 pub fn resolve_paths_with(s: &Settings, hooks: Option<&Arc<dyn TextStages>>) -> EnginePaths {
     let hook = |key: &str| hooks.and_then(|h| h.resolve_path(key));
     let dir = pick(
@@ -103,7 +81,7 @@ pub fn resolve_paths_with(s: &Settings, hooks: Option<&Arc<dyn TextStages>>) -> 
             non_empty(std::env::var("TFL_ENGINE_DIR").ok()),
             non_empty(s.engine_dir.clone()),
             hook(KEY_ENGINE_DIR),
-            DEV_ENGINE_DIR.map(PathBuf::from),
+            DEV.map(|d| d.0.into()),
         ],
         |d| d.join("whisper-server.exe").is_file(),
     );
@@ -112,16 +90,13 @@ pub fn resolve_paths_with(s: &Settings, hooks: Option<&Arc<dyn TextStages>>) -> 
             non_empty(std::env::var("TFL_MODEL").ok()),
             non_empty(s.model_path.clone()),
             hook(KEY_MODEL_PATH),
-            DEV_MODEL.map(PathBuf::from),
+            DEV.map(|d| d.1.into()),
         ],
         |m| m.is_file(),
     );
+    let exe = (!dir.as_os_str().is_empty()).then(|| dir.join("whisper-server.exe"));
     EnginePaths {
-        exe: if dir.as_os_str().is_empty() {
-            PathBuf::new()
-        } else {
-            dir.join("whisper-server.exe")
-        },
+        exe: exe.unwrap_or_default(),
         model,
     }
 }
@@ -199,19 +174,21 @@ fn file_name(p: &Path) -> Option<String> {
     p.file_name().map(|n| n.to_string_lossy().into_owned())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Phase {
+    #[default]
     Stopped,
     Starting,
     Running,
 }
 
+#[derive(Default)]
 struct Inner {
     phase: Phase,
     child: Option<Child>,
     paths: Option<EnginePaths>,
     port: u16,
-    last_used: Instant,
+    last_used: Option<Instant>,
     /// Dictation requests in progress or waiting for the engine.
     busy: usize,
     /// One background request (live transcript) in flight.
@@ -270,17 +247,7 @@ impl Engine {
         request: Requester,
     ) -> Arc<Self> {
         Arc::new(Self {
-            inner: Mutex::new(Inner {
-                phase: Phase::Stopped,
-                child: None,
-                paths: None,
-                port: 0,
-                last_used: Instant::now(),
-                busy: 0,
-                background: false,
-                generation: 0,
-                crashed: false,
-            }),
+            inner: Mutex::default(),
             wake: Condvar::new(),
             bus,
             log_dir,
@@ -360,7 +327,7 @@ impl Engine {
                         .as_mut()
                         .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
                     if alive && g.paths.as_ref() == Some(&paths) {
-                        g.last_used = Instant::now();
+                        g.last_used = Some(Instant::now());
                         return Ok(g.port);
                     }
                     if alive {
@@ -376,22 +343,10 @@ impl Engine {
             break;
         }
         check_paths(&paths)?;
-        let port = free_port();
+        let port = child::free_port(PREFERRED_PORT);
         let log_path = self.log_dir.join("whisper-server.log");
-        let _ = std::fs::create_dir_all(&self.log_dir);
-        let no_log =
-            |e: std::io::Error| errors::io_message("Speech engine log could not be written", &e);
-        let log_file = std::fs::File::create(&log_path).map_err(no_log)?;
-        let mut cmd = (self.launcher)(&paths, port);
-        cmd.stdin(Stdio::null())
-            .stdout(log_file.try_clone().map_err(no_log)?)
-            .stderr(log_file);
-        platform::hide_console(&mut cmd);
         let started = Instant::now();
-        let child = cmd
-            .spawn()
-            .map_err(|e| errors::io_message("Speech engine could not start", &e))?;
-        platform::assign_to_job(&child);
+        let child = child::spawn_logged((self.launcher)(&paths, port), &log_path, "Speech engine")?;
         log::info!("engine: started pid {} on port {port}", child.id());
         g.generation += 1;
         let generation = g.generation;
@@ -411,7 +366,7 @@ impl Engine {
         match ready {
             Ok(()) => {
                 g.phase = Phase::Running;
-                g.last_used = Instant::now();
+                g.last_used = Some(Instant::now());
                 drop(g);
                 self.wake.notify_all();
                 log::info!("engine: ready after {} ms", started.elapsed().as_millis());
@@ -448,7 +403,7 @@ impl Engine {
                     Some(Ok(Some(status))) => {
                         return Err(format!(
                             "Speech engine stopped during start ({status}). Last log lines: {}",
-                            log_tail(log_path)
+                            child::log_tail(log_path)
                         ))
                     }
                     _ => return stopped(),
@@ -490,7 +445,7 @@ impl Engine {
                     if g.generation != generation || g.phase != Phase::Running {
                         return;
                     }
-                    let idle = g.last_used.elapsed();
+                    let idle = g.last_used.map_or(Duration::ZERO, |t| t.elapsed());
                     if g.busy == 0 && !g.background && idle >= timeout {
                         log::info!("engine: idle for {} s, stopping", idle.as_secs());
                         Self::kill(&mut g);
@@ -597,7 +552,7 @@ impl Engine {
         let result = self.heal_request(settings, samples, prompt, on_restart);
         let mut g = self.lock();
         g.busy -= 1;
-        g.last_used = Instant::now();
+        g.last_used = Some(Instant::now());
         let model = g.paths.as_ref().and_then(|p| file_name(&p.model));
         result.map(|t| Transcript { model, ..t })
     }
@@ -671,19 +626,9 @@ impl Engine {
         );
         let mut g = self.lock();
         g.background = false;
-        g.last_used = Instant::now();
+        g.last_used = Some(Instant::now());
         result
     }
-}
-
-fn free_port() -> u16 {
-    if TcpListener::bind(("127.0.0.1", PREFERRED_PORT)).is_ok() {
-        return PREFERRED_PORT;
-    }
-    TcpListener::bind(("127.0.0.1", 0))
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .unwrap_or(PREFERRED_PORT)
 }
 
 /// The port answers with whisper-server's own page. A program that took the
@@ -698,15 +643,6 @@ fn is_whisper_server(port: u16) -> bool {
         .ok()
         .and_then(|r| r.into_string().ok())
         .is_some_and(|body| body.to_lowercase().contains("whisper.cpp server"))
-}
-
-fn log_tail(path: &Path) -> String {
-    let mut s = String::new();
-    if let Ok(mut f) = std::fs::File::open(path) {
-        let _ = f.read_to_string(&mut s);
-    }
-    let lines: Vec<&str> = s.lines().filter(|l| !l.trim().is_empty()).collect();
-    lines[lines.len().saturating_sub(3)..].join(" | ")
 }
 
 /// 16-bit PCM mono WAV in memory.
@@ -827,6 +763,7 @@ fn request(
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static LAUNCHES: AtomicUsize = AtomicUsize::new(0);

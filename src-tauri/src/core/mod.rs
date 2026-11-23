@@ -2,6 +2,7 @@
 //! (see `crate::modules` and docs/ARCHITECTURE.md).
 
 pub mod audio;
+pub mod child;
 pub mod cleanup;
 pub mod dictation;
 pub mod engine;
@@ -29,6 +30,15 @@ impl<T> Lock<T> for Mutex<T> {
     fn locked(&self) -> MutexGuard<'_, T> {
         self.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// A named thread. `Err` when the OS refuses one; callers decide whether
+/// that matters (the pipeline turns it into an input).
+pub fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(f)
+        .map(|_| ())
 }
 
 /// Core services that modules may use (see `ModuleContext`).

@@ -11,7 +11,6 @@ const MAX_BYTES: u64 = 1024 * 1024;
 
 struct FileLogger {
     file: Mutex<File>,
-    echo: bool,
 }
 
 impl log::Log for FileLogger {
@@ -32,9 +31,6 @@ impl log::Log for FileLogger {
         );
         if let Ok(mut f) = self.file.lock() {
             let _ = f.write_all(line.as_bytes());
-        }
-        if self.echo {
-            eprint!("{line}");
         }
     }
 
@@ -62,8 +58,8 @@ fn utc_time() -> String {
     )
 }
 
-/// Install the logger. `echo` also writes to stderr (self-test).
-pub fn init(dir: &Path, echo: bool) {
+/// Install the logger.
+pub fn init(dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
     let path = dir.join("app.log");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_BYTES) {
@@ -74,7 +70,6 @@ pub fn init(dir: &Path, echo: bool) {
     };
     let logger = FileLogger {
         file: Mutex::new(file),
-        echo,
     };
     if log::set_boxed_logger(Box::new(logger)).is_ok() {
         log::set_max_level(log::LevelFilter::Debug);

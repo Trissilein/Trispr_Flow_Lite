@@ -48,8 +48,7 @@ pub fn open(
     label: &str,
     url: &str,
     title: &str,
-    size: (f64, f64),
-    min: (f64, f64),
+    (size, min): ((f64, f64), (f64, f64)),
 ) -> Option<WebviewWindow> {
     if let Some(w) = app.get_webview_window(label) {
         let _ = w.unminimize();

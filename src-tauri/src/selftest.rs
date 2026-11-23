@@ -89,7 +89,7 @@ fn start_modules(
 fn chain(path: &str, kill_engine: bool) -> Result<Value, String> {
     let total = Instant::now();
     let dir = data_dir();
-    logging::init(&dir.join("logs"), false);
+    logging::init(&dir.join("logs"));
     let settings = Arc::new(SettingsStore::load(dir.join("settings.json")));
     let s = settings.get();
 
@@ -218,7 +218,7 @@ struct Seen {
 fn live_chain(path: &str) -> Result<Value, String> {
     let total = Instant::now();
     let dir = data_dir();
-    logging::init(&dir.join("logs"), false);
+    logging::init(&dir.join("logs"));
     // The user's settings, with mic mode A and hands-free on, in memory only.
     let file = SettingsStore::load(dir.join("settings.json"));
     let mut s = file.get();

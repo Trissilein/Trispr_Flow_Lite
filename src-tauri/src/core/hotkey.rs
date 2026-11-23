@@ -1,27 +1,15 @@
 //! Global hotkeys: push-to-talk (hold) and toggle, plus Esc while recording.
-//!
-//! `tauri-plugin-global-shortcut` 2.4.1 uses `global-hotkey` 0.8.0, which
-//! reports `Released`: after `WM_HOTKEY` it polls `GetAsyncKeyState` of the
-//! main key every 50 ms on a short-lived thread, only while the key is held.
-//! No keyboard hook, no timer at idle. The old app's vendored patch (busy
-//! loop without sleep, low-bit check) is not needed: 0.8.0 sleeps 50 ms per
-//! poll upstream (tauri-apps/global-hotkey#176). Release is reported up to
-//! about 50 ms late, covered by the grace time.
-//!
-//! Re-registration is all or nothing: if a new pair fails, the old pair is
-//! registered again and the error names the field.
+//! `global-hotkey` 0.8.0 reports the release by polling the held key every
+//! 50 ms on a short-lived thread (no hook, no timer at idle; up to 50 ms
+//! late, covered by the grace time). Re-registration is all or nothing: if
+//! a new pair fails, the old pair comes back and the error names the field.
 
+use crate::core::pipeline::{Input, Pipeline};
 use serde::Serialize;
 use std::str::FromStr;
+use std::sync::Arc;
 use tauri::AppHandle;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HotkeyEvent {
-    PttDown,
-    PttUp,
-    Toggle,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -104,25 +92,22 @@ pub fn register_pair(
     Ok(())
 }
 
-/// The plugin, with `sink` receiving press and release.
-pub struct PluginHost<F> {
-    pub app: AppHandle,
-    pub sink: F,
-}
+/// The plugin; press and release go to the pipeline.
+pub struct PluginHost(pub AppHandle, pub Arc<Pipeline>);
 
-impl<F: Fn(HotkeyEvent) + Send + Sync + Clone + 'static> ShortcutHost for PluginHost<F> {
+impl ShortcutHost for PluginHost {
     fn unregister_all(&self) {
-        let _ = self.app.global_shortcut().unregister_all();
+        let _ = self.0.global_shortcut().unregister_all();
     }
 
     fn register(&self, shortcut: Shortcut, kind: Kind) -> Result<(), ()> {
-        let sink = self.sink.clone();
-        self.app
+        let p = self.1.clone();
+        self.0
             .global_shortcut()
             .on_shortcut(shortcut, move |_, _, ev| match (kind, ev.state) {
-                (Kind::Ptt, ShortcutState::Pressed) => sink(HotkeyEvent::PttDown),
-                (Kind::Ptt, ShortcutState::Released) => sink(HotkeyEvent::PttUp),
-                (Kind::Toggle, ShortcutState::Pressed) => sink(HotkeyEvent::Toggle),
+                (Kind::Ptt, ShortcutState::Pressed) => p.send(Input::PttDown(p.now_ms())),
+                (Kind::Ptt, ShortcutState::Released) => p.send(Input::PttUp(p.now_ms())),
+                (Kind::Toggle, ShortcutState::Pressed) => p.send(Input::Toggle(p.now_ms())),
                 (Kind::Toggle, ShortcutState::Released) => {}
             })
             .map_err(|e| log::warn!("hotkeys: register failed: {e}"))

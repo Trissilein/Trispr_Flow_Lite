@@ -5,11 +5,10 @@ use crate::core::audio::{self, AudioConfig, Capture, MicInfo};
 use crate::core::dictation::Stats;
 use crate::core::engine::{Engine, EngineInfo};
 use crate::core::events::{Event, EventBus, FRONTEND_EVENT};
-use crate::core::hotkey::{self, FieldError, HotkeyEvent, PluginHost};
-use crate::core::pipeline::{Deps, Input, Pipeline, PipelineState};
+use crate::core::hotkey::{self, FieldError, PluginHost};
+use crate::core::pipeline::{Deps, Pipeline, PipelineState};
 use crate::core::settings::{Settings, SettingsStore};
-use crate::core::Lock;
-use crate::core::{data_dir, logging, paste, platform, window, CoreHandles};
+use crate::core::{data_dir, logging, paste, paths, platform, spawn, window, CoreHandles, Lock};
 use crate::modules::{self, ModuleContext, ModuleInfo, ModuleTech, Registry, TrayItem};
 use serde::Serialize;
 use serde_json::Value;
@@ -43,7 +42,7 @@ pub fn audio_config(s: &Settings) -> AudioConfig {
 
 pub fn run() {
     let data_dir = data_dir();
-    logging::init(&data_dir.join("logs"), false);
+    logging::init(&data_dir.join("logs"));
     log::info!("Trispr Flow Lite {} starting", env!("CARGO_PKG_VERSION"));
     let app = tauri::Builder::default()
         // A second start opens settings; `--quit` ends the running app cleanly.
@@ -57,10 +56,7 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         // Folder and file pickers; capability `dialog.json` allows only `open`.
         .plugin(tauri_plugin_dialog::init())
-        .setup(move |app| {
-            setup(app.handle(), data_dir.clone())?;
-            Ok(())
-        })
+        .setup(move |app| Ok(setup(app.handle(), data_dir.clone())?))
         .invoke_handler(tauri::generate_handler![
             get_settings,
             update_settings,
@@ -97,13 +93,14 @@ pub fn run() {
     });
 }
 
-fn setup(app: &AppHandle, data_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+fn setup(app: &AppHandle, data_dir: PathBuf) -> tauri::Result<()> {
     let settings = Arc::new(SettingsStore::load(data_dir.join("settings.json")));
+    let s = settings.get();
     let bus = Arc::new(EventBus::default());
     let registry = Registry::new(modules::all());
     let engine = Engine::new(bus.clone(), data_dir.join("logs"));
-    let capture = Capture::spawn(audio_config(&settings.get()));
-    capture.set_gain_db(settings.get().mic_gain_db);
+    let capture = Capture::spawn(audio_config(&s));
+    capture.set_gain_db(s.mic_gain_db);
     let pipeline = Pipeline::spawn(Deps {
         capture: capture.clone(),
         engine: engine.clone(),
@@ -118,45 +115,36 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> Result<(), Box<dyn std::error::E
         capture: capture.clone(),
     });
     let last_error = Arc::new(Mutex::new(None));
-
-    let handle = app.clone();
-    let errors = last_error.clone();
+    let (handle, errors, p) = (app.clone(), last_error.clone(), pipeline.clone());
     bus.subscribe(move |e| {
         match e {
             Event::Error { stage, message } => {
                 *errors.locked() = Some(format!("{stage}: {message}"))
             }
             Event::Pasted { .. } => *errors.locked() = None,
+            // Esc cancels a take; registered only while recording. The plugin
+            // waits for the main thread, so this runs off the pipeline thread.
+            Event::StateChanged { state } => {
+                let (handle, p, on) = (
+                    handle.clone(),
+                    p.clone(),
+                    *state == PipelineState::Recording,
+                );
+                let _ = spawn("esc", move || {
+                    hotkey::set_escape(&handle, on, move || p.cancel_take())
+                });
+            }
             _ => {}
         }
         let _ = handle.emit(FRONTEND_EVENT, e);
     });
-
-    // Esc cancels a take; registered only while recording. The plugin waits
-    // for the main thread, so this runs off the pipeline thread.
-    let (handle, p) = (app.clone(), pipeline.clone());
-    bus.subscribe(move |e| {
-        if let Event::StateChanged { state } = e {
-            let (handle, p, on) = (
-                handle.clone(),
-                p.clone(),
-                *state == PipelineState::Recording,
-            );
-            let _ = std::thread::Builder::new()
-                .name("esc".into())
-                .spawn(move || hotkey::set_escape(&handle, on, move || p.cancel_take()));
-        }
-    });
-
     registry.start(ModuleContext {
         app: Some(app.clone()),
         settings: settings.clone(),
         bus: bus.clone(),
         data_dir: data_dir.clone(),
     });
-
     setup_tray(app, &bus, &registry, &last_error)?;
-
     let core = Arc::new(Core {
         settings,
         bus,
@@ -168,18 +156,11 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> Result<(), Box<dyn std::error::E
         hotkeys_paused: AtomicBool::new(false),
         data_dir,
     });
-    let s = core.settings.get();
     apply_autostart(s.autostart);
-    if let Err(e) = register_hotkeys(app, &core, &s, None) {
-        core.bus.publish(Event::Error {
-            stage: "hotkey".into(),
-            message: e.message,
-        });
-    }
-    let first_start = !s.first_run_done;
+    register_or_report(app, &core);
     app.manage(core);
     // First start: the settings window shows the first-run card.
-    if first_start {
+    if !s.first_run_done {
         open_settings_window(app);
     }
     log::info!("ready");
@@ -205,25 +186,12 @@ fn apply_autostart(want: bool) {
 /// Register the pair from `s`; on failure `old` comes back (if given).
 fn register_hotkeys(
     app: &AppHandle,
-    core: &Arc<Core>,
+    core: &Core,
     s: &Settings,
     old: Option<&Settings>,
 ) -> Result<(), FieldError> {
-    let pipeline = core.pipeline.clone();
-    let sink = move |e: HotkeyEvent| {
-        let at_ms = pipeline.now_ms();
-        pipeline.send(match e {
-            HotkeyEvent::PttDown => Input::PttDown(at_ms),
-            HotkeyEvent::PttUp => Input::PttUp(at_ms),
-            HotkeyEvent::Toggle => Input::Toggle(at_ms),
-        });
-    };
-    let host = PluginHost {
-        app: app.clone(),
-        sink,
-    };
     let r = hotkey::register_pair(
-        &host,
+        &PluginHost(app.clone(), core.pipeline.clone()),
         (&s.hotkey_ptt, &s.hotkey_toggle),
         old.map(|o| (o.hotkey_ptt.as_str(), o.hotkey_toggle.as_str())),
     );
@@ -238,6 +206,17 @@ fn register_hotkeys(
     r
 }
 
+/// The settings' pair; a failure becomes an `error` event.
+fn register_or_report(app: &AppHandle, core: &Core) {
+    if let Err(e) = register_hotkeys(app, core, &core.settings.get(), None) {
+        core.bus.publish(Event::Error {
+            stage: "hotkey".into(),
+            message: e.message,
+        });
+    }
+}
+
+/// Idle, recording and a busy icon; an error shows in the tooltip and the status line.
 fn tray_image(state: PipelineState) -> Image<'static> {
     let bytes: &'static [u8] = match state {
         PipelineState::Idle => include_bytes!("../../design/icons/final/tray-idle.png"),
@@ -257,49 +236,34 @@ fn build_menu(
     status: &MenuItem<tauri::Wry>,
     registry: &Registry,
 ) -> tauri::Result<(Menu<tauri::Wry>, TrayEntries)> {
+    let item = |id: String, label: &str| MenuItem::with_id(app, id, label, true, None::<&str>);
     let menu = Menu::new(app)?;
     menu.append(status)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
-    menu.append(&MenuItem::with_id(
-        app,
-        "settings",
-        "Settings",
-        true,
-        None::<&str>,
-    )?)?;
+    menu.append(&item("settings".into(), "Settings")?)?;
     for (module, spec) in registry.windows() {
-        let id = format!("window:{module}");
-        menu.append(&MenuItem::with_id(app, id, spec.title, true, None::<&str>)?)?;
+        menu.append(&item(format!("window:{module}"), spec.title)?)?;
     }
     let items = registry.tray_items();
-    for (i, (_, item)) in items.iter().enumerate() {
+    for (i, (_, it)) in items.iter().enumerate() {
         let id = format!("module:{i}");
-        match item.checked {
+        match it.checked {
             Some(on) => menu.append(&CheckMenuItem::with_id(
                 app,
                 id,
-                &item.label,
+                &it.label,
                 true,
                 on,
                 None::<&str>,
             )?)?,
-            None => menu.append(&MenuItem::with_id(
-                app,
-                id,
-                &item.label,
-                true,
-                None::<&str>,
-            )?)?,
+            None => menu.append(&item(id, &it.label)?)?,
         }
     }
     menu.append(&PredefinedMenuItem::separator(app)?)?;
-    menu.append(&MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?)?;
+    menu.append(&item("quit".into(), "Quit")?)?;
     Ok((menu, items))
 }
 
-/// Tray icon per state (design/icons/final has idle, recording and a busy
-/// variant; there is no error icon, an error shows in the tooltip and the
-/// status line).
 fn setup_tray(
     app: &AppHandle,
     bus: &Arc<EventBus>,
@@ -321,31 +285,26 @@ fn setup_tray(
             id if id.starts_with("window:") => {
                 let (app, module) = (app.clone(), id["window:".len()..].to_string());
                 // Not on the main thread: window creation waits for it.
-                let _ = std::thread::Builder::new()
-                    .name("tray-window".into())
-                    .spawn(move || open_module(&app, &module));
+                let _ = spawn("tray-window", move || {
+                    open_module(&app, &module);
+                });
             }
             id => {
                 let picked = id
                     .strip_prefix("module:")
                     .and_then(|i| i.parse::<usize>().ok())
                     .and_then(|i| its.locked().get(i).cloned());
-                if let Some((module, item)) = picked {
-                    let reg = reg.clone();
-                    // Module code never runs on the main thread.
-                    let _ =
-                        std::thread::Builder::new()
-                            .name("tray-click".into())
-                            .spawn(move || {
-                                if let Err(e) = reg.command(module, &item.method, item.args.clone())
-                                {
-                                    log::warn!("tray: {module}.{}: {e}", item.method);
-                                }
-                                if let Some(ctx_bus) = reg.bus() {
-                                    ctx_bus.publish(Event::TrayChanged);
-                                }
-                            });
-                }
+                let Some((module, item)) = picked else { return };
+                let reg = reg.clone();
+                // Module code never runs on the main thread.
+                let _ = spawn("tray-click", move || {
+                    if let Err(e) = reg.command(module, &item.method, item.args.clone()) {
+                        log::warn!("tray: {module}.{}: {e}", item.method);
+                    }
+                    if let Some(bus) = reg.bus() {
+                        bus.publish(Event::TrayChanged);
+                    }
+                });
             }
         })
         .on_tray_icon_event(|tray, e| {
@@ -363,10 +322,8 @@ fn setup_tray(
     bus.subscribe(move |e| match e {
         Event::StateChanged { state } => {
             let _ = tray.set_icon(Some(tray_image(*state)));
-            let label = serde_json::to_value(state)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string))
-                .unwrap_or_default();
+            let label = serde_json::to_value(state).unwrap_or_default();
+            let label = label.as_str().unwrap_or_default();
             let _ = status.set_text(format!("Status: {label}"));
             let tip = match errors.locked().as_ref() {
                 Some(err) if *state == PipelineState::Idle => format!("Trispr Flow Lite: {err}"),
@@ -387,15 +344,15 @@ fn setup_tray(
                 items.clone(),
             );
             // Module `tray_items` run off the publishing thread.
-            let _ = std::thread::Builder::new()
-                .name("tray-menu".into())
-                .spawn(move || match build_menu(&handle, &status, &reg) {
+            let _ = spawn("tray-menu", move || {
+                match build_menu(&handle, &status, &reg) {
                     Ok((menu, new_items)) => {
                         *items.locked() = new_items;
                         let _ = tray.set_menu(Some(menu));
                     }
                     Err(e) => log::warn!("tray: menu not rebuilt: {e}"),
-                });
+                }
+            });
         }
         _ => {}
     });
@@ -403,13 +360,13 @@ fn setup_tray(
 }
 
 pub fn open_settings_window(app: &AppHandle) {
+    let size = ((880.0, 640.0), (720.0, 480.0));
     let Some(w) = window::open(
         app,
         "settings",
         "settings/index.html",
         "Trispr Flow Lite",
-        (880.0, 640.0),
-        (720.0, 480.0),
+        size,
     ) else {
         return;
     };
@@ -430,29 +387,19 @@ fn open_module(app: &AppHandle, module: &str) -> bool {
     let Some(core) = app.try_state::<Arc<Core>>() else {
         return false;
     };
-    let Some((_, spec)) = core
-        .registry
-        .windows()
-        .into_iter()
-        .find(|(name, _)| *name == module)
-    else {
+    let windows = core.registry.windows();
+    let Some((_, spec)) = windows.iter().find(|(name, _)| *name == module) else {
         return false;
     };
     let (label, url) = window::module_window(module);
-    let size = (spec.width, spec.height);
-    window::open(app, &label, &url, spec.title, size, (480.0, 400.0));
+    let size = ((spec.width, spec.height), (480.0, 400.0));
+    window::open(app, &label, &url, spec.title, size);
     true
 }
 
-fn resume(app: &AppHandle, core: &Arc<Core>) {
+fn resume(app: &AppHandle, core: &Core) {
     if core.hotkeys_paused.swap(false, Ordering::AcqRel) {
-        let s = core.settings.get();
-        if let Err(e) = register_hotkeys(app, core, &s, None) {
-            core.bus.publish(Event::Error {
-                stage: "hotkey".into(),
-                message: e.message,
-            });
-        }
+        register_or_report(app, core);
     }
 }
 
@@ -468,14 +415,12 @@ struct Status {
     modules: Vec<ModuleInfo>,
     microphone: MicInfo,
     hotkeys_paused: bool,
-    /// Counters and running averages of this run (also in `dictation_done`).
     stats: Stats,
 }
 
 #[derive(Serialize)]
 struct EngineReport {
     whisper: EngineInfo,
-    /// Technical facts of enabled modules (`Module::info`).
     modules: Vec<ModuleTech>,
 }
 
@@ -499,30 +444,30 @@ async fn update_settings(
     patch: Value,
 ) -> Result<Settings, FieldError> {
     let core = core.inner().clone();
-    let _serial = core.settings.write_lock();
+    let serial = core.settings.write_lock();
     let before = core.settings.get();
+    let field = |f: &str, m: String| FieldError::new(Some(f), m);
     let after = core
         .settings
         .preview(&patch)
         .map_err(|m| FieldError::new(None, m))?;
     hotkey::validate(&after.hotkey_ptt, &after.hotkey_toggle)?;
-    after.check_modules().map_err(|field| {
-        FieldError::new(Some(&field), "This must be on or off (true or false).")
-    })?;
+    after
+        .check_modules()
+        .map_err(|f| field(&f, "This must be on or off (true or false).".into()))?;
     // A changed engine folder or model file must exist; modules check theirs.
-    crate::core::paths::check_settings(&before, &after)
-        .map_err(|(field, m)| FieldError::new(Some(field), m))?;
+    paths::check_settings(&before, &after).map_err(|(f, m)| field(f, m))?;
     core.registry
         .check_settings(&before, &after)
-        .map_err(|(field, m)| FieldError::new(Some(&field), m))?;
-    let hotkeys_changed =
-        (&before.hotkey_ptt, &before.hotkey_toggle) != (&after.hotkey_ptt, &after.hotkey_toggle);
-    let paused = core.hotkeys_paused.load(Ordering::Acquire);
-    if hotkeys_changed && !paused {
+        .map_err(|(f, m)| field(&f, m))?;
+    let rehook = (&before.hotkey_ptt, &before.hotkey_toggle)
+        != (&after.hotkey_ptt, &after.hotkey_toggle)
+        && !core.hotkeys_paused.load(Ordering::Acquire);
+    if rehook {
         register_hotkeys(&app, &core, &after, Some(&before))?;
     }
     if let Err(m) = core.settings.commit(after.clone()) {
-        if hotkeys_changed && !paused {
+        if rehook {
             let _ = register_hotkeys(&app, &core, &before, None);
         }
         return Err(FieldError::new(
@@ -540,11 +485,9 @@ async fn update_settings(
     if core.engine.paths(&before) != core.engine.paths(&after) {
         core.engine.stop();
     }
-    // The write lock only serialises writers of the file. A module may write
-    // its own settings in `init` (`SettingsStore::update` takes the same
-    // lock), so it is released before the modules are switched;
-    // `Registry::sync` serialises itself.
-    drop(_serial);
+    // Released before the modules are switched: a module may write its own
+    // settings in `init` (same lock); `Registry::sync` serialises itself.
+    drop(serial);
     core.registry.sync();
     core.bus.publish(Event::SettingsChanged);
     Ok(after)
@@ -557,9 +500,7 @@ fn get_status(core: State<'_, Arc<Core>>) -> Status {
         state: core.pipeline.state(),
         engine_running: core.engine.is_running(),
         last_error: core.last_error.locked().clone(),
-        data_dir: crate::core::paths::normalize(&core.data_dir)
-            .display()
-            .to_string(),
+        data_dir: paths::normalize(&core.data_dir).display().to_string(),
         modules: core.registry.infos(),
         microphone: core.capture.mic_info(),
         hotkeys_paused: core.hotkeys_paused.load(Ordering::Acquire),
@@ -573,12 +514,10 @@ async fn system_stats() -> platform::SystemStats {
     platform::system_stats()
 }
 
-/// Speech engine and module technology (versions, backend, models).
 #[tauri::command]
 async fn engine_info(core: State<'_, Arc<Core>>) -> Result<EngineReport, String> {
     let mut whisper = core.engine.info(&core.settings.get());
     let mut modules = core.registry.tech_info();
-    // A module that knows the version answers with the reserved label.
     if let Some(v) = modules::take_item(&mut modules, modules::WHISPER_VERSION) {
         whisper.version = v;
     }
@@ -591,15 +530,13 @@ async fn open_path(path: String) -> Result<(), String> {
     platform::open_folder(std::path::Path::new(&path))
 }
 
-/// Open (or focus) the window of an enabled module.
 #[tauri::command]
 async fn open_module_window(app: AppHandle, module: String) -> Result<(), String> {
-    if open_module(&app, &module) {
-        Ok(())
-    } else {
-        Err(format!(
+    match open_module(&app, &module) {
+        true => Ok(()),
+        false => Err(format!(
             "module '{module}' has no window or is switched off"
-        ))
+        )),
     }
 }
 
@@ -608,17 +545,14 @@ async fn list_input_devices() -> Vec<String> {
     audio::input_device_names()
 }
 
-/// Like `list_input_devices`, with the Windows default marked.
 #[tauri::command]
 async fn list_input_devices_detailed() -> Vec<InputDevice> {
     let default = audio::default_input_device_name();
-    audio::input_device_names()
-        .into_iter()
-        .map(|name| InputDevice {
-            is_default: Some(&name) == default.as_ref(),
-            name,
-        })
-        .collect()
+    let mark = |name: String| InputDevice {
+        is_default: Some(&name) == default.as_ref(),
+        name,
+    };
+    audio::input_device_names().into_iter().map(mark).collect()
 }
 
 /// Async: creating a window from a sync command deadlocks on Windows.
@@ -637,14 +571,12 @@ async fn module_call(
     core.registry.command(&module, &method, args)
 }
 
-/// True when `combo` is free (or already ours). Takes nothing over.
 #[tauri::command]
 async fn probe_hotkey(app: AppHandle, combo: String) -> Result<bool, String> {
     hotkey::probe(&app, &combo)
 }
 
-/// While the settings window records a new combination. Closing the window
-/// resumes automatically.
+/// While the settings window records a new combination; closing it resumes.
 #[tauri::command]
 async fn pause_hotkeys(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<(), String> {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
@@ -658,9 +590,15 @@ async fn pause_hotkeys(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<(),
     Ok(())
 }
 
+#[tauri::command]
+async fn resume_hotkeys(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<(), String> {
+    resume(&app, core.inner());
+    Ok(())
+}
+
 /// Microphone test while the settings window is open: `level` events
 /// without a take, 20 per second. Ends with the window at the latest.
-fn mic_test(core: &Arc<Core>, on: bool) {
+fn mic_test(core: &Core, on: bool) {
     let was = core.capture.metering();
     core.capture.meter(on);
     if on && !was {
@@ -669,19 +607,17 @@ fn mic_test(core: &Arc<Core>, on: bool) {
             core.bus.clone(),
             core.pipeline.clone(),
         );
-        let _ = std::thread::Builder::new()
-            .name("mic-test".into())
-            .spawn(move || {
-                while capture.metering() {
-                    // While recording the pipeline sends the level itself.
-                    if pipeline.state() != PipelineState::Recording {
-                        bus.publish(Event::Level {
-                            rms: capture.level(),
-                        });
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = spawn("mic-test", move || {
+            while capture.metering() {
+                // While recording the pipeline sends the level itself.
+                if pipeline.state() != PipelineState::Recording {
+                    bus.publish(Event::Level {
+                        rms: capture.level(),
+                    });
                 }
-            });
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
     }
 }
 
@@ -694,11 +630,5 @@ async fn mic_test_start(core: State<'_, Arc<Core>>) -> Result<(), String> {
 #[tauri::command]
 async fn mic_test_stop(core: State<'_, Arc<Core>>) -> Result<(), String> {
     mic_test(core.inner(), false);
-    Ok(())
-}
-
-#[tauri::command]
-async fn resume_hotkeys(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<(), String> {
-    resume(&app, core.inner());
     Ok(())
 }
