@@ -39,17 +39,20 @@ function state(m: Model, s: UpdaterStatus): [string, string?] {
 }
 
 function picker(key: string, first: UpdaterStatus, paintAll: (s: UpdaterStatus) => void): { el: HTMLElement; paint(s: UpdaterStatus): void } {
-  const list = h("ul", { class: "md-list card", hidden: true });
+  // The list is a popover: top layer (not clipped by the scrolling page), light dismiss gives outside click and
+  // Esc, and CSS anchor positioning (updater.css) keeps it under the button through scroll and resize.
+  const list = h("ul", { class: "md-list pop", popover: "auto" });
   const toggle = h("button", { type: "button", class: "select md-btn", "aria-expanded": "false" });
-  const open = (on: boolean): void => {
-    list.hidden = !on;
-    if (!on && ask) ((ask = ""), paintAll(cur));
+  const name = `--md-${key.replace(/\W/g, "")}`;
+  toggle.style.setProperty("anchor-name", name);
+  list.style.setProperty("position-anchor", name);
+  toggle.popoverTargetElement = list;
+  list.addEventListener("toggle", (e) => {
+    const on = (e as ToggleEvent).newState === "open";
     toggle.setAttribute("aria-expanded", String(on));
-  };
-  toggle.addEventListener("click", () => open(!!list.hidden));
+    if (!on && ask) ((ask = ""), paintAll(cur));
+  });
   const box = h("div", { class: "md" }, toggle, list);
-  box.addEventListener("keydown", (e) => void (e.key === "Escape" && (open(false), toggle.focus())));
-  document.addEventListener("click", (e) => void (box.contains(e.target as Node) || open(false)));
   let cur = first;
   const r = row(first.models.find((m) => m.group === key)!.title, "", box);
   const hint = r.el.querySelector(".hint")!;

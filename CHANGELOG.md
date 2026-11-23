@@ -6,6 +6,7 @@ All user-visible changes. Newest first.
 
 ### Added
 
+- Model picker list is anchored under its dropdown (right edges aligned, grows leftwards, flips or scrolls when short of room, follows scroll and resize, closes on outside click and Esc); popovers get their own lighter surface token `--pop` with shadow.
 - Model picker: "Delete" for a downloaded model that is not in use (asks for a second click; only files the app downloaded; command `delete`).
 - "Free memory" (command `free_memory`): stops the speech engine and the refinement runtime between dictations so their graphics memory is free; the next dictation starts them again. Refused while a dictation runs. Returns the same figures as `system_stats`.
 - Footer strip in the settings and history windows: video memory, app memory and a "Free memory" button. Read when the window gets focus, after each dictation and after the button; no timer.

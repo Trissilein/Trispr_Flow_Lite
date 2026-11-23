@@ -6,6 +6,8 @@
   --surface: #1b1e27;
   --raised: #232734;
   --line: #2a2e3a;
+  --pop: #2e3342; /* popovers and menus: one step above the cards */
+  --pop-shadow: 0 10px 28px rgb(0 0 0 / 55%);
   --line-strong: #6b7285;
   --text: #e8ebf1;
   --muted: #9aa1b2;
@@ -32,12 +34,17 @@
   --surface: #ffffff;
   --raised: #eceef2;
   --line: #dfe2e8;
+  --pop: #ffffff;
+  --pop-shadow: 0 10px 28px rgb(26 29 36 / 22%);
   --line-strong: #858b9a;
   --text: #1a1d24;
   --muted: #5b6270;
   --danger: #c62f24;
   --ext: #8a5700;
 }
+
+/* Popover surface: lighter than a card in dark, shadow and a firm edge in light. */
+.pop { border: 1px solid var(--line-strong); border-radius: 12px; background: var(--pop); color: var(--text); box-shadow: var(--pop-shadow); }
 
 *, *::before, *::after { box-sizing: border-box; }
 html, body { margin: 0; background: var(--bg); color: var(--text); }
