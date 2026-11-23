@@ -1,30 +1,24 @@
-// Microphone pieces that appear twice (microphone group and first-run card):
+// Microphone pieces that appear twice (microphone section and first-run card):
 // level bars and the device select with its "silence" warning. One shared state.
 import { getStatus, listInputDevicesDetailed, micTestStart, micTestStop } from "../core/ipc";
 import type { InputDevice } from "../core/types";
+import { h, meter } from "../ui/dom";
 import { fillSelect, row, type Row, uid } from "./controls";
-import { h } from "./dom";
 import { bind, save, setError, settings } from "./store";
 
 const SILENT = "This device delivers silence. Pick another one.";
 
 // ---- level bars: every bar made here follows the `level` events
-const bars: { bar: HTMLElement; shown: number }[] = [];
+const bars: ((rms: number | null) => void)[] = [];
 
-export function levelMeter(extra = ""): HTMLElement {
-  const bar = h("i");
-  bars.push({ bar, shown: 0 });
-  return h("div", { class: `meter ${extra}`.trim(), "aria-hidden": "true" }, bar);
+export function levelMeter(cls = "meter"): HTMLElement {
+  const m = meter(cls);
+  bars.push(m.feed);
+  return m.el;
 }
 
-/** `rms` of a `level` event, or null to reset every bar. Falls off at 0.1 per event so peaks stay readable. */
-export function feedLevel(rms: number | null): void {
-  for (const m of bars) {
-    const raw = rms === null ? 0 : Math.min(1, Math.max(0, (20 * Math.log10(Math.max(rms, 1e-5)) + 60) / 60));
-    m.shown = rms === null ? 0 : Math.max(raw, m.shown - 0.1);
-    m.bar.style.transform = `scaleX(${m.shown})`;
-  }
-}
+/** `rms` of a `level` event, or null to reset every bar. */
+export const feedLevel = (rms: number | null): void => bars.forEach((feed) => feed(rms));
 
 // ---- devices
 let devices: InputDevice[] = [];
@@ -38,6 +32,7 @@ function fill(sel: HTMLSelectElement): void {
   const std = devices.find((d) => d.is_default)?.name;
   const options: [string, string][] = [["", std ? `Windows default (${std})` : "Windows default"], ...names.map((n): [string, string] => [n, n])];
   fillSelect(sel, options, saved ? match : "", (v) => `${v} (not connected)`);
+  sel.title = sel.selectedOptions[0]?.textContent ?? "";
 }
 
 /** Read devices and the silence flag again. Called on window focus and state changes, never on a timer. */

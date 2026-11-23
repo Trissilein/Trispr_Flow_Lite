@@ -1,20 +1,10 @@
-/* Updates section and setup card. Rows and hints come from the settings page. */
-.up { display: grid; gap: 8px; }
-.up-line { font-weight: 500; }
-.up-line[data-kind="error"] { color: var(--danger); }
-.up-line[data-kind="setup"] { color: var(--accent); }
-.up-list { display: grid; gap: 12px; margin: 4px 0 0; padding: 0; list-style: none; }
-.up-item { display: grid; grid-template-columns: 1fr auto 176px; gap: 4px 12px; align-items: baseline; }
-.up-item .hint { margin: 0; text-align: right; }
-.up-path { display: flex; grid-column: 1 / -1; align-items: center; gap: 8px; min-width: 0; }
-.up-path .up-btn { padding: 2px 10px; }
-.up-path .mono { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
-.up-live { display: flex; align-items: center; gap: 12px; }
+/* Updates fold and setup card. Rows, buttons and hints come from the settings page. */
+.up { display: grid; gap: var(--s2); }
+.up-list { display: grid; gap: var(--s2); margin: var(--s1) 0 0; padding: 0; list-style: none; }
+.up-item { display: grid; grid-template-columns: 1fr auto 176px; align-items: center; gap: var(--s1) var(--s3); }
+.up-item .hint { text-align: right; overflow-wrap: anywhere; }
+.up-item .btn { grid-column: 1 / -1; justify-self: end; }
+.up-live { display: flex; align-items: center; gap: var(--s3); }
 .up-progress { flex: 1; height: 8px; accent-color: var(--accent); }
-.up-actions { display: flex; justify-content: flex-end; gap: 8px; }
-.up-btn { padding: 6px 12px; font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; cursor: pointer; }
-.up-btn:hover:not(:disabled) { border-color: var(--muted); }
-.up-btn:disabled { opacity: 0.6; cursor: default; }
-.up-setup { display: grid; gap: 8px; padding: 16px 20px; margin-bottom: 24px; }
-.up-setup > * + * { border-top: 0; }
+.up-actions { display: flex; justify-content: flex-end; gap: var(--s2); }
 @media (max-width: 560px) { .up-item { grid-template-columns: 1fr auto; } .up-item .hint { grid-column: 1 / -1; text-align: left; } }

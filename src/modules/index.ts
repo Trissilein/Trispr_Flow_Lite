@@ -14,8 +14,10 @@ export interface FrontendModule {
   name: string;
   /** Heading of the module's settings group, e.g. "Overlay". */
   title?: string;
-  /** One line under the heading: what the module does. */
+  /** One line next to the switch, at most about 70 characters: what the module does. */
   description?: string;
+  /** More than fits in that line: a tooltip on a "?" after it. */
+  help?: string;
   /**
    * Renders the module's settings group into `host`. Optional.
    *
@@ -33,10 +35,13 @@ export interface FrontendModule {
   /** Position in the settings navigation; lower comes first (default 500). */
   order?: number;
   /**
-   * ID of a settings section (e.g. "engine") that takes this module inside
-   * it instead of giving it a section of its own.
+   * ID of a settings section (e.g. "engine", or another module's name) that takes this module inside it
+   * instead of giving it a section of its own: a closed fold with the switch in its title line, or one
+   * row when the module has no `mountSettings`.
    */
   section?: string;
+  /** The module has its own window: the navigation gets a last entry "<title> ↗" that opens it. */
+  external?: boolean;
   /**
    * A card above all groups when something must be done first (the
    * updater's "setup needed" card). Resolves true when the card is shown.

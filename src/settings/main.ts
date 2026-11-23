@@ -1,18 +1,20 @@
-// Entry of the settings window (label "settings"): navigation on the left, one section at a time, every change saved at once.
+// Entry of the settings window (label "settings"): navigation on the left, one section at a time, every change
+// saved at once. Each section shows what is needed day to day; everything else sits in closed folds.
 import "../core/base.css";
 import "./settings.css";
-import { getStatus, onAppEvent, resumeHotkeys } from "../core/ipc";
+import { getStatus, onAppEvent, openModuleWindow, resumeHotkeys } from "../core/ipc";
 import type { AppEvent, MicMode, ModuleInfo, Status } from "../core/types";
 import { frontendModules, type FrontendModule } from "../modules";
+import { errText, fold, h, titleCase } from "../ui/dom";
 import { mountHeader } from "../ui/header";
+import { applyLook } from "../ui/theme";
 import { card, group, row, select, slider, toggle, uid } from "./controls";
-import { errText, h, titleCase } from "./dom";
 import { firstRunCard } from "./firstrun";
 import { hotkeyRow } from "./hotkey";
 import { engineGroup, type Engine } from "./engine";
-import { deviceRow, feedLevel, refreshMic } from "./mic";
-import { buildShell, type Section, type Shell } from "./shell";
-import { bind, errorSlot, reload, save, setError } from "./store";
+import { deviceRow, feedLevel, levelMeter, refreshMic } from "./mic";
+import { buildShell, type Link, type Section, type Shell } from "./shell";
+import { bind, errorSlot, reload, save, setError, settings } from "./store";
 
 /** Whisper language codes. Names come from the browser, so there is no list of names to keep. */
 const LANGUAGES = "en de fr es it pt nl pl sv da no fi cs tr ru uk el hu ro ja ko zh ar hi he".split(" ");
@@ -22,15 +24,9 @@ const languageOptions: [string, string][] = [
   ...LANGUAGES.map((c): [string, string] => [c, languageNames.of(c) ?? c]),
 ];
 
-const MODE_TEXT: Record<MicMode, [string, string]> = {
-  always_open: [
-    "Always open",
-    "Keeps the microphone open, so speech just before the key press is kept. Windows shows its microphone indicator all the time.",
-  ],
-  push_to_talk: [
-    "Only while talking",
-    "Opens the microphone on key press and frees it for other apps. Everything said before the key press and about 50 ms after it is lost.",
-  ],
+const MODE_TEXT: Record<MicMode, [string, string, string]> = {
+  always_open: ["Always open", "Keeps what you say just before the key press.", "Windows shows its microphone indicator all the time."],
+  push_to_talk: ["Only while talking", "Frees the microphone for other apps.", "Everything said before the key press and about 50 ms after it is lost."],
 };
 
 // ---------------------------------------------------------------- sections
@@ -38,16 +34,10 @@ const MODE_TEXT: Record<MicMode, [string, string]> = {
 function dictationGroup(): HTMLElement {
   return group(
     "Dictation",
-    "To change a hotkey, click it, then press the new combination. Esc cancels.",
     card(
-      hotkeyRow("hotkey_ptt", "Push-to-talk", "Hold to record, release to paste. Esc cancels a running recording.").el,
+      hotkeyRow("hotkey_ptt", "Push-to-talk", "Hold to record, release to paste. Esc cancels.").el,
       hotkeyRow("hotkey_toggle", "Toggle", "Press once to start, again to stop and paste.").el,
-      row(
-        "Language",
-        "Choose your language for more reliable results on short phrases.",
-        select("language", languageOptions, (v) => v, (v) => v, (v) => v),
-        "language",
-      ).el,
+      row("Language", "Your language gives better results on short phrases.", select("language", languageOptions, (v) => v, (v) => v, (v) => v), "language").el,
     ),
   );
 }
@@ -58,31 +48,27 @@ function micGroup(): HTMLElement {
     const input = h("input", { type: "radio", name: "mic_mode", value: mode });
     input.addEventListener("change", () => void save({ mic_mode: mode }, "mic_mode"));
     bind((s) => (input.checked = s.mic_mode === mode));
-    const [title, text] = MODE_TEXT[mode];
-    modes.append(h("label", { class: "mode" }, input, h("span", { class: "mode-title" }, title), h("span", { class: "hint" }, text)));
+    const [title, text, more] = MODE_TEXT[mode];
+    modes.append(h("label", { class: "mode", title: more }, input, h("span", { class: "label" }, title), h("span", { class: "hint" }, text)));
   }
   const modeErr = h("p", { class: "err", role: "alert", hidden: true });
   errorSlot("mic_mode", (m) => ((modeErr.textContent = m ?? ""), (modeErr.hidden = !m)));
 
-  const preroll = row("Pre-roll", "Audio kept from before the key press. Used in always-open mode only.", slider("preroll_ms", 5000, 100), "preroll_ms");
-  bind((s) => preroll.el.classList.toggle("off", s.mic_mode !== "always_open"));
-  bind((s) => ((preroll.el.querySelector("input") as HTMLInputElement).disabled = s.mic_mode !== "always_open"));
+  const gain = row("Boost", "Raises a quiet microphone; the bar shows the effect.", h("div", { class: "row-control" }, slider("mic_gain_db", -12, 24, 1, "dB"), levelMeter()), "mic_gain_db");
 
-  return group(
-    "Microphone",
-    "Hold your push-to-talk key and speak. The bar at the top moves with your voice.",
-    card(
-      deviceRow().el,
-      h("div", { class: "row stack" }, h("p", { class: "label" }, "Mode"), modes, modeErr),
-      preroll.el,
-      row("Grace time", "Recording continues this long after you release the key, so the last word is not cut.", slider("grace_ms", 2000, 50), "grace_ms").el,
-    ),
+  const preroll = row("Pre-roll", "Audio kept from before the key press (always open only).", slider("preroll_ms", 0, 5000, 100), "preroll_ms");
+  bind((s) => ((preroll.el.querySelector("input") as HTMLInputElement).disabled = s.mic_mode !== "always_open"));
+  const advanced = fold(
+    { key: "mic.advanced", title: "Advanced", note: "Pre-roll and grace time" },
+    preroll.el,
+    row("Grace time", "Keeps recording this long after release, so the last word stays.", slider("grace_ms", 0, 2000, 50), "grace_ms").el,
   );
+  return group("Microphone", card(deviceRow().el, h("div", { class: "row stack" }, h("p", { class: "label" }, "Mode"), modes, modeErr), gain.el), card(advanced.el));
 }
 
-
-/** One module: its switch on top, its own settings below (hidden while it is off). `tag` is h2 for a section, h3 inside another. */
-async function moduleBlock(info: ModuleInfo, mod: FrontendModule | undefined, tag: "h2" | "h3"): Promise<HTMLElement> {
+/** One module. Own section: its switch on top, its settings below (hidden while it is off). Inside another
+ * section: a fold with the switch in its title line, or one row when the module has nothing more to set. */
+async function moduleBlock(info: ModuleInfo, mod: FrontendModule | undefined, nested: boolean): Promise<HTMLElement> {
   const title = mod?.title ?? titleCase(info.name);
   const host = h("div", { class: "module-body" });
   let was: boolean | undefined;
@@ -96,26 +82,34 @@ async function moduleBlock(info: ModuleInfo, mod: FrontendModule | undefined, ta
       was = on;
     },
   );
-  const el = h("section", { class: "group" }, h(tag, {}, title), card(row("Enabled", mod?.description ?? "Optional module.", sw, `module:${info.name}`).el, host));
+  sw.setAttribute("aria-label", title);
+  const description = mod?.description ?? "Optional module.";
   if (mod?.mountSettings) {
     try {
       await mod.mountSettings(host);
     } catch (e) {
-      host.replaceChildren(h("p", { class: "err" }, `Settings of this module did not load: ${errText(e)}`));
+      host.replaceChildren(h("p", { class: "err pad" }, `Settings of this module did not load: ${errText(e)}`));
     }
     host.hidden = !sw.checked || !host.childElementCount;
   }
-  return el;
+  const head = row(nested ? title : "Enabled", description, sw, `module:${info.name}`, mod?.help).el;
+  if (!nested) return h("section", { class: "group" }, h("h2", {}, title), card(head, host));
+  if (!mod?.mountSettings) return card(head);
+  const err = h("p", { class: "err pad", role: "alert", hidden: true });
+  errorSlot(`module:${info.name}`, (m) => ((err.textContent = m ?? ""), (err.hidden = !m)));
+  return card(fold({ key: `module.${info.name}`, title, note: description, control: sw, help: mod.help }, err, host).el);
 }
 
 function appearanceGroup(): HTMLElement {
   const input = h("input", { type: "color", class: "color", id: uid("accent") });
-  input.addEventListener("input", () => {
-    document.documentElement.style.setProperty("--accent", input.value);
-  });
+  input.addEventListener("input", () => applyLook({ ...settings(), accent_color: input.value }));
   input.addEventListener("change", () => void save({ accent_color: input.value }, "accent_color"));
   bind((s) => (input.value = s.accent_color));
-  return group("Appearance", null, card(row("Accent colour", "Used for switches, focus and highlights.", input, "accent_color").el));
+  const theme = select("theme", [["system", "Same as Windows"], ["light", "Light"], ["dark", "Dark"]], (v) => v, (v) => v as "system");
+  return group(
+    "Appearance",
+    card(row("Theme", "Light, dark, or the same as Windows.", theme, "theme").el, row("Accent colour", "Used for switches, focus and highlights.", input, "accent_color").el),
+  );
 }
 
 function aboutGroup(status: Status): { el: HTMLElement; setError(msg: string | null): void } {
@@ -125,10 +119,9 @@ function aboutGroup(status: Status): { el: HTMLElement; setError(msg: string | n
     last.classList.toggle("bad", !!msg);
   };
   setLast(status.last_error);
-  const info = (label: string, value: HTMLElement | string): HTMLElement =>
-    h("div", { class: "row info" }, h("p", { class: "label" }, label), typeof value === "string" ? h("span", { class: "val mono" }, value) : value);
+  const info = (label: string, value: HTMLElement): HTMLElement => h("div", { class: "row" }, h("p", { class: "label" }, label), h("div", { class: "row-control" }, value));
   return {
-    el: group("About", null, card(info("Version", status.version), info("Data folder", status.data_dir), info("Last error", last))),
+    el: group("About", card(info("Version", h("span", { class: "val" }, status.version)), info("Data folder", h("span", { class: "mono", title: status.data_dir }, status.data_dir)), info("Last error", last))),
     setError: setLast,
   };
 }
@@ -140,7 +133,7 @@ async function main(): Promise<void> {
   if (!app) return;
   const header = h("header", {});
   app.append(header);
-  mountHeader(header, { title: "Trispr Flow Lite" });
+  mountHeader(header);
 
   let engine: Engine | undefined;
   let shell: Shell | undefined;
@@ -157,7 +150,7 @@ async function main(): Promise<void> {
       case "engine":
         return engine?.refresh();
       case "settings_changed":
-        void reload();
+        void reload().then(() => shell?.sync());
         engine?.refresh();
         return void refreshMic();
       case "error":
@@ -178,22 +171,29 @@ async function main(): Promise<void> {
   const placed: (Section & { order: number })[] = [
     { id: "dictation", title: "Dictation", el: dictationGroup(), order: 10 },
     { id: "microphone", title: "Microphone", el: micGroup(), order: 20 },
-    { id: "engine", title: "Engine", el: engine.el, order: 900 },
+    { id: "engine", title: "Engine", el: engine.el, order: 900, onShow: engine.show },
     { id: "appearance", title: "Appearance", el: appearanceGroup(), order: 910 },
     { id: "about", title: "About", el: about.el, order: 920 },
   ];
   const known = new Map(frontendModules.map((m) => [m.name, m]));
-  for (const info of status.modules) {
-    const mod = known.get(info.name);
-    const at = { order: mod?.order, section: mod?.section };
-    const target = at.section ? placed.find((p) => p.id === at.section) : undefined;
-    const block = await moduleBlock(info, mod, target ? "h3" : "h2");
+  const links: Link[] = [];
+  // Own sections first, so a module can dock into another module's section.
+  const mods = status.modules.map((info) => ({ info, mod: known.get(info.name) }));
+  for (const { info, mod } of mods.filter((m) => !m.mod?.section)) {
+    placed.push({ id: info.name, title: mod?.title ?? titleCase(info.name), el: await moduleBlock(info, mod, false), order: mod?.order ?? 500 });
+  }
+  for (const { info, mod } of mods.filter((m) => m.mod?.section)) {
+    const target = placed.find((p) => p.id === mod!.section);
+    const block = await moduleBlock(info, mod, !!target);
     if (target) target.el.append(block);
-    else placed.push({ id: info.name, title: mod?.title ?? titleCase(info.name), el: block, order: at.order ?? 500 });
+    else placed.push({ id: info.name, title: mod?.title ?? titleCase(info.name), el: block, order: mod?.order ?? 500 });
+  }
+  for (const { info, mod } of mods.filter((m) => m.mod?.external)) {
+    links.push({ title: mod!.title ?? titleCase(info.name), open: () => void openModuleWindow(info.name).catch(() => undefined), shown: () => settings().modules[info.name]?.enabled ?? info.enabled });
   }
 
   // Welcome and setup come first, for as long as they are needed.
-  const setup = h("div", { class: "setup" });
+  const setup = h("div", {});
   let setupNeeded = false;
   for (const info of status.modules) {
     const mount = known.get(info.name)?.mountSetup;
@@ -210,14 +210,8 @@ async function main(): Promise<void> {
     placed.push({ id: "welcome", title: welcome ? "Welcome" : "Setup", el: first, order: 0 });
   }
   placed.sort((a, b) => a.order - b.order);
-  shell = buildShell(placed, placed[0].id);
+  shell = buildShell(placed, placed[0].id, links);
   app.append(shell.el);
-  // "Change..." in the Updates block: go to the section (and the field) of a setting.
-  window.addEventListener("tfl:goto", (e) => {
-    const { section, field } = (e as CustomEvent<{ section: string; field?: string }>).detail;
-    shell?.select(section);
-    if (field) engine?.reveal(field);
-  });
 }
 
 main().catch((e) => {

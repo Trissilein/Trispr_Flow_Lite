@@ -1,10 +1,12 @@
-// Engine section: what technology runs (speech engine and version, backend, model, the facts each
-// module reports) and the two engine settings. The folder and file paths sit under "Advanced".
-import { engineInfo } from "../core/ipc";
+// Engine section: what technology runs (speech engine and version, backend, model, the facts each module
+// reports) and the memory it takes, read when the section opens or on Refresh. The two time limits and the
+// folder and file paths sit in the closed "Advanced" fold; Updates (a module) docks between the two.
+import { engineInfo, pickFile, pickFolder, systemStats } from "../core/ipc";
 import type { EngineReport } from "../core/types";
 import { frontendModules } from "../modules";
-import { card, group, pathField, pickFile, pickFolder, row, select, uid } from "./controls";
-import { h, titleCase } from "./dom";
+import { button, fold, h, titleCase } from "../ui/dom";
+import { memoryText } from "../ui/metrics";
+import { card, group, pathField, row, select, uid } from "./controls";
 
 const IDLE_OPTIONS: [string, string][] = [
   ["60", "1 minute"],
@@ -27,74 +29,68 @@ const TAKE_OPTIONS: [string, string][] = [
 const BACKEND: Record<string, string> = { vulkan: "Vulkan", cuda: "CUDA", cpu: "CPU" };
 
 /** A read-only row: label, one-line explanation, value. The value can change later. */
-function fact(label: string, hint: string): { el: HTMLElement; set(value: string | Node, hint?: string): void } {
+function fact(label: string, hint: string, extra?: HTMLElement): { el: HTMLElement; set(value: string | Node, hint?: string, title?: string): void } {
   const out = h("output", { class: "val", id: uid("fact") });
-  const r = row(label, hint, out);
+  const r = row(label, hint, extra ? h("span", { class: "row-control" }, out, extra) : out);
   const hintEl = r.el.querySelector(".hint")!;
   return {
     el: r.el,
-    set(value, newHint) {
+    set(value, newHint, title) {
       out.replaceChildren(value);
+      out.title = title ?? "";
       if (newHint !== undefined) hintEl.textContent = newHint;
     },
   };
 }
 
+const running = (on: boolean, text: string): HTMLElement => h("span", { class: "row-control" }, h("span", { class: "dot", "data-state": on ? "on" : "idle" }), text);
+
 export interface Engine {
   el: HTMLElement;
   /** Read `engine_info` again (engine started or stopped, settings changed, window in front). */
   refresh(): void;
-  /** Open "Advanced" and put the cursor in the field of this setting. */
-  reveal(key: string): void;
+  /** The section became visible: read memory once. */
+  show(): void;
 }
 
 export function engineGroup(): Engine {
   const engine = fact("Speech engine", "Speech recognition runs on this PC.");
-  const state = fact("State", "Starts with your first dictation and loads the model.");
+  const state = fact("State", "Starts with your first dictation.");
   const model = fact("Speech model", "Loaded by the engine.");
-  const facts = card(engine.el, state.el, model.el);
+  const readMemory = (): Promise<void> =>
+    systemStats().then(
+      (s) => memory.set(memoryText(s).text, undefined, memoryText(s).title),
+      () => memory.set("Not available"),
+    );
+  const memory = fact("Memory", "Read on request.", button("Refresh", readMemory, "btn sub sm"));
+  const facts = card(engine.el, state.el, model.el, memory.el);
 
   const modelFilters = [{ name: "Whisper model", extensions: ["bin"] }];
-  const wide = (label: string, hint: string, field: HTMLElement, key: string): HTMLElement => {
+  const stack = (label: string, hint: string, field: HTMLElement, key: string): HTMLElement => {
     const r = row(label, hint, field, key).el;
-    r.classList.add("wide");
+    r.classList.add("stack");
     return r;
   };
-  const advanced = h(
-    "details",
-    { class: "adv" },
-    h("summary", {}, "Advanced"),
-    card(
-      wide("Engine folder", "Folder with whisper-server. Empty uses the built-in location.", pathField("engine_dir", "engine folder", "Default", pickFolder), "engine_dir"),
-      wide("Model file", "Whisper model (.bin). Empty uses the default model.", pathField("model_path", "model file", "Default", () => pickFile(modelFilters)), "model_path"),
-    ),
+  const advanced = fold(
+    { key: "engine.advanced", title: "Advanced", note: "Time limits, engine folder, model file" },
+    row("Stop after idle", "Frees graphics memory after this time without dictation.", select("engine_idle_timeout_s", IDLE_OPTIONS, String, Number, (v) => `${Math.round(Number(v) / 60)} minutes`), "engine_idle_timeout_s").el,
+    row("Longest recording", "A recording ends by itself after this time.", select("max_take_s", TAKE_OPTIONS, String, Number, (v) => `${v} seconds`), "max_take_s").el,
+    stack("Engine folder", "Folder with whisper-server. Empty uses the default.", pathField("engine_dir", "engine folder", "Default", pickFolder), "engine_dir"),
+    stack("Model file", "Whisper model (.bin). Empty uses the default.", pathField("model_path", "model file", "Default", () => pickFile(modelFilters)), "model_path"),
   );
-
-  const el = group(
-    "Engine",
-    null,
-    facts,
-    card(
-      row("Stop after idle", "The engine stops after this time without dictation and gives back graphics memory.", select("engine_idle_timeout_s", IDLE_OPTIONS, String, Number, (v) => `${Math.round(Number(v) / 60)} minutes`), "engine_idle_timeout_s").el,
-      row("Longest recording", "A recording ends by itself after this time, in case a toggle is left on.", select("max_take_s", TAKE_OPTIONS, String, Number, (v) => `${v} seconds`), "max_take_s").el,
-    ),
-    advanced,
-  );
+  const el = group("Engine", facts, card(advanced.el));
 
   function paint(r: EngineReport): void {
     const w = r.whisper;
-    // The core fills in the version a module reports under the label "whisper.cpp".
-    const version = w.version;
     const backend = BACKEND[w.backend];
     // "unknown (tested with 1.9.5)": a folder of the user's own; say so in the hint, keep the value short.
-    const unknown = version.startsWith("unknown");
-    const tested = /tested with ([^)]+)/.exec(version)?.[1];
+    const unknown = w.version.startsWith("unknown");
+    const tested = /tested with ([^)]+)/.exec(w.version)?.[1];
     engine.set(
-      `whisper.cpp${unknown ? "" : ` ${version}`}${backend ? ` · ${backend}` : ""}`,
-      unknown ? `Version unknown: this is not a build we know.${tested ? ` Tested with ${tested}.` : ""}` : "Speech recognition runs on this PC.",
+      `whisper.cpp${unknown ? "" : ` ${w.version}`}${backend ? ` · ${backend}` : ""}`,
+      unknown ? `Version unknown: not a build we know.${tested ? ` Tested with ${tested}.` : ""}` : "Speech recognition runs on this PC.",
     );
-    const dot = h("span", { class: "dot", "data-state": w.running ? "on" : "idle" });
-    state.set(h("span", { class: "engine-state" }, dot, w.running ? `Running${w.port ? `, port ${w.port}` : ""}` : "Stopped"));
+    state.set(running(w.running, w.running ? `Running${w.port ? `, port ${w.port}` : ""}` : "Stopped"));
     model.set(w.model ?? "none found");
     facts.replaceChildren(
       engine.el,
@@ -105,22 +101,16 @@ export function engineGroup(): Engine {
         return m.items.map((i) => {
           const f = fact(`${title} ${i.label.toLowerCase()}`, "");
           // A module that reports its running state does so as an item labelled "State"; it gets the same dot as the speech engine.
-          f.set(i.label.toLowerCase() === "state" ? h("span", { class: "engine-state" }, h("span", { class: "dot", "data-state": /^(running|ready|loaded)/i.test(i.value) ? "on" : "idle" }), i.value) : i.value);
+          f.set(i.label.toLowerCase() === "state" ? running(/^(running|ready|loaded)/i.test(i.value), i.value) : i.value);
           return f.el;
         });
       }),
+      memory.el,
     );
   }
 
   const refresh = (): void => void engineInfo().then(paint, () => state.set("Not available"));
   refresh();
   window.addEventListener("focus", refresh);
-  return {
-    el,
-    refresh,
-    reveal(key) {
-      advanced.open = true;
-      advanced.querySelector<HTMLInputElement>(`[data-key="${key}"] input`)?.focus();
-    },
-  };
+  return { el, refresh, show: () => void readMemory() };
 }

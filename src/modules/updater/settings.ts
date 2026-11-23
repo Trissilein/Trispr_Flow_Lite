@@ -1,12 +1,11 @@
-// Updates section: one status line, the components with version and state,
-// "Check now", progress, and the CUDA option when card, driver and a
-// published pack allow it. `mountSetupCard` is the first-run card ("setup
-// needed" -> Download -> progress -> ready) for the top of the settings
-// window. No timer: the section listens to `tfl:updater`, which the module
-// sends on every change and at most four times a second while downloading.
+// Updates, a closed fold in the Engine section: one status line, the components with version and state
+// (an own folder: its path as tooltip and "Open folder"), "Check now", progress, and the CUDA option when
+// card, driver and a published pack allow it. `mountSetupCard` is the first-run card ("setup needed" ->
+// Download -> progress -> ready) for the top of the settings window. No timer: the section listens to
+// `tfl:updater`, which the module sends on every change and at most four times a second while downloading.
 import { listen } from "@tauri-apps/api/event";
 import { moduleCall, openPath } from "../../core/ipc";
-import { shortPath } from "../../ui/metrics";
+import { button, h } from "../../ui/dom";
 import type { FrontendModule } from "../index";
 import "./updater.css";
 
@@ -23,7 +22,7 @@ interface Item {
   reason: string | null;
   size: number;
   when: string;
-  /** Only for "external": what serves the component, the folder to open, and the setting that holds it (null: env or default). */
+  /** Only for "external": what serves the component and the folder to open. */
   path: string | null;
   folder: string | null;
   set_by: string | null;
@@ -62,57 +61,16 @@ const STATE_TEXT: Record<ItemState, string> = {
 const call = (method: string, args: unknown = null) => moduleCall<UpdaterStatus>("updater", method, args);
 
 /** Status pushes from Rust; `fn` gets every new status. */
-function onStatus(fn: (s: UpdaterStatus) => void): void {
-  void listen<UpdaterStatus>("tfl:updater", (e) => fn(e.payload));
-}
+const onStatus = (fn: (s: UpdaterStatus) => void): void => void listen<UpdaterStatus>("tfl:updater", (e) => fn(e.payload));
 
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  props: Partial<HTMLElementTagNameMap[K]> & { class?: string } = {},
-  ...kids: (Node | string)[]
-): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  const { class: cls, ...rest } = props;
-  if (cls) node.className = cls;
-  Object.assign(node, rest);
-  node.append(...kids);
-  return node;
-}
-
-function button(text: string, onClick: () => Promise<unknown>): HTMLButtonElement {
-  const b = el("button", { type: "button", class: "up-btn" }, text);
-  b.addEventListener("click", () => {
-    b.disabled = true;
-    void onClick().catch(() => undefined).finally(() => (b.disabled = false));
-  });
-  return b;
-}
-
-const gb = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`);
-
-/** The path of a component that lives outside our folder: shortened, in full as tooltip, with Open folder and, where a setting holds it, Change. */
-function pathRow(c: Item): HTMLElement {
-  const err = el("span", { class: "err" });
-  const open = button("Open folder", () => openPath(c.folder ?? c.path ?? "").then(() => (err.textContent = ""), (e) => void (err.textContent = String(e))));
-  const row = el("div", { class: "up-path" }, el("span", { class: "mono", title: c.path ?? "" }, shortPath(c.path ?? "")), open);
-  if (c.set_by) {
-    // Where the setting lives: the Engine section for the core paths, else the section of that module.
-    const core = c.set_by === "engine_dir" || c.set_by === "model_path";
-    const section = core ? "engine" : (c.set_by.split(".")[1] ?? "engine");
-    const change = el("button", { type: "button", class: "up-btn" }, "Change…");
-    change.addEventListener("click", () => window.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section, field: core ? c.set_by : undefined } })));
-    row.append(change);
-  }
-  row.append(err);
-  return row;
-}
+const gb = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`);
 
 /** Progress bar plus text; hidden unless a download or test runs. */
 function progress(): { node: HTMLElement; show(s: UpdaterStatus): void } {
-  const bar = el("progress", { class: "up-progress", max: 1, value: 0 });
-  const text = el("span", { class: "hint" });
-  const cancel = button("Cancel", () => call("cancel"));
-  const node = el("div", { class: "up-live", hidden: true }, bar, text, cancel);
+  const bar = h("progress", { class: "up-progress", max: 1, value: 0 });
+  const text = h("span", { class: "hint" });
+  const cancel = button("Cancel", () => call("cancel"), "btn sub sm");
+  const node = h("div", { class: "up-live", hidden: true }, bar, text, cancel);
   return {
     node,
     show(s) {
@@ -131,19 +89,26 @@ function progress(): { node: HTMLElement; show(s: UpdaterStatus): void } {
   };
 }
 
+function item(c: Item): HTMLElement {
+  const own = c.state === "external" && c.path;
+  const state = h("span", { class: "hint", title: own ? c.path : (c.reason ?? "") }, c.reason ?? STATE_TEXT[c.state]);
+  const open = own && button("Open folder", () => openPath(c.folder ?? c.path ?? ""), "btn sub sm");
+  return h("li", { class: "up-item" }, h("span", {}, c.title), h("span", { class: "val mono" }, c.state === "external" ? "" : (c.installed ?? c.version)), state, open);
+}
+
 async function mountSettings(host: HTMLElement): Promise<void> {
-  const line = el("p", { class: "up-line", role: "status" });
-  const trust = el("p", { class: "hint" });
-  const note = el("p", { class: "hint" });
+  const line = h("p", { class: "label", role: "status" });
+  const trust = h("p", { class: "hint" });
+  const note = h("p", { class: "hint" });
   const bar = progress();
-  const list = el("ul", { class: "up-list" });
+  const list = h("ul", { class: "up-list" });
   const check = button("Check now", () => call("check").then(render));
   const fetchBig = button("Download", () => call("install").then(render));
-  const cuda = el("div", { class: "up-cuda", hidden: true });
+  const cuda = h("div", { hidden: true });
 
   function render(s: UpdaterStatus): void {
     line.textContent = s.line;
-    line.dataset.kind = s.live.error ? "error" : s.setup_needed ? "setup" : "";
+    line.classList.toggle("bad", !!s.live.error);
     trust.textContent = [s.live.note, s.trust].filter(Boolean).join(" ");
     note.textContent = s.check_note ?? "";
     note.hidden = !s.check_note;
@@ -151,41 +116,18 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     check.disabled = s.busy;
     fetchBig.hidden = !(s.consent_size > 0) || s.busy;
     fetchBig.textContent = `Download (${gb(s.consent_size)})`;
-    list.replaceChildren(
-      ...s.components
-        .filter((c) => c.state !== "off" || c.installed)
-        .map((c) =>
-          el(
-            "li",
-            { class: "up-item" },
-            el("span", {}, c.title),
-            el("span", { class: "val mono" }, c.state === "external" ? "" : (c.installed ?? c.version)),
-            el("span", { class: "hint", title: c.reason ?? "" }, c.reason ?? STATE_TEXT[c.state]),
-            ...(c.state === "external" && c.path ? [pathRow(c)] : []),
-          ),
-        ),
-    );
+    list.replaceChildren(...s.components.filter((c) => c.state !== "off" || c.installed).map(item));
     // CUDA: shown only when the module offers it (card, driver and pack fit).
     const offer = s.cuda_offer;
     cuda.hidden = !offer;
     if (offer) {
-      const box = el("input", { type: "checkbox", class: "switch", checked: offer.selected, id: "up-cuda" });
+      const box = h("input", { type: "checkbox", class: "switch", checked: offer.selected, id: "up-cuda" });
       box.addEventListener("change", () => void call("opt_in", { id: offer.id, on: box.checked }).then(render));
-      cuda.replaceChildren(
-        el(
-          "div",
-          { class: "row" },
-          el("div", { class: "row-text" }, el("label", { htmlFor: "up-cuda" }, offer.title), el("p", { class: "hint" }, offer.text)),
-          el("div", { class: "row-control" }, box),
-        ),
-      );
+      cuda.replaceChildren(h("div", { class: "row" }, h("div", { class: "row-text" }, h("label", { htmlFor: "up-cuda" }, offer.title), h("p", { class: "hint" }, offer.text)), h("div", { class: "row-control" }, box)));
     }
   }
 
-  host.append(
-    el("div", { class: "up" }, line, trust, bar.node, list, el("div", { class: "up-actions" }, check, fetchBig), note),
-    cuda,
-  );
+  host.append(h("div", { class: "pad up" }, line, trust, bar.node, list, h("div", { class: "up-actions" }, check, fetchBig), note), cuda);
   render(await call("status"));
   onStatus(render);
 }
@@ -203,11 +145,10 @@ export async function mountSetupCard(host: HTMLElement): Promise<boolean> {
     return false; // module switched off or not in this build: manual paths apply
   }
   if (!s.setup_needed) return false;
-  const title = el("h2", {}, "Setup needed");
-  const text = el("p", { class: "hint" });
+  const title = h("h3", {}, "Setup needed");
+  const text = h("p", { class: "hint" });
   const bar = progress();
-  const go = button("Download", () => call("install").then(render));
-  const card = el("section", { class: "card up-setup" }, title, text, bar.node, el("div", { class: "up-actions" }, go));
+  const go = button("Download", () => call("install").then(render), "btn");
 
   function render(n: UpdaterStatus): void {
     s = n;
@@ -218,14 +159,12 @@ export async function mountSetupCard(host: HTMLElement): Promise<boolean> {
       bar.node.hidden = true;
       return;
     }
-    text.textContent = n.setup_ready
-      ? `The speech engine and model are not installed yet. One download of ${gb(n.setup_size)}; everything stays on this computer.`
-      : n.line;
+    text.textContent = n.setup_ready ? `Speech engine and model are missing. One download of ${gb(n.setup_size)}, all kept on this PC.` : n.line;
     go.hidden = !n.setup_ready || n.busy;
     bar.show(n);
   }
 
-  host.append(card);
+  host.append(h("section", { class: "card pad up" }, title, text, bar.node, h("div", { class: "up-actions" }, go)));
   render(s);
   onStatus(render);
   return true;
@@ -233,9 +172,10 @@ export async function mountSetupCard(host: HTMLElement): Promise<boolean> {
 
 export const updater: FrontendModule = {
   name: "updater",
-  order: 900, section: "engine",
+  order: 900,
+  section: "engine",
   title: "Updates",
-  description: "Installs the speech engine and models and keeps them at the tested versions.",
+  description: "Installs the speech engine and models at tested versions.",
   mountSettings,
   mountSetup: mountSetupCard,
 };

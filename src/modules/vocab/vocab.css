@@ -1,22 +1,10 @@
-/* Vocabulary section. Rows come from the settings page; this adds buttons and lists. */
-.vc-add { display: flex; flex-wrap: wrap; gap: 8px; }
+/* Vocabulary: the add line and the pills. Rows, folds and buttons come from the settings page. */
+.vc-add { display: flex; flex-wrap: wrap; gap: var(--s2); }
 .vc-add .text { flex: 1 1 160px; width: auto; }
-.vc-btn {
-  height: 36px;
-  padding: 0 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
-  color: var(--text);
-  font: inherit;
-  cursor: pointer;
-}
-.vc-btn:hover { border-color: var(--muted); }
-.vc-list { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 0; padding: 0; list-style: none; }
+.vc-list { display: flex; flex-wrap: wrap; gap: var(--s2); margin: 0; list-style: none; }
 .vc-list:empty { display: none; }
-.vc-list li { display: inline-flex; align-items: center; gap: 4px; padding: 0 0 0 12px; border: 1px solid var(--border); border-radius: 16px; }
-.vc-btn.vc-x { height: 28px; padding: 0 10px; border: 0; border-radius: 14px; background: transparent; color: var(--muted); }
-.vc-btn.vc-x:hover { color: var(--text); }
-.vc-suggest { display: grid; margin: 0; }
-.vc-suggest li { display: grid; grid-template-columns: 1fr auto auto auto; gap: 12px; padding: 8px 8px 8px 12px; border-radius: var(--radius); }
-.vc-suggest .hint { margin: 0; }
+.vc-list li { display: inline-flex; align-items: center; gap: var(--s1); padding-left: var(--s3); border: 1px solid var(--line-strong); border-radius: 16px; }
+.vc-list li > button { height: 28px; padding: 0 var(--s3); border: 0; border-radius: 14px; background: none; color: var(--muted); font: inherit; cursor: pointer; }
+.vc-list li > button:hover { color: var(--text); }
+.vc-suggest { display: grid; }
+.vc-suggest li { display: grid; grid-template-columns: 1fr auto auto auto; gap: var(--s3); padding: var(--s2); border-radius: var(--radius); }
