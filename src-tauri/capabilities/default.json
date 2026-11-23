@@ -4,7 +4,6 @@
   "description": "Core permissions for the app windows; module windows (module-<name>) get the same. A module that needs more adds its own file in this folder.",
   "windows": ["settings", "overlay", "module-*"],
   "permissions": [
-    "core:default",
-    "core:window:allow-start-dragging"
+    "core:default"
   ]
 }

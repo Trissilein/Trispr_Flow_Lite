@@ -69,16 +69,6 @@ impl Anchor {
     }
 }
 
-/// The position of 0.2.0 and earlier: monitor name plus the window's top-left
-/// offset from the monitor origin. Read only, to migrate it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Saved {
-    pub monitor: String,
-    pub x: i32,
-    pub y: i32,
-}
-
 /// Keep a `w` x `h` window inside `area`. A window larger than the area sticks to its top-left.
 pub fn clamp_into(x: i32, y: i32, w: i32, h: i32, area: Rect) -> (i32, i32) {
     (
@@ -218,22 +208,6 @@ pub fn snap_x(x: i32, y: i32, origin: (f64, f64), mons: &[Mon], zone: f64) -> Op
     let a = area(m);
     let mid = a.x + a.w / 2;
     (f64::from((px - mid).abs()) <= f64::from(a.w) * zone / 100.0).then_some(x + mid - px)
-}
-
-/// A 0.2.0 position as an anchor. `origin` is where the anchor sits in the
-/// window (the status dot of the card). `None` when its monitor is gone.
-pub fn migrate(old: &Saved, origin: (f64, f64), mons: &[Mon]) -> Option<Anchor> {
-    let m = mons.iter().find(|m| m.name == old.monitor)?;
-    let a = area(m);
-    let px = m.bounds.x + old.x + (origin.0 * m.scale).round() as i32;
-    let py = m.bounds.y + old.y + (origin.1 * m.scale).round() as i32;
-    Some(
-        Anchor {
-            x: f64::from(px - a.x) / f64::from(a.w.max(1)) * 100.0,
-            y: f64::from(py - a.y) / f64::from(a.h.max(1)) * 100.0,
-        }
-        .tidy(),
-    )
 }
 
 #[cfg(test)]
@@ -486,50 +460,6 @@ mod tests {
                 ("D1".to_string(), (860, 696)),
             ]
         );
-    }
-
-    #[test]
-    fn old_position_becomes_an_anchor() {
-        let mons = home();
-        // window top-left 100,200 on D2; the status dot sits 15,16 logical px in
-        let old = Saved {
-            monitor: "D2".into(),
-            x: 100,
-            y: 200,
-        };
-        let a = migrate(&old, (15.0, 16.0), &mons).unwrap();
-        // point (3440+115, 216) in D2's work area 2560 x 1392
-        assert_eq!((a.x, a.y), (4.49, 15.52));
-        let t = target(
-            Some(a),
-            (15.0, 16.0),
-            (150.0, 32.0),
-            Some((4000.0, 5.0)),
-            None,
-            &mons,
-        )
-        .unwrap();
-        assert_eq!((t.x, t.y), (3540, 200), "the same spot on the same monitor");
-        // at 1.5 DPI the origin counts in physical px
-        let scaled = vec![mon("S", 0, 0, 2880, 1620, 1.5, true)];
-        let old = Saved {
-            monitor: "S".into(),
-            x: 150,
-            y: 60,
-        };
-        let a = migrate(&old, (15.0, 16.0), &scaled).unwrap();
-        let t = target(Some(a), (15.0, 16.0), (150.0, 32.0), None, None, &scaled).unwrap();
-        assert_eq!((t.x, t.y), (150, 60));
-    }
-
-    #[test]
-    fn old_position_on_a_missing_monitor_is_dropped() {
-        let old = Saved {
-            monitor: "GONE".into(),
-            x: 1,
-            y: 2,
-        };
-        assert_eq!(migrate(&old, (15.0, 16.0), &home()), None);
     }
 
     #[test]

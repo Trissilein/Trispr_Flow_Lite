@@ -183,7 +183,9 @@ function loadLook(): void {
 // Drag while the overlay is interactive (idle card dot, move mode). The buttons keep their clicks. The page holds
 // the pointer and Rust moves the window to the cursor, at most once a frame (`drag` in mod.rs): Windows' own move
 // loop showed only an outline when "show window contents while dragging" is off.
-const drag = (phase: boolean | null): void => void moduleCall("overlay", "drag", { phase }).catch(() => {});
+// One call after the other: calls fired together can arrive swapped (a short click: released before pressed).
+let sent: Promise<unknown> = Promise.resolve();
+const drag = (phase: boolean | null): void => void (sent = sent.then(() => moduleCall("overlay", "drag", { phase })).catch(() => {}));
 let step = 0;
 for (const el of [pill, hal]) {
   el.addEventListener("pointerdown", (e) => {

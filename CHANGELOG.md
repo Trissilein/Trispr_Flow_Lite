@@ -8,6 +8,8 @@ All user-visible changes. Newest first.
 - Security: developer overrides (`TFL_ENGINE_DIR`, `TFL_MODEL`, `TFL_REFINE_DIR`, `TFL_REFINE_MODEL`, `TFL_WINDOW_POS`, `TFL_DATA_DIR`, `TRISPR_DATA_DIR`) now work only in debug builds and builds with the `dev-paths` feature, like the updater's.
 - Removed the unused command `list_input_devices` (`list_input_devices_detailed` stays).
 - Windows: settings and History get a size range (settings 720 x 480 to 1280 x 960, History 480 x 400 to 1280 x 960; no maximise button). The settings content now fills the width with an even margin instead of sticking left at 640 px.
+- Overlay fixes: a window move by the system (monitor asleep or unplugged, resolution or DPI change, remote desktop) no longer overwrites the saved position, which is now stored only when you drop the overlay; a take that starts while you drag no longer lets the pointer move the recording overlay; a very quick click no longer leaves a drag half open; the opacity you try with the slider no longer sticks to later samples when it is not saved; resizing the live card no longer moves its saved position; the monitor list is read again when a drag starts.
+- Removed the migration of 0.2.0 overlay positions (a missing position falls back to the default).
 
 ## 0.4.0 (2026-11-23)
 

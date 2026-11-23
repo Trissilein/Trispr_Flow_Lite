@@ -18,8 +18,7 @@
 //! Every look also puts the window back on top of the other topmost windows (`pin`).
 //!
 //! All state lives on one worker thread that blocks on a channel; every window
-//! call is made there. Its only timeouts: a message showing and a drag being
-//! saved. `view.rs` (what to show) and `place.rs` (where) are pure and tested;
+//! call is made there. Its only timeouts: a message showing and the idle look. `view.rs` (what to show) and `place.rs` (where) are pure and tested;
 //! this file is the window glue.
 
 mod place;
@@ -30,7 +29,7 @@ use crate::core::events::Event;
 use crate::core::pipeline::PipelineState;
 use crate::core::settings::SettingsStore;
 use crate::core::{spawn, Lock};
-use place::{Anchor, Follow, Mon, Rect, Saved};
+use place::{Anchor, Follow, Mon, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -38,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewUrl,
-    WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    WebviewWindow, WebviewWindowBuilder,
 };
 use view::{
     Kind, Model, Options, Style, View, LIVE_DEFAULT, LIVE_MAX, LIVE_MIN, OPACITY_DEFAULT, SNAP_PCT,
@@ -50,15 +49,11 @@ const NAME: &str = "overlay";
 const GRID: &str = "module-overlay-grid";
 /// Rust to the overlay webview: the current `View`.
 const VIEW_EVENT: &str = "overlay:view";
-/// A drag is saved once the window has been still for this long.
-const SAVE_DELAY: Duration = Duration::from_millis(400);
 /// How often the overlay looks for the cursor on another monitor (and re-asserts
 /// topmost) while a take records or the idle marker is on screen: one look a
 /// second felt slow (the owner, 2026-11-23). While recording it rides on the level events
 /// (40 a second) and costs a time comparison for all but one of ten.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
-/// After a window move by the user, the overlay does not jump back for this long.
-const DRAG_HOLD: Duration = Duration::from_millis(1500);
 
 /// `modules.overlay` in settings.json, next to `enabled`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -90,8 +85,6 @@ impl Default for Config {
 
 enum Msg {
     Event(Event),
-    /// Position or size of the window changed (by us or by the user).
-    Changed,
     /// Look where the cursor is (throttled, from level events).
     Check,
     MoveMode(bool),
@@ -147,12 +140,9 @@ impl Module for Overlay {
             cfg,
             live,
             shown: View::hidden(),
-            applied: None,
             resizable: false,
-            save_at: None,
             mons: Vec::new(),
             cur_mon: None,
-            changed_at: None,
             look_at: None,
             grid: None,
             grab: None,
@@ -204,7 +194,7 @@ impl Module for Overlay {
             }
             // The settings page while a slider or colour moves: a sample for a second, no move mode.
             // `what` "pulse": refining; otherwise a take (with live text when that is on), at `opacity` if given.
-            "preview" | "preview_opacity" => {
+            "preview" => {
                 let kind = if args["what"] == "pulse" {
                     Kind::Refining
                 } else {
@@ -266,13 +256,7 @@ fn ensure_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    let window = bare_window(app, NAME)?;
-    window.on_window_event(|e| {
-        if matches!(e, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
-            send(Msg::Changed);
-        }
-    });
-    Ok(window)
+    bare_window(app, NAME)
 }
 
 /// A hidden, borderless, transparent, topmost window of the overlay page that never takes focus.
@@ -294,29 +278,6 @@ fn bare_window(app: &AppHandle, label: &str) -> tauri::Result<WebviewWindow> {
         .build()
 }
 
-/// The settings patch that moves a 0.2.0 config to the anchor format: the old
-/// `position` (monitor name plus top-left offset) becomes an anchor, and it and
-/// `preset` (compact or live, now chosen by the live transcript module) are
-/// removed. `None` when nothing old is there. A position on a monitor that is
-/// gone is dropped: the overlay starts at the default.
-fn migration(raw: &Value, mons: &[Mon]) -> Option<Value> {
-    let (old_pos, old_preset) = (raw.get("position"), raw.get("preset"));
-    if old_pos.is_none() && old_preset.is_none() {
-        return None;
-    }
-    let mut patch = json!({"position": null, "preset": null});
-    let has_anchor = raw.get("anchor").is_some_and(|a| !a.is_null());
-    if let Some(saved) = old_pos
-        .filter(|_| !has_anchor)
-        .and_then(|p| serde_json::from_value::<Saved>(p.clone()).ok())
-    {
-        if let Some(a) = place::migrate(&saved, view::CARD_DOT, mons) {
-            patch["anchor"] = json!(a);
-        }
-    }
-    Some(patch)
-}
-
 struct Worker {
     app: AppHandle,
     window: WebviewWindow,
@@ -326,17 +287,12 @@ struct Worker {
     live: bool,
     model: Model,
     shown: View,
-    /// Where this worker last put the window; a move to anywhere else was the user.
-    applied: Option<(i32, i32)>,
     /// The window has a sizing border: only in move mode of the live card.
     resizable: bool,
-    save_at: Option<Instant>,
     /// Monitors as last read; read again when the overlay appears or the cursor is on none of them.
     mons: Vec<Mon>,
     /// Name of the monitor the window is on.
     cur_mon: Option<String>,
-    /// Last move or resize event of the window.
-    changed_at: Option<Instant>,
     /// Next look at the cursor, only while the idle marker is shown.
     look_at: Option<Instant>,
     /// While the page drags the window: the cursor's offset from the window's top-left, physical px.
@@ -355,10 +311,9 @@ impl Worker {
     fn run(mut self, rx: Receiver<Msg>) {
         pin(&self.window);
         self.refresh_monitors();
-        self.migrate();
         self.refresh();
         loop {
-            let next = [self.model.deadline(), self.save_at, self.look_at]
+            let next = [self.model.deadline(), self.look_at]
                 .into_iter()
                 .flatten()
                 .min();
@@ -382,13 +337,9 @@ impl Worker {
                 }
             }
             self.model.tick(now);
-            if self.save_at.is_some_and(|t| t <= now) {
-                self.save_at = None;
-                self.persist_geometry();
-            }
             if self.look_at.is_some_and(|t| t <= now) {
                 self.look_at = None;
-                self.follow_tick(now);
+                self.follow_tick();
             }
             self.refresh();
             self.look_at = next_look(self.shown.kind, self.look_at, now);
@@ -403,40 +354,10 @@ impl Worker {
                 self.model.set_options(self.options());
             }
             Msg::Event(e) => self.model.on_event(&e, now),
-            Msg::Changed => {
-                // A move by our own `place` is not the user dragging: counting it held the
-                // next look back for `DRAG_HOLD` (the interactive idle card).
-                let at = self.window.outer_position().ok().map(|p| (p.x, p.y));
-                if at.is_none_or(|p| moved_by_user(p, self.applied)) {
-                    self.changed_at = Some(now);
-                }
-                if self.shown.visible() {
-                    self.save_at = Some(now + SAVE_DELAY);
-                }
-                if self.shown.kind == Kind::Move {
-                    let centred = self
-                        .dropped_anchor()
-                        .is_some_and(|a| place::snap_centre(a, SNAP_PCT).1);
-                    self.model.set_centred(centred);
-                    self.sync_grid();
-                }
-            }
-            Msg::Check => self.follow_tick(now),
-            Msg::MoveMode(on) => {
-                // A width just dragged is stored before the mode ends (Done, a click on the grid).
-                if !on && self.save_at.take().is_some() {
-                    self.persist_geometry();
-                }
-                self.model.set_move_mode(on);
-            }
+            Msg::Check => self.follow_tick(),
+            Msg::MoveMode(on) => self.model.set_move_mode(on),
             Msg::Drag(phase) => self.drag(phase),
-            Msg::Preview(kind, opacity) => {
-                if let Some(v) = opacity {
-                    self.cfg.opacity = v;
-                    self.model.set_options(self.options());
-                }
-                self.model.preview(kind, now);
-            }
+            Msg::Preview(kind, opacity) => self.model.preview(kind, opacity, now),
             Msg::Stop => return false,
         }
         true
@@ -446,33 +367,19 @@ impl Worker {
         options(&self.cfg, self.live)
     }
 
-    /// The anchor of where the window is now, if it is on a monitor.
-    fn dropped_anchor(&self) -> Option<Anchor> {
-        let pos = self.window.outer_position().ok()?;
-        place::to_anchor(pos.x, pos.y, self.shown.origin, &self.mons)
-    }
-
-    /// A 0.2.0 position and preset become the anchor and the live transcript switch.
-    fn migrate(&mut self) {
-        let raw = self
-            .settings
-            .get()
-            .modules
-            .get(NAME)
-            .cloned()
-            .unwrap_or(Value::Null);
-        if let Some(patch) = migration(&raw, &self.mons) {
-            self.store(patch);
-            (self.cfg, self.live) = read_config(&self.settings);
-            self.model.set_options(self.options());
-        }
-    }
-
     /// Show what the model says, if that changed.
     fn refresh(&mut self) {
-        let v = self.model.view();
+        let mut v = self.model.view();
         if v == self.shown {
             return;
+        }
+        // Move mode of the live card ends (Done, a click on the grid, a take): store the width it was dragged to.
+        if self.resizable && v.kind != Kind::Move {
+            self.save_width();
+            v = self.model.view();
+        }
+        if !v.interactive {
+            self.grab = None; // a pointer still held on the page must not move what is not draggable now
         }
         let was_visible = self.shown.visible();
         if v.visible() {
@@ -515,24 +422,40 @@ impl Worker {
 
     /// The window follows the cursor while the page holds the pointer, held on the centre line near it
     /// (`snap_x`). Windows' own move loop showed only an outline with "show window contents while
-    /// dragging" off (R6). The drop is stored at once, so Done or a click on the grid right after keeps it.
+    /// dragging" off (R6). The position is stored at the drop and nowhere else: a move by the system
+    /// (monitor off, resolution, RDP) is not the user's and must not become the anchor.
     fn drag(&mut self, phase: Option<bool>) {
+        if !self.shown.interactive {
+            self.grab = None;
+            return;
+        }
         if phase == Some(false) {
             if self.grab.take().is_some() {
-                self.persist_geometry();
+                self.save_anchor();
             }
             return;
         }
-        let (Some((cx, cy)), Ok(p)) = (self.cursor(), self.window.outer_position()) else {
+        let Some((cx, cy)) = self
+            .cursor()
+            .map(|(x, y)| (x.round() as i32, y.round() as i32))
+        else {
             return;
         };
-        let (cx, cy) = (cx.round() as i32, cy.round() as i32);
         if phase == Some(true) {
-            self.grab = Some((cx - p.x, cy - p.y));
+            self.refresh_monitors(); // one may have come or gone since the overlay appeared
+            if let Ok(p) = self.window.outer_position() {
+                self.grab = Some((cx - p.x, cy - p.y));
+            }
         } else if let Some((gx, gy)) = self.grab {
             let (x, y) = (cx - gx, cy - gy);
-            let x = place::snap_x(x, y, self.shown.origin, &self.mons, SNAP_PCT).unwrap_or(x);
-            let _ = self.window.set_position(PhysicalPosition::new(x, y));
+            let snapped = place::snap_x(x, y, self.shown.origin, &self.mons, SNAP_PCT);
+            let _ = self
+                .window
+                .set_position(PhysicalPosition::new(snapped.unwrap_or(x), y));
+            if self.shown.kind == Kind::Move {
+                self.model.set_centred(snapped.is_some());
+                self.sync_grid();
+            }
         }
     }
 
@@ -578,16 +501,12 @@ impl Worker {
 
     /// The cursor is on another monitor: move there. Not while the user drags
     /// the window or in move mode, and not when the cursor cannot be read.
-    fn follow_tick(&mut self, now: Instant) {
-        let dragged = self.shown.interactive
-            && self
-                .changed_at
-                .is_some_and(|t| now.saturating_duration_since(t) < DRAG_HOLD);
+    fn follow_tick(&mut self) {
         if !self.shown.visible() {
             return;
         }
         pin(&self.window);
-        if self.shown.kind == Kind::Move || dragged {
+        if self.shown.kind == Kind::Move || self.grab.is_some() {
             return;
         }
         let Some(c) = self.cursor() else { return };
@@ -636,13 +555,6 @@ impl Worker {
                 .window
                 .set_max_size(Some(LogicalSize::new(f64::from(LIVE_MAX), h)));
         }
-        // What the system made of the request is the reference for "did the user move it".
-        self.applied = self
-            .window
-            .outer_position()
-            .ok()
-            .map(|p| (p.x, p.y))
-            .or(Some((t.x, t.y)));
         self.cur_mon = Some(t.monitor);
         pin(&self.window);
     }
@@ -698,40 +610,36 @@ impl Worker {
             .collect()
     }
 
-    /// The window stopped moving or resizing: store what the user changed.
-    fn persist_geometry(&mut self) {
-        // Only a window the user can drag is theirs to move.
-        if !self.shown.visible() || !self.shown.interactive {
-            return;
-        }
-        let (Ok(pos), Ok(size)) = (self.window.outer_position(), self.window.outer_size()) else {
+    /// The user dropped the window: store where, as a share of the monitor under it.
+    fn save_anchor(&mut self) {
+        let Ok(pos) = self.window.outer_position() else {
             return;
         };
-        let live_card = self.resizable;
-        if live_card {
-            let scale = self.window.scale_factor().unwrap_or(1.0);
-            let width = (f64::from(size.width) / scale).round();
-            if (width - self.shown.w).abs() > 2.0 {
-                let width = width.clamp(f64::from(LIVE_MIN), f64::from(LIVE_MAX)) as u32;
-                self.store(json!({ "live_width": width }));
-                self.cfg.live_width = width;
-                self.model.set_options(self.options());
-            }
-        }
-        if !moved_by_user((pos.x, pos.y), self.applied) {
-            return;
-        }
         // Move mode stays until "Done": a drop ending it hid the overlay in the moment it snapped (R6).
         if let Some(a) = place::to_anchor(pos.x, pos.y, self.shown.origin, &self.mons) {
             // Near the middle: exactly the middle (the drag already held the window there, `drag`).
             let (a, snapped) = place::snap_centre(a, SNAP_PCT);
-            self.applied = Some((pos.x, pos.y));
             self.store(json!({ "anchor": a }));
             self.cfg.anchor = Some(a);
             if snapped {
                 let v = self.shown.clone();
                 self.place(&v);
             }
+        }
+    }
+
+    /// The width of the live card as the user dragged its edge (only a card in move mode has a sizing border).
+    fn save_width(&mut self) {
+        let Ok(size) = self.window.outer_size() else {
+            return;
+        };
+        let scale = self.window.scale_factor().unwrap_or(1.0);
+        let width = (f64::from(size.width) / scale).round();
+        if (width - self.shown.w).abs() > 2.0 {
+            let width = width.clamp(f64::from(LIVE_MIN), f64::from(LIVE_MAX)) as u32;
+            self.store(json!({ "live_width": width }));
+            self.cfg.live_width = width;
+            self.model.set_options(self.options());
         }
     }
 
@@ -755,11 +663,6 @@ fn without_alt_tab(ex_style: isize) -> isize {
 /// Display options from the stored config.
 fn options(cfg: &Config, live: bool) -> Options {
     Options::new(cfg.show_idle, cfg.style, live, cfg.live_width).with_opacity(cfg.opacity)
-}
-
-/// True when a window at `pos` was moved by the user: it is not where this worker last put it.
-fn moved_by_user(pos: (i32, i32), applied: Option<(i32, i32)>) -> bool {
-    !applied.is_some_and(|(x, y)| (x - pos.0).abs() <= 1 && (y - pos.1).abs() <= 1)
 }
 
 /// Out of Alt+Tab, and on top of every other window, topmost ones included, without taking
@@ -946,44 +849,6 @@ mod tests {
     }
 
     #[test]
-    fn old_config_is_migrated_once() {
-        let raw = json!({"enabled": true, "preset": "live", "show_idle": true,
-            "position": {"monitor": "D2", "x": 100, "y": 200}});
-        let patch = migration(&raw, &home()).unwrap();
-        assert_eq!(patch["position"], Value::Null, "removes the old key");
-        assert_eq!(patch["preset"], Value::Null);
-        let a: Anchor = serde_json::from_value(patch["anchor"].clone()).unwrap();
-        assert_eq!((a.x, a.y), (4.49, 15.52));
-
-        // applied to a store: the old keys are gone, the rest stays, a second run does nothing
-        use crate::core::settings::{merge_patch, Settings};
-        let mut value = serde_json::to_value(Settings::default()).unwrap();
-        value["modules"][NAME] = raw;
-        merge_patch(&mut value["modules"][NAME], &patch);
-        let after = &value["modules"][NAME];
-        assert!(after.get("position").is_none() && after.get("preset").is_none());
-        assert_eq!(after["show_idle"], true);
-        assert_eq!(after["enabled"], true);
-        assert_eq!(migration(after, &home()), None);
-    }
-
-    #[test]
-    fn migration_handles_missing_monitor_and_nothing_old() {
-        let gone = json!({"position": {"monitor": "GONE", "x": 1, "y": 2}});
-        let patch = migration(&gone, &home()).unwrap();
-        assert_eq!(patch["position"], Value::Null);
-        assert!(patch.get("anchor").is_none(), "start at the default");
-        assert_eq!(migration(&json!({"enabled": true}), &home()), None);
-        assert_eq!(migration(&Value::Null, &home()), None);
-        // an anchor already there wins over a leftover position
-        let both = json!({"anchor": {"x": 1.0, "y": 2.0},
-            "position": {"monitor": "D1", "x": 5, "y": 5}});
-        assert!(migration(&both, &home()).unwrap().get("anchor").is_none());
-        // junk in the old key does not panic
-        assert!(migration(&json!({"position": 7}), &home()).is_some());
-    }
-
-    #[test]
     fn alt_tab_style_changes_only_the_two_bits() {
         let noactivate_transparent_topmost = 0x0800_0000 | 0x20 | 0x8 | 0x8_0000;
         let with_app = noactivate_transparent_topmost | 0x4_0000;
@@ -1052,68 +917,6 @@ mod tests {
         assert_eq!(at((100.0, 10.0)).unwrap().monitor, "D1");
     }
 
-    /// What following costs, as CPU cycles of this process over 15 s, against the
-    /// same loop without the work (the wake-ups of the loop itself are not ours:
-    /// the level thread of a take exists anyway):
-    /// - old: a timer every 250 ms that reads the cursor (60 checks)
-    /// - new: 20 level events a second, `throttle` on each, a cursor look once a second
-    /// - hidden: nothing runs (no timer, the worker blocks)
-    ///
-    /// Run: cargo test follow_cost -- --ignored --nocapture
-    #[test]
-    #[ignore = "measurement: 75 s"]
-    fn follow_cost() {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn QueryProcessCycleTime(process: isize, cycles: *mut u64) -> i32;
-        }
-        let cycles = || {
-            let mut c = 0u64;
-            unsafe { QueryProcessCycleTime(-1, &mut c) };
-            c
-        };
-        let mons = home();
-        let look = |current: &Option<String>| {
-            let (x, y) = crate::core::platform::cursor_position().unwrap();
-            let c = (f64::from(x), f64::from(y));
-            let _ = place::follow(c, current.as_deref(), &mons);
-            place::monitor_at(c, &mons).map(|m| m.name.clone())
-        };
-        let span = Duration::from_secs(15);
-        let run = |every: Duration, work: &mut dyn FnMut()| {
-            let (from, start) = (cycles(), Instant::now());
-            while start.elapsed() < span {
-                std::thread::sleep(every);
-                work();
-            }
-            cycles() - from
-        };
-        std::thread::sleep(Duration::from_secs(1));
-        let hidden_from = cycles();
-        std::thread::sleep(span);
-        let hidden = cycles() - hidden_from;
-        let mut cur = None;
-        let old_idle = run(Duration::from_millis(250), &mut || {});
-        let old = run(Duration::from_millis(250), &mut || cur = look(&cur));
-        let new_idle = run(Duration::from_millis(50), &mut || {});
-        let (mut last, mut looks) = (Some(Instant::now()), 0u32);
-        let new = run(Duration::from_millis(50), &mut || {
-            if throttle(&mut last, Instant::now(), LOOK_EVERY) {
-                cur = look(&cur);
-                looks += 1;
-            }
-        });
-        println!("hidden       15 s: {hidden} cycles");
-        println!(
-            "old timer    15 s: {old} cycles, loop alone {old_idle}, ours {}",
-            old.saturating_sub(old_idle)
-        );
-        println!(
-            "new on level 15 s: {new} cycles, {looks} looks, loop alone {new_idle}, ours {}",
-            new.saturating_sub(new_idle)
-        );
-    }
-
     #[test]
     fn test_hook_parses_events() {
         assert_eq!(
@@ -1144,20 +947,6 @@ mod tests {
             None
         );
         assert_eq!(parse_event(&json!({"type": "nope"})), None);
-    }
-
-    #[test]
-    fn only_a_move_we_did_not_make_is_the_user() {
-        assert!(
-            !moved_by_user((10, 20), Some((10, 20))),
-            "our own placement"
-        );
-        assert!(
-            !moved_by_user((11, 19), Some((10, 20))),
-            "a pixel of rounding"
-        );
-        assert!(moved_by_user((40, 20), Some((10, 20))), "dragged");
-        assert!(moved_by_user((10, 20), None), "never placed by us");
     }
 
     /// Two bare topmost windows far off screen (nothing flashes): the one made first sits below.

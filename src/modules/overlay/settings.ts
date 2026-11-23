@@ -23,7 +23,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   showIdle.addEventListener("change", () => void patch({ show_idle: showIdle.checked }));
 
   // Opacity: shown live while the slider moves (the overlay at that opacity), saved on release.
-  const opacity = rangeInput(20, 100, 5, num("opacity", 90), "%", (v) => void patch({ opacity: v }), (v) => void moduleCall("overlay", "preview_opacity", { opacity: v }).catch(() => undefined));
+  const opacity = rangeInput(20, 100, 5, num("opacity", 90), "%", (v) => void patch({ opacity: v }), (v) => void moduleCall("overlay", "preview", { opacity: v }).catch(() => undefined));
   const move = button("Move overlay", () => moduleCall("overlay", "move_mode", { on: true }));
 
   // The accent is one setting for the whole app; here it is shown, not edited.

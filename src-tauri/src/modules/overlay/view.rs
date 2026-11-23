@@ -63,9 +63,6 @@ const CHAR: f64 = 5.6;
 const WRAP_CHAR: f64 = 5.5;
 const FIXED: f64 = 44.0;
 const GRIP: f64 = 14.0;
-/// Centre of the card's status dot in 0.2.0, where the position was stored: only for that migration.
-/// Since 0.3 the anchor is the middle of the card (a card centred on the anchor grows both ways).
-pub const CARD_DOT: (f64, f64) = (15.0, HEAD / 2.0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -341,7 +338,8 @@ pub struct Model {
     opts: Options,
     move_mode: bool,
     centred: bool,
-    sample: Option<(Kind, Instant)>,
+    /// A setting being tuned: what to show, until when, and the opacity being tried (not saved yet).
+    sample: Option<(Kind, Instant, Option<u8>)>,
     flash: Option<Flash>,
     /// Preview of the running take and the most lines it has needed so far.
     partial: String,
@@ -373,10 +371,11 @@ impl Model {
         self.sample = None;
     }
 
-    /// Show the look of a take (`Recording` or `Refining`) until `SAMPLE_FOR` after the last call. Only between takes.
-    pub fn preview(&mut self, kind: Kind, now: Instant) {
+    /// Show the look of a take (`Recording` or `Refining`) until `SAMPLE_FOR` after the last call, at `opacity`
+    /// if given. The opacity belongs to the sample: it ends with it, whether or not the setting gets saved. Only between takes.
+    pub fn preview(&mut self, kind: Kind, opacity: Option<u8>, now: Instant) {
         if self.state == PipelineState::Idle {
-            self.sample = Some((kind, now + SAMPLE_FOR));
+            self.sample = Some((kind, now + SAMPLE_FOR, opacity));
         }
     }
 
@@ -438,7 +437,7 @@ impl Model {
 
     /// Drop an expired flash or sample.
     pub fn tick(&mut self, now: Instant) {
-        if self.sample.is_some_and(|(_, t)| t <= now) {
+        if self.sample.is_some_and(|(_, t, _)| t <= now) {
             self.sample = None;
         }
         if self
@@ -454,7 +453,10 @@ impl Model {
     /// When `tick` next has work; `None` means the model needs no timer.
     pub fn deadline(&self) -> Option<Instant> {
         let flash = self.flash.as_ref().and_then(|f| f.until);
-        flash.into_iter().chain(self.sample.map(|(_, t)| t)).min()
+        flash
+            .into_iter()
+            .chain(self.sample.map(|(_, t, _)| t))
+            .min()
     }
 
     /// Move mode: whether the window is in the snap zone (the worker measures it while dragged).
@@ -465,7 +467,10 @@ impl Model {
     pub fn view(&self) -> View {
         let mut v = self.look();
         if v.visible() {
-            let chosen = f64::from(self.opts.opacity) / 100.0;
+            let tried = self.sample.and_then(|(_, _, o)| o);
+            let chosen =
+                f64::from(tried.map_or(self.opts.opacity, |o| self.opts.with_opacity(o).opacity))
+                    / 100.0;
             v.opacity = match (v.style == Style::Card, v.kind == Kind::Idle) {
                 (true, true) => CARD_IDLE_OPACITY,
                 (true, false) => chosen.max(CARD_MIN_OPACITY),
@@ -539,7 +544,7 @@ impl Model {
                 View::build(style, Kind::Move, "Drag to move", "Drag to move", 1, w)
             };
         }
-        if let Some((kind, _)) = self.sample {
+        if let Some((kind, ..)) = self.sample {
             return self.sampled(kind);
         }
         if let Some(f) = &self.flash {
@@ -1404,7 +1409,7 @@ mod tests {
         let ms = Duration::from_millis;
         for o in [COMPACT, DOTS, BARS] {
             let mut m = Model::new(o.with_opacity(30));
-            m.preview(Kind::Recording, t0);
+            m.preview(Kind::Recording, None, t0);
             let v = m.view();
             assert_eq!(v.kind, Kind::Recording, "the look of a take");
             assert!(!v.interactive && v.still, "no frame, no drag");
@@ -1412,7 +1417,7 @@ mod tests {
             assert!((v.opacity - want).abs() < 1e-9, "at the chosen opacity");
             assert_eq!(m.deadline(), Some(t0 + SAMPLE_FOR));
             // Every change moves the end; nothing before it.
-            m.preview(Kind::Recording, t0 + ms(600));
+            m.preview(Kind::Recording, None, t0 + ms(600));
             m.tick(t0 + ms(1500));
             assert_eq!(m.view().kind, Kind::Recording);
             assert_eq!(m.deadline(), Some(t0 + ms(1600)));
@@ -1423,15 +1428,29 @@ mod tests {
     }
 
     #[test]
+    fn a_tried_opacity_goes_with_its_sample() {
+        // The slider moves, the page never saves: the next sample is at the stored opacity again.
+        let t0 = Instant::now();
+        let mut m = Model::new(DOTS.with_opacity(90));
+        m.preview(Kind::Recording, Some(40), t0);
+        assert!((m.view().opacity - 0.4).abs() < 1e-9, "the tried value");
+        m.preview(Kind::Recording, Some(5), t0);
+        assert!((m.view().opacity - 0.2).abs() < 1e-9, "never invisible");
+        m.tick(t0 + SAMPLE_FOR);
+        m.preview(Kind::Recording, None, t0 + SAMPLE_FOR);
+        assert!((m.view().opacity - 0.9).abs() < 1e-9, "the stored value");
+    }
+
+    #[test]
     fn samples_show_live_text_and_pulse_and_who_wins() {
         let t0 = Instant::now();
         for o in [LIVE, DOTS, BARS] {
             let mut m = Model::new(o);
-            m.preview(Kind::Recording, t0);
+            m.preview(Kind::Recording, None, t0);
             let v = m.view();
             assert_eq!((v.kind, v.preview.as_str()), (Kind::Recording, SAMPLE_TEXT));
             assert!(v.lines >= 1 && !v.interactive);
-            m.preview(Kind::Refining, t0);
+            m.preview(Kind::Refining, None, t0);
             assert_eq!(m.view().kind, Kind::Refining);
             assert!(m.view().preview.is_empty());
             // Move mode and a real take win; a sample asked for during a take is ignored.
@@ -1440,12 +1459,12 @@ mod tests {
             m.set_move_mode(false);
             assert_eq!(m.view(), View::hidden(), "move mode ended the sample");
             state(&mut m, PipelineState::Recording, t0);
-            m.preview(Kind::Recording, t0);
+            m.preview(Kind::Recording, None, t0);
             state(&mut m, PipelineState::Idle, t0);
             assert_eq!(m.view(), View::hidden());
         }
         let mut m = Model::new(COMPACT);
-        m.preview(Kind::Recording, t0);
+        m.preview(Kind::Recording, None, t0);
         assert!(m.view().preview.is_empty(), "no live text, no sample line");
     }
 }
