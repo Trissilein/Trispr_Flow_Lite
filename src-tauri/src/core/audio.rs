@@ -10,6 +10,7 @@
 //! commands over a channel. It blocks on the channel: no timer at idle.
 
 use crate::core::settings::MicMode;
+use crate::core::Lock;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -31,6 +32,7 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    #[cfg(test)]
     pub fn new(ring_cap: usize) -> Self {
         Self {
             ring: VecDeque::with_capacity(ring_cap),
@@ -153,7 +155,6 @@ impl Bank {
     }
 
     /// Last input index (absolute) that output `i` reads.
-    #[allow(dead_code)] // module API, used from wave 3 on
     fn last_input(&self, i: usize) -> usize {
         i * self.m / self.l + self.hw
     }
@@ -193,7 +194,6 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
 
 /// The same filter for a running stream (capture tap): outputs are produced
 /// once their input is complete, so chunk borders leave no seams.
-#[allow(dead_code)] // module API, used from wave 3 on
 pub struct StreamResampler {
     bank: Option<Bank>,
     buf: Vec<f32>,
@@ -202,7 +202,6 @@ pub struct StreamResampler {
     next: usize,
 }
 
-#[allow(dead_code)] // module API, used from wave 3 on
 impl StreamResampler {
     pub fn new(from: u32, to: u32) -> Self {
         Self {
@@ -318,40 +317,15 @@ pub struct MicInfo {
 }
 
 /// Device-rate chunks for the tap thread; bounded, dropped when full.
-#[allow(dead_code)] // module API, used from wave 3 on
 const TAP_QUEUE: usize = 64;
 /// Sequence number, device rate and one mono chunk at that rate.
 type RateChunk = (u64, u32, Vec<f32>);
-/// A tap subscriber, the first chunk it wants (older ones are in its
-/// backlog) and its id (for `TapCloser`).
-type Subscriber = (SyncSender<Arc<[f32]>>, u64, u64);
-
-/// Ends one tap subscription: the receiver's blocked `recv` returns at once
-/// (disconnected). Also closes when dropped.
-pub struct TapCloser {
-    shared: std::sync::Weak<Shared>,
-    id: u64,
-}
-
-impl TapCloser {
-    pub fn close(&self) {
-        if let Some(sh) = self.shared.upgrade() {
-            sh.subscribers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|(_, _, id)| *id != self.id);
-        }
-    }
-}
-
-impl Drop for TapCloser {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
+/// A tap subscriber and the first chunk it wants (older ones are in its backlog).
+type Subscriber = (SyncSender<Arc<[f32]>>, u64);
 /// Reserved per take so the callback rarely grows the buffer (30 s).
 const TAKE_RESERVE_S: usize = 30;
 
+#[derive(Default)]
 struct Shared {
     recorder: Mutex<Recorder>,
     rate: AtomicU32,
@@ -372,7 +346,6 @@ struct Shared {
     /// Counts chunks under the recorder lock, so a subscriber can start
     /// exactly where its backlog ends (`tap_take`).
     seq: AtomicU64,
-    next_tap: AtomicU64,
     /// Microphone boost (`mic_gain_db`) and the samples it clipped this take.
     gain_db: AtomicI32,
     clipped: AtomicU64,
@@ -404,7 +377,7 @@ impl Shared {
         }
         let peak = mono.iter().fold(0f32, |m, v| m.max(v.abs()));
         let seq = {
-            let mut r = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
+            let mut r = self.recorder.locked();
             r.push(mono);
             if r.is_recording() || self.metering.load(Ordering::Relaxed) {
                 self.level.store(rms(mono).to_bits(), Ordering::Relaxed);
@@ -427,11 +400,7 @@ impl Shared {
         let rate = self.rate.load(Ordering::Relaxed);
         let open = self.open.load(Ordering::Relaxed);
         MicInfo {
-            device: self
-                .device
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+            device: self.device.locked().clone(),
             rate,
             open,
             silent: open
@@ -457,9 +426,9 @@ fn tap_thread(shared: Arc<Shared>, rx: Receiver<RateChunk>) {
             continue;
         }
         let frame: Arc<[f32]> = Arc::from(out.as_slice());
-        let mut subs = shared.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut subs = shared.subscribers.locked();
         // A full subscriber misses this frame; a dropped receiver leaves.
-        subs.retain(|(s, from, _)| {
+        subs.retain(|(s, from)| {
             seq < *from
                 || !matches!(
                     s.try_send(frame.clone()),
@@ -527,24 +496,8 @@ impl Capture {
     }
 
     fn spawn_with(config: AudioConfig, fed_rate: Option<u32>) -> Arc<Self> {
-        let shared = Arc::new(Shared {
-            recorder: Mutex::new(Recorder::new(0)),
-            rate: AtomicU32::new(fed_rate.unwrap_or(0)),
-            level: AtomicU32::new(0),
-            broken: AtomicBool::new(false),
-            open: AtomicBool::new(false),
-            device: Mutex::new(None),
-            peak: AtomicU32::new(0),
-            frames: AtomicU64::new(0),
-            tapping: AtomicBool::new(false),
-            metering: AtomicBool::new(false),
-            tap_tx: Mutex::new(None),
-            subscribers: Mutex::new(Vec::new()),
-            seq: AtomicU64::new(0),
-            next_tap: AtomicU64::new(1),
-            gain_db: AtomicI32::new(0),
-            clipped: AtomicU64::new(0),
-        });
+        let shared = Arc::new(Shared::default());
+        shared.rate.store(fed_rate.unwrap_or(0), Ordering::Relaxed);
         let (tx, rx) = channel::<Cmd>();
         let s = shared.clone();
         let spawned = std::thread::Builder::new()
@@ -573,7 +526,7 @@ impl Capture {
     }
 
     fn send(&self, cmd: Cmd) {
-        let _ = self.tx.lock().unwrap_or_else(|e| e.into_inner()).send(cmd);
+        let _ = self.tx.locked().send(cmd);
     }
 
     pub fn configure(&self, config: AudioConfig) {
@@ -628,24 +581,8 @@ impl Capture {
     /// take in mode B. The channel holds `capacity` frames; when the receiver
     /// falls behind, new frames are dropped. Dropping the receiver ends the
     /// subscription; without subscribers the callback does no extra work.
-    #[allow(dead_code)] // module API (vad)
     pub fn tap(&self, capacity: usize) -> Receiver<Arc<[f32]>> {
-        self.subscribe(capacity, false).0
-    }
-
-    /// `tap` with a closer: `close()` (or dropping it) disconnects the
-    /// receiver at once, so a thread blocked in `recv` wakes up even when no
-    /// frame will come (mic mode B between takes).
-    #[allow(dead_code)] // module API (vad)
-    pub fn tap_closable(&self, capacity: usize) -> (Receiver<Arc<[f32]>>, TapCloser) {
-        let (rx, id) = self.subscribe(capacity, false);
-        (
-            rx,
-            TapCloser {
-                shared: Arc::downgrade(&self.shared),
-                id,
-            },
-        )
+        self.subscribe(capacity, false)
     }
 
     /// Like `tap`, but the first frame is what the take already holds, in
@@ -653,15 +590,14 @@ impl Capture {
     /// frames follow without a gap or overlap. Called before the take starts
     /// (the `Recording` event comes first), the first frame is the ring: the
     /// part the take will start with. For a live transcript.
-    #[allow(dead_code)] // module API (live_transcript)
     pub fn tap_take(&self, capacity: usize) -> Receiver<Arc<[f32]>> {
-        self.subscribe(capacity, true).0
+        self.subscribe(capacity, true)
     }
 
-    fn subscribe(&self, capacity: usize, backlog: bool) -> (Receiver<Arc<[f32]>>, u64) {
+    fn subscribe(&self, capacity: usize, backlog: bool) -> Receiver<Arc<[f32]>> {
         let (tx, rx) = sync_channel(capacity.max(1));
         {
-            let mut tap_tx = self.shared.tap_tx.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tap_tx = self.shared.tap_tx.locked();
             if tap_tx.is_none() {
                 let (ctx, crx) = sync_channel(TAP_QUEUE);
                 let shared = self.shared.clone();
@@ -676,13 +612,8 @@ impl Capture {
         }
         // Under the recorder lock no chunk can slip between the backlog and
         // the first live chunk (`seq`).
-        let r = self
-            .shared
-            .recorder
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let r = self.shared.recorder.locked();
         let from = self.shared.seq.load(Ordering::Relaxed);
-        let id = self.shared.next_tap.fetch_add(1, Ordering::Relaxed);
         if backlog {
             let held = r.snapshot();
             if !held.is_empty() {
@@ -690,14 +621,10 @@ impl Capture {
                 let _ = tx.try_send(Arc::from(resample(&held, rate, TARGET_RATE)));
             }
         }
-        self.shared
-            .subscribers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((tx, from, id));
+        self.shared.subscribers.locked().push((tx, from));
         self.shared.tapping.store(true, Ordering::Relaxed);
         drop(r);
-        (rx, id)
+        rx
     }
 }
 
@@ -774,10 +701,7 @@ impl Worker {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Recorder> {
-        self.shared
-            .recorder
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.shared.recorder.locked()
     }
 
     fn recording(&self) -> bool {
@@ -832,16 +756,21 @@ impl Worker {
         }
     }
 
+    /// Rate and ring, set before the first buffer can arrive.
+    fn set_rate(&self, rate: u32) {
+        self.shared.rate.store(rate, Ordering::Relaxed);
+        let mut r = self.lock();
+        r.set_ring_capacity(match self.config.mode {
+            MicMode::AlwaysOpen => rate as usize * self.config.preroll_ms as usize / 1000,
+            MicMode::PushToTalk => 0,
+        });
+        r.reserve_take(rate as usize * TAKE_RESERVE_S);
+    }
+
     fn open(&mut self) -> Result<(), String> {
         if self.fed {
-            let rate = self.shared.rate.load(Ordering::Relaxed);
-            let cap = match self.config.mode {
-                MicMode::AlwaysOpen => rate as usize * self.config.preroll_ms as usize / 1000,
-                MicMode::PushToTalk => 0,
-            };
-            self.lock().set_ring_capacity(cap);
-            *self.shared.device.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some("test feed".into());
+            self.set_rate(self.shared.rate.load(Ordering::Relaxed));
+            *self.shared.device.locked() = Some("test feed".into());
             self.shared.open.store(true, Ordering::Relaxed);
             return Ok(());
         }
@@ -853,17 +782,7 @@ impl Worker {
         })?;
         let rate = supported.sample_rate().0;
         let config: cpal::StreamConfig = supported.config();
-        // Rate and ring are set before the first callback can run.
-        self.shared.rate.store(rate, Ordering::Relaxed);
-        let cap = match self.config.mode {
-            MicMode::AlwaysOpen => rate as usize * self.config.preroll_ms as usize / 1000,
-            MicMode::PushToTalk => 0,
-        };
-        {
-            let mut r = self.lock();
-            r.set_ring_capacity(cap);
-            r.reserve_take(rate as usize * TAKE_RESERVE_S);
-        }
+        self.set_rate(rate);
         self.shared.peak.store(0, Ordering::Relaxed);
         self.shared.frames.store(0, Ordering::Relaxed);
         let shared = self.shared.clone();
@@ -892,7 +811,7 @@ impl Worker {
             config.channels,
             self.config.mode
         );
-        *self.shared.device.lock().unwrap_or_else(|e| e.into_inner()) = Some(name);
+        *self.shared.device.locked() = Some(name);
         self.shared.open.store(true, Ordering::Relaxed);
         self.stream = Some(stream);
         Ok(())
@@ -1001,7 +920,7 @@ mod tests {
         let mut r = Recorder::new(4);
         r.push(&[1.0, 2.0, 3.0]);
         r.push(&[4.0, 5.0, 6.0]);
-        assert_eq!(r.ring_len(), 4);
+        assert_eq!(r.ring.len(), 4);
         r.start();
         r.push(&[7.0]);
         assert_eq!(r.finish(), vec![3.0, 4.0, 5.0, 6.0, 7.0]);
@@ -1031,10 +950,10 @@ mod tests {
         r.start();
         r.push(&[1.0; 10]);
         assert_eq!(r.finish().len(), 10);
-        assert_eq!(r.ring_len(), 0);
+        assert_eq!(r.ring.len(), 0);
         r.push(&[2.0; 5]);
         r.set_ring_capacity(2);
-        assert_eq!(r.ring_len(), 2);
+        assert_eq!(r.ring.len(), 2);
     }
 
     #[test]
@@ -1243,26 +1162,6 @@ mod tests {
         cap.shared.push(&mut next.clone());
         let rx2 = cap.tap_take(10);
         assert_eq!(rx2.recv().unwrap().len(), 1120);
-    }
-
-    #[test]
-    fn closing_a_tap_wakes_a_blocked_receiver() {
-        let cap = Capture::spawn(AudioConfig {
-            mode: MicMode::PushToTalk,
-            device: None,
-            preroll_ms: 0,
-        });
-        let (rx, closer) = cap.tap_closable(4);
-        let waiter = std::thread::spawn(move || rx.recv().is_err());
-        std::thread::sleep(Duration::from_millis(100));
-        let t = std::time::Instant::now();
-        closer.close();
-        assert!(waiter.join().unwrap(), "recv ended with disconnected");
-        assert!(t.elapsed() < Duration::from_millis(500));
-        // Dropping the closer closes too.
-        let (rx, closer) = cap.tap_closable(4);
-        drop(closer);
-        assert!(rx.recv().is_err());
     }
 
     #[test]

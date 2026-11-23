@@ -4,6 +4,7 @@
 //! unknown fields are dropped, a broken file is kept as `settings.json.bad`.
 //! Module settings live under `modules.<name>` and are owned by the module.
 
+use crate::core::Lock;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -141,7 +142,6 @@ impl Settings {
     }
 
     /// Typed view of a module's settings (for modules, from wave 2 on); missing or wrong fields take the type's defaults.
-    #[allow(dead_code)]
     pub fn module_config<T: DeserializeOwned + Default + Serialize>(&self, name: &str) -> T {
         match self.modules.get(name) {
             Some(v) => tolerant_from_value(T::default(), v),
@@ -228,7 +228,6 @@ impl SettingsStore {
 
     /// Apply a merge patch strictly: a wrong type is an error, nothing changes.
     /// `validate` sees the candidate before it is stored.
-    #[allow(dead_code)] // used by modules (overlay position, refinement)
     pub fn update(
         &self,
         patch: &Value,
@@ -243,7 +242,7 @@ impl SettingsStore {
 
     /// One writer at a time across `preview` and `commit`.
     pub fn write_lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.writer.lock().unwrap_or_else(|e| e.into_inner())
+        self.writer.locked()
     }
 
     /// The settings a merge patch would give, strictly parsed and normalized.

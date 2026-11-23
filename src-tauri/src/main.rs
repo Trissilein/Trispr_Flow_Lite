@@ -1,4 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// The module API (taps, background requests, take control) is used only by
+// modules; a build without some of them must not warn. The full build does.
+#![cfg_attr(
+    not(all(
+        feature = "overlay",
+        feature = "refinement",
+        feature = "vad",
+        feature = "history",
+        feature = "vocab",
+        feature = "live_transcript",
+        feature = "updater"
+    )),
+    allow(dead_code)
+)]
 
 mod app;
 mod core;

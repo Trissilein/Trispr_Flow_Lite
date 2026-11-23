@@ -34,7 +34,6 @@ pub enum Event {
         at_ms: u64,
     },
     /// Preview text while recording (live transcript module).
-    #[allow(dead_code)] // module API, used from wave 3 on
     Partial {
         text: String,
     },

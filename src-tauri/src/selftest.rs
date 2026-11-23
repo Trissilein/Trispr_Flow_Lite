@@ -20,6 +20,7 @@ use crate::core::pipeline::{
     Action, Deps, Input, Machine, Pipeline, PipelineState, StageKind, TextStages,
 };
 use crate::core::settings::{MicMode, SettingsStore};
+use crate::core::Lock;
 use crate::core::{data_dir, logging, platform, CoreHandles};
 use crate::modules::{self, ModuleContext, Registry};
 use serde_json::{json, Value};
@@ -133,19 +134,11 @@ fn chain(path: &str, kill_engine: bool) -> Result<Value, String> {
     let deterministic = second.as_ref().map(|t| t.text.as_str()) == Ok(transcript.text.as_str());
 
     // The app's state machine: a key held for the length of the WAV.
-    let kind = if registry.visible_stage() {
-        StageKind::Visible
-    } else if registry.has_stage() {
-        StageKind::Silent
-    } else {
-        StageKind::None
-    };
+    let kind = StageKind::of(&*registry);
     let mut machine = Machine::default();
     let mut inputs = VecDeque::from([
-        Input::PttDown { at_ms: 0 },
-        Input::PttUp {
-            at_ms: captured.duration_ms(),
-        },
+        Input::PttDown(0),
+        Input::PttUp(captured.duration_ms()),
         Input::Captured(captured.clone()),
     ]);
     let (mut stages_ms, mut done) = (0.0, None::<Dictation>);
@@ -272,9 +265,7 @@ fn live_chain(path: &str) -> Result<Value, String> {
         bus: bus.clone(),
         stages: registry.clone(),
         paste: Arc::new(move |text: &str| {
-            sink.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(text.to_string());
+            sink.locked().push(text.to_string());
             Ok(None)
         }),
     });
@@ -286,7 +277,7 @@ fn live_chain(path: &str) -> Result<Value, String> {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let log = seen.clone();
     bus.subscribe(move |e| {
-        let mut s = log.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = log.locked();
         match e {
             Event::StateChanged { state } => {
                 if *state == PipelineState::Recording {
@@ -332,8 +323,8 @@ fn live_chain(path: &str) -> Result<Value, String> {
     registry.shutdown_all();
     engine.stop();
 
-    let seen = seen.lock().unwrap_or_else(|p| p.into_inner());
-    let pasted = pasted.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let seen = seen.locked();
+    let pasted = pasted.locked().clone();
     let first = pasted.first().map(|t| t.to_lowercase()).unwrap_or_default();
     let starts_complete = first.starts_with("and so");
     Ok(json!({

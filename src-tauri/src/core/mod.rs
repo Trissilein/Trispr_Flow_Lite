@@ -17,7 +17,19 @@ pub mod settings;
 pub mod window;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// `lock()` that keeps working after a thread panicked while holding the
+/// lock: the data is still usable, and a dictation app must not stop.
+pub trait Lock<T> {
+    fn locked(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T> Lock<T> for Mutex<T> {
+    fn locked(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 /// Core services that modules may use (see `ModuleContext`).
 #[derive(Clone)]

@@ -1,11 +1,8 @@
-//! The dictation state machine, in one place:
+//! The dictation state machine:
 //! Idle -> Recording -> Transcribing -> [Refining] -> Pasting -> Idle.
-//!
-//! `Machine` is pure: inputs in, actions out, fully tested. `Pipeline` runs
-//! it on one thread that blocks on a channel (no timer at idle) and executes
-//! slow actions on short-lived worker threads that report back as inputs.
-//! A worker that cannot be spawned reports its failure as an input too, so
-//! the machine never waits forever.
+//! `Machine` is pure (inputs in, actions out). `Pipeline` runs it on one
+//! thread that blocks on a channel; slow actions run on short-lived workers
+//! that report back as inputs, also when the worker cannot be spawned.
 
 use crate::core::audio::{Capture, Captured};
 use crate::core::cleanup::{self, AudioInfo};
@@ -13,6 +10,7 @@ use crate::core::dictation::{Dictation, RunningStats, StageTrace, Stats};
 use crate::core::engine::{Engine, Transcript};
 use crate::core::events::{Event, EventBus};
 use crate::core::settings::SettingsStore;
+use crate::core::Lock;
 use serde::Serialize;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
@@ -21,9 +19,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Presses shorter than this are accidents and are ignored.
 pub const MIN_HOLD_MS: u64 = 250;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PipelineState {
+    #[default]
     Idle,
     Recording,
     Transcribing,
@@ -31,40 +30,28 @@ pub enum PipelineState {
     Pasting,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Trigger {
+    #[default]
     Ptt,
     Toggle,
     /// Started by a module (VAD) through `Pipeline::start_take`.
     External,
 }
 
+/// The `u64` of key and limit inputs is `Pipeline::now_ms`.
 #[derive(Debug)]
 pub enum Input {
-    PttDown {
-        at_ms: u64,
-    },
-    PttUp {
-        at_ms: u64,
-    },
-    Toggle {
-        at_ms: u64,
-    },
+    PttDown(u64),
+    PttUp(u64),
+    Toggle(u64),
     /// A module starts or ends a take (`Pipeline::start_take`, `stop_take`).
-    #[allow(dead_code)] // module API, used from wave 3 on
-    ExternalStart {
-        at_ms: u64,
-    },
-    #[allow(dead_code)] // module API, used from wave 3 on
-    ExternalStop {
-        at_ms: u64,
-    },
+    ExternalStart(u64),
+    ExternalStop(u64),
     /// Esc, or `Pipeline::cancel_take`: discard the running take.
     Cancel,
     /// The take reached `max_take_s`.
-    TimeLimit {
-        at_ms: u64,
-    },
+    TimeLimit(u64),
     CaptureFailed(String),
     Captured(Captured),
     Transcribed(Result<Transcript, String>),
@@ -77,9 +64,10 @@ pub enum Input {
 }
 
 /// How the text stages of one dictation run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StageKind {
     /// No stage: straight to Pasting.
+    #[default]
     None,
     /// Only quick stages (vocabulary): they run, the state stays Transcribing.
     Silent,
@@ -87,10 +75,13 @@ pub enum StageKind {
     Visible,
 }
 
-impl From<bool> for StageKind {
-    fn from(visible: bool) -> Self {
-        if visible {
+impl StageKind {
+    /// Fixed when a take starts.
+    pub fn of(stages: &dyn TextStages) -> Self {
+        if stages.visible_stage() {
             StageKind::Visible
+        } else if stages.has_stage() {
+            StageKind::Silent
         } else {
             StageKind::None
         }
@@ -104,13 +95,13 @@ impl Input {
     /// Variant name for logs; never the text or audio inside.
     pub fn kind(&self) -> &'static str {
         match self {
-            Input::PttDown { .. } => "PttDown",
-            Input::PttUp { .. } => "PttUp",
-            Input::Toggle { .. } => "Toggle",
-            Input::ExternalStart { .. } => "ExternalStart",
-            Input::ExternalStop { .. } => "ExternalStop",
+            Input::PttDown(_) => "PttDown",
+            Input::PttUp(_) => "PttUp",
+            Input::Toggle(_) => "Toggle",
+            Input::ExternalStart(_) => "ExternalStart",
+            Input::ExternalStop(_) => "ExternalStop",
             Input::Cancel => "Cancel",
-            Input::TimeLimit { .. } => "TimeLimit",
+            Input::TimeLimit(_) => "TimeLimit",
             Input::CaptureFailed(_) => "CaptureFailed",
             Input::Captured(_) => "Captured",
             Input::Transcribed(_) => "Transcribed",
@@ -132,28 +123,30 @@ pub enum Action {
     Publish(Event),
 }
 
-/// Hooks that modules offer to the pipeline. Core does not know which
-/// module answers. New methods always get a default.
+/// What the enabled modules offer the pipeline (the `Registry`); core does
+/// not know which module answers. Defaults: nothing.
 pub trait TextStages: Send + Sync {
-    /// True when an enabled module will transform the text.
-    fn has_stage(&self) -> bool;
-    /// True when one of those stages takes noticeable time (state Refining).
+    /// An enabled module will transform the text.
+    fn has_stage(&self) -> bool {
+        false
+    }
+    /// One of those stages takes noticeable time (state Refining).
     fn visible_stage(&self) -> bool {
         self.has_stage()
     }
-    /// Run all stages; returns the input text when a stage fails or misses its deadline.
-    fn run(&self, text: &str) -> String;
-    /// Like `run`, and says what each stage did (the dictation protocol).
+    /// Run all stages and say what each did; a failed or late stage keeps its input.
     fn run_traced(&self, text: &str) -> (String, Vec<StageTrace>) {
-        (self.run(text), Vec::new())
+        (text.to_string(), Vec::new())
     }
-    /// Prompt for Whisper (vocabulary), joined from enabled modules.
+    #[cfg(test)]
+    fn run(&self, text: &str) -> String {
+        self.run_traced(text).0
+    }
+    /// Whisper's prompt (vocabulary), joined from enabled modules.
     fn engine_prompt(&self) -> Option<String> {
         None
     }
-    /// A path an enabled module provides for `key` (`engine_dir`,
-    /// `model_path`, or a module setting such as
-    /// `modules.refinement.model_path`).
+    /// A path an enabled module provides for `key`.
     fn resolve_path(&self, _key: &str) -> Option<std::path::PathBuf> {
         None
     }
@@ -166,7 +159,7 @@ fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Machine {
     pub state: PipelineState,
     trigger: Trigger,
@@ -179,23 +172,6 @@ pub struct Machine {
     /// The protocol of the running take, sent as `dictation_done` at its end.
     take: Dictation,
     stats: RunningStats,
-}
-
-impl Default for Machine {
-    fn default() -> Self {
-        Self {
-            state: PipelineState::Idle,
-            trigger: Trigger::Ptt,
-            pressed_at: 0,
-            peak_rms: 0.0,
-            voiced_ms: 0,
-            id: 0,
-            pasted_chars: 0,
-            stage: StageKind::None,
-            take: Dictation::default(),
-            stats: RunningStats::default(),
-        }
-    }
 }
 
 impl Machine {
@@ -237,24 +213,22 @@ impl Machine {
         use Trigger as T;
         let mut out = Vec::new();
         match (self.state, input) {
-            (S::Idle, Input::PttDown { at_ms }) => self.begin(T::Ptt, at_ms, with_stage, &mut out),
-            (S::Idle, Input::Toggle { at_ms }) => {
-                self.begin(T::Toggle, at_ms, with_stage, &mut out)
-            }
-            (S::Idle, Input::ExternalStart { at_ms }) => {
+            (S::Idle, Input::PttDown(at_ms)) => self.begin(T::Ptt, at_ms, with_stage, &mut out),
+            (S::Idle, Input::Toggle(at_ms)) => self.begin(T::Toggle, at_ms, with_stage, &mut out),
+            (S::Idle, Input::ExternalStart(at_ms)) => {
                 self.begin(T::External, at_ms, with_stage, &mut out)
             }
-            (S::Recording, Input::PttUp { at_ms }) if self.trigger == T::Ptt => {
+            (S::Recording, Input::PttUp(at_ms)) if self.trigger == T::Ptt => {
                 self.end(at_ms, &mut out)
             }
             // The toggle key also ends a take a module started (hands-free).
-            (S::Recording, Input::Toggle { at_ms }) if self.trigger != T::Ptt => {
+            (S::Recording, Input::Toggle(at_ms)) if self.trigger != T::Ptt => {
                 self.end(at_ms, &mut out)
             }
-            (S::Recording, Input::ExternalStop { at_ms }) if self.trigger != T::Ptt => {
+            (S::Recording, Input::ExternalStop(at_ms)) if self.trigger != T::Ptt => {
                 self.end(at_ms, &mut out)
             }
-            (S::Recording, Input::TimeLimit { at_ms }) => {
+            (S::Recording, Input::TimeLimit(at_ms)) => {
                 log::info!("pipeline: take reached the time limit");
                 self.end(at_ms, &mut out)
             }
@@ -414,13 +388,12 @@ impl Pipeline {
                 let mut machine = Machine::default();
                 while let Ok(input) = rx.recv() {
                     let with_stage = match machine.state {
-                        PipelineState::Idle if deps.stages.visible_stage() => StageKind::Visible,
-                        PipelineState::Idle if deps.stages.has_stage() => StageKind::Silent,
+                        PipelineState::Idle => StageKind::of(&*deps.stages),
                         _ => StageKind::None,
                     };
                     for action in machine.on(input, with_stage) {
                         if let Action::Publish(Event::DictationDone(d)) = &action {
-                            *stats.lock().unwrap_or_else(|e| e.into_inner()) = d.stats.clone();
+                            *stats.locked() = d.stats.clone();
                         }
                         execute(action, &deps, &tx, &state, epoch);
                     }
@@ -437,38 +410,26 @@ impl Pipeline {
     }
 
     pub fn send(&self, input: Input) {
-        let _ = self
-            .tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .send(input);
+        let _ = self.tx.locked().send(input);
     }
 
     pub fn state(&self) -> PipelineState {
-        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+        *self.state.locked()
     }
 
     /// Counters and running averages of this app run.
     pub fn stats(&self) -> Stats {
-        self.stats.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.stats.locked().clone()
     }
 
-    /// For modules (VAD): start a take as if the toggle key was pressed.
-    /// Ignored unless the pipeline is idle.
-    #[allow(dead_code)] // module API, used from wave 3 on
+    /// For modules (VAD): like the toggle key; ignored unless idle.
     pub fn start_take(&self) {
-        self.send(Input::ExternalStart {
-            at_ms: self.now_ms(),
-        });
+        self.send(Input::ExternalStart(self.now_ms()));
     }
 
-    /// End a take started by `start_take` or the toggle key; it is transcribed
-    /// and pasted. A push-to-talk take ends only with its key.
-    #[allow(dead_code)] // module API, used from wave 3 on
+    /// End a take started by `start_take` or the toggle key (never push-to-talk).
     pub fn stop_take(&self) {
-        self.send(Input::ExternalStop {
-            at_ms: self.now_ms(),
-        });
+        self.send(Input::ExternalStop(self.now_ms()));
     }
 
     /// Discard the running take (also bound to Esc while recording).
@@ -528,10 +489,10 @@ fn execute(
                 (d.capture.clone(), d.bus.clone(), state.clone(), tx.clone());
             let started = Instant::now();
             let level = move || {
-                while *st.lock().unwrap_or_else(|e| e.into_inner()) == PipelineState::Recording {
+                while *st.locked() == PipelineState::Recording {
                     if started.elapsed() >= limit {
                         let at_ms = epoch.elapsed().as_millis() as u64;
-                        let _ = tx2.send(Input::TimeLimit { at_ms });
+                        let _ = tx2.send(Input::TimeLimit(at_ms));
                         return;
                     }
                     bus.publish(Event::Level {
@@ -595,7 +556,7 @@ fn execute(
         }
         Action::Publish(event) => {
             if let Event::StateChanged { state: s } = &event {
-                *state.lock().unwrap_or_else(|e| e.into_inner()) = *s;
+                *state.locked() = *s;
             }
             if let Event::Error { stage, message } = &event {
                 log::warn!("pipeline: {stage} failed: {message}");
@@ -609,6 +570,17 @@ fn execute(
 mod tests {
     use super::*;
     use PipelineState as S;
+
+    /// Tests say `true` for a visible stage, `false` for none.
+    impl From<bool> for StageKind {
+        fn from(visible: bool) -> Self {
+            if visible {
+                StageKind::Visible
+            } else {
+                StageKind::None
+            }
+        }
+    }
 
     const JFK: &str = " And so, my fellow Americans, ask not what your country can do for you.";
 
@@ -665,8 +637,8 @@ mod tests {
 
     /// Drive a full push-to-talk dictation; returns all actions.
     fn ptt_run(m: &mut Machine, stage: bool, text: &str) -> Vec<Action> {
-        let mut all = m.on(Input::PttDown { at_ms: 0 }, stage);
-        all.extend(m.on(Input::PttUp { at_ms: 2000 }, stage));
+        let mut all = m.on(Input::PttDown(0), stage);
+        all.extend(m.on(Input::PttUp(2000), stage));
         all.extend(m.on(Input::Captured(loud(16)), stage));
         all.extend(m.on(Input::Transcribed(Ok(tr(text))), stage));
         all
@@ -730,8 +702,8 @@ mod tests {
     #[test]
     fn stage_flag_is_fixed_at_start() {
         let mut m = Machine::default();
-        m.on(Input::PttDown { at_ms: 0 }, false);
-        m.on(Input::PttUp { at_ms: 1000 }, true);
+        m.on(Input::PttDown(0), false);
+        m.on(Input::PttUp(1000), true);
         m.on(Input::Captured(loud(1)), true);
         m.on(Input::Transcribed(Ok(tr(JFK))), true);
         assert_eq!(m.state, S::Pasting);
@@ -740,13 +712,8 @@ mod tests {
     #[test]
     fn short_press_is_cancelled() {
         let mut m = Machine::default();
-        m.on(Input::PttDown { at_ms: 100 }, false);
-        let a = m.on(
-            Input::PttUp {
-                at_ms: 100 + MIN_HOLD_MS - 1,
-            },
-            false,
-        );
+        m.on(Input::PttDown(100), false);
+        let a = m.on(Input::PttUp(100 + MIN_HOLD_MS - 1), false);
         assert!(a.contains(&Action::CancelCapture));
         assert!(a.contains(&Action::Publish(Event::Dropped {
             reason: "too_short".into()
@@ -757,11 +724,11 @@ mod tests {
     #[test]
     fn toggle_starts_and_stops() {
         let mut m = Machine::default();
-        m.on(Input::Toggle { at_ms: 0 }, false);
+        m.on(Input::Toggle(0), false);
         assert_eq!(m.state, S::Recording);
         // PTT release does not end a toggle take.
-        assert!(m.on(Input::PttUp { at_ms: 500 }, false).is_empty());
-        let a = m.on(Input::Toggle { at_ms: 5000 }, false);
+        assert!(m.on(Input::PttUp(500), false).is_empty());
+        let a = m.on(Input::Toggle(5000), false);
         assert!(a.contains(&Action::FinishCapture));
         assert_eq!(m.state, S::Transcribing);
     }
@@ -769,20 +736,20 @@ mod tests {
     #[test]
     fn toggle_does_not_end_ptt_take() {
         let mut m = Machine::default();
-        m.on(Input::PttDown { at_ms: 0 }, false);
-        assert!(m.on(Input::Toggle { at_ms: 500 }, false).is_empty());
+        m.on(Input::PttDown(0), false);
+        assert!(m.on(Input::Toggle(500), false).is_empty());
         assert_eq!(m.state, S::Recording);
     }
 
     #[test]
     fn presses_while_busy_are_ignored() {
         let mut m = Machine::default();
-        m.on(Input::PttDown { at_ms: 0 }, false);
-        m.on(Input::PttUp { at_ms: 1000 }, false);
+        m.on(Input::PttDown(0), false);
+        m.on(Input::PttUp(1000), false);
         for input in [
-            Input::PttDown { at_ms: 1100 },
-            Input::Toggle { at_ms: 1200 },
-            Input::PttUp { at_ms: 1300 },
+            Input::PttDown(1100),
+            Input::Toggle(1200),
+            Input::PttUp(1300),
         ] {
             assert!(m.on(input, false).is_empty());
         }
@@ -792,7 +759,7 @@ mod tests {
     #[test]
     fn release_without_press_is_ignored() {
         let mut m = Machine::default();
-        assert!(m.on(Input::PttUp { at_ms: 10 }, false).is_empty());
+        assert!(m.on(Input::PttUp(10), false).is_empty());
         assert!(m.on(Input::Pasted(Ok(None)), false).is_empty());
         assert_eq!(m.state, S::Idle);
     }
@@ -800,8 +767,8 @@ mod tests {
     #[test]
     fn engine_error_returns_to_idle() {
         let mut m = Machine::default();
-        m.on(Input::PttDown { at_ms: 0 }, false);
-        m.on(Input::PttUp { at_ms: 1000 }, false);
+        m.on(Input::PttDown(0), false);
+        m.on(Input::PttUp(1000), false);
         m.on(Input::Captured(loud(1)), false);
         let a = m.on(Input::Transcribed(Err("no engine".into())), false);
         assert!(a.contains(&Action::Publish(Event::Error {
@@ -814,11 +781,11 @@ mod tests {
     #[test]
     fn microphone_error_returns_to_idle() {
         let mut m = Machine::default();
-        m.on(Input::PttDown { at_ms: 0 }, false);
+        m.on(Input::PttDown(0), false);
         m.on(Input::CaptureFailed("no mic".into()), false);
         assert_eq!(m.state, S::Idle);
         // Next press works again.
-        m.on(Input::PttDown { at_ms: 10 }, false);
+        m.on(Input::PttDown(10), false);
         assert_eq!(m.state, S::Recording);
     }
 
@@ -833,8 +800,8 @@ mod tests {
     #[test]
     fn hallucination_is_dropped_not_pasted() {
         let mut m = Machine::default();
-        m.on(Input::PttDown { at_ms: 0 }, false);
-        m.on(Input::PttUp { at_ms: 600 }, false);
+        m.on(Input::PttDown(0), false);
+        m.on(Input::PttUp(600), false);
         m.on(Input::Captured(loud(1)), false);
         let a = m.on(Input::Transcribed(Ok(tr(" Thank you."))), false);
         assert!(a.contains(&Action::Publish(Event::Dropped {
@@ -847,8 +814,8 @@ mod tests {
     #[test]
     fn silence_is_dropped() {
         let mut m = Machine::default();
-        m.on(Input::PttDown { at_ms: 0 }, false);
-        m.on(Input::PttUp { at_ms: 3000 }, false);
+        m.on(Input::PttDown(0), false);
+        m.on(Input::PttUp(3000), false);
         m.on(
             Input::Captured(Captured {
                 samples: vec![0.0; 10],
@@ -866,7 +833,7 @@ mod tests {
     #[test]
     fn cancel_discards_the_take() {
         let mut m = Machine::default();
-        m.on(Input::PttDown { at_ms: 0 }, false);
+        m.on(Input::PttDown(0), false);
         let a = m.on(Input::Cancel, false);
         assert!(a.contains(&Action::CancelCapture));
         assert!(a.contains(&Action::Publish(Event::Dropped {
@@ -880,8 +847,8 @@ mod tests {
     #[test]
     fn time_limit_ends_any_take() {
         let mut m = Machine::default();
-        m.on(Input::Toggle { at_ms: 0 }, false);
-        let a = m.on(Input::TimeLimit { at_ms: 300_000 }, false);
+        m.on(Input::Toggle(0), false);
+        let a = m.on(Input::TimeLimit(300_000), false);
         assert!(a.contains(&Action::FinishCapture));
         assert_eq!(m.state, S::Transcribing);
     }
@@ -889,17 +856,17 @@ mod tests {
     #[test]
     fn external_take_for_modules() {
         let mut m = Machine::default();
-        m.on(Input::ExternalStart { at_ms: 0 }, false);
+        m.on(Input::ExternalStart(0), false);
         assert_eq!(m.state, S::Recording);
         // The PTT key does not end it, the module or the toggle does.
-        assert!(m.on(Input::PttUp { at_ms: 900 }, false).is_empty());
-        m.on(Input::ExternalStop { at_ms: 1000 }, false);
+        assert!(m.on(Input::PttUp(900), false).is_empty());
+        m.on(Input::ExternalStop(1000), false);
         assert_eq!(m.state, S::Transcribing);
         // A module cannot end a push-to-talk take.
         let mut m = Machine::default();
-        m.on(Input::PttDown { at_ms: 0 }, false);
-        assert!(m.on(Input::ExternalStop { at_ms: 1000 }, false).is_empty());
-        assert!(m.on(Input::ExternalStart { at_ms: 1000 }, false).is_empty());
+        m.on(Input::PttDown(0), false);
+        assert!(m.on(Input::ExternalStop(1000), false).is_empty());
+        assert!(m.on(Input::ExternalStart(1000), false).is_empty());
     }
 
     #[test]
@@ -938,8 +905,8 @@ mod tests {
     #[test]
     fn silent_stage_runs_without_refining_state() {
         let mut m = Machine::default();
-        let mut a = m.on(Input::PttDown { at_ms: 0 }, StageKind::Silent);
-        a.extend(m.on(Input::PttUp { at_ms: 2000 }, StageKind::None));
+        let mut a = m.on(Input::PttDown(0), StageKind::Silent);
+        a.extend(m.on(Input::PttUp(2000), StageKind::None));
         a.extend(m.on(Input::Captured(loud(16)), StageKind::None));
         a.extend(m.on(Input::Transcribed(Ok(tr(JFK))), StageKind::None));
         assert!(a.contains(&Action::Refine(JFK.trim().into())));
@@ -962,8 +929,8 @@ mod tests {
     #[test]
     fn refined_without_stage_is_ignored() {
         let mut m = Machine::default();
-        m.on(Input::PttDown { at_ms: 0 }, false);
-        m.on(Input::PttUp { at_ms: 2000 }, false);
+        m.on(Input::PttDown(0), false);
+        m.on(Input::PttUp(2000), false);
         assert!(m.on(Input::Refined("x".into(), vec![]), false).is_empty());
         assert_eq!(m.state, S::Transcribing);
     }
@@ -971,8 +938,8 @@ mod tests {
     #[test]
     fn toggle_key_ends_a_module_take() {
         let mut m = Machine::default();
-        m.on(Input::ExternalStart { at_ms: 0 }, false);
-        let a = m.on(Input::Toggle { at_ms: 1500 }, false);
+        m.on(Input::ExternalStart(0), false);
+        let a = m.on(Input::Toggle(1500), false);
         assert!(a.contains(&Action::FinishCapture));
         assert_eq!(m.state, S::Transcribing);
     }
@@ -995,12 +962,7 @@ mod tests {
             );
             m.on(Input::Transcribed(Ok(tr(text))), false)
         };
-        let ext = || {
-            (
-                Input::ExternalStart { at_ms: 0 },
-                Input::ExternalStop { at_ms: 3400 },
-            )
-        };
+        let ext = || (Input::ExternalStart(0), Input::ExternalStop(3400));
         let dropped = |a: &[Action]| {
             a.iter()
                 .any(|x| matches!(x, Action::Publish(Event::Dropped { .. })))
@@ -1016,8 +978,8 @@ mod tests {
         assert!(!dropped(&run(s, e, 1500, " Thank you.")));
         // Push-to-talk unchanged: a 3.4 s hold keeps "You".
         assert!(!dropped(&run(
-            Input::PttDown { at_ms: 0 },
-            Input::PttUp { at_ms: 3400 },
+            Input::PttDown(0),
+            Input::PttUp(3400),
             90,
             " You"
         )));
@@ -1142,7 +1104,7 @@ mod tests {
     #[test]
     fn protocol_cancel_by_esc() {
         let mut m = Machine::default();
-        let mut a = m.on(Input::PttDown { at_ms: 0 }, true);
+        let mut a = m.on(Input::PttDown(0), true);
         a.extend(m.on(Input::Cancel, true));
         let d = done(&a);
         assert_eq!((d.outcome, d.reason.as_deref()), ("cancelled", None));
@@ -1156,8 +1118,8 @@ mod tests {
     #[test]
     fn protocol_dropped_as_silence_keeps_what_whisper_said() {
         let mut m = Machine::default();
-        let mut a = m.on(Input::PttDown { at_ms: 0 }, false);
-        a.extend(m.on(Input::PttUp { at_ms: 3000 }, false));
+        let mut a = m.on(Input::PttDown(0), false);
+        a.extend(m.on(Input::PttUp(3000), false));
         a.extend(m.on(
             Input::Captured(Captured {
                 samples: vec![0.0; 10],
@@ -1177,8 +1139,8 @@ mod tests {
         assert_eq!(d.transcribe_ms, Some(120));
         // Too short: nothing transcribed.
         let mut m = Machine::default();
-        let mut a = m.on(Input::PttDown { at_ms: 0 }, false);
-        a.extend(m.on(Input::PttUp { at_ms: 100 }, false));
+        let mut a = m.on(Input::PttDown(0), false);
+        a.extend(m.on(Input::PttUp(100), false));
         let d = done(&a);
         assert_eq!(
             (d.outcome, d.reason.as_deref()),
@@ -1189,8 +1151,8 @@ mod tests {
     #[test]
     fn protocol_counts_engine_restarts() {
         let mut m = Machine::default();
-        m.on(Input::PttDown { at_ms: 0 }, false);
-        m.on(Input::PttUp { at_ms: 2000 }, false);
+        m.on(Input::PttDown(0), false);
+        m.on(Input::PttUp(2000), false);
         m.on(Input::Captured(loud(16)), false);
         m.on(Input::EngineRestarted, false);
         let mut a = m.on(Input::Transcribed(Ok(tr(JFK))), false);
@@ -1199,8 +1161,8 @@ mod tests {
         assert_eq!((d.outcome, d.engine_restarts), ("pasted", 1));
         assert_eq!(d.stats.engine_restarts, 1);
         // A restart that did not help: failed, still counted.
-        m.on(Input::PttDown { at_ms: 3000 }, false);
-        m.on(Input::PttUp { at_ms: 5000 }, false);
+        m.on(Input::PttDown(3000), false);
+        m.on(Input::PttUp(5000), false);
         m.on(Input::Captured(loud(16)), false);
         m.on(Input::EngineRestarted, false);
         let d = done(&m.on(Input::Transcribed(Err("engine gone".into())), false));
@@ -1213,8 +1175,8 @@ mod tests {
     #[test]
     fn protocol_failure_names_the_stage_and_counts() {
         let mut m = Machine::default();
-        m.on(Input::PttDown { at_ms: 0 }, false);
-        m.on(Input::PttUp { at_ms: 1000 }, false);
+        m.on(Input::PttDown(0), false);
+        m.on(Input::PttUp(1000), false);
         m.on(Input::Captured(loud(1)), false);
         let d = done(&m.on(Input::Transcribed(Err("no engine".into())), false));
         assert_eq!(d.outcome, "failed");

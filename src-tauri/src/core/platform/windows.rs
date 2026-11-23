@@ -373,7 +373,6 @@ pub fn foreground_window() -> Option<isize> {
 /// Mouse cursor position in physical pixels (virtual screen). One Win32
 /// call on the calling thread; Tauri's `cursor_position` goes through the
 /// main thread and cost 13 times the CPU cycles (overlay measurement).
-#[allow(dead_code)] // module API (overlay)
 pub fn cursor_position() -> Option<(i32, i32)> {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;

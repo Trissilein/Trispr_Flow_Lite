@@ -8,6 +8,7 @@ use crate::core::events::{Event, EventBus, FRONTEND_EVENT};
 use crate::core::hotkey::{self, FieldError, HotkeyEvent, PluginHost};
 use crate::core::pipeline::{Deps, Input, Pipeline, PipelineState};
 use crate::core::settings::{Settings, SettingsStore};
+use crate::core::Lock;
 use crate::core::{data_dir, logging, paste, platform, window, CoreHandles};
 use crate::modules::{self, ModuleContext, ModuleInfo, ModuleTech, Registry, TrayItem};
 use serde::Serialize;
@@ -123,10 +124,9 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> Result<(), Box<dyn std::error::E
     bus.subscribe(move |e| {
         match e {
             Event::Error { stage, message } => {
-                *errors.lock().unwrap_or_else(|p| p.into_inner()) =
-                    Some(format!("{stage}: {message}"))
+                *errors.locked() = Some(format!("{stage}: {message}"))
             }
-            Event::Pasted { .. } => *errors.lock().unwrap_or_else(|p| p.into_inner()) = None,
+            Event::Pasted { .. } => *errors.locked() = None,
             _ => {}
         }
         let _ = handle.emit(FRONTEND_EVENT, e);
@@ -213,9 +213,9 @@ fn register_hotkeys(
     let sink = move |e: HotkeyEvent| {
         let at_ms = pipeline.now_ms();
         pipeline.send(match e {
-            HotkeyEvent::PttDown => Input::PttDown { at_ms },
-            HotkeyEvent::PttUp => Input::PttUp { at_ms },
-            HotkeyEvent::Toggle => Input::Toggle { at_ms },
+            HotkeyEvent::PttDown => Input::PttDown(at_ms),
+            HotkeyEvent::PttUp => Input::PttUp(at_ms),
+            HotkeyEvent::Toggle => Input::Toggle(at_ms),
         });
     };
     let host = PluginHost {
@@ -329,12 +329,7 @@ fn setup_tray(
                 let picked = id
                     .strip_prefix("module:")
                     .and_then(|i| i.parse::<usize>().ok())
-                    .and_then(|i| {
-                        its.lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .get(i)
-                            .cloned()
-                    });
+                    .and_then(|i| its.locked().get(i).cloned());
                 if let Some((module, item)) = picked {
                     let reg = reg.clone();
                     // Module code never runs on the main thread.
@@ -373,7 +368,7 @@ fn setup_tray(
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_default();
             let _ = status.set_text(format!("Status: {label}"));
-            let tip = match errors.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            let tip = match errors.locked().as_ref() {
                 Some(err) if *state == PipelineState::Idle => format!("Trispr Flow Lite: {err}"),
                 _ => format!("Trispr Flow Lite: {label}"),
             };
@@ -396,7 +391,7 @@ fn setup_tray(
                 .name("tray-menu".into())
                 .spawn(move || match build_menu(&handle, &status, &reg) {
                     Ok((menu, new_items)) => {
-                        *items.lock().unwrap_or_else(|p| p.into_inner()) = new_items;
+                        *items.locked() = new_items;
                         let _ = tray.set_menu(Some(menu));
                     }
                     Err(e) => log::warn!("tray: menu not rebuilt: {e}"),
@@ -561,11 +556,7 @@ fn get_status(core: State<'_, Arc<Core>>) -> Status {
         version: env!("CARGO_PKG_VERSION"),
         state: core.pipeline.state(),
         engine_running: core.engine.is_running(),
-        last_error: core
-            .last_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone(),
+        last_error: core.last_error.locked().clone(),
         data_dir: crate::core::paths::normalize(&core.data_dir)
             .display()
             .to_string(),

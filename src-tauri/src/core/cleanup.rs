@@ -20,86 +20,18 @@ pub const SILENCE_RMS: f32 = 0.012; // about -38 dBFS
 pub const SILENCE_MAX_WORDS: usize = 2;
 pub const SILENCE_MAX_CHARS: usize = 12;
 
-/// Whisper writes these on short noise. Dropped only on short takes.
-const SHORT_HALLUCINATIONS: &[&str] = &[
-    "uh",
-    "um",
-    "hmm",
-    "huh",
-    "ah",
-    "oh",
-    "uh huh",
-    "yes",
-    "no",
-    "okay",
-    "ok",
-    "yeah",
-    "right",
-    "sure",
-    "fine",
-    "good",
-    "great",
-    "nice",
-    "wow",
-    "cool",
-    "really",
-    "exactly",
-    "absolutely",
-    "definitely",
-    "correct",
-    "true",
-    "hey",
-    "hi",
-    "hello",
-    "bye",
-    "goodbye",
-    "welcome",
-    "please",
-    "wait",
-    "sorry",
-    "you",
-    "thank you",
-    "thanks",
-    "all right",
-    "alright",
-    "oh no",
-    "oh yeah",
-    "oh well",
-    "oh wow",
-    "oh my",
-    "come on",
-    "go on",
-    "hold on",
-    "i see",
-    "me too",
-    "of course",
-    "no no",
-    "yes yes",
-    "good job",
-    "well done",
-    "no problem",
-    "no worries",
-    "for sure",
-    "see ya",
-    "take care",
-    "good luck",
-    "good night",
-    "good morning",
-    "thats right",
-    "youre right",
-    "youre welcome",
-    "not bad",
-];
+/// Whisper writes these on short noise (`|`-separated). Dropped only on short takes.
+const SHORT_HALLUCINATIONS: &str = "uh|um|hmm|huh|ah|oh|uh huh|yes|no|okay|ok|yeah|right|sure|\
+    fine|good|great|nice|wow|cool|really|exactly|absolutely|definitely|correct|true|hey|hi|\
+    hello|bye|goodbye|welcome|please|wait|sorry|you|thank you|thanks|all right|alright|oh no|\
+    oh yeah|oh well|oh wow|oh my|come on|go on|hold on|i see|me too|of course|no no|yes yes|\
+    good job|well done|no problem|no worries|for sure|see ya|take care|good luck|good night|\
+    good morning|thats right|youre right|youre welcome|not bad";
 
 /// Training-data credits Whisper invents on silence. Never real dictation.
-const ALWAYS_HALLUCINATIONS: &[&str] = &[
-    "thanks for watching",
-    "thank you for watching",
-    "vielen dank fürs zuschauen",
-    "untertitel der amaraorgcommunity",
-    "untertitel im auftrag des zdf für funk 2017",
-    "untertitel im auftrag des zdf 2017",
-];
+const ALWAYS_HALLUCINATIONS: &str = "thanks for watching|thank you for watching|\
+    vielen dank fürs zuschauen|untertitel der amaraorgcommunity|\
+    untertitel im auftrag des zdf für funk 2017|untertitel im auftrag des zdf 2017";
 
 /// Clean one transcript. Pure; safe on any input.
 pub fn clean(raw: &str) -> String {
@@ -171,10 +103,11 @@ pub fn drop_reason(text: &str, audio: AudioInfo) -> Option<&'static str> {
     if n.is_empty() {
         return Some("empty");
     }
-    if ALWAYS_HALLUCINATIONS.contains(&n.as_str()) {
+    if ALWAYS_HALLUCINATIONS.split('|').any(|h| h == n) {
         return Some("hallucination");
     }
-    if SHORT_HALLUCINATIONS.contains(&n.as_str()) && audio.held_ms <= HALLUCINATION_MAX_DURATION_MS
+    if SHORT_HALLUCINATIONS.split('|').any(|h| h == n)
+        && audio.held_ms <= HALLUCINATION_MAX_DURATION_MS
     {
         return Some("hallucination");
     }
@@ -266,5 +199,20 @@ mod tests {
         assert_eq!(drop_reason("Tschüss.", quiet), Some("silence"));
         assert_eq!(drop_reason("Das ist ein ganzer Satz.", quiet), None);
         assert_eq!(drop_reason("Tschüss.", LOUD), None);
+    }
+
+    /// The phrase lists are one string each: 67 and 6 clean entries.
+    #[test]
+    fn phrase_lists_split_cleanly() {
+        let short: Vec<&str> = SHORT_HALLUCINATIONS.split('|').collect();
+        let always: Vec<&str> = ALWAYS_HALLUCINATIONS.split('|').collect();
+        assert_eq!((short.len(), always.len()), (67, 6));
+        for p in short.iter().chain(&always) {
+            assert!(
+                !p.is_empty() && p.trim() == *p && !p.contains("  "),
+                "{p:?}"
+            );
+            assert_eq!(normalize(p), *p, "{p:?}");
+        }
     }
 }

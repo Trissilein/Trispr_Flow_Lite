@@ -10,6 +10,7 @@
 //!   clipboard first). The dictated text then stays on the clipboard.
 
 use crate::core::platform::{self, ClipboardSnapshot};
+use crate::core::Lock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -72,7 +73,7 @@ impl<C: Clip> Paster<C> {
     }
 
     fn pending(&self) -> std::sync::MutexGuard<'_, Option<(u64, ClipboardSnapshot)>> {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+        self.pending.locked()
     }
 
     /// Returns the window the text went to, if known.

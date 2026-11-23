@@ -21,6 +21,7 @@ use crate::core::events::{Event, EventBus};
 use crate::core::pipeline::TextStages;
 use crate::core::platform;
 use crate::core::settings::Settings;
+use crate::core::Lock;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -126,7 +127,6 @@ pub fn resolve_paths_with(s: &Settings, hooks: Option<&Arc<dyn TextStages>>) -> 
 }
 
 /// Without module answers: env, settings, development default.
-#[allow(dead_code)] // used by the updater module and tests
 pub fn resolve_paths(s: &Settings) -> EnginePaths {
     resolve_paths_with(s, None)
 }
@@ -291,7 +291,7 @@ impl Engine {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.locked()
     }
 
     /// Paths with the answers of enabled modules (installed components).
@@ -322,7 +322,6 @@ impl Engine {
     }
 
     /// No request in flight (or not running). For the updater: swap only then.
-    #[allow(dead_code)] // module API, used from wave 3 on
     pub fn is_idle(&self) -> bool {
         let g = self.lock();
         g.phase != Phase::Running || (g.busy == 0 && !g.background)
@@ -645,7 +644,6 @@ impl Engine {
     /// background request is in flight. A dictation that arrives during a
     /// background request waits for at most that one request. A failure is
     /// returned as it is: it never restarts the engine.
-    #[allow(dead_code)] // module API, used from wave 3 on
     pub fn transcribe_background(
         &self,
         settings: &Settings,
@@ -1031,12 +1029,6 @@ mod tests {
         }
         struct Answer(PathBuf);
         impl TextStages for Answer {
-            fn has_stage(&self) -> bool {
-                false
-            }
-            fn run(&self, t: &str) -> String {
-                t.into()
-            }
             fn resolve_path(&self, key: &str) -> Option<PathBuf> {
                 (key == KEY_MODEL_PATH).then(|| self.0.clone())
             }

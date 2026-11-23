@@ -1,15 +1,8 @@
-//! Optional features. Each module is a Cargo feature AND has a run-time
-//! `modules.<name>.enabled` setting. Core talks to modules only through
-//! events, `TextStages`, `module_call` and the handles in `ModuleContext`;
-//! it never names one.
-//!
-//! Isolation (Codex review W1): every enabled module gets its own event
-//! thread with a bounded queue, so a slow `on_event` never blocks the
-//! pipeline. A text stage runs at most once at a time per module, and three
-//! missed deadlines in a row skip the stage for the next three dictations.
-//!
-//! Add a module: create `modules/<name>/mod.rs`, add the feature in
-//! Cargo.toml and one `#[cfg]` line in `all()`. Remove: the reverse.
+//! Optional features: a Cargo feature plus a `modules.<name>.enabled`
+//! setting each. Core reaches them only through events, `TextStages`,
+//! `module_call` and `ModuleContext`; it never names one. Each enabled
+//! module has its own event thread with a bounded queue; a text stage runs
+//! once at a time, and three missed deadlines skip it for three dictations.
 
 #[cfg(feature = "history")]
 pub mod history;
@@ -31,6 +24,7 @@ use crate::core::engine::Engine;
 use crate::core::events::{Event, EventBus};
 use crate::core::pipeline::{Pipeline, TextStages};
 use crate::core::settings::SettingsStore;
+use crate::core::Lock;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -51,7 +45,6 @@ const SHUTDOWN_FLUSH: Duration = Duration::from_millis(1500);
 
 /// What a module may use. `app` is `None` in the headless self-test.
 #[derive(Clone)]
-#[allow(dead_code)] // `app` and `data_dir` are unused when no module is compiled in
 pub struct ModuleContext {
     pub app: Option<tauri::AppHandle>,
     pub settings: Arc<SettingsStore>,
@@ -59,32 +52,26 @@ pub struct ModuleContext {
     pub data_dir: PathBuf,
 }
 
-/// Core services. `None` in unit tests and the self-test.
-#[allow(dead_code)] // used by modules from wave 3 on
+/// The core services are `None` in unit tests and the plain self-test.
 impl ModuleContext {
-    /// Start, stop or cancel a take; read the pipeline state.
     pub fn pipeline(&self) -> Option<Arc<Pipeline>> {
         self.bus.handles().map(|h| h.pipeline.clone())
     }
 
-    /// `transcribe_background`, `stop`, `is_running`, `is_idle`.
     pub fn engine(&self) -> Option<Arc<Engine>> {
         self.bus.handles().map(|h| h.engine.clone())
     }
 
-    /// `tap` for 16 kHz frames, `mic_info`.
     pub fn capture(&self) -> Option<Arc<Capture>> {
         self.bus.handles().map(|h| h.capture.clone())
     }
 
-    /// The prompt every dictation request gets (vocabulary terms of enabled
-    /// modules), so a preview request can use the same one.
+    /// The joined prompt every dictation request gets, for preview requests.
     pub fn engine_prompt(&self) -> Option<String> {
         self.bus.stages().and_then(|s| s.engine_prompt())
     }
 
-    /// First existing path an enabled module provides for `key` (see
-    /// `Module::resolve_path`).
+    /// First existing path an enabled module provides for `key`.
     pub fn resolve_path(&self, key: &str) -> Option<PathBuf> {
         self.bus.stages().and_then(|s| s.resolve_path(key))
     }
@@ -111,28 +98,18 @@ pub struct TrayItem {
 
 pub use crate::core::dictation::StageTrace;
 
-/// Prefix of a `transform_text` error that means "the module discarded its
-/// own result" (refinement guard): the stage shows as `rejected(reason)`.
+/// `transform_text` error prefixes: the module discarded its own result
+/// (stage `rejected`), or has nothing to do for this text (`skipped`).
 const REJECTED: &str = "rejected: ";
-/// Prefix of a `transform_text` error that means "nothing to do for this
-/// text": the stage shows as `skipped(reason)`.
 const SKIPPED: &str = "skipped: ";
 
-/// `transform_text` error for a result the module itself refused.
-#[allow(dead_code)] // used by text stage modules
-pub fn rejected(reason: &str) -> String {
-    format!("{REJECTED}{reason}")
-}
-
-/// Like `rejected`, with the discarded text, so the protocol can show what
-/// was refused (`StageTrace::output`; never logged).
-#[allow(dead_code)] // used by text stage modules
+/// `transform_text` error for a result the module itself refused, with the
+/// discarded text for the protocol (`StageTrace::output`; never logged).
 pub fn rejected_with(reason: &str, output: &str) -> String {
     format!("{REJECTED}{reason}\n{output}")
 }
 
 /// `transform_text` error for a text the module leaves alone on purpose.
-#[allow(dead_code)] // used by text stage modules
 pub fn skipped(reason: &str) -> String {
     format!("{SKIPPED}{reason}")
 }
@@ -151,17 +128,11 @@ pub struct WindowSpec {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ModuleTech {
     pub module: &'static str,
-    /// `running`, `starting` or `stopped`: the module's `info()` item with
-    /// the reserved label `INFO_STATE`. `None` when it has nothing that runs.
+    /// The `INFO_STATE` item; `None` when the module runs nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
     pub items: Vec<TechItem>,
 }
-
-/// Reserved `info()` label: its value (`running`, `starting`, `stopped`) is
-/// the run state of what the module runs (refinement: its llama-server);
-/// `engine_info` shows it as `state` of the module, not as an item.
-pub const INFO_STATE: &str = "state";
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TechItem {
@@ -169,9 +140,10 @@ pub struct TechItem {
     pub value: String,
 }
 
-/// Reserved `info()` label: its value is the whisper.cpp version that
-/// `engine_info` reports for the speech engine (the core cannot read it;
-/// the updater knows it from its components).
+/// Reserved `info()` labels: the run state of what the module runs
+/// (`running`, `starting`, `stopped`; shown as `ModuleTech::state`), and the
+/// whisper.cpp version for `engine_info.whisper` (the updater knows it).
+pub const INFO_STATE: &str = "state";
 pub const WHISPER_VERSION: &str = "whisper.cpp";
 
 /// Remove every item labelled `label` and return the first value; modules
@@ -191,83 +163,64 @@ pub fn take_item(modules: &mut Vec<ModuleTech>, label: &str) -> Option<String> {
     found
 }
 
+/// One optional feature. Every method but `name` and `default_enabled` has a
+/// default; docs/ARCHITECTURE.md ("Modules") describes each.
 pub trait Module: Send + Sync {
-    /// Stable name: Cargo feature, settings key, frontend folder.
+    /// Cargo feature, settings key and frontend folder.
     fn name(&self) -> &'static str;
     fn default_enabled(&self) -> bool;
-    /// Called when the module becomes enabled (start, or switched on).
     fn init(&self, _ctx: &ModuleContext) -> Result<(), String> {
         Ok(())
     }
-    /// Every event while enabled, on the module's own thread, in order.
-    /// Events are dropped when 256 are waiting.
+    /// On the module's own thread, in order; dropped when 256 are waiting.
     fn on_event(&self, _ctx: &ModuleContext, _event: &Event) {}
-    /// `Some(deadline)` makes this module a text stage (pipeline state Refining).
+    /// `Some(deadline)` makes this module a text stage.
     fn text_stage(&self) -> Option<Duration> {
         None
     }
-    /// Transform the cleaned text. Errors and missed deadlines keep the input.
+    /// Errors and missed deadlines keep the input text.
     fn transform_text(&self, _ctx: &ModuleContext, text: &str) -> Result<String, String> {
         Ok(text.to_string())
     }
-    /// Frontend entry point: `invoke("module_call", {module, method, args})`.
     fn command(&self, _ctx: &ModuleContext, method: &str, _args: Value) -> Result<Value, String> {
         Err(format!("{}: unknown method '{method}'", self.name()))
     }
-    /// Called when switched off or at app exit. Free windows, children, VRAM.
-    /// An `on_event` call that is already running may still finish.
+    /// Switched off or app exit; a running `on_event` may still finish.
     fn shutdown(&self, _ctx: &ModuleContext) {}
-    /// Words for Whisper's prompt (vocabulary), asked before every transcription.
     fn engine_prompt(&self, _ctx: &ModuleContext) -> Option<String> {
         None
     }
-    /// A path this module provides for `key`: the updater answers
-    /// `engine_dir` and `model_path` with installed components, a module
-    /// answers its own settings keys (`modules.<name>.<field>`) with what it
-    /// would use, so the updater sees a component that is already there.
-    /// Only existing paths. Default: none.
+    /// An existing path this module provides for `key` (`engine_dir`,
+    /// `model_path`, or its own `modules.<name>.<field>`).
     fn resolve_path(&self, _ctx: &ModuleContext, _key: &str) -> Option<PathBuf> {
         None
     }
-    /// Order of text stages: lower runs first; equal keeps the `all()` order.
     fn stage_order(&self) -> i32 {
         0
     }
-    /// A stage that takes no noticeable time (a word replacement). It runs,
-    /// but alone it does not put the pipeline into `Refining`.
+    /// A quick stage: alone it does not put the pipeline into `Refining`.
     fn silent_stage(&self) -> bool {
         false
     }
-    /// Entries for the tray menu, asked whenever the menu is built (start,
-    /// settings change, `TrayChanged`, after a click).
     fn tray_items(&self, _ctx: &ModuleContext) -> Vec<TrayItem> {
         Vec::new()
     }
-    /// Technical facts for the "Engine" section, as (label, value), read on
-    /// demand (may take some ms). Default: none.
+    /// (label, value) for `engine_info`, read on demand.
     fn info(&self, _ctx: &ModuleContext) -> Vec<(String, String)> {
         Vec::new()
     }
-    /// What a text stage runs with besides its model (a preset name), for
-    /// the dictation protocol. Asked after every run: must be cheap.
+    /// `stage_detail` and `model` are asked after every stage run: cheap.
     fn stage_detail(&self, _ctx: &ModuleContext) -> Option<String> {
         None
     }
-    /// The model a text stage uses (file name), for the dictation protocol.
-    /// Asked after every run of the stage: must be cheap. Default: none.
     fn model(&self, _ctx: &ModuleContext) -> Option<String> {
         None
     }
-    /// A window of its own (History). Core adds a tray entry after
-    /// Settings and opens `modules/<name>/window.html`. Default: none.
     fn window(&self) -> Option<WindowSpec> {
         None
     }
-    /// `update_settings`: check this module's new settings (`after`,
-    /// `Value::Null` when absent) against the old ones before anything is
-    /// saved, e.g. a path field with `core::paths::check_folder` /
-    /// `check_file`. `Err((field, sentence))`, the field relative to the
-    /// module ("server_dir"); called for every compiled module, on or off.
+    /// Refuse new module settings (`Value::Null` when absent) before saving:
+    /// `Err((field relative to the module, sentence))`. Asked on or off.
     fn check_settings(&self, _before: &Value, _after: &Value) -> Result<(), (String, String)> {
         Ok(())
     }
@@ -310,6 +263,7 @@ struct StageState {
 /// A module's event queue and the number of events not yet handled.
 type Queue = (SyncSender<Event>, Arc<AtomicUsize>);
 
+#[derive(Default)]
 pub struct Registry {
     modules: Vec<Arc<dyn Module>>,
     active: Mutex<HashSet<&'static str>>,
@@ -325,17 +279,11 @@ impl Registry {
     pub fn new(modules: Vec<Arc<dyn Module>>) -> Arc<Self> {
         Arc::new(Self {
             modules,
-            active: Mutex::new(HashSet::new()),
-            queues: Mutex::new(HashMap::new()),
-            dropped: AtomicU64::new(0),
-            stages: Mutex::new(HashMap::new()),
-            ctx: OnceLock::new(),
-            syncing: Mutex::new(()),
+            ..Default::default()
         })
     }
 
-    /// Store the context, add missing `enabled` settings, start enabled modules,
-    /// and forward bus events to them.
+    /// Add missing `enabled` settings, start enabled modules, forward events.
     pub fn start(self: &Arc<Self>, ctx: ModuleContext) {
         for m in &self.modules {
             ctx.settings.ensure_module(m.name(), m.default_enabled());
@@ -349,23 +297,20 @@ impl Registry {
         self.sync();
     }
 
-    fn active(&self) -> std::sync::MutexGuard<'_, HashSet<&'static str>> {
-        self.active.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn queues(&self) -> std::sync::MutexGuard<'_, HashMap<&'static str, Queue>> {
-        self.queues.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     fn is_active(&self, name: &str) -> bool {
-        self.active().contains(name)
+        self.active.locked().contains(name)
     }
 
-    /// Bring modules in line with their `enabled` settings.
-    /// Call it without holding the settings write lock: `init` may write settings.
+    /// Enabled modules, in `all()` order.
+    fn enabled(&self) -> impl Iterator<Item = &Arc<dyn Module>> {
+        self.modules.iter().filter(|m| self.is_active(m.name()))
+    }
+
+    /// Bring modules in line with their `enabled` settings. Not under the
+    /// settings write lock: `init` may write settings.
     pub fn sync(&self) {
         let Some(ctx) = self.ctx.get() else { return };
-        let _one = self.syncing.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = self.syncing.locked();
         let settings = ctx.settings.get();
         for m in &self.modules {
             let want = settings.module_enabled(m.name(), m.default_enabled());
@@ -374,7 +319,7 @@ impl Registry {
                 match m.init(ctx) {
                     Ok(()) => {
                         self.start_events(m, ctx);
-                        self.active().insert(m.name());
+                        self.active.locked().insert(m.name());
                         log::info!("module {}: on", m.name());
                     }
                     Err(e) => ctx.bus.publish(Event::Error {
@@ -405,21 +350,21 @@ impl Registry {
             });
         match spawned {
             Ok(_) => {
-                self.queues().insert(m.name(), (tx, pending));
+                self.queues.locked().insert(m.name(), (tx, pending));
             }
             Err(e) => log::error!("module {}: no event thread ({e}), events off", m.name()),
         }
     }
 
     fn stop(&self, m: &Arc<dyn Module>, ctx: &ModuleContext) {
-        self.active().remove(m.name());
-        self.queues().remove(m.name());
+        self.active.locked().remove(m.name());
+        self.queues.locked().remove(m.name());
         m.shutdown(ctx);
     }
 
     /// Never blocks: a full queue drops the event for that module.
     fn dispatch(&self, event: &Event) {
-        let queues = self.queues();
+        let queues = self.queues.locked();
         for (name, (tx, pending)) in queues.iter() {
             pending.fetch_add(1, Ordering::AcqRel);
             if let Err(e) = tx.try_send(event.clone()) {
@@ -461,18 +406,15 @@ impl Registry {
         m.command(ctx, method, args)
     }
 
-    /// Wait until every module handled its queued events, at most `limit`.
-    /// Returns false when time ran out. Polls only while it waits.
+    /// Wait until every module handled its queued events; false after `limit`.
     pub fn flush(&self, limit: Duration) -> bool {
         let until = std::time::Instant::now() + limit;
         loop {
-            let busy = self
-                .queues()
-                .values()
-                .any(|(_, n)| n.load(Ordering::Acquire) > 0);
-            if !busy {
+            let queues = self.queues.locked();
+            if queues.values().all(|(_, n)| n.load(Ordering::Acquire) == 0) {
                 return true;
             }
+            drop(queues);
             if std::time::Instant::now() >= until {
                 return false;
             }
@@ -480,8 +422,7 @@ impl Registry {
         }
     }
 
-    /// App exit: let modules finish their queued events (History writes the
-    /// last entry), then shut them down.
+    /// App exit: queued events first (History writes the last entry).
     pub fn shutdown_all(&self) {
         let Some(ctx) = self.ctx.get() else { return };
         if !self.flush(SHUTDOWN_FLUSH) {
@@ -504,9 +445,7 @@ impl Registry {
         let Some(ctx) = self.ctx.get() else {
             return Vec::new();
         };
-        self.modules
-            .iter()
-            .filter(|m| self.is_active(m.name()))
+        self.enabled()
             .flat_map(|m| m.tray_items(ctx).into_iter().map(|i| (m.name(), i)))
             .collect()
     }
@@ -516,26 +455,17 @@ impl Registry {
         let Some(ctx) = self.ctx.get() else {
             return Vec::new();
         };
-        self.modules
-            .iter()
-            .filter(|m| self.is_active(m.name()))
+        self.enabled()
             .map(|m| {
-                let mut state = None;
-                let items = m
-                    .info(ctx)
-                    .into_iter()
-                    .filter_map(|(label, value)| {
-                        if label == INFO_STATE {
-                            state = Some(value);
-                            return None;
-                        }
-                        Some(TechItem { label, value })
-                    })
-                    .collect();
+                let (state, items): (Vec<_>, Vec<_>) =
+                    m.info(ctx).into_iter().partition(|(l, _)| l == INFO_STATE);
                 ModuleTech {
                     module: m.name(),
-                    state,
-                    items,
+                    state: state.into_iter().next().map(|(_, v)| v),
+                    items: items
+                        .into_iter()
+                        .map(|(label, value)| TechItem { label, value })
+                        .collect(),
                 }
             })
             .filter(|t| !t.items.is_empty() || t.state.is_some())
@@ -561,9 +491,7 @@ impl Registry {
 
     /// Windows of enabled modules, in `all()` order.
     pub fn windows(&self) -> Vec<(&'static str, WindowSpec)> {
-        self.modules
-            .iter()
-            .filter(|m| self.is_active(m.name()))
+        self.enabled()
             .filter_map(|m| m.window().map(|w| (m.name(), w)))
             .collect()
     }
@@ -571,9 +499,7 @@ impl Registry {
     /// Enabled text stages in run order: `stage_order`, then `all()` order.
     fn stages_in_order(&self) -> Vec<(Arc<dyn Module>, Duration)> {
         let mut v: Vec<_> = self
-            .modules
-            .iter()
-            .filter(|m| self.is_active(m.name()))
+            .enabled()
             .filter_map(|m| m.text_stage().map(|d| (m.clone(), d)))
             .collect();
         v.sort_by_key(|(m, _)| m.stage_order());
@@ -582,7 +508,7 @@ impl Registry {
 
     /// Decide whether a stage runs now; its "running" flag if so, else why not.
     fn stage_begin(&self, name: &'static str) -> Result<Arc<AtomicBool>, &'static str> {
-        let mut stages = self.stages.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stages = self.stages.locked();
         let st = stages.entry(name).or_default();
         if st.skip_left > 0 {
             st.skip_left -= 1;
@@ -600,7 +526,7 @@ impl Registry {
     }
 
     fn stage_end(&self, name: &'static str, missed: bool) {
-        let mut stages = self.stages.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stages = self.stages.locked();
         let st = stages.entry(name).or_default();
         if !missed {
             st.misses = 0;
@@ -626,11 +552,6 @@ impl TextStages for Registry {
             .any(|(m, _)| !m.silent_stage())
     }
 
-    fn run(&self, text: &str) -> String {
-        self.run_traced(text).0
-    }
-
-    /// Run the stages and say what each did.
     fn run_traced(&self, text: &str) -> (String, Vec<StageTrace>) {
         let mut traces = Vec::new();
         let Some(ctx) = self.ctx.get() else {
@@ -722,9 +643,7 @@ impl TextStages for Registry {
 
     fn resolve_path(&self, key: &str) -> Option<PathBuf> {
         let ctx = self.ctx.get()?;
-        self.modules
-            .iter()
-            .filter(|m| self.is_active(m.name()))
+        self.enabled()
             .filter_map(|m| m.resolve_path(ctx, key))
             .find(|p| p.exists())
             .map(|p| crate::core::paths::normalize(&p))
@@ -733,9 +652,7 @@ impl TextStages for Registry {
     fn engine_prompt(&self) -> Option<String> {
         let ctx = self.ctx.get()?;
         let parts: Vec<String> = self
-            .modules
-            .iter()
-            .filter(|m| self.is_active(m.name()))
+            .enabled()
             .filter_map(|m| m.engine_prompt(ctx))
             .filter(|p| !p.trim().is_empty())
             .collect();
@@ -1129,7 +1046,7 @@ mod tests {
         assert_eq!(t.model.as_deref(), Some("m.gguf"));
         assert_eq!(t.detail.as_deref(), Some("Minimal (clean)"));
         assert_eq!(outcome(Ok("same"), 0).outcome, "unchanged");
-        let t = outcome(Err(rejected("translated")), 0);
+        let t = outcome(Err(format!("{REJECTED}translated")), 0);
         assert_eq!(
             (t.outcome, t.reason.as_deref()),
             ("rejected", Some("translated"))
