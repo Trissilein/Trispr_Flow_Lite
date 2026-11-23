@@ -49,7 +49,7 @@ function rustCount(f) {
   // Only an inline test module (`#[cfg(test)]` + `mod x {`) starts the test
   // part; a single `#[cfg(test)]` item above production code used to cut the
   // rest of the file off the count (platform/windows.rs, updater/fetch.rs).
-  const cut = l.findIndex((x, i) => /^#\[cfg\(test\)\]/.test(x) && /^(pub\s+)?mod\s+\w+\s*\{/.test(l[i + 1] ?? ""));
+  const cut = l.findIndex((x, i) => /^#\[cfg\(test\)\]/.test(x) && /^(pub(\(crate\))?\s+)?mod\s+\w+\s*\{/.test(l[i + 1] ?? ""));
   const code = cut < 0 ? l.length : cut;
   const dense = l.slice(0, code).filter((x) => x.trim() && !x.trim().startsWith("//")).length;
   return { code, dense, test: l.length - code };

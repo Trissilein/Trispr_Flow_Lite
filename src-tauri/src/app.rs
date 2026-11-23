@@ -1,17 +1,15 @@
 //! Tauri wiring: tray, single instance, windows, commands. Starts to the
 //! tray with no window. Commands are listed in docs/ARCHITECTURE.md.
 
-use crate::core::audio::{self, AudioConfig, Capture, MicInfo};
-use crate::core::dictation::Stats;
-use crate::core::engine::{Engine, EngineInfo};
+use crate::core::audio::{self, AudioConfig, Capture};
+use crate::core::engine::Engine;
 use crate::core::events::{Event, EventBus, FRONTEND_EVENT};
 use crate::core::hotkey::{self, FieldError, PluginHost};
 use crate::core::pipeline::{Deps, Pipeline, PipelineState};
 use crate::core::settings::{Settings, SettingsStore};
 use crate::core::{data_dir, logging, paste, paths, platform, spawn, window, CoreHandles, Lock};
-use crate::modules::{self, ModuleContext, ModuleInfo, ModuleTech, Registry, TrayItem};
-use serde::Serialize;
-use serde_json::Value;
+use crate::modules::{self, ModuleContext, Registry, TrayItem};
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -405,31 +403,6 @@ fn resume(app: &AppHandle, core: &Core) {
 
 // ------------------------------------------------------------------- commands
 
-#[derive(Serialize)]
-struct Status {
-    version: &'static str,
-    state: PipelineState,
-    engine_running: bool,
-    last_error: Option<String>,
-    data_dir: String,
-    modules: Vec<ModuleInfo>,
-    microphone: MicInfo,
-    hotkeys_paused: bool,
-    stats: Stats,
-}
-
-#[derive(Serialize)]
-struct EngineReport {
-    whisper: EngineInfo,
-    modules: Vec<ModuleTech>,
-}
-
-#[derive(Serialize)]
-struct InputDevice {
-    name: String,
-    is_default: bool,
-}
-
 #[tauri::command]
 fn get_settings(core: State<'_, Arc<Core>>) -> Settings {
     core.settings.get()
@@ -494,18 +467,15 @@ async fn update_settings(
 }
 
 #[tauri::command]
-fn get_status(core: State<'_, Arc<Core>>) -> Status {
-    Status {
-        version: env!("CARGO_PKG_VERSION"),
-        state: core.pipeline.state(),
-        engine_running: core.engine.is_running(),
-        last_error: core.last_error.locked().clone(),
-        data_dir: paths::normalize(&core.data_dir).display().to_string(),
-        modules: core.registry.infos(),
-        microphone: core.capture.mic_info(),
-        hotkeys_paused: core.hotkeys_paused.load(Ordering::Acquire),
-        stats: core.pipeline.stats(),
-    }
+fn get_status(core: State<'_, Arc<Core>>) -> Value {
+    json!({
+        "version": env!("CARGO_PKG_VERSION"), "state": core.pipeline.state(),
+        "engine_running": core.engine.is_running(), "last_error": *core.last_error.locked(),
+        "data_dir": paths::normalize(&core.data_dir).display().to_string(),
+        "modules": core.registry.infos(),
+        "microphone": core.capture.mic_info(), "stats": core.pipeline.stats(),
+        "hotkeys_paused": core.hotkeys_paused.load(Ordering::Acquire),
+    })
 }
 
 /// Video memory and RAM, read now. Only on request: nothing here repeats.
@@ -515,13 +485,13 @@ async fn system_stats() -> platform::SystemStats {
 }
 
 #[tauri::command]
-async fn engine_info(core: State<'_, Arc<Core>>) -> Result<EngineReport, String> {
+async fn engine_info(core: State<'_, Arc<Core>>) -> Result<Value, String> {
     let mut whisper = core.engine.info(&core.settings.get());
     let mut modules = core.registry.tech_info();
     if let Some(v) = modules::take_item(&mut modules, modules::WHISPER_VERSION) {
         whisper.version = v;
     }
-    Ok(EngineReport { whisper, modules })
+    Ok(json!({ "whisper": whisper, "modules": modules }))
 }
 
 /// Show an existing folder in Explorer; files are never opened or run.
@@ -546,12 +516,10 @@ async fn list_input_devices() -> Vec<String> {
 }
 
 #[tauri::command]
-async fn list_input_devices_detailed() -> Vec<InputDevice> {
+async fn list_input_devices_detailed() -> Vec<Value> {
     let default = audio::default_input_device_name();
-    let mark = |name: String| InputDevice {
-        is_default: Some(&name) == default.as_ref(),
-        name,
-    };
+    let mark =
+        |name: String| json!({ "is_default": Some(&name) == default.as_ref(), "name": name });
     audio::input_device_names().into_iter().map(mark).collect()
 }
 
