@@ -8,6 +8,7 @@ import "./history.css";
 import { getSettings, moduleCall, onAppEvent, openPath, updateSettings } from "../../core/ipc";
 import type { AppEvent } from "../../core/types";
 import { errText, h } from "../../settings/dom";
+import { mountHeader } from "../../ui/header";
 import { differs, seconds, splitMatches, stageLine, whisperLine, wordDiff, type StageTrace } from "./logic";
 
 interface Entry {
@@ -354,6 +355,8 @@ async function main(app: HTMLElement): Promise<void> {
 }
 
 const app = document.getElementById("app");
+const header = document.getElementById("app-header");
+if (header) mountHeader(header);
 if (app) {
   main(app).catch((e) => app.append(h("p", { class: "err", role: "alert" }, `Could not load the history: ${errText(e)}`)));
 }
