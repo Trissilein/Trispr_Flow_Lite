@@ -116,3 +116,27 @@ Wave R4a and overlay fix (2026-11-23):
 - Frontend: one `.btn`, `.tag`, card and `fold()` from `src/ui/dom.ts`; theme through `data-theme` (`src/ui/theme.ts`, `applyLook`); hints at most 70 characters, longer text behind `helpMark`. Refinement presets: only Minimal and Copy words are built in, `module_call refinement create`.
 - Budget after R4a (script corrected, it undercounted before): Rust 15,383 (limit 15,000), TypeScript 3,382, CSS 609. A worktree has no `spikes/`: self-tests need `TFL_ENGINE_DIR=D:\GIT\Trispr_Flow_Lite\spikes\rt195\vulkan`.
 - Write scripts and JSON with the Write tool: the Bash tool halves backslashes in heredocs and `node -e`.
+
+## Iteration R5: the owner's feedback on the 0.3.0 build, 2026-11-23
+
+Confirmed by him: the overlay now stays above every window; the meter is smooth.
+
+Rule for every fold with a switch in its title (Hands-free, Live transcript, Updates): the fold always shows its options. Switch off: the options are visible but disabled and greyed. Switch on: active. Never an empty fold.
+
+R5-UI (owner: all of `src/**` except `src/modules/overlay/{main.ts,overlay.css,index.html,meter.*}`):
+1. Hands-free: apply the fold rule (today the fold is empty while off).
+2. Overlay section: the live text options (width, size, colour) move into the Live transcript fold, under the fold rule. Pulse colour stays with the colours ("Colours": accent and pulse). No fold named "Colours and live text".
+3. Refinement, "Runtime and model files": show what is in use right now (runtime build, model file name, where it comes from: default, picked in Engine, own path). One sentence each on what the runtime and the model are.
+4. Engine: no fact twice. The picker rows carry the file name of the model in use; the separate "Speech model" and "Refinement model" fact rows go. Paths live in one place each: speech engine folder and model under Engine, Advanced; refinement runtime and model under Refinement. The other place shows the value read-only with a link to where it is changed. Each path field gets one sentence on what it is for.
+5. Updates: explain it. What a component is, what "Your own folder" and "Not needed" mean, what "Check now" does. One row per component in one layout (name, state, action); the stray "1" and the stacked buttons in his screenshot are bugs.
+6. Footer strip in the settings and history windows: video memory, app memory, and "Free memory" (the old app's purge: stops the speech engine and the refinement runtime so the graphics memory is free; they start again with the next dictation). Read on window focus, after each dictation and after the button; no timer. The Memory row in Engine goes. Contract with the core agent: Tauri command `free_memory()` returning the same shape as `system_stats`.
+7. Flow line: a refinement that ran and changed nothing is not "Raw". Show "Unchanged". "Raw" only when refinement did not run or was rejected, with the reason as today.
+
+R5-OVERLAY (owner: `src-tauri/src/modules/overlay/**`, `src/modules/overlay/{main.ts,overlay.css,index.html,meter.*}`):
+8. Moving the opacity slider must not open move mode. Show the overlay at that opacity as it looks while recording (no dashed frame, no "Drag to move", no Done), and hide the preview about a second after the last change.
+9. Move mode: Done is the call to action. Accent button, always fully opaque whatever the opacity setting, same for the frame text.
+
+R5-CORE (owner: `src-tauri/src/core/**`, `app.rs`, `modules/mod.rs`, `modules/refinement/**`, docs, CHANGELOG):
+10. Find out why his dictations end "Raw" and "Refinement skipped" (screenshots: flow shows Refinement dimmed and Raw; later "Refinement skipped"). Cause unknown. Candidates: cold model, deadline, guard, the "repeated misses skip the stage" rule, the model switch to turbo q8. Evidence first.
+11. He saw the refinement "correct" an English word inside a German sentence. Check prompt and guard for mixed-language text; propose the smallest fix and measure it on the stored model answers.
+12. `free_memory()` as in item 6.
