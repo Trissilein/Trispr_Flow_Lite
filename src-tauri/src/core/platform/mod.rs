@@ -1,6 +1,5 @@
-//! Everything OS-specific sits behind this module so macOS can follow later
-//! with a sibling file and the same function names. Decisions that need no
-//! OS call live here and are tested without a desktop.
+//! Everything OS-specific, behind one set of names (a macOS sibling file
+//! later). Decisions that need no OS call live here, tested without a desktop.
 
 #[cfg(windows)]
 mod windows;
@@ -13,22 +12,17 @@ pub use self::stats::{gpu_adapters, system_stats};
 
 use serde::Serialize;
 
-/// `system_stats`: video memory of the main GPU, this app's share of it,
-/// and the private working set of this app and every process it started.
-/// `None` where the system did not say.
+/// `system_stats`: VRAM of the main GPU and this app's share, private
+/// working set of the app and its children; `None` where Windows did not say.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct SystemStats {
     /// The hardware adapter with the most dedicated memory.
     pub gpu: Option<String>,
     pub vram_total_mb: Option<u64>,
-    /// Used on that GPU by all programs.
     pub vram_used_mb: Option<u64>,
-    /// Used on that GPU by this app and its child processes.
     pub vram_app_mb: u64,
-    /// Private working set of this app and its child processes.
     pub ram_app_mb: Option<f64>,
     pub processes: Vec<ProcessStats>,
-    /// How long the reading took.
     pub ms: u64,
 }
 

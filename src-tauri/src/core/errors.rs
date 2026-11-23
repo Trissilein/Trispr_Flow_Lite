@@ -1,8 +1,5 @@
-//! What the user reads is our own English sentence, chosen by the kind of
-//! error; the text of the system or a library goes only into the log. On a
-//! German Windows that text is German ("Das System kann den angegebenen Pfad
-//! nicht finden", "os error 10054") and would land in an English interface
-//! (overlay, history, flow line).
+//! What the user reads is our own English sentence chosen by the kind of
+//! error; the system's text (German on a German Windows) only goes to the log.
 
 use std::io::ErrorKind;
 

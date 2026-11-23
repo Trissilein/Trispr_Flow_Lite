@@ -1,11 +1,6 @@
-//! `system_stats` on Windows, read only when asked (never periodic here):
-//! the GPU with the most dedicated memory and its total (DXGI, called
-//! through its vtable because `windows-sys` has no COM interfaces and the
-//! core must not need the `windows` crate), used video memory of that GPU
-//! and of this app's processes (performance counters "GPU Adapter Memory"
-//! and "GPU Process Memory" by their English names, so a German Windows
-//! works too), and the private working set of this app and every process
-//! it started (WebView2, whisper-server, llama-server).
+//! `system_stats` on Windows, only when asked: DXGI through its vtable (no
+//! `windows` crate in core), GPU memory counters by their English names (a
+//! German Windows works too), the private working set of the process tree.
 
 use super::windows::wide;
 use super::{descendants, gpu_luid, pdh_pid, private_bytes, GpuAdapter, ProcessStats, SystemStats};

@@ -1,8 +1,6 @@
-//! App windows (settings, module windows): created on demand, destroyed on
-//! close so their memory returns (M6), centred on the monitor under the
-//! mouse pointer. `TFL_WINDOW_POS=x,y` places a new window there without
-//! focus (agent tests). Must not run on the main thread from a sync command
-//! (deadlock on Windows): callers are async commands or worker threads.
+//! App windows: created on demand, destroyed on close (memory returns),
+//! centred on the monitor under the pointer; `TFL_WINDOW_POS=x,y` places
+//! them unfocused (tests). Never from a sync command (deadlock on Windows).
 
 use tauri::{
     AppHandle, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder,

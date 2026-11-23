@@ -25,15 +25,6 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    #[cfg(test)]
-    pub fn new(ring_cap: usize) -> Self {
-        Self {
-            ring: VecDeque::with_capacity(ring_cap),
-            ring_cap,
-            take: None,
-        }
-    }
-
     pub fn set_ring_capacity(&mut self, cap: usize) {
         self.ring_cap = cap;
         while self.ring.len() > cap {
@@ -83,11 +74,6 @@ impl Recorder {
 
     pub fn is_recording(&self) -> bool {
         self.take.is_some()
-    }
-
-    #[cfg(test)]
-    pub fn ring_len(&self) -> usize {
-        self.ring.len()
     }
 }
 
@@ -879,6 +865,21 @@ pub fn default_input_device_name() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Test helpers (also used by module tests).
+    impl Recorder {
+        pub fn new(ring_cap: usize) -> Self {
+            Self {
+                ring: VecDeque::with_capacity(ring_cap),
+                ring_cap,
+                take: None,
+            }
+        }
+
+        pub fn ring_len(&self) -> usize {
+            self.ring.len()
+        }
+    }
 
     #[test]
     fn microphone_errors_are_english_sentences() {

@@ -1,10 +1,6 @@
 //! Rule-based cleanup, always on: non-speech tags, spacing, capitalisation,
-//! and the hallucination filter.
-//!
-//! Thresholds come from the old app (`constants.rs`, `transcription.rs` in
-//! `legacy-0.10.0`). There the phrase list plus the 1200 ms limit was the
-//! working rule; the RMS, word and character limits were defined but unused.
-//! Here they form one extra rule: a very short text on near-silent audio.
+//! the hallucination filter (the old app's phrase list and 1200 ms rule, plus
+//! its unused limits as one rule: a very short text on near-silent audio).
 
 /// Audio facts the filter needs.
 #[derive(Clone, Copy, Debug, Default)]
