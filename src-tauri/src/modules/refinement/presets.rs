@@ -86,7 +86,7 @@ pub const BUILTIN: &[Builtin] = &[
     Builtin {
         id: "wording",
         name: "Wording",
-        hint: "Fixes grammar, punctuation and wording, keeps meaning and tone. From Trispr Flow.",
+        hint: "Fixes grammar and wording, keeps meaning and tone. From Trispr Flow; the small default model rewords a lot, so many results are discarded.",
         prompt: concat!("You are editing a speech-to-text transcript. Improve grammar, punctuation, capitalization, and wording clarity while preserving meaning and tone. Do not summarize. Do not add facts. Do not remove technical details. Keep names, numbers, units, and file paths unchanged unless clearly wrong. Return only the final corrected transcript.", "\n\n", keep_language!()),
         kind: Kind::Clean,
     },
