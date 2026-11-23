@@ -11,7 +11,7 @@
         feature = "live_transcript",
         feature = "updater"
     )),
-    allow(dead_code)
+    allow(dead_code, unused_imports)
 )]
 
 mod app;
