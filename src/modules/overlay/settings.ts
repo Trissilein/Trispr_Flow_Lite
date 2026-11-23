@@ -1,8 +1,8 @@
 // Settings section of the overlay module. The host (settings window) already
 // draws the module's title and its on/off switch; this adds what is specific:
-// show when idle, move, reset position. Markup uses the settings page's row
+// style, show when idle, move. Markup uses the settings page's row
 // classes (`row`, `row-text`, `hint`, `row-control`, `switch`).
-import { getSettings, getStatus, moduleCall, updateSettings } from "../../core/ipc";
+import { getSettings, moduleCall, updateSettings } from "../../core/ipc";
 import type { FrontendModule } from "../index";
 import "./settings.css";
 
@@ -50,43 +50,36 @@ export const overlay: FrontendModule = {
 
   async mountSettings(host) {
     const settings = await getSettings();
+    const style = el("select", { class: "select" });
+    style.append(
+      el("option", { value: "card" }, "Card"),
+      el("option", { value: "dot" }, "Dot"),
+      el("option", { value: "bar" }, "Bar"),
+    );
+    const current = settings.modules["overlay"]?.["style"];
+    style.value = current === "dot" || current === "bar" ? current : "card";
+    style.addEventListener("change", () => void updateSettings({ modules: { overlay: { style: style.value } } }));
     const showIdle = el("input", { type: "checkbox", class: "switch" });
     showIdle.setAttribute("role", "switch");
     showIdle.checked = settings.modules["overlay"]?.["show_idle"] === true;
     showIdle.addEventListener("change", () =>
       void updateSettings({ modules: { overlay: { show_idle: showIdle.checked } } }),
     );
-    // The live preset shows the running text, which comes from the live transcript module.
-    const rows: HTMLElement[] = [];
-    if ((await getStatus()).modules.some((m) => m.name === "live_transcript")) {
-      const preset = el("select", { class: "select" });
-      preset.append(el("option", { value: "compact" }, "Compact indicator"), el("option", { value: "live" }, "Live transcript"));
-      preset.value = settings.modules["overlay"]?.["preset"] === "live" ? "live" : "compact";
-      preset.addEventListener("change", () => void updateSettings({ modules: { overlay: { preset: preset.value } } }));
-      rows.push(
-        row(
-          "Layout",
-          "Live transcript shows the running text while you speak, as long as the Live transcript module is on. Without text it looks like the compact indicator.",
-          preset,
-        ),
-      );
-    }
     host.replaceChildren(
-      ...rows,
+      row(
+        "Style",
+        "Card: a small pill with a label, and the running text when the Live transcript module is on. Dot and bar: only a meter that follows your voice, half transparent, with a grey line of text under it.",
+        style,
+      ),
       row(
         "Show when idle",
-        "Keeps a small dot on screen between dictations. You can drag the dot. Off: the overlay appears only while you dictate.",
+        "Keeps a small marker on screen between dictations (the card dot, or the dot or bar at its smallest). Off: the overlay appears only while you dictate.",
         showIdle,
       ),
       row(
         "Move",
-        "Shows the overlay so you can drag it. It stays where you drop it, on that monitor. With the live layout, drag the right edge to change the width, then press Done.",
+        "Shows the overlay so you can drag it. It stays at the same relative spot on every monitor and follows your mouse to the monitor you are on. With the card and live text, drag the right edge to change the width, then press Done.",
         button("Move overlay", () => moduleCall("overlay", "move_mode", { on: true })),
-      ),
-      row(
-        "Position",
-        "Back to the bottom centre of the main monitor. This also happens by itself when the monitor is gone.",
-        button("Reset position", () => moduleCall("overlay", "reset_position")),
       ),
     );
   },

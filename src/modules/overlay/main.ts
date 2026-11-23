@@ -7,14 +7,19 @@ import "./overlay.css";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getSettings, moduleCall, onAppEvent } from "../../core/ipc";
+import { levelUnit, meterSize, smooth } from "./meter";
 
 /** Mirror of `view::View` in Rust. */
 interface View {
   kind: "hidden" | "idle" | "recording" | "transcribing" | "refining" | "dropped" | "error" | "move";
+  style: "card" | "dot" | "bar";
   text: string;
   preview: string;
   lines: number;
   interactive: boolean;
+  /** Dot and bar: size range in px. */
+  min: number;
+  max: number;
 }
 
 const byId = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -22,35 +27,51 @@ const pill = byId("pill");
 const label = byId("label");
 const meter = byId("meter");
 const preview = byId("preview");
+const hal = byId("hal");
+const core = byId("core");
+const note = byId("note");
 
-let kind: View["kind"] = "hidden";
+let view: View | null = null;
 let level = 0;
 
-function setMeter(v: number): void {
-  level = v;
-  meter.style.transform = `scaleX(${v.toFixed(3)})`;
+/** The meter at the current level: the card's bar, or the size of the dot or bar. */
+function draw(): void {
+  if (!view) return;
+  if (view.style === "card") meter.style.transform = `scaleX(${level.toFixed(3)})`;
+  else core.style.setProperty("--s", `${meterSize(view.kind, level, view.min, view.max).toFixed(1)}px`);
 }
 
-/** rms 0..1 to a bar: -54 dB is empty, 0 dB is full. The release is slower than the attack. */
 function onLevel(rms: number): void {
-  if (kind !== "recording") return;
-  const db = rms > 0 ? 20 * Math.log10(rms) : -90;
-  const v = Math.min(1, Math.max(0, (db + 54) / 54));
-  setMeter(Math.max(v, level * 0.75));
+  if (view?.kind !== "recording") return;
+  level = smooth(level, levelUnit(rms));
+  draw();
 }
 
 function render(v: View): void {
-  kind = v.kind;
-  pill.hidden = v.kind === "hidden";
-  pill.dataset.kind = v.kind;
-  pill.toggleAttribute("data-drag", v.interactive);
-  label.textContent = v.text;
-  preview.textContent = v.preview;
-  pill.style.setProperty("--lines", String(v.lines));
-  pill.toggleAttribute("data-lines", v.lines > 0);
-  // Newest text last: keep the end in view. Only runs while a card is on screen.
-  if (v.lines > 0) preview.scrollTop = preview.scrollHeight;
-  if (v.kind !== "recording") setMeter(0);
+  // The level survives a new view of the same take (text appeared), or the meter would twitch.
+  if (v.kind !== "recording" || view?.kind !== "recording") level = 0;
+  view = v;
+  const card = v.style === "card";
+  pill.hidden = !card || v.kind === "hidden";
+  hal.hidden = card || v.kind === "hidden";
+  if (card) {
+    pill.dataset.kind = v.kind;
+    pill.toggleAttribute("data-drag", v.interactive);
+    label.textContent = v.text;
+    preview.textContent = v.preview;
+    pill.style.setProperty("--lines", String(v.lines));
+    pill.toggleAttribute("data-lines", v.lines > 0);
+    // Newest text last: keep the end in view. Only runs while a card is on screen.
+    if (v.lines > 0) preview.scrollTop = preview.scrollHeight;
+  } else {
+    hal.dataset.kind = v.kind;
+    hal.dataset.style = v.style;
+    hal.toggleAttribute("data-drag", v.interactive);
+    hal.toggleAttribute("data-note", v.lines > 0);
+    hal.setAttribute("aria-label", v.text);
+    note.textContent = v.preview;
+  }
+  draw();
 }
 
 function setAccent(color: string): void {
@@ -59,12 +80,16 @@ function setAccent(color: string): void {
 
 const loadAccent = (): void => void getSettings().then((s) => setAccent(s.accent_color)).catch(() => {});
 
-// Drag by the pill while it is interactive (idle dot, move mode). The buttons keep their clicks.
-pill.addEventListener("pointerdown", (e) => {
-  if (e.button !== 0 || !pill.hasAttribute("data-drag") || (e.target as HTMLElement).closest("button")) return;
-  void getCurrentWindow().startDragging();
-});
-byId("done").addEventListener("click", () => void moduleCall("overlay", "move_mode", { on: false }).catch(() => {}));
+// Drag while the overlay is interactive (idle card dot, move mode). The buttons keep their clicks.
+for (const el of [pill, hal]) {
+  el.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || !el.hasAttribute("data-drag") || (e.target as HTMLElement).closest("button")) return;
+    void getCurrentWindow().startDragging();
+  });
+}
+for (const b of document.querySelectorAll(".done")) {
+  b.addEventListener("click", () => void moduleCall("overlay", "move_mode", { on: false }).catch(() => {}));
+}
 
 async function main(): Promise<void> {
   let pushed = false;

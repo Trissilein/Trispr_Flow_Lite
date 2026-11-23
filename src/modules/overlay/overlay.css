@@ -1,6 +1,6 @@
-/* Overlay indicator. One pill that fills the window; Rust sizes the window to
-   the text, so nothing transparent is left over to swallow clicks.
-   Motion exists only in active states (see the keyframes) and never under reduced motion (base.css). */
+/* Overlay. Card: one pill that fills the window; Rust sizes the window to the text, so nothing
+   transparent is left over to swallow clicks. Dot and bar (.hal): only a meter in a fixed
+   transparent window, click-through. Motion exists only in active states and never under reduced motion (base.css). */
 html,
 body {
   height: 100%;
@@ -157,6 +157,117 @@ body {
 .done:hover {
   border-color: var(--muted);
 }
-.pill[data-kind="move"] .done {
+.pill[data-kind="move"] .done,
+.hal[data-kind="move"] .done {
   display: block;
+}
+
+/* Dot and bar: no capsule, no background, 50 % opaque. Rust sizes the window; the meter is
+   --s px (set from the level) in the middle of .stage, the grey line sits under it. */
+.hal {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  font-size: 11px;
+}
+.hal[hidden] {
+  display: none;
+}
+.stage {
+  position: relative;
+  display: grid;
+  flex: 1;
+  place-items: center;
+  opacity: 0.5;
+}
+.hal[data-kind="error"] .stage {
+  opacity: 0.85;
+}
+.hal[data-kind="move"] .stage {
+  outline: 1px dashed var(--muted);
+  outline-offset: -1px;
+}
+.hal[data-drag] {
+  cursor: grab;
+}
+.core {
+  width: var(--s, 14px);
+  height: var(--s, 14px);
+  border-radius: 50%;
+  background: var(--accent);
+  transition: width 80ms linear, height 80ms linear;
+}
+.hal[data-style="bar"] .core {
+  height: 10px;
+  border-radius: 5px;
+}
+.hal[data-kind="transcribing"] .core {
+  background: transparent;
+  border: 2px solid var(--accent);
+  animation: breathe 1.6s ease-in-out infinite;
+}
+.hal[data-kind="dropped"] .core,
+.hal[data-kind="move"] .core {
+  background: var(--muted);
+}
+.hal[data-kind="error"] .core {
+  background: var(--danger);
+}
+
+/* Refinement: two rings spread from the meter and fade (the old app pulse, one fixed setting). */
+.hal[data-kind="refining"] .stage::before,
+.hal[data-kind="refining"] .stage::after {
+  content: "";
+  position: absolute;
+  width: 36px;
+  height: 36px;
+  border: 2px solid var(--accent);
+  border-radius: 999px;
+  animation: pulse-a 1150ms ease-out infinite;
+}
+.hal[data-kind="refining"] .stage::after {
+  width: 54px;
+  height: 54px;
+  animation-name: pulse-b;
+}
+.hal[data-style="bar"][data-kind="refining"] .stage::before {
+  width: 70px;
+  height: 16px;
+}
+.hal[data-style="bar"][data-kind="refining"] .stage::after {
+  width: 100px;
+  height: 24px;
+}
+@keyframes pulse-a {
+  from { transform: scale(0.78); opacity: 0.9; }
+  70% { transform: scale(1.12); opacity: 0.12; }
+  to { transform: scale(1.2); opacity: 0; }
+}
+@keyframes pulse-b {
+  from { transform: scale(0.62); opacity: 0.7; }
+  60% { transform: scale(1.02); opacity: 0.15; }
+  to { transform: scale(1.14); opacity: 0; }
+}
+
+/* The grey line: live text, a short message, the move hint. */
+.note {
+  display: none;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 24px;
+  padding: 0 8px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.hal[data-note] .note {
+  display: flex;
+}
+.note span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hal[data-kind="error"] .note {
+  color: var(--danger);
 }
