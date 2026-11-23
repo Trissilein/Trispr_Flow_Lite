@@ -175,11 +175,7 @@ fn parse(bytes: &[u8]) -> Loaded {
     let text = String::from_utf8_lossy(bytes);
     let mut entries: Vec<Entry> = Vec::new();
     let mut dirty = false;
-    for line in text.split('\n') {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
+    for line in text.split('\n').map(str::trim).filter(|l| !l.is_empty()) {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             dirty = true;
             continue;
@@ -189,29 +185,23 @@ fn parse(bytes: &[u8]) -> Loaded {
                 Ok(e) => entries.push(e),
                 Err(_) => dirty = true,
             }
-        } else if let (Some(id), Some(p)) = (
+            continue;
+        }
+        dirty = true; // a marker of the first format: folded into its entry on the next rewrite
+        if let (Some(id), Some(p)) = (
             v.get("id").and_then(Value::as_u64),
             v.get("pasted").and_then(Value::as_bool),
         ) {
-            dirty = true; // a marker: fold it into its entry on the next rewrite
             if let Some(e) = entries.iter_mut().rev().find(|e| e.id == id) {
                 e.pasted = p;
             }
-        } else {
-            dirty = true;
         }
     }
     // A retry after a write that went half through can repeat a line: keep the last.
-    let mut seen = std::collections::HashSet::new();
-    let before = entries.len();
-    entries = entries
-        .into_iter()
-        .rev()
-        .filter(|e| seen.insert(e.id))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let (before, mut seen) = (entries.len(), std::collections::HashSet::new());
+    entries.reverse();
+    entries.retain(|e| seen.insert(e.id));
+    entries.reverse();
     dirty |= entries.len() != before;
     Loaded {
         entries,
