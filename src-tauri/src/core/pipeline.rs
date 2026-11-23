@@ -208,49 +208,41 @@ impl Machine {
 
     /// `stages` is read when a take starts and holds for that dictation.
     pub fn on(&mut self, input: Input, stages: impl Into<StageKind>) -> Vec<Action> {
-        let with_stage = stages.into();
+        let stage = stages.into();
         use PipelineState as S;
         use Trigger as T;
         let mut out = Vec::new();
+        let o = &mut out;
         match (self.state, input) {
-            (S::Idle, Input::PttDown(at_ms)) => self.begin(T::Ptt, at_ms, with_stage, &mut out),
-            (S::Idle, Input::Toggle(at_ms)) => self.begin(T::Toggle, at_ms, with_stage, &mut out),
-            (S::Idle, Input::ExternalStart(at_ms)) => {
-                self.begin(T::External, at_ms, with_stage, &mut out)
-            }
-            (S::Recording, Input::PttUp(at_ms)) if self.trigger == T::Ptt => {
-                self.end(at_ms, &mut out)
-            }
+            (S::Idle, Input::PttDown(t)) => self.begin(T::Ptt, t, stage, o),
+            (S::Idle, Input::Toggle(t)) => self.begin(T::Toggle, t, stage, o),
+            (S::Idle, Input::ExternalStart(t)) => self.begin(T::External, t, stage, o),
+            (S::Recording, Input::PttUp(t)) if self.trigger == T::Ptt => self.end(t, o),
             // The toggle key also ends a take a module started (hands-free).
-            (S::Recording, Input::Toggle(at_ms)) if self.trigger != T::Ptt => {
-                self.end(at_ms, &mut out)
+            (S::Recording, Input::Toggle(t) | Input::ExternalStop(t)) if self.trigger != T::Ptt => {
+                self.end(t, o)
             }
-            (S::Recording, Input::ExternalStop(at_ms)) if self.trigger != T::Ptt => {
-                self.end(at_ms, &mut out)
-            }
-            (S::Recording, Input::TimeLimit(at_ms)) => {
+            (S::Recording, Input::TimeLimit(t)) => {
                 log::info!("pipeline: take reached the time limit");
-                self.end(at_ms, &mut out)
+                self.end(t, o)
             }
             (S::Recording, Input::Cancel) => {
-                out.push(Action::CancelCapture);
-                out.push(Action::Publish(Event::Dropped {
+                o.push(Action::CancelCapture);
+                o.push(Action::Publish(Event::Dropped {
                     reason: "cancelled".into(),
                 }));
-                self.finish("cancelled", None, &mut out);
+                self.finish("cancelled", None, o);
             }
-            (S::Recording | S::Transcribing, Input::CaptureFailed(msg)) => {
-                self.fail("microphone", msg, &mut out)
+            (S::Recording | S::Transcribing, Input::CaptureFailed(m)) => {
+                self.fail("microphone", m, o)
             }
             (S::Transcribing, Input::Captured(c)) => {
                 self.peak_rms = c.peak_rms;
                 self.voiced_ms = c.voiced_ms;
-                out.push(Action::Transcribe(c.samples));
+                o.push(Action::Transcribe(c.samples));
             }
             (S::Transcribing, Input::EngineRestarted) => self.take.engine_restarts += 1,
-            (S::Transcribing, Input::Transcribed(Err(msg))) => {
-                self.fail("transcription", msg, &mut out)
-            }
+            (S::Transcribing, Input::Transcribed(Err(m))) => self.fail("transcription", m, o),
             (S::Transcribing, Input::Transcribed(Ok(t))) => {
                 let text = cleanup::clean(&t.text);
                 // A module's take has no key hold: its length is the
@@ -259,24 +251,21 @@ impl Machine {
                     T::External => self.voiced_ms,
                     _ => self.take.take_ms,
                 };
-                let info = AudioInfo {
-                    held_ms,
-                    peak_rms: self.peak_rms,
-                };
+                let peak_rms = self.peak_rms;
                 self.take.language = t.language;
                 self.take.transcribe_ms = Some(t.ms);
                 self.take.whisper_model = t.model;
                 self.take.raw = Some(t.text);
                 self.take.cleaned = Some(text.clone());
-                if let Some(reason) = cleanup::drop_reason(&text, info) {
-                    self.drop_take(reason, &mut out);
+                if let Some(reason) = cleanup::drop_reason(&text, AudioInfo { held_ms, peak_rms }) {
+                    self.drop_take(reason, o);
                 } else if self.stage != StageKind::None {
                     if self.stage == StageKind::Visible {
-                        self.go(S::Refining, &mut out);
+                        self.go(S::Refining, o);
                     }
-                    out.push(Action::Refine(text));
+                    o.push(Action::Refine(text));
                 } else {
-                    self.deliver(text, &mut out);
+                    self.deliver(text, o);
                 }
             }
             (S::Refining, Input::Refined(text, traces))
@@ -284,26 +273,24 @@ impl Machine {
                 if self.stage != StageKind::None =>
             {
                 // Refinement time: stages that ran and take noticeable time.
-                let ran: Vec<f64> = traces
+                let ran = traces
                     .iter()
-                    .filter(|t| !t.silent && t.outcome != "skipped")
-                    .map(|t| t.ms)
-                    .collect();
-                if !ran.is_empty() {
-                    self.take.refine_ms = Some(ran.iter().sum::<f64>().round() as u64);
-                }
+                    .filter(|t| !t.silent && t.outcome != "skipped");
+                let ms: Vec<f64> = ran.map(|t| t.ms).collect();
+                self.take.refine_ms =
+                    (!ms.is_empty()).then(|| ms.iter().sum::<f64>().round() as u64);
                 self.take.stages = traces;
-                self.deliver(text, &mut out);
+                self.deliver(text, o);
             }
             (S::Pasting, Input::Pasted(Ok(target))) => {
-                out.push(Action::Publish(Event::Pasted {
+                o.push(Action::Publish(Event::Pasted {
                     chars: self.pasted_chars,
                     id: self.id,
                     target,
                 }));
-                self.finish("pasted", None, &mut out)
+                self.finish("pasted", None, o)
             }
-            (S::Pasting, Input::Pasted(Err(msg))) => self.fail("paste", msg, &mut out),
+            (S::Pasting, Input::Pasted(Err(msg))) => self.fail("paste", msg, o),
             // Only the variant name: inputs carry dictated text and audio.
             (_, other) => log::debug!("pipeline: ignored {} in {:?}", other.kind(), self.state),
         }
