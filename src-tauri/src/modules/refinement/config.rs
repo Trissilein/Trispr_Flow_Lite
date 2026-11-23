@@ -35,9 +35,6 @@ pub struct Config {
     pub preset: String,
     /// The user's own and the imported presets.
     pub presets: Vec<Preset>,
-    /// Before the presets could be edited this replaced the preset; `migrate`
-    /// turns it into a preset and empties it.
-    pub custom_prompt: String,
     /// The old app's five presets were put into `presets` (`presets::seed`);
     /// from then on a deleted one stays deleted.
     pub legacy_seeded: bool,
@@ -58,7 +55,6 @@ impl Default for Config {
             model_path: None,
             preset: presets::DEFAULT_ID.into(),
             presets: Vec::new(),
-            custom_prompt: String::new(),
             legacy_seeded: false,
             deadline_ms: 2500,
             rewrite_deadline_ms: 6000,
@@ -77,27 +73,13 @@ impl Config {
     }
 
     /// Bring settings of an older version up to date: the old app's presets
-    /// become the user's own (once), and the old single custom prompt becomes a
-    /// clean preset of its own and the active one, so nothing changes for the
-    /// user. Pure: `mod.rs` stores the result when it differs from the file.
+    /// become the user's own (once). Pure: `mod.rs` stores the result when it
+    /// differs from the file.
     pub fn migrate(&mut self) {
         if !self.legacy_seeded {
             presets::seed(&mut self.presets, None);
             self.legacy_seeded = true;
         }
-        let prompt = std::mem::take(&mut self.custom_prompt).trim().to_string();
-        if prompt.is_empty() {
-            return;
-        }
-        self.preset = match self.presets.iter().find(|p| p.prompt == prompt) {
-            Some(p) => p.id.clone(),
-            None => {
-                let name = presets::free_name(&self.presets, "My prompt");
-                // Only fails when the list is full: then the prompt is let go.
-                presets::add(&mut self.presets, &name, &prompt, Kind::Clean)
-                    .unwrap_or_else(|_| self.preset.clone())
-            }
-        };
     }
 
     /// The preset that runs now.
@@ -196,15 +178,11 @@ mod tests {
         // a deleted preset falls back to the default instead of failing
         c.preset = "gone".into();
         assert_eq!(c.active().id, "minimal");
-        // the old custom prompt becomes a clean preset of its own
-        c.custom_prompt = "  Make it formal.  ".into();
-        c.migrate();
-        assert_eq!(c.active().prompt, "Make it formal.");
-        assert_eq!(c.active().kind, Kind::Clean);
-        assert!(c.custom_prompt.is_empty() && c.legacy_seeded);
         // the old app's presets are the user's own now: "summary" still resolves
+        c.migrate();
         c.preset = "summary".into();
         assert_eq!(c.active().origin, presets::Origin::User);
+        assert!(c.legacy_seeded);
         // migrating twice changes nothing
         let once = c.clone();
         c.migrate();
@@ -230,13 +208,12 @@ mod tests {
         let mut s = Settings::default();
         s.modules.insert(
             "refinement".into(),
-            json!({"enabled": true, "preset": "copy_words", "deadline_ms": "oops", "custom_prompt": "x",
+            json!({"enabled": true, "preset": "copy_words", "deadline_ms": "oops",
                    "presets": [{"id": "user-1", "name": "A", "prompt": "p", "kind": "rewrite", "origin": "imported"}]}),
         );
         let c: Config = s.module_config("refinement");
         assert_eq!(c.preset, "copy_words");
         assert_eq!(c.deadline_ms, 2500, "wrong type keeps the default");
-        assert_eq!(c.custom_prompt, "x");
         assert_eq!(c.presets[0].kind, Kind::Rewrite);
         assert_eq!(c.presets[0].origin, Origin::Imported);
         let none: Config = Settings::default().module_config("refinement");
@@ -245,7 +222,7 @@ mod tests {
         let mut old = Settings::default();
         old.modules.insert(
             "refinement".into(),
-            json!({"enabled": true, "preset": "minimal", "custom_prompt": ""}),
+            json!({"enabled": true, "preset": "minimal"}),
         );
         let c: Config = old.module_config("refinement");
         assert_eq!((c.preset.as_str(), c.presets.len()), ("minimal", 0));

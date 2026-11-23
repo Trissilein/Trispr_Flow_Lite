@@ -68,7 +68,7 @@ fn edit<T>(
         let mut cfg = config(ctx);
         let out = f(&mut cfg)?;
         let patch = json!({ "modules": { NAME: {
-            "preset": cfg.preset, "presets": cfg.presets, "custom_prompt": cfg.custom_prompt,
+            "preset": cfg.preset, "presets": cfg.presets,
             "legacy_seeded": cfg.legacy_seeded,
         } } });
         let next = ctx.settings.preview(&patch)?;
@@ -81,7 +81,7 @@ fn edit<T>(
 }
 
 /// Store what `Config::migrate` made of older settings (the old presets as the
-/// user's own, the old custom prompt). Once: afterwards the file is up to date.
+/// user's own). Once: afterwards the file is up to date.
 fn migrate(ctx: &ModuleContext) {
     let stored: Config = ctx.settings.get().module_config(NAME);
     if config(ctx) != stored {
@@ -1012,59 +1012,6 @@ mod tests {
         assert_eq!(m["enabled"], true);
         assert_eq!(m["preset"], "minimal");
         assert_eq!(m["presets"].as_array().unwrap().len(), 7);
-    }
-
-    #[test]
-    fn the_old_custom_prompt_becomes_a_clean_preset_and_stays_active() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let c = ctx(
-            json!({"custom_prompt": "  Make it formal and keep every name.  ", "preset": "summary", "legacy_seeded": true}),
-        );
-        let before = stored(&c).active();
-        assert_eq!(before.prompt, "Make it formal and keep every name.");
-        assert_eq!(
-            before.kind,
-            presets::Kind::Clean,
-            "it was always checked like a clean one"
-        );
-
-        // Starting the module stores it (init), the way `Registry::sync` calls it.
-        let _r = registry(&c);
-        let cfg = stored(&c);
-        assert_eq!(cfg.custom_prompt, "");
-        assert_eq!(cfg.presets.len(), 1);
-        let p = &cfg.presets[0];
-        assert_eq!(
-            (p.name.as_str(), p.kind, p.origin),
-            ("My prompt", presets::Kind::Clean, presets::Origin::User)
-        );
-        let now = cfg.active();
-        assert_eq!(
-            (now.prompt, now.kind),
-            (before.prompt, before.kind),
-            "same behaviour"
-        );
-        assert_eq!(cfg.preset, p.id);
-        let m = &c.settings.get().modules[NAME];
-        assert_eq!(m["custom_prompt"], "", "stored, not only in memory");
-
-        // done once: nothing doubles
-        migrate(&c);
-        assert_eq!(stored(&c).presets.len(), 1);
-
-        // the same text is already a preset: that one is used
-        let c = ctx(
-            json!({"legacy_seeded": true, "custom_prompt": "Be brief.", "presets": [
-            {"id": "user-7", "name": "Brief", "prompt": "Be brief.", "kind": "rewrite", "origin": "user"}]}),
-        );
-        migrate(&c);
-        let cfg = stored(&c);
-        assert_eq!((cfg.presets.len(), cfg.preset.as_str()), (1, "user-7"));
-        assert_eq!(
-            cfg.active().kind,
-            presets::Kind::Rewrite,
-            "its own kind, nothing forced"
-        );
     }
 
     #[test]
