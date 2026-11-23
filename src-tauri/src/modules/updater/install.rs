@@ -18,7 +18,7 @@
 
 use super::fetch;
 use super::manifest::{Component, SelfTest};
-use crate::core::settings::{Settings, SettingsStore};
+use crate::core::settings::SettingsStore;
 use crate::core::{child, engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -229,6 +229,10 @@ impl Layout {
     pub fn owns(&self, p: &Path) -> bool {
         p.starts_with(&self.root)
     }
+    #[cfg(test)]
+    pub fn guard_is_held(&self) -> bool {
+        STATE_LOCK.try_lock().is_err()
+    }
 }
 
 /// Everything a run needs to do one component, except the decision when.
@@ -330,19 +334,24 @@ fn verify_contents(c: &Component, dir: &Path, cancel: &AtomicBool) -> Result<(),
 
 /// Run the component's self-test in `dir`; mark the folder on success,
 /// delete it on failure (the active version stays: rollback).
-pub fn test(c: &Component, dir: &Path, settings: &Settings, log_dir: &Path) -> Result<(), String> {
+pub fn test(
+    c: &Component,
+    dir: &Path,
+    model: &dyn Fn(&str) -> Option<PathBuf>,
+    log_dir: &Path,
+) -> Result<(), String> {
     if dir.join(TESTED).is_file() {
         return Ok(());
     }
     let t = Instant::now();
-    let r = match &c.selftest {
-        SelfTest::File => Ok(()),
-        SelfTest::WhisperServer { exe, model_setting } => model_for(settings, model_setting)
-            .and_then(|m| whisper_test(&dir.join(exe), &m, log_dir)),
-        SelfTest::LlamaServer { exe, model_setting } => {
-            model_for(settings, model_setting).and_then(|m| llama_test(&dir.join(exe), &m, log_dir))
-        }
-    };
+    let r =
+        match &c.selftest {
+            SelfTest::File => Ok(()),
+            SelfTest::WhisperServer { exe, model_setting } => model_for(model, model_setting)
+                .and_then(|m| whisper_test(&dir.join(exe), &m, log_dir)),
+            SelfTest::LlamaServer { exe, model_setting } => model_for(model, model_setting)
+                .and_then(|m| llama_test(&dir.join(exe), &m, log_dir)),
+        };
     match r {
         Ok(()) => {
             log::info!(
@@ -364,26 +373,20 @@ pub fn test(c: &Component, dir: &Path, settings: &Settings, log_dir: &Path) -> R
     }
 }
 
-/// The model the engine is tested with: the setting the model component
-/// fills, else the core's own resolution (env, dev default).
-fn model_for(settings: &Settings, setting: &str) -> Result<PathBuf, String> {
-    let v = serde_json::to_value(settings).unwrap_or(Value::Null);
-    let set = get_path(&v, setting)
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .filter(|p| p.is_file());
-    let model = match set {
-        Some(p) => p,
-        None if setting == "model_path" => crate::core::engine::resolve_paths(settings).model,
-        None => return Err(format!("no model for the self-test ({setting} is not set)")),
-    };
-    if model.is_file() {
-        Ok(model)
-    } else {
-        Err(format!(
-            "model for the self-test not found at {}",
-            model.display()
-        ))
+/// The model a component is tested with, from `model` (the caller's lookup
+/// for the setting: the user's own file, else what is installed).
+fn model_for(model: &dyn Fn(&str) -> Option<PathBuf>, setting: &str) -> Result<PathBuf, String> {
+    model(setting)
+        .filter(|m| m.is_file())
+        .ok_or_else(|| format!("no model for the self-test ({setting} has no file)"))
+}
+
+/// A component whose self-test needs a model of a setting: that setting.
+pub fn needs_model(c: &Component) -> Option<&str> {
+    match &c.selftest {
+        SelfTest::WhisperServer { model_setting, .. }
+        | SelfTest::LlamaServer { model_setting, .. } => Some(model_setting),
+        SelfTest::File => None,
     }
 }
 
@@ -484,10 +487,10 @@ pub fn patch_for(dotted: &str, value: Value) -> Value {
         .fold(value, |inner, key| json!({ key: inner }))
 }
 
-/// Make `id` at `version` active: the settings it provides, then
-/// `state.json` (the commit point). A setting the user pointed somewhere else is left alone.
-/// Returns the settings that were kept as the user set them. `write` false:
-/// install only (a model that is downloaded but not picked fills nothing).
+/// Make `id` at `version` active: `state.json` is the commit point. Settings
+/// are not written (paths are answered by `provided`); `write` false: install
+/// only (a model that is downloaded but not picked touches nothing). Returns
+/// the settings in which the user's own path was found (kept, not replaced).
 pub fn activate(
     c: &Component,
     l: &Layout,
@@ -497,7 +500,6 @@ pub fn activate(
     let _g = l.guard();
     let (mut st, rebuilt) = l.load_checked();
     let prev = st.active.get(&c.id).map(|a| a.version.clone());
-    let prev_active = prev.clone();
     if prev.as_deref() != Some(c.version.as_str()) {
         st.active.insert(
             c.id.clone(),
@@ -509,28 +511,14 @@ pub fn activate(
     }
     st.pending.remove(&c.id);
     st.failed.remove(&c.id);
-    // Settings first: if they fail, state.json still names the old version
-    // and the new one stays pending. If state.json then fails, the settings
-    // go back to the old version.
-    let kept = match write {
-        true => apply_settings(c, &l.version_dir(&c.id, &c.version), l, settings)?,
-        false => Vec::new(),
+    // A leftover of an older version fails first: the new one stays pending.
+    let kept = if write {
+        apply_settings(c, l, settings)?
+    } else {
+        Vec::new()
     };
-    if let Err(e) = l.save(&st) {
-        if let Some(old) = prev_active
-            .as_deref()
-            .filter(|_| write)
-            .and_then(|v| l.checked_dir(&c.id, v).map(|d| (v, d)))
-        {
-            let mut back = c.clone();
-            back.version = old.0.to_string();
-            let _ = apply_settings(&back, &old.1, l, settings);
-        }
-        return Err(format!(
-            "cannot record {} {} as active: {e}",
-            c.id, c.version
-        ));
-    }
+    l.save(&st)
+        .map_err(|e| format!("cannot record {} {} as active: {e}", c.id, c.version))?;
     mark_active(l, &c.id, &c.version);
     if !rebuilt {
         cleanup(l, &c.id, &st);
@@ -538,11 +526,6 @@ pub fn activate(
     log::info!("updater: {} {} active", c.id, c.version);
     Ok(kept)
 }
-
-/// Settings the core resolves through `Module::resolve_path` (env, the
-/// user's setting, the installed component, the dev default). They are not
-/// written: the settings file holds only what the user chose.
-pub const CORE_KEYS: &[&str] = &["engine_dir", "model_path"];
 
 /// The path `key` gets from the active components in `comps`; a later
 /// component wins (CUDA after Vulkan). Only existing paths.
@@ -562,53 +545,29 @@ pub fn provided(comps: &[&Component], st: &State, l: &Layout, key: &str) -> Opti
         .find(|p| p.exists())
 }
 
-/// Write the provided settings (idempotent). Also used at start to repair a
-/// crash between `state.json` and the settings file. Core keys are not
-/// written (see `CORE_KEYS`); a value an older version wrote into them
-/// (inside our folder) is removed.
+/// Nothing a component provides is written into the settings: the core and
+/// the modules ask `Updater::resolve_path`, so the settings file holds only
+/// what the user chose. A value an older version wrote into our folder is
+/// removed; the settings where the user's own existing path stands are returned.
 pub fn apply_settings(
     c: &Component,
-    dir: &Path,
     l: &Layout,
     settings: &SettingsStore,
 ) -> Result<Vec<String>, String> {
     let current = serde_json::to_value(settings.get()).unwrap_or(Value::Null);
-    let mut patch = json!({});
     let mut kept = Vec::new();
     for p in &c.provides {
-        let target = if p.path.is_empty() {
-            dir.to_path_buf()
-        } else {
-            dir.join(&p.path)
-        };
         let now = get_path(&current, &p.setting)
             .and_then(Value::as_str)
             .map(PathBuf::from);
-        if CORE_KEYS.contains(&p.setting.as_str()) {
-            match now {
-                // A null in the patch removes the value (merge patch).
-                Some(n) if l.owns(&n) => {
-                    if let Some(o) = patch.as_object_mut() {
-                        o.insert(p.setting.clone(), Value::Null);
-                    }
-                }
-                Some(n) if n.exists() => kept.push(p.setting.clone()),
-                _ => {}
-            }
-            continue;
-        }
         match now {
-            Some(n) if n == target => {}
-            // The user's own path wins while it exists; a dead one is replaced.
-            Some(n) if !l.owns(&n) && n.exists() => kept.push(p.setting.clone()),
-            _ => crate::core::settings::merge_patch(
-                &mut patch,
-                &patch_for(&p.setting, Value::String(target.display().to_string())),
-            ),
+            // A null in the patch removes the value (merge patch).
+            Some(n) if l.owns(&n) => {
+                settings.update(&patch_for(&p.setting, Value::Null), |s| s.check_modules())?;
+            }
+            Some(n) if n.exists() => kept.push(p.setting.clone()),
+            _ => {}
         }
-    }
-    if patch.as_object().is_some_and(|o| !o.is_empty()) {
-        settings.update(&patch, |s| s.check_modules())?;
     }
     Ok(kept)
 }
@@ -618,9 +577,18 @@ fn mark_active(l: &Layout, id: &str, version: &str) {
     let _ = std::fs::write(l.version_dir(id, version).join(ACTIVE), b"");
 }
 
+/// Is `p` inside the components folder after links are resolved?
+fn inside(root: &Path, p: &Path) -> bool {
+    matches!((p.canonicalize(), root.canonicalize()), (Ok(p), Ok(r)) if p.starts_with(&r))
+}
+
 /// Delete versions other than the active and the previous one, and
 /// leftovers of interrupted runs. A folder in use stays until next time.
+/// A link (junction) that leads out of the components folder is left alone.
 pub fn cleanup(l: &Layout, id: &str, st: &State) {
+    if !inside(&l.root, &l.root.join(id)) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(l.root.join(id)) else {
         return;
     };
@@ -635,24 +603,56 @@ pub fn cleanup(l: &Layout, id: &str, st: &State) {
     .collect();
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
-        if !keep.contains(&name.as_str()) {
+        if !keep.contains(&name.as_str()) && inside(&l.root, &e.path()) {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
 }
 
-/// Go back to the kept previous version of `id`.
-/// Forget a component and delete its folder (all versions) inside components.
-pub fn remove(l: &Layout, id: &str) -> Result<(), String> {
+/// Download parts that no component waits for: a cancelled download of
+/// something that is no longer wanted would otherwise stay for good.
+pub fn drop_parts(l: &Layout, claimed: &[String]) {
+    for e in std::fs::read_dir(l.root.join("downloads"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let p = e.path();
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        if p.extension().is_some_and(|x| x == "part") && !claimed.iter().any(|c| c == stem) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+/// Delete a component's folder (all versions) and forget it. Under the state
+/// guard, so a pick cannot slip in between the check `in_use` and the delete:
+/// the files go first, and only when they are gone the state forgets them.
+pub fn remove(
+    l: &Layout,
+    c: &Component,
+    in_use: impl FnOnce(&State) -> bool,
+) -> Result<(), String> {
+    let id = &c.id;
     if !super::manifest::safe_name(id) {
         return Err("bad id".into());
     }
-    l.edit(|st| {
-        st.active.remove(id);
-        st.pending.remove(id);
-        st.failed.remove(id);
-    })?;
-    std::fs::remove_dir_all(l.root.join(id)).map_err(|e| e.to_string())
+    let _g = l.guard();
+    let mut st = l.load();
+    if in_use(&st) {
+        return Err("This model cannot be deleted now.".into());
+    }
+    let dir = l.root.join(id);
+    if dir.exists() && inside(&l.root, &dir) {
+        std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+    }
+    for f in &c.files {
+        let _ = std::fs::remove_file(l.part(&f.sha256));
+    }
+    st.active.remove(id);
+    st.pending.remove(id);
+    st.failed.remove(id);
+    l.save(&st)
 }
 
 pub fn rollback(c: &Component, l: &Layout, settings: &SettingsStore) -> Result<String, String> {
@@ -660,8 +660,7 @@ pub fn rollback(c: &Component, l: &Layout, settings: &SettingsStore) -> Result<S
     let mut st = l.load();
     let a = st.active.get(&c.id).cloned().ok_or("not installed")?;
     let prev = a.previous.clone().ok_or("no previous version kept")?;
-    let dir = l
-        .checked_dir(&c.id, &prev)
+    l.checked_dir(&c.id, &prev)
         .ok_or_else(|| format!("previous version {prev} is gone"))?;
     st.active.insert(
         c.id.clone(),
@@ -671,9 +670,7 @@ pub fn rollback(c: &Component, l: &Layout, settings: &SettingsStore) -> Result<S
         },
     );
     l.save(&st)?;
-    let mut c2 = c.clone();
-    c2.version = prev.clone();
-    apply_settings(&c2, &dir, l, settings)?;
+    apply_settings(c, l, settings)?;
     mark_active(l, &c.id, &prev);
     Ok(prev)
 }
@@ -681,6 +678,7 @@ pub fn rollback(c: &Component, l: &Layout, settings: &SettingsStore) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::settings::Settings;
     use crate::modules::updater::fetch::tests::{serve, sha, tmp};
     use crate::modules::updater::manifest::tests::component;
     use crate::modules::updater::manifest::{FileRef, Provide};
@@ -753,7 +751,7 @@ mod tests {
                 seen += 1;
             })
             .unwrap();
-            test(&c, &dir, &s.get(), &data).unwrap();
+            test(&c, &dir, &|_| None, &data).unwrap();
             // the run marks the version pending before it switches it in
             let mut st = l.load();
             st.pending.insert("eng".into(), v.into());
@@ -849,7 +847,7 @@ mod tests {
         let srv = serve(z.clone(), None, true);
         let good = zip_component("eng", "1.0", &srv.url, &z);
         let dir = prepare(&good, &l, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
-        test(&good, &dir, &s.get(), &data).unwrap();
+        test(&good, &dir, &|_| None, &data).unwrap();
         activate(&good, &l, &s, true).unwrap();
 
         // 1.1 ships an engine that cannot start: its self-test fails.
@@ -865,12 +863,8 @@ mod tests {
         l.save(&st).unwrap();
         let d2 = prepare(&bad, &l, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
         // Point the test at a model that exists, so the start itself fails.
-        s.update(
-            &json!({"modules": {"x": {"model": data.join("components/state.json")}}}),
-            |_| Ok(()),
-        )
-        .unwrap();
-        let e = test(&bad, &d2, &s.get(), &data).unwrap_err();
+        let model = data.join("components/state.json");
+        let e = test(&bad, &d2, &|_| Some(model.clone()), &data).unwrap_err();
         assert!(e.contains("previous version stays"), "{e}");
         assert!(!d2.exists(), "failed version deleted");
         assert_eq!(l.load().active["eng"].version, "1.0");
@@ -888,7 +882,7 @@ mod tests {
         std::fs::create_dir_all(&mine).unwrap();
         s.update(&json!({"engine_dir": mine}), |_| Ok(())).unwrap();
         let c = zip_component("eng", "1.0", "https://x", b"x");
-        let kept = apply_settings(&c, &l.version_dir("eng", "1.0"), &l, &s).unwrap();
+        let kept = apply_settings(&c, &l, &s).unwrap();
         assert_eq!(kept, vec!["engine_dir".to_string()]);
         assert_eq!(
             s.get().engine_dir.as_deref(),
@@ -898,14 +892,12 @@ mod tests {
         // and takes the installed component (engine::resolve_paths_with).
         s.update(&json!({"engine_dir": "Z:\\gone"}), |_| Ok(()))
             .unwrap();
-        assert!(apply_settings(&c, &l.version_dir("eng", "1.0"), &l, &s)
-            .unwrap()
-            .is_empty());
+        assert!(apply_settings(&c, &l, &s).unwrap().is_empty());
         assert_eq!(s.get().engine_dir.as_deref(), Some("Z:\\gone"));
         // A value an older version wrote into our folder is removed.
         let ours = l.version_dir("eng", "0.9").display().to_string();
         s.update(&json!({"engine_dir": ours}), |_| Ok(())).unwrap();
-        apply_settings(&c, &l.version_dir("eng", "1.0"), &l, &s).unwrap();
+        apply_settings(&c, &l, &s).unwrap();
         assert_eq!(s.get().engine_dir, None);
     }
 
@@ -948,10 +940,10 @@ mod tests {
         assert_eq!(provided(&[&c], &l.load(), &l, "engine_dir"), Some(untested));
     }
 
-    /// A settings write that fails during activation must leave the old
-    /// version active and the new one pending, not half switched.
+    /// A state.json that cannot be written must leave the old version active
+    /// and the new one pending, not half switched.
     #[test]
-    fn failed_settings_write_keeps_the_old_version() {
+    fn failed_state_write_keeps_the_old_version() {
         let data = tmp("halfswitch");
         let l = Layout::new(&data);
         let s = store();
@@ -967,44 +959,25 @@ mod tests {
         };
         let (c1, _s1) = make("1.0");
         let d1 = prepare(&c1, &l, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
-        test(&c1, &d1, &s.get(), &data).unwrap();
+        test(&c1, &d1, &|_| None, &data).unwrap();
         activate(&c1, &l, &s, true).unwrap();
 
         let (c2, _s2) = make("1.1");
         let d2 = prepare(&c2, &l, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
-        test(&c2, &d2, &s.get(), &data).unwrap();
+        test(&c2, &d2, &|_| None, &data).unwrap();
         let mut st = l.load();
         st.pending.insert("llama".into(), "1.1".into());
         l.save(&st).unwrap();
-        // A settings store whose file cannot be written.
-        std::fs::write(data.join("blocker"), b"x").unwrap();
-        let broken = SettingsStore::load(data.join("blocker").join("settings.json"));
-        broken
-            .update(&json!({"modules": {"x": {"server_dir": d1}}}), |_| Ok(()))
-            .unwrap_err();
-        assert!(activate(&c2, &l, &broken, true).is_err());
-        let st = l.load();
-        assert_eq!(
-            st.active["llama"].version, "1.0",
-            "old version stays active"
-        );
-        assert_eq!(
-            st.pending.get("llama").map(String::as_str),
-            Some("1.1"),
-            "still pending"
-        );
-        assert!(d1.is_dir() && d2.is_dir());
-        // Settings written, state.json not: the settings go back to 1.0.
         std::fs::create_dir_all(l.root.join("state.json.tmp")).unwrap();
         assert!(activate(&c2, &l, &s, true).is_err());
-        assert_eq!(l.load().active["llama"].version, "1.0");
-        let dir = get_path(
-            &serde_json::to_value(s.get()).unwrap(),
-            "modules.x.server_dir",
-        )
-        .and_then(Value::as_str)
-        .map(PathBuf::from);
-        assert_eq!(dir, Some(d1));
+        let st = l.load();
+        assert_eq!(st.active["llama"].version, "1.0", "old version stays");
+        assert_eq!(st.pending.get("llama").map(String::as_str), Some("1.1"));
+        assert!(d1.is_dir() && d2.is_dir());
+        assert!(
+            s.get().modules.is_empty(),
+            "nothing is written into the settings"
+        );
     }
 
     #[test]

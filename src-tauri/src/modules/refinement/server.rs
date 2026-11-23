@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
+use std::process::ExitStatus;
 use std::process::{Child, Command};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -61,6 +62,8 @@ struct Inner {
     generation: u64,
     failures: u32,
     last_error: Option<String>,
+    /// Seconds without a request until the idle watcher stops the server.
+    idle_s: u64,
 }
 
 #[derive(Default)]
@@ -116,7 +119,7 @@ impl Server {
         if let Some(c) = tests::override_conn() {
             return Ok(c);
         }
-        let paths = config::resolve_paths(cfg);
+        let paths = super::paths(ctx, cfg);
         let _start = self.start.locked();
         {
             let mut g = self.lock();
@@ -166,35 +169,8 @@ impl Server {
             g.ready = false;
         }
 
-        // /health answers 503 while the model loads and 200 when ready.
-        loop {
-            let exited = {
-                let mut g = self.lock();
-                match g.child.as_mut() {
-                    None => return Err("Refinement runtime was stopped during start.".into()),
-                    Some(c) => c.try_wait().ok().flatten(),
-                }
-            };
-            if let Some(status) = exited {
-                let msg = format!(
-                    "Refinement runtime stopped during start ({status}). Last log lines: {}",
-                    child::log_tail(&log_path)
-                );
-                Self::kill(&mut self.lock());
-                return Err(self.fail(ctx, msg));
-            }
-            if health_ok(conn.port) {
-                break;
-            }
-            if started.elapsed() > START_TIMEOUT {
-                Self::kill(&mut self.lock());
-                return Err(self.fail(
-                    ctx,
-                    "Refinement runtime did not answer within 120 s.".into(),
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        self.wait_started(&conn, &log_path, started, &health_ok)
+            .map_err(|e| self.fail(ctx, e))?;
         log::info!(
             "refinement: listening after {} ms",
             started.elapsed().as_millis()
@@ -208,6 +184,11 @@ impl Server {
             Duration::from_secs(60),
         ) {
             log::warn!("refinement: warm-up request failed: {e}");
+            // Our key is refused: whatever answers on this port is not our child.
+            if e.starts_with("refinement HTTP 401") || e.starts_with("refinement HTTP 403") {
+                Self::kill(&mut self.lock());
+                return Err(self.fail(ctx, "Another program answers on the runtime's port.".into()));
+            }
         }
         log::info!(
             "refinement: ready after {} ms",
@@ -218,6 +199,7 @@ impl Server {
             if g.child.is_none() {
                 return Err("Refinement runtime was stopped during start.".into());
             }
+            g.idle_s = ctx.settings.get().engine_idle_timeout_s as u64;
             g.ready = true;
             g.generation += 1;
             g.failures = 0;
@@ -225,8 +207,58 @@ impl Server {
             g.last_used = Some(Instant::now());
             g.generation
         };
-        self.spawn_idle_watch(generation, ctx.settings.get().engine_idle_timeout_s);
+        self.spawn_idle_watch(generation);
         Ok(conn)
+    }
+
+    /// The exit status of our child, `None` while it runs.
+    fn exited(&self) -> Result<Option<ExitStatus>, String> {
+        match self.lock().child.as_mut() {
+            None => Err("Refinement runtime was stopped during start.".into()),
+            Some(c) => Ok(c.try_wait().ok().flatten()),
+        }
+    }
+
+    /// `probe` (health: 503 while the model loads, 200 when ready) until it
+    /// says yes. The child is looked at after the answer too: when it died
+    /// binding the port, the 200 is another program's, and nothing may be sent there.
+    fn wait_started(
+        &self,
+        conn: &Conn,
+        log_path: &Path,
+        started: Instant,
+        probe: &dyn Fn(u16) -> bool,
+    ) -> Result<(), String> {
+        let died = |status: ExitStatus| {
+            let msg = format!(
+                "Refinement runtime stopped during start ({status}). Last log lines: {}",
+                child::log_tail(log_path)
+            );
+            Self::kill(&mut self.lock());
+            msg
+        };
+        loop {
+            if let Some(status) = self.exited()? {
+                return Err(died(status));
+            }
+            if probe(conn.port) {
+                return match self.exited()? {
+                    None => Ok(()),
+                    Some(status) => Err(died(status)),
+                };
+            }
+            if started.elapsed() > START_TIMEOUT {
+                Self::kill(&mut self.lock());
+                return Err("Refinement runtime did not answer within 120 s.".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// `engine_idle_timeout_s` changed: a running server follows it at once.
+    pub fn set_idle_timeout(&self, s: u32) {
+        self.lock().idle_s = s as u64;
+        self.wake.notify_all();
     }
 
     /// One chat request with failure counting; the busy mark keeps the idle watcher away.
@@ -243,8 +275,12 @@ impl Server {
         let mut g = self.lock();
         g.busy -= 1;
         g.last_used = Some(Instant::now());
+        // A request of an older start must not judge, or kill, a newer server.
+        let current = g.conn.as_ref() == Some(conn);
         match &result {
-            Ok(_) => g.failures = 0,
+            Ok(_) if current => g.failures = 0,
+            Ok(_) => {}
+            Err(_) if !current => {}
             Err(e) => {
                 g.failures += 1;
                 if broken_server(e) {
@@ -265,14 +301,14 @@ impl Server {
     }
 
     /// Wakes only at the idle deadline; ends with the server.
-    fn spawn_idle_watch(&'static self, generation: u64, timeout_s: u32) {
-        let timeout = Duration::from_secs(timeout_s as u64);
+    fn spawn_idle_watch(&'static self, generation: u64) {
         let _ = spawn("refinement-idle", move || {
             let mut g = self.lock();
             loop {
                 if g.generation != generation || g.child.is_none() {
                     return;
                 }
+                let timeout = Duration::from_secs(g.idle_s);
                 let idle = g.last_used.map(|t| t.elapsed()).unwrap_or_default();
                 if g.busy == 0 && idle >= timeout {
                     log::info!("refinement: idle for {} s, stopping server", idle.as_secs());
@@ -540,12 +576,13 @@ pub mod tests {
 
     /// A server that stays up but answers 500, as after a GPU reset: `chat`
     /// against it, with a live child in the state.
-    fn running_with_child(server: &Server) {
+    fn running_with_child(server: &Server, conn: &Conn) {
         let mut c = Command::new("ping");
         c.args(["-n", "30", "127.0.0.1"]);
         platform::hide_console(&mut c);
         let mut g = server.lock();
         g.child = Some(c.spawn().unwrap());
+        g.conn = Some(conn.clone());
         g.ready = true;
     }
 
@@ -584,10 +621,11 @@ pub mod tests {
     #[test]
     fn a_broken_server_is_restarted_after_the_first_failure() {
         let server: &'static Server = Box::leak(Box::default());
-        running_with_child(server);
+        let conn = answering_500();
+        running_with_child(server, &conn);
         assert_eq!(server.state(), RunState::Running);
         let e = server
-            .request(&answering_500(), "s", "u", 4, Duration::from_secs(2))
+            .request(&conn, "s", "u", 4, Duration::from_secs(2))
             .unwrap_err();
         assert_eq!(e, "refinement HTTP 500");
         assert_eq!(
@@ -602,14 +640,85 @@ pub mod tests {
     #[test]
     fn a_time_out_keeps_the_server() {
         let server: &'static Server = Box::leak(Box::default());
-        running_with_child(server);
         let (conn, _) = fake_server(Duration::from_millis(800), "x");
+        running_with_child(server, &conn);
         assert!(server
             .request(&conn, "s", "u", 4, Duration::from_millis(100))
             .is_err());
         assert_eq!(server.state(), RunState::Running);
         assert_eq!(server.lock().failures, 1);
         server.stop();
+    }
+
+    /// A request that started on an older server and fails late must not
+    /// kill the one that was started since.
+    #[test]
+    fn an_old_request_cannot_kill_a_newer_server() {
+        let server: &'static Server = Box::leak(Box::default());
+        let (fresh, _) = fake_server(Duration::ZERO, "x");
+        running_with_child(server, &fresh);
+        let old = answering_500();
+        assert_ne!(old, fresh);
+        let e = server
+            .request(&old, "s", "u", 4, Duration::from_secs(2))
+            .unwrap_err();
+        assert_eq!(e, "refinement HTTP 500");
+        assert_eq!(server.state(), RunState::Running, "the new server lives");
+        assert_eq!(server.lock().failures, 0, "and its counter is not touched");
+        server.stop();
+    }
+
+    /// A 200 on the port while our child is gone (it died binding the port,
+    /// another program has it) is not "ready". The probe kills the child as
+    /// a side effect, which is the order that matters: answer first, death after.
+    #[test]
+    fn an_answer_from_another_program_is_not_ours() {
+        let server: &'static Server = Box::leak(Box::default());
+        let (foreign, hits) = fake_server(Duration::ZERO, "x");
+        running_with_child(server, &foreign);
+        let probe = |port: u16| {
+            let ok = health_ok(port);
+            if let Some(c) = server.lock().child.as_mut() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            ok
+        };
+        let log = std::env::temp_dir().join("tfl-wait-started.log");
+        let e = server
+            .wait_started(&foreign, &log, Instant::now(), &probe)
+            .unwrap_err();
+        assert!(e.contains("stopped during start"), "{e}");
+        assert_eq!(server.state(), RunState::Stopped);
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing was posted there");
+        // A child that lives is ready.
+        running_with_child(server, &foreign);
+        server
+            .wait_started(&foreign, &log, Instant::now(), &health_ok)
+            .unwrap();
+        server.stop();
+    }
+
+    /// The idle watcher started with a long time; a shorter one stops the
+    /// running server at once, as the speech engine does.
+    #[test]
+    fn a_shorter_idle_timeout_reaches_the_running_server() {
+        let server: &'static Server = Box::leak(Box::default());
+        let (conn, _) = fake_server(Duration::ZERO, "x");
+        running_with_child(server, &conn);
+        {
+            let mut g = server.lock();
+            g.generation = 1;
+            g.idle_s = 300;
+            g.last_used = Some(Instant::now());
+        }
+        server.spawn_idle_watch(1);
+        server.set_idle_timeout(1);
+        let until = Instant::now() + Duration::from_secs(8);
+        while server.state() != RunState::Stopped && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(server.state(), RunState::Stopped);
     }
 
     #[test]

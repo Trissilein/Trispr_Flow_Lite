@@ -70,11 +70,13 @@ pub fn check(input: &str, output: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The rules that fit the preset: all of them for a clean one, the basic
-/// ones for a rewrite.
+/// The rules that fit the preset: all of them for a clean one, all but the
+/// spelling rule for a grammar one, the basic ones for a rewrite.
 pub fn check_for(kind: Kind, input: &str, output: &str) -> Result<(), &'static str> {
     match kind {
         Kind::Clean => check(input, output),
+        // A grammar fix swaps a word for a look-alike (das, dass): not `respelled`.
+        Kind::Grammar => counts(input, output).and_then(|()| meaning(input, output)),
         Kind::Rewrite => sane(input, output),
     }
 }
@@ -83,7 +85,7 @@ pub fn check_for(kind: Kind, input: &str, output: &str) -> Result<(), &'static s
 /// ("write an email to Jan" is a fine dictation for a prompt preset).
 pub fn min_words(kind: Kind) -> usize {
     match kind {
-        Kind::Clean => MIN_WORDS,
+        Kind::Clean | Kind::Grammar => MIN_WORDS,
         Kind::Rewrite => 3,
     }
 }
@@ -645,6 +647,35 @@ mod tests {
         assert_eq!(check(said, clean), Ok(()));
         assert!(!look_alike("2.4", "2,4") && !look_alike("wollte", "möchte"));
         assert!(!look_alike("e-mail", "email") && !look_alike("gibt's", "gibts"));
+    }
+
+    /// A grammar preset corrects words (das, dass); a copy edit may not respell
+    /// one. Both still discard a translation and a lost negation.
+    #[test]
+    fn a_grammar_preset_may_correct_a_word_a_copy_edit_may_not() {
+        let said = "Ich glaube das wir das Update morgen veröffentlichen sollten wirklich";
+        let fixed = "Ich glaube, dass wir das Update morgen veröffentlichen sollten, wirklich.";
+        let why = Err("result changes the spelling of a spoken word");
+        assert_eq!(check(said, fixed), why, "the rule as it was");
+        assert_eq!(check_for(Kind::Clean, said, fixed), why);
+        assert_eq!(check_for(Kind::Grammar, said, fixed), Ok(()));
+        // An English word in a German sentence: only the copy edit keeps it as spoken.
+        let en = "Wir müssen den Prompt noch refinen, bevor wir ihn morgen ausrollen.";
+        let wrong = en.replace("refinen", "refinieren");
+        assert_eq!(check_for(Kind::Clean, en, &wrong), why);
+        assert_eq!(check_for(Kind::Grammar, en, &wrong), Ok(()));
+        // What stays caught under grammar: translation, a dropped negation.
+        let de = "Ich möchte kurz über den Release Plan sprechen und danach die Termine für den Rollout festlegen";
+        let tr = "I would like to talk briefly about the release plan and then set the dates for the rollout";
+        assert!(check_for(Kind::Grammar, de, tr).is_err());
+        let neg = "Bitte lösche die Datenbank nicht heute Abend noch";
+        assert!(check_for(
+            Kind::Grammar,
+            neg,
+            "Bitte lösche die Datenbank heute Abend noch"
+        )
+        .is_err());
+        assert_eq!(min_words(Kind::Grammar), MIN_WORDS);
     }
 
     #[test]

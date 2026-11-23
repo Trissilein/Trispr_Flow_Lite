@@ -12,8 +12,10 @@
 //! engine is stopped: on the engine's stop event, or at once when the user asked
 //! (then the idle engine is stopped first).
 //!
-//! `module_call` methods: `status`, `check`, `install`, `cancel`,
-//! `opt_in {id, on}`, `rollback {id}`; the model picker (docs/ARCHITECTURE.md):
+//! `module_call` methods: `status`, `check`, `setup` (the setup card's
+//! Download: the missing speech engine and model), `install` (the Updates
+//! Download: what is over 200 MB and not setup), `cancel`, `opt_in {id, on}`,
+//! `rollback {id}`; the model picker (docs/ARCHITECTURE.md):
 //! `download {id}`, `use {id}`, `reveal {id}`, `source {id}`.
 //!
 //! Developer hooks (only with the `dev-paths` feature, never in the installer
@@ -360,20 +362,48 @@ fn plan(
         .collect()
 }
 
-/// What a run installs: updates, missing module components (the user
-/// switched the module on), missing setup components only on `install`, a
-/// version that failed its self-test only when the user asked. Anything
-/// over `LARGE` only on `install` (the Download click).
-fn to_install(items: &[Item], install: bool, asked: bool) -> Vec<String> {
+/// Which part of the plan a run takes.
+#[derive(Clone, Copy, PartialEq)]
+enum Take {
+    /// Startup, daily or settings change, "Check now": updates and missing
+    /// module components, nothing over `LARGE`.
+    Auto,
+    /// The setup card's click: the missing setup components, any size.
+    Setup,
+    /// The Updates click: everything over `LARGE` that is not setup.
+    Consent,
+}
+
+/// What a run takes. `asked`: a version that failed its self-test is tried
+/// again only when the user asked. The two click scopes are what the buttons
+/// name: `status` sums the same lists, so no download over `LARGE` happens
+/// without a click that names it.
+fn picked(items: &[Item], take: Take, asked: bool) -> Vec<&Item> {
     items
         .iter()
-        .filter(|i| install || i.size <= LARGE)
-        .filter(|i| match i.state {
-            "update" | "unsafe" => true,
-            "failed" => asked,
-            "missing" => install || i.when != "always",
-            _ => false,
+        .filter(|i| match take {
+            Take::Setup => i.when == "always" && i.state == "missing",
+            Take::Consent => {
+                i.size > LARGE
+                    && matches!(i.state, "missing" | "update" | "unsafe")
+                    && !(i.when == "always" && i.state == "missing")
+            }
+            Take::Auto => {
+                i.size <= LARGE
+                    && match i.state {
+                        "update" | "unsafe" => true,
+                        "failed" => asked,
+                        "missing" => i.when != "always",
+                        _ => false,
+                    }
+            }
         })
+        .collect()
+}
+
+fn to_install(items: &[Item], take: Take, asked: bool) -> Vec<String> {
+    picked(items, take, asked)
+        .iter()
         .map(|i| i.id.clone())
         .collect()
 }
@@ -428,7 +458,9 @@ enum Job {
     Check,
     /// The user asked ("Check now"): the same, and an idle engine is stopped.
     CheckNow,
-    /// "Download" on the setup card: also the missing setup components.
+    /// "Download" on the setup card: the missing setup components, only those.
+    Setup,
+    /// "Download" in the Updates section: what is over 200 MB and not setup.
     Install,
     /// Only switch in what is pending.
     Activate,
@@ -487,7 +519,9 @@ fn run(ctx: &ModuleContext, job: Job) {
     let todo = match &job {
         Job::Activate => Vec::new(),
         Job::Fetch(id) => vec![id.clone()],
-        _ => to_install(&items, job == Job::Install, job != Job::Check),
+        Job::Setup => to_install(&items, Take::Setup, true),
+        Job::Install => to_install(&items, Take::Consent, true),
+        _ => to_install(&items, Take::Auto, job != Job::Check),
     };
     for c in m.components.iter().filter(|c| todo.contains(&c.id)) {
         set_live(
@@ -518,7 +552,7 @@ fn run(ctx: &ModuleContext, job: Job) {
         }
     }
     activate_pending(ctx, &m, &l, job != Job::Check && job != Job::Activate);
-    if job == Job::Install || job == Job::CheckNow {
+    if job == Job::Setup || job == Job::Install || job == Job::CheckNow {
         log::info!("updater: done");
     }
 }
@@ -552,6 +586,17 @@ fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: 
             return;
         }
         let dir = l.version_dir(&c.id, &c.version);
+        let model = |key: &str| model_for_test(ctx, m, l, key);
+        // No model yet is not a failure of this version: it stays pending
+        // and is tested when a model arrives (a later run or download).
+        if install::needs_model(c).is_some_and(|key| model(key).is_none()) {
+            set_live(
+                ctx,
+                |x| x.note = Some(format!("{} waits for its model.", c.title)),
+                true,
+            );
+            continue;
+        }
         set_live(
             ctx,
             |x| {
@@ -560,19 +605,7 @@ fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: 
             },
             true,
         );
-        let mut s = ctx.settings.get();
-        // The installed model, unless the user's own one exists (a dead path
-        // in settings would fail the engine's self-test).
-        if !s
-            .model_path
-            .as_deref()
-            .is_some_and(|p| std::path::Path::new(p).is_file())
-        {
-            let all: Vec<&Component> = m.components.iter().collect();
-            s.model_path = install::provided(&all, &l.load(), l, "model_path")
-                .map(|p| p.display().to_string());
-        }
-        if let Err(e) = install::test(c, &dir, &s, &ctx.data_dir.join("logs")) {
+        if let Err(e) = install::test(c, &dir, &model, &ctx.data_dir.join("logs")) {
             let _ = l.edit(|st| {
                 st.pending.remove(&c.id);
                 st.failed.insert(c.id.clone(), c.version.clone());
@@ -601,6 +634,31 @@ fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: 
         .store(!l.load().pending.is_empty(), Ordering::Relaxed);
 }
 
+/// The model a self-test runs with for the setting `key`: the user's own file
+/// (a dead path would fail the test), else an installed one (the picked one
+/// first), else what the module or the core finds (env, dev default).
+fn model_for_test(
+    ctx: &ModuleContext,
+    m: &Manifest,
+    l: &Layout,
+    key: &str,
+) -> Option<std::path::PathBuf> {
+    let s = ctx.settings.get();
+    let own = install::get_path(&serde_json::to_value(&s).unwrap_or(Value::Null), key)
+        .and_then(Value::as_str)
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file());
+    let st = l.load();
+    let comps: Vec<&Component> = m.components.iter().filter(|c| chosen(m, &st, c)).collect();
+    own.or_else(|| install::provided(&comps, &st, l, key))
+        .or_else(|| ctx.resolve_path(key))
+        .or_else(|| {
+            (key == "model_path")
+                .then(|| crate::core::engine::resolve_paths(&s).model)
+                .filter(|p| p.is_file())
+        })
+}
+
 /// Bring settings in line with `state.json` (a crash between the two, an
 /// opt-out) and remove leftovers of interrupted runs. When two active
 /// components provide the same setting, the later one in the manifest wins
@@ -626,15 +684,26 @@ fn reconcile(ctx: &ModuleContext) {
         if shadowed && !c.provides.is_empty() {
             continue;
         }
-        let mut c2 = (*c).clone();
-        c2.version = st.active[&c.id].version.clone();
-        let dir = l.version_dir(&c.id, &c2.version);
-        if let Err(e) = install::apply_settings(&c2, &dir, &l, &ctx.settings) {
+        if let Err(e) = install::apply_settings(c, &l, &ctx.settings) {
             log::warn!("updater: {}: {e}", c.id);
         }
     }
     for c in m.components.iter().filter(|_| !rebuilt) {
         install::cleanup(&l, &c.id, &st);
+    }
+    // Parts of cancelled downloads that nothing wants any more. Not while a
+    // run downloads (its part belongs to what it fetches).
+    if !rebuilt && !rt().busy.load(Ordering::Relaxed) {
+        let claimed: Vec<String> = m
+            .components
+            .iter()
+            .filter(|c| {
+                st.pending.contains_key(&c.id)
+                    || (needed(&m, c, &st, &s) && l.active_dir(&st, &c.id).is_none())
+            })
+            .flat_map(|c| c.files.iter().map(|f| f.sha256.clone()))
+            .collect();
+        install::drop_parts(&l, &claimed);
     }
     rt().last_check_ms
         .store(st.last_check_ms, Ordering::Relaxed);
@@ -656,19 +725,14 @@ fn status(ctx: &ModuleContext) -> Value {
     ))
     .is_err();
     // Needed, not here, and only downloaded after a click (over 200 MB).
-    let consent: Vec<&Item> = items
-        .iter()
-        .filter(|i| i.when != "always" && i.size > LARGE)
-        .filter(|i| matches!(i.state, "missing" | "update" | "unsafe"))
-        .collect();
+    let consent = picked(&items, Take::Consent, false);
     let consent_size: u64 = consent.iter().map(|i| i.size).sum();
     let setup: Vec<&Item> = items
         .iter()
         .filter(|i| i.when == "always" && !matches!(i.state, "current" | "external" | "off"))
         .collect();
-    let setup_size: u64 = setup
+    let setup_size: u64 = picked(&items, Take::Setup, false)
         .iter()
-        .filter(|i| i.state == "missing")
         .map(|i| i.size)
         .sum();
     // Shown only when the pack is published and card and driver fit.
@@ -778,13 +842,21 @@ fn pick_model(ctx: &ModuleContext, id: &str) -> Result<(), String> {
     if dir.is_none() && first != Some(true) {
         return Err(format!("{} is not downloaded yet.", c.title));
     }
-    if !swap_allowed(ctx, true) {
+    // The speech engine is stopped for a new speech model; a refinement model
+    // needs no engine stop (its server follows the path), only no dictation.
+    let ok = if key == "model_path" {
+        swap_allowed(ctx, true)
+    } else {
+        ctx.pipeline()
+            .is_none_or(|p| p.state() == PipelineState::Idle)
+    };
+    if !ok {
         return Err("Dictation is running; try again when it is done.".into());
     }
     st.chosen.insert(key.to_string(), id.to_string());
     l.save(&st)?;
     match dir {
-        Some(d) => drop(install::apply_settings(c, &d, &l, &ctx.settings)?),
+        Some(_) => drop(install::apply_settings(c, &l, &ctx.settings)?),
         // The default from elsewhere: a value that points into our folder goes.
         None => {
             let v = serde_json::to_value(ctx.settings.get()).unwrap_or(Value::Null);
@@ -934,7 +1006,7 @@ impl Module for Updater {
         }
         reconcile(ctx);
         let auto = dev_env("TFL_UPDATER_AUTO").is_some();
-        spawn(ctx, if auto { Job::Install } else { Job::Check });
+        spawn(ctx, if auto { Job::Setup } else { Job::Check });
         Ok(())
     }
 
@@ -989,6 +1061,7 @@ impl Module for Updater {
         match method {
             "status" => {}
             "check" => spawn(ctx, Job::CheckNow),
+            "setup" => spawn(ctx, Job::Setup),
             "install" => spawn(ctx, Job::Install),
             "cancel" => rt().cancel.store(true, Ordering::Relaxed),
             // The model picker: only on a click, only a listed model that is not here yet.
@@ -1005,14 +1078,21 @@ impl Module for Updater {
             "delete" => {
                 let id = id()?;
                 let c = model(id).ok_or("unknown model")?;
-                let st = l.load();
-                if chosen(&m, &st, c)
-                    || rt().busy.load(Ordering::Relaxed)
-                    || l.active_dir(&st, id).is_none()
-                {
+                if rt().busy.load(Ordering::Relaxed) {
                     return Err("This model cannot be deleted now.".into());
                 }
-                install::remove(&l, id)?;
+                // In use: picked, or what a setting or the module's answer
+                // really points at (after a failed pick, or by the user's hand).
+                let key = c.group().unwrap_or_default();
+                let ours = normalize(&l.root.join(id));
+                let inside = |p: &std::path::Path| normalize(p).starts_with(&ours);
+                let v = serde_json::to_value(ctx.settings.get()).unwrap_or(Value::Null);
+                let set = install::get_path(&v, key).and_then(Value::as_str);
+                let used = set.is_some_and(|p| inside(std::path::Path::new(p)))
+                    || ctx.resolve_path(key).is_some_and(|p| inside(&p));
+                install::remove(&l, c, |st| {
+                    used || chosen(&m, st, c) || !st.active.contains_key(id)
+                })?;
             }
             // The folder of the user's own model file; Explorer shows it, the user deletes the file himself.
             "reveal" => {
@@ -1068,12 +1148,10 @@ impl Module for Updater {
         rt().cancel.store(true, Ordering::Relaxed);
     }
 
-    /// The core asks here for `engine_dir` and `model_path`: the installed
-    /// components (a later one wins, CUDA after Vulkan when opted in).
+    /// The core asks here for `engine_dir` and `model_path`, refinement for
+    /// its own keys: the installed components (a later one wins, CUDA after
+    /// Vulkan when opted in). Nothing is written into the settings for them.
     fn resolve_path(&self, ctx: &ModuleContext, key: &str) -> Option<std::path::PathBuf> {
-        if !install::CORE_KEYS.contains(&key) {
-            return None;
-        }
         let l = Layout::new(&ctx.data_dir);
         let st = l.load();
         let s = ctx.settings.get();
@@ -1186,26 +1264,30 @@ mod tests {
             item("cuda", "unavailable", "opt_in"),
             item("x", "current", "always"),
         ];
-        assert_eq!(to_install(&items, false, false), vec!["engine", "llama"]);
+        assert_eq!(
+            to_install(&items, Take::Auto, false),
+            vec!["engine", "llama"]
+        );
         // Over 200 MB: only with the Download click, also for a module.
         let mut big = item("refine-model", "missing", "module:refinement");
         big.size = 2_740_937_888;
-        assert!(to_install(std::slice::from_ref(&big), false, true).is_empty());
+        assert!(to_install(std::slice::from_ref(&big), Take::Auto, true).is_empty());
         assert_eq!(
-            to_install(std::slice::from_ref(&big), true, true),
+            to_install(std::slice::from_ref(&big), Take::Consent, true),
             vec!["refine-model"]
         );
         assert_eq!(
-            to_install(&items, true, true),
-            vec!["model", "engine", "llama"]
+            to_install(&items, Take::Setup, true),
+            vec!["model"],
+            "setup: what is missing and always needed, nothing else"
         );
         let failed = vec![item("engine", "failed", "always")];
         assert!(
-            to_install(&failed, false, false).is_empty(),
+            to_install(&failed, Take::Auto, false).is_empty(),
             "not again on its own"
         );
         assert_eq!(
-            to_install(&failed, false, true),
+            to_install(&failed, Take::Auto, true),
             vec!["engine"],
             "again when asked"
         );
@@ -1287,13 +1369,13 @@ mod tests {
             let i = items.iter().find(|i| i.id == id).unwrap();
             assert_eq!(i.state, "external", "{id}");
         }
-        assert!(to_install(&items, false, false)
+        assert!(to_install(&items, Take::Auto, false)
             .iter()
             .all(|id| !id.starts_with("llama") && !id.starts_with("refine")));
         // Without the module's answer the runtime is planned, the 2.7 GB model
         // only after the Download click.
         let items = plan(&m, &State::default(), &l, &s, &g, &|_| None);
-        let todo = to_install(&items, false, false);
+        let todo = to_install(&items, Take::Auto, false);
         assert!(todo.contains(&"llama-server-vulkan".to_string()));
         assert!(!todo.contains(&"refine-model-qwen3.5-4b".to_string()));
     }
@@ -1624,7 +1706,10 @@ one"
             ..gpu::Gpu::default()
         };
         let items = plan(&m, &State::default(), &l, &s, &g, &|_| None);
-        let todo = to_install(&items, true, true);
+        let todo: Vec<String> = [Take::Auto, Take::Setup, Take::Consent]
+            .into_iter()
+            .flat_map(|t| to_install(&items, t, true))
+            .collect();
         let others: Vec<&Component> = m
             .components
             .iter()
@@ -1688,23 +1773,27 @@ one"
             .command(&c, "use", json!({"id": "whisper-model-large-v3-turbo"}))
             .unwrap();
         assert_eq!(Updater.resolve_path(&c, "model_path"), Some(big));
-        // Refinement: the setting points at the pick, the default takes it back.
-        let refine = |c: &ModuleContext| {
+        // Refinement: the answer follows the pick, the settings stay empty.
+        let key = "modules.refinement.model_path";
+        let set = |c: &ModuleContext| {
             let v = serde_json::to_value(c.settings.get()).unwrap();
-            install::get_path(&v, "modules.refinement.model_path").cloned()
+            install::get_path(&v, key).cloned()
         };
+        c.settings
+            .update(
+                &json!({"modules": {"refinement": {"enabled": true}}}),
+                |_| Ok(()),
+            )
+            .unwrap();
         Updater
             .command(&c, "use", json!({"id": "refine-model-qwen3.5-2b"}))
             .unwrap();
-        assert_eq!(refine(&c), Some(json!(qwen2.display().to_string())));
+        assert_eq!(Updater.resolve_path(&c, key), Some(qwen2));
+        assert_eq!(set(&c), None, "nothing is written for a module either");
         Updater
             .command(&c, "use", json!({"id": "refine-model-qwen3.5-4b"}))
             .unwrap();
-        assert_eq!(
-            refine(&c),
-            None,
-            "default not installed here: our value goes"
-        );
+        assert_eq!(set(&c), None);
     }
 
     /// A downloaded model nobody picked changes no setting; the user's own
@@ -1847,6 +1936,343 @@ one"
             .command(&c, "use", json!({"id": "whisper-model-tiny"}))
             .unwrap();
         assert!(l.load().chosen.values().any(|v| v == "whisper-model-tiny"));
+    }
+
+    /// A ctx with refinement switched on.
+    fn refine_ctx(d: &std::path::Path) -> ModuleContext {
+        let mut s = Settings::default();
+        s.modules
+            .insert("refinement".into(), json!({"enabled": true}));
+        ModuleContext {
+            settings: Arc::new(SettingsStore::in_memory(s)),
+            ..ctx(d)
+        }
+    }
+
+    /// No download over 200 MB without a click that names it: the setup card's
+    /// click takes exactly what its number sums up (nothing of a module), the
+    /// Updates click exactly what its number sums up, a check nothing big.
+    #[test]
+    fn each_button_takes_what_it_names() {
+        let mut model = item("model", "missing", "always");
+        model.size = 1_600_000_000;
+        let mut engine = item("engine", "missing", "always");
+        engine.size = 15_000_000;
+        let mut refine = item("refine-model", "missing", "module:refinement");
+        refine.size = 2_740_937_888;
+        let mut llama = item("llama", "missing", "module:refinement");
+        llama.size = 20_000_000;
+        let mut newer = item("model2", "update", "always");
+        newer.size = 300_000_000;
+        let items = vec![model, engine, refine, llama, newer];
+        let ids = |t| to_install(&items, t, true);
+        assert_eq!(ids(Take::Setup), vec!["model", "engine"]);
+        assert_eq!(ids(Take::Consent), vec!["refine-model", "model2"]);
+        assert_eq!(ids(Take::Auto), vec!["llama"]);
+        let sum = |t| picked(&items, t, true).iter().map(|i| i.size).sum::<u64>();
+        assert_eq!(
+            sum(Take::Setup),
+            1_615_000_000,
+            "the card says this and takes this"
+        );
+        // Every item over the limit is named by exactly one click.
+        for i in items.iter().filter(|i| i.size > LARGE) {
+            let by = [Take::Setup, Take::Consent]
+                .into_iter()
+                .filter(|t| picked(&items, *t, true).contains(&i))
+                .count();
+            assert_eq!(by, 1, "{}", i.id);
+        }
+    }
+
+    /// The status carries those same sums.
+    #[test]
+    fn status_sums_are_the_clicks() {
+        let d = fetch::tests::tmp("sums");
+        let c = refine_ctx(&d);
+        let s = Updater.command(&c, "status", Value::Null).unwrap();
+        let m = embedded();
+        let size = |id: &str| -> u64 {
+            m.components
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| c.files.iter().map(|f| f.size).sum())
+                .unwrap()
+        };
+        // Where the build PC serves the model itself, no setup is listed.
+        if s["setup_needed"] == true {
+            let n = s["setup_size"].as_u64().unwrap();
+            assert!(
+                n == 0
+                    || n < size("refine-model-qwen3.5-4b") + size("whisper-model-large-v3-turbo")
+            );
+        }
+        assert_eq!(
+            s["consent_size"].as_u64().unwrap(),
+            size("refine-model-qwen3.5-4b"),
+            "the refinement model waits for the Updates click"
+        );
+    }
+
+    /// An installer build with refinement on and no model yet: the runtime is
+    /// not failed for it. It stays pending, unpacked, and is tested when a
+    /// model is there.
+    #[test]
+    fn a_runtime_without_a_model_stays_pending() {
+        let d = fetch::tests::tmp("nomodel");
+        let l = Layout::new(&d);
+        let c = refine_ctx(&d);
+        let m = embedded();
+        let llama = m
+            .components
+            .iter()
+            .find(|c| c.id == "llama-server-vulkan")
+            .unwrap();
+        let dir = l.version_dir(&llama.id, &llama.version);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("llama-server.exe"), b"not a program").unwrap();
+        l.edit(|st| st.pending.insert(llama.id.clone(), llama.version.clone()))
+            .unwrap();
+        activate_pending(&c, &m, &l, true);
+        let st = l.load();
+        assert!(dir.join("llama-server.exe").is_file(), "not deleted");
+        assert_eq!(st.pending.get(&llama.id), Some(&llama.version));
+        assert!(st.failed.is_empty(), "not failed: {:?}", st.failed);
+        assert!(rt().live.locked().error.is_none());
+        // A model arrives: the self-test is given it (here it cannot start the fake exe).
+        let mut st = l.load();
+        let file = fake_model(&l, &mut st, "refine-model-qwen3.5-4b");
+        assert_eq!(
+            model_for_test(&c, &m, &l, "modules.refinement.model_path"),
+            Some(file)
+        );
+    }
+
+    /// The module asks, the settings stay empty: the installed model and
+    /// runtime serve refinement, also when the module is switched on later.
+    #[test]
+    fn module_paths_are_answered_not_written() {
+        let d = fetch::tests::tmp("modanswer");
+        let l = Layout::new(&d);
+        let mut st = State::default();
+        let model = fake_model(&l, &mut st, "refine-model-qwen3.5-4b");
+        let c = refine_ctx(&d);
+        let key = "modules.refinement.model_path";
+        assert_eq!(Updater.resolve_path(&c, key), Some(model.clone()));
+        let m = embedded();
+        activate_pending(&c, &m, &l, true);
+        let v = serde_json::to_value(c.settings.get()).unwrap();
+        assert_eq!(install::get_path(&v, key), None);
+        // Module off: no answer (nothing needs it); on again: the answer is back.
+        let off = ModuleContext {
+            settings: Arc::new(SettingsStore::in_memory(Settings::default())),
+            ..ctx(&d)
+        };
+        assert_eq!(Updater.resolve_path(&off, key), None);
+        // An old value inside our folder is removed, the user's own stays.
+        c.settings
+            .update(
+                &json!({"modules": {"refinement": {"model_path": model}}}),
+                |_| Ok(()),
+            )
+            .unwrap();
+        let comp = m
+            .components
+            .iter()
+            .find(|c| c.id == "refine-model-qwen3.5-4b")
+            .unwrap();
+        install::apply_settings(comp, &l, &c.settings).unwrap();
+        let v = serde_json::to_value(c.settings.get()).unwrap();
+        assert_eq!(install::get_path(&v, key), None);
+    }
+
+    /// Cancelled downloads leave parts; at start those nobody wants go, a
+    /// part of a needed or pending component stays (it is resumed).
+    #[test]
+    fn parts_nobody_wants_are_removed() {
+        let d = fetch::tests::tmp("parts");
+        let l = Layout::new(&d);
+        let m = embedded();
+        let sha = |id: &str| {
+            m.components.iter().find(|c| c.id == id).unwrap().files[0]
+                .sha256
+                .clone()
+        };
+        let mk = |name: &str| {
+            let p = l.part(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+            p
+        };
+        let needed = mk(&sha("whisper-model-large-v3-turbo"));
+        let tiny = mk(&sha("whisper-model-tiny"));
+        let stray = mk(&"a".repeat(64));
+        let pending = mk(&sha("refine-model-qwen3.5-2b"));
+        l.edit(|st| {
+            st.pending
+                .insert("refine-model-qwen3.5-2b".into(), "1".into())
+        })
+        .unwrap();
+        // The state file must exist as written, or nothing is cleaned.
+        reconcile(&ctx(&d));
+        assert!(needed.exists(), "needed part kept");
+        assert!(!tiny.exists() && !stray.exists(), "unwanted parts gone");
+        assert!(pending.exists(), "pending component's part kept");
+    }
+
+    /// "Delete" takes the model's part with it.
+    #[test]
+    fn delete_takes_the_part_too() {
+        let d = fetch::tests::tmp("delpart");
+        let l = Layout::new(&d);
+        let mut st = State::default();
+        fake_model(&l, &mut st, "whisper-model-large-v3-turbo");
+        fake_model(&l, &mut st, "whisper-model-tiny");
+        let m = embedded();
+        let tiny = m
+            .components
+            .iter()
+            .find(|c| c.id == "whisper-model-tiny")
+            .unwrap();
+        let part = l.part(&tiny.files[0].sha256);
+        std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+        std::fs::write(&part, b"x").unwrap();
+        Updater
+            .command(&ctx(&d), "delete", json!({"id": "whisper-model-tiny"}))
+            .unwrap();
+        assert!(!part.exists());
+    }
+
+    /// What really serves a model counts, not only what is picked: a setting
+    /// that holds a file of the model, or the files being locked, keep it.
+    #[test]
+    fn delete_looks_at_what_is_in_use_and_files_go_first() {
+        let d = fetch::tests::tmp("delinuse");
+        let l = Layout::new(&d);
+        let mut st = State::default();
+        fake_model(&l, &mut st, "refine-model-qwen3.5-4b");
+        let two = fake_model(&l, &mut st, "refine-model-qwen3.5-2b");
+        let c = refine_ctx(&d);
+        let del = |c: &ModuleContext| {
+            Updater.command(c, "delete", json!({"id": "refine-model-qwen3.5-2b"}))
+        };
+        // A pick that failed half way: the setting still names the 2B file.
+        c.settings
+            .update(
+                &json!({"modules": {"refinement": {"model_path": two}}}),
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert!(del(&c).is_err() && two.exists());
+        c.settings
+            .update(
+                &json!({"modules": {"refinement": {"model_path": null}}}),
+                |_| Ok(()),
+            )
+            .unwrap();
+        // A file that cannot be deleted: the state keeps the model.
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&two)
+            .unwrap();
+        assert!(del(&c).is_err());
+        assert!(l.load().active.contains_key("refine-model-qwen3.5-2b"));
+        drop(held);
+        del(&c).unwrap();
+        assert!(!two.exists() && !l.load().active.contains_key("refine-model-qwen3.5-2b"));
+    }
+
+    /// The check and the delete are one step under the state lock: a pick
+    /// cannot come in between.
+    #[test]
+    fn delete_checks_under_the_state_lock() {
+        let d = fetch::tests::tmp("dellock");
+        let l = Layout::new(&d);
+        let mut st = State::default();
+        fake_model(&l, &mut st, "whisper-model-tiny");
+        let m = embedded();
+        let tiny = m
+            .components
+            .iter()
+            .find(|c| c.id == "whisper-model-tiny")
+            .unwrap();
+        let mut locked = false;
+        install::remove(&l, tiny, |_| {
+            locked = l.guard_is_held();
+            false
+        })
+        .unwrap();
+        assert!(locked, "the lock is held while the decision is made");
+    }
+
+    /// A junction inside a component's folder that leads out of the
+    /// components folder is not touched by the cleanup.
+    #[test]
+    fn cleanup_leaves_links_out_of_the_folder_alone() {
+        let d = fetch::tests::tmp("junction");
+        let l = Layout::new(&d);
+        let outside = d.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"mine").unwrap();
+        let id = l.root.join("whisper-vulkan");
+        std::fs::create_dir_all(&id).unwrap();
+        let link = id.join("0.9");
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !ok {
+            return;
+        }
+        install::cleanup(&l, "whisper-vulkan", &State::default());
+        assert!(outside.join("keep.txt").is_file(), "data is safe");
+        assert!(link.exists(), "and so is the link itself");
+        // The component folder itself a link out: nothing below it is cleaned.
+        let linked = l.root.join("other");
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&linked)
+            .arg(&outside)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if ok {
+            std::fs::create_dir_all(outside.join("stuff")).unwrap();
+            install::cleanup(&l, "other", &State::default());
+            assert!(outside.join("stuff").is_dir());
+        }
+    }
+
+    /// A refinement model is picked without stopping the speech engine and
+    /// without the engine's state; only a running dictation refuses it.
+    #[test]
+    fn a_refinement_pick_waits_for_the_dictation_only() {
+        let d = fetch::tests::tmp("pick-refine");
+        let l = Layout::new(&d);
+        let mut st = State::default();
+        fake_model(&l, &mut st, "refine-model-qwen3.5-4b");
+        fake_model(&l, &mut st, "refine-model-qwen3.5-2b");
+        let c = core_ctx(&d);
+        let p = c.pipeline().unwrap();
+        p.start_take();
+        wait_for_state(&c, false);
+        let e = Updater
+            .command(&c, "use", json!({"id": "refine-model-qwen3.5-2b"}))
+            .unwrap_err();
+        assert!(e.contains("Dictation is running"), "{e}");
+        p.cancel_take();
+        wait_for_state(&c, true);
+        Updater
+            .command(&c, "use", json!({"id": "refine-model-qwen3.5-2b"}))
+            .unwrap();
+        assert!(l
+            .load()
+            .chosen
+            .values()
+            .any(|v| v == "refine-model-qwen3.5-2b"));
     }
 
     static ENV: Mutex<()> = Mutex::new(());

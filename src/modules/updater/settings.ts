@@ -177,7 +177,7 @@ export async function mountSetupCard(host: HTMLElement): Promise<boolean> {
   const title = h("h3", {}, "Setup needed");
   const text = h("p", { class: "hint" });
   const bar = progress();
-  const go = button("Download", () => call("install").then(render), "btn");
+  const go = button("Download", () => call("setup").then(render), "btn");
 
   function render(n: UpdaterStatus): void {
     s = n;

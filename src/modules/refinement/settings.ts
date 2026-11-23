@@ -10,7 +10,7 @@ import { diffTags, wordDiff } from "../../ui/diff";
 import { button, errText, fold, h, linkTo } from "../../ui/dom";
 import "./refinement.css";
 
-type Kind = "clean" | "rewrite";
+type Kind = "clean" | "grammar" | "rewrite";
 
 interface Preset {
   id: string;
@@ -60,12 +60,13 @@ const STATUS_TEXT: Record<Status["state"], string> = {
 };
 
 const KIND_HINT: Record<Kind, string> = {
-  clean: "Checked against what you said; a translation or rewrite is thrown away.",
+  clean: "Checked against what you said, word for word; a translation, a rewrite or a respelled word is thrown away.",
+  grammar: "Like clean, but a word may be corrected (das to dass); a translation or rewrite is thrown away.",
   rewrite: "May change anything; only checked for empty or runaway answers.",
 };
 
-/** Clean is the normal case and gets no tag; rewrite gets a neutral one. */
-const kindTag = (p: Preset): HTMLElement | null => (p.kind === "rewrite" ? h("span", { class: "tag", title: KIND_HINT.rewrite }, "Rewrite") : null);
+/** Clean is the normal case and gets no tag; the other kinds get a neutral one. */
+const kindTag = (p: Preset): HTMLElement | null => (p.kind === "clean" ? null : h("span", { class: "tag", title: KIND_HINT[p.kind] }, p.kind === "rewrite" ? "Rewrite" : "Grammar"));
 
 /** A path field that saves on Enter or its Save button (inside the field), with Browse. */
 function fileBox(key: "server_dir" | "model_path", name: string, hint: string, pick: () => Promise<string | null>) {
@@ -173,7 +174,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
 
   // ---- editor (own presets only) and the active prompt to read ----
   const name = h("input", { type: "text", class: "text", "aria-label": "Preset name", spellcheck: false, maxLength: 48 });
-  const kind = h("select", { class: "select", "aria-label": "Kind of preset" }, h("option", { value: "clean" }, "Clean"), h("option", { value: "rewrite" }, "Rewrite"));
+  const kind = h("select", { class: "select", "aria-label": "Kind of preset" }, h("option", { value: "clean" }, "Clean"), h("option", { value: "grammar" }, "Grammar"), h("option", { value: "rewrite" }, "Rewrite"));
   const kindHint = h("p", { class: "hint" });
   const prompt = h("textarea", { class: "text", "aria-label": "Prompt", spellcheck: false, rows: 7 });
   const editErr = h("p", { class: "err", role: "alert", hidden: true });
@@ -254,14 +255,14 @@ async function mountSettings(host: HTMLElement): Promise<void> {
       const r = await call<TestResult>("test", {});
       const verdict = !r.accepted
         ? `${r.note} Your text would be pasted as spoken.`
-        : r.kind === "clean"
+        : r.kind !== "rewrite"
           ? "Passed the checks: same language; negations, numbers and names kept."
           : "Passed the basic checks. A rewrite is not compared with your wording.";
       const d = wordDiff(r.input, r.output);
       out.replaceChildren(
         ...part("Input", r.input),
         ...part(`Output (${r.preset})`, r.output),
-        ...(r.kind === "clean" ? [h("p", { class: "hint" }, d.chips.length ? "Changed words" : "No words changed (punctuation and case may have)"), h("div", { class: "tags" }, ...diffTags(d, h))] : []),
+        ...(r.kind !== "rewrite" ? [h("p", { class: "hint" }, d.chips.length ? "Changed words" : "No words changed (punctuation and case may have)"), h("div", { class: "tags" }, ...diffTags(d, h))] : []),
         h("p", { class: r.accepted ? "" : "bad" }, verdict),
         h("p", { class: "hint" }, `${r.ms} ms`),
       );

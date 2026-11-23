@@ -1,10 +1,11 @@
 //! Prompt presets: what one is, the built-in ones, and the operations on the
 //! user's own list. Pure functions, no I/O.
 //!
-//! A preset is either `Clean` (the guard rules of `guard::check` apply: the
-//! answer must keep the sense of what was said) or `Rewrite` (only the basic
-//! checks of `guard::sane` apply, because a summary would break every clean
-//! rule). Only `minimal` and `copy_words` are built in (table below); every
+//! A preset is `Clean` (the guard rules of `guard::check` apply: the answer
+//! must keep the sense of what was said, and no spoken word is respelled),
+//! `Grammar` (the same, except that a word may be corrected: das to dass) or
+//! `Rewrite` (only the basic checks of `guard::sane` apply, because a summary
+//! would break every clean rule). Only `minimal` and `copy_words` are built in (table below); every
 //! other preset is the user's, in `modules.refinement.presets`: own, imported,
 //! and the five of the old app (`LEGACY`, put there once by `seed`).
 
@@ -33,9 +34,12 @@ pub const KEEP_LANGUAGE: &str = keep_language!();
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
-    /// The answer must keep the sense: language, negations, numbers, names.
+    /// The answer must keep the sense: language, negations, numbers, names,
+    /// and every spoken word as it was spoken (a copy edit).
     #[default]
     Clean,
+    /// As `Clean`, but a word may be corrected (grammar, spelling).
+    Grammar,
     /// The answer may be anything (summary, task list, a prompt).
     Rewrite,
 }
@@ -100,7 +104,7 @@ pub const LEGACY: &[Legacy] = &[
         id: "wording",
         name: "Wording",
         prompt: concat!("You are editing a speech-to-text transcript. Improve grammar, punctuation, capitalization, and wording clarity while preserving meaning and tone. Do not summarize. Do not add facts. Do not remove technical details. Keep names, numbers, units, and file paths unchanged unless clearly wrong. Return only the final corrected transcript.", "\n\n", keep_language!()),
-        kind: Kind::Clean,
+        kind: Kind::Grammar,
     },
     Legacy {
         id: "summary",
@@ -391,7 +395,7 @@ mod tests {
             ]
         );
         assert!(old.iter().all(|id| builtin(id).is_none()));
-        assert_eq!(legacy("wording").unwrap().kind, Kind::Clean);
+        assert_eq!(legacy("wording").unwrap().kind, Kind::Grammar);
         assert_eq!(legacy("summary").unwrap().kind, Kind::Rewrite);
     }
 

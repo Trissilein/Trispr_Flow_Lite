@@ -7,17 +7,18 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// Dev defaults of the build PC, only with the `dev-paths` feature (see
-/// Cargo.toml); without it the updater's installed paths or the user's own.
-#[cfg(feature = "dev-paths")]
+/// Cargo.toml) and never in tests, which see what an installer build sees;
+/// without them the updater's installed paths or the user's own.
+#[cfg(all(feature = "dev-paths", not(test)))]
 const DEV_SERVER_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../spikes/llama/server");
-#[cfg(feature = "dev-paths")]
+#[cfg(all(feature = "dev-paths", not(test)))]
 const DEV_MODEL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../spikes/llama/models/Qwen3.5-4B-Q4_K_M.gguf"
 );
-#[cfg(not(feature = "dev-paths"))]
+#[cfg(not(all(feature = "dev-paths", not(test))))]
 const DEV_SERVER_DIR: &str = "";
-#[cfg(not(feature = "dev-paths"))]
+#[cfg(not(all(feature = "dev-paths", not(test))))]
 const DEV_MODEL: &str = "";
 
 pub const MIN_DEADLINE_MS: u64 = 500;
@@ -96,7 +97,7 @@ impl Config {
     /// Deadline for the active preset.
     pub fn active_deadline_ms(&self) -> u64 {
         match self.active().kind {
-            Kind::Clean => self.deadline_ms(),
+            Kind::Clean | Kind::Grammar => self.deadline_ms(),
             Kind::Rewrite => self.rewrite_deadline_ms(),
         }
     }
@@ -145,7 +146,7 @@ pub fn check_paths(p: &Paths) -> Result<(), String> {
 pub fn max_tokens(text: &str, kind: Kind) -> u32 {
     let chars = text.chars().count();
     match kind {
-        Kind::Clean => ((chars / 2) as u32 + 64).min(1536),
+        Kind::Clean | Kind::Grammar => ((chars / 2) as u32 + 64).min(1536),
         Kind::Rewrite => ((chars * 3 / 4) as u32 + 256).min(1536),
     }
 }

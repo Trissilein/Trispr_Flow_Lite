@@ -33,6 +33,9 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const NAME: &str = "refinement";
+/// What this module answers to `resolve_path`, and what the updater answers back.
+const KEY_SERVER_DIR: &str = "modules.refinement.server_dir";
+const KEY_MODEL: &str = "modules.refinement.model_path";
 
 /// Sample for the "Try with sample text" button: fillers and a self-correction.
 const SAMPLE: &str = "Also ähm ich wollte kurz sagen, dass wir das Update, ähm, nächste Woche, nein warte, übernächste Woche veröffentlichen. Und das Meeting dazu, äh, verschieben wir auf Donnerstag.";
@@ -50,6 +53,26 @@ fn config(ctx: &ModuleContext) -> Config {
     presets::sanitize(&mut cfg.presets);
     cfg.migrate();
     cfg
+}
+
+/// Runtime and model: env, the user's setting, what the updater installed
+/// (asked every time, so a download or a cleared field counts at once and
+/// nothing is written into the settings), the development default.
+fn paths_with(cfg: &Config, ask: &dyn Fn(&str) -> Option<std::path::PathBuf>) -> config::Paths {
+    let mut p = config::resolve_paths(cfg);
+    if !p.exe.is_file() {
+        if let Some(d) = ask(KEY_SERVER_DIR) {
+            p.exe = d.join("llama-server.exe");
+        }
+    }
+    if !p.model.is_file() {
+        p.model = ask(KEY_MODEL).unwrap_or(p.model);
+    }
+    p
+}
+
+fn paths(ctx: &ModuleContext, cfg: &Config) -> config::Paths {
+    paths_with(cfg, &|k| ctx.resolve_path(k))
 }
 
 /// The deadline of the active preset: a rewrite writes more, so it may wait longer.
@@ -192,13 +215,14 @@ fn run(ctx: &ModuleContext, cfg: &Config, text: &str, until: Instant) -> Result<
 fn kind_word(kind: Kind) -> &'static str {
     match kind {
         Kind::Clean => "clean",
+        Kind::Grammar => "grammar",
         Kind::Rewrite => "rewrite",
     }
 }
 
 /// Runtime state for the section's status line.
-fn status(cfg: &Config) -> Value {
-    let paths = config::resolve_paths(cfg);
+fn status(ctx: &ModuleContext, cfg: &Config) -> Value {
+    let paths = paths(ctx, cfg);
     let error = config::check_paths(&paths)
         .err()
         .or_else(|| server().last_error());
@@ -235,8 +259,7 @@ impl Module for Refinement {
         if server::tests::override_conn().is_some() {
             return Ok(());
         }
-        let paths = config::resolve_paths(&cfg);
-        match config::check_paths(&paths) {
+        match config::check_paths(&paths(ctx, &cfg)) {
             Err(e) => ctx.bus.publish(Event::Error {
                 stage: NAME.into(),
                 message: e,
@@ -260,7 +283,7 @@ impl Module for Refinement {
                 state: PipelineState::Recording,
             } if server().state() == RunState::Stopped => {
                 let (ctx, cfg) = (ctx.clone(), config(ctx));
-                if config::check_paths(&config::resolve_paths(&cfg)).is_ok() {
+                if config::check_paths(&paths(&ctx, &cfg)).is_ok() {
                     std::thread::spawn(move || {
                         if let Err(e) = server().ensure_running(&ctx, &cfg) {
                             log::warn!("refinement: warm-up failed: {e}");
@@ -268,7 +291,11 @@ impl Module for Refinement {
                     });
                 }
             }
-            Event::SettingsChanged => refresh_deadline(&config(ctx)),
+            Event::SettingsChanged => {
+                refresh_deadline(&config(ctx));
+                // A running runtime follows a changed idle time at once.
+                server().set_idle_timeout(ctx.settings.get().engine_idle_timeout_s);
+            }
             _ => {}
         }
     }
@@ -294,7 +321,7 @@ impl Module for Refinement {
     /// llama.cpp build (from `llama-server --version`, once per exe), model and preset.
     fn info(&self, ctx: &ModuleContext) -> Vec<(String, String)> {
         let cfg = config(ctx);
-        let p = config::resolve_paths(&cfg);
+        let p = paths(ctx, &cfg);
         let build = p.exe.is_file().then(|| llama_build(&p.exe));
         let preset = cfg.active();
         // Reserved label: the engine section shows it as the run state.
@@ -327,7 +354,7 @@ impl Module for Refinement {
     }
 
     fn model(&self, ctx: &ModuleContext) -> Option<String> {
-        let p = config::resolve_paths(&config(ctx)).model;
+        let p = paths(ctx, &config(ctx)).model;
         p.file_name().map(|n| n.to_string_lossy().into_owned())
     }
 
@@ -336,7 +363,7 @@ impl Module for Refinement {
         let text = |key: &str| args.get(key).and_then(Value::as_str);
         let id = || text("id").ok_or_else(|| format!("{NAME}: 'id' missing"));
         match method {
-            "status" => Ok(status(&cfg)),
+            "status" => Ok(status(ctx, &cfg)),
             // Everything the section shows, in one call.
             "state" => {
                 let list: Vec<Value> = presets::all(&cfg.presets)
@@ -353,7 +380,7 @@ impl Module for Refinement {
                     "old_path": import::old_path(),
                     "server_dir": cfg.server_dir,
                     "model_path": cfg.model_path,
-                    "status": status(&cfg),
+                    "status": status(ctx, &cfg),
                 }))
             }
             "select" => {
@@ -509,12 +536,11 @@ impl Module for Refinement {
     }
 
     fn resolve_path(&self, ctx: &ModuleContext, key: &str) -> Option<std::path::PathBuf> {
+        // Own view only (env, setting, dev default): asking back would loop.
         let p = config::resolve_paths(&config(ctx));
         match key {
-            "modules.refinement.server_dir" if p.exe.is_file() => {
-                p.exe.parent().map(|d| d.to_path_buf())
-            }
-            "modules.refinement.model_path" if p.model.is_file() => Some(p.model),
+            KEY_SERVER_DIR if p.exe.is_file() => p.exe.parent().map(|d| d.to_path_buf()),
+            KEY_MODEL if p.model.is_file() => Some(p.model),
             _ => None,
         }
     }
@@ -553,6 +579,43 @@ mod tests {
         let r = Registry::new(vec![Arc::new(Refinement)]);
         r.start(ctx.clone());
         r
+    }
+
+    /// What an installer build sees: no dev default. The runtime and model
+    /// the updater installed are found without any setting, a user's file
+    /// wins, and a cleared or dead field falls back to the installed one at once.
+    #[test]
+    fn installed_runtime_and_model_are_found_without_settings() {
+        let d = std::env::temp_dir().join(format!("tfl-paths-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (exe_dir, model) = (d.join("srv"), d.join("m.gguf"));
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::write(exe_dir.join("llama-server.exe"), b"x").unwrap();
+        std::fs::write(&model, b"x").unwrap();
+        let ask = |k: &str| match k {
+            KEY_SERVER_DIR => Some(exe_dir.clone()),
+            KEY_MODEL => Some(model.clone()),
+            _ => None,
+        };
+        let none = |_: &str| None;
+        let mut cfg = Config::default();
+        let p = paths_with(&cfg, &ask);
+        assert_eq!(
+            (p.exe, p.model.clone()),
+            (exe_dir.join("llama-server.exe"), model.clone())
+        );
+        assert!(
+            config::check_paths(&paths_with(&cfg, &none)).is_err(),
+            "nothing installed"
+        );
+        // The user's own file wins; a dead path in the field does not.
+        let mine = d.join("mine.gguf");
+        std::fs::write(&mine, b"x").unwrap();
+        cfg.model_path = Some(mine.display().to_string());
+        assert_eq!(paths_with(&cfg, &ask).model, mine);
+        cfg.model_path = Some(d.join("gone.gguf").display().to_string());
+        assert_eq!(paths_with(&cfg, &ask).model, model);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -68,7 +68,15 @@ function picker(key: string, first: UpdaterStatus, paintAll: (s: UpdaterStatus) 
       },
       () => undefined,
     );
-  const act = (method: string, id: string) => call(method, id).then((s) => (r.error(null), paintAll(s)), (e) => r.error(errText(e)));
+  // One click at a time: a second one (double click, a repaint that offers the button again) waits for the reply.
+  let busy = false;
+  const act = (method: string, id: string) => {
+    if (busy) return Promise.resolve();
+    busy = true;
+    paintAll(cur);
+    const done = (): void => ((busy = false), paintAll(cur));
+    return call(method, id).then((s) => (r.error(null), (busy = false), paintAll(s)), (e) => (r.error(errText(e)), done()));
+  };
 
   // The model whose Delete waits for a second click; cleared when the list closes.
   let ask = "";
@@ -80,11 +88,17 @@ function picker(key: string, first: UpdaterStatus, paintAll: (s: UpdaterStatus) 
     // A file of the user's own: the app never deletes it; Explorer opens its folder and he does.
     const mine = m.here && !m.installed && button("Open folder", () => void act("reveal", m.id), "link");
     if (mine) mine.title = "Your own file. Delete it in Explorer if you no longer need it.";
-    const del = mine || m.installed && !m.used && (sure ? button("Confirm", () => ((ask = ""), act("delete", m.id)), "btn danger sm") : button("Delete", () => ((ask = m.id), paintAll(s)), "link md-del"));
-    for (const b of [use, get, del]) if (b && b !== mine) b.disabled = s.busy;
+    const del = mine || m.installed && !m.used && (sure ? button("Confirm", () => ((ask = ""), act("delete", m.id)), "btn danger sm") : button("Delete", () => ((ask = m.id), paintAll(cur)), "link md-del"));
+    for (const b of [use, get, del]) if (b && b !== mine) b.disabled = s.busy || busy;
     if (del && !mine) del.title = sure ? `Deletes ${m.name} from this PC. Download it again to get it back.` : `Delete ${m.name} from this PC`;
     const source = h("a", { class: "link", href: m.page, title: m.page }, "Source");
-    source.addEventListener("click", (e) => (e.preventDefault(), void call("source", m.id).catch((x) => r.error(errText(x)))));
+    // Click and middle click both open the page in the browser, never inside the window.
+    for (const ev of ["click", "auxclick"])
+      source.addEventListener(ev, (e) => {
+        if ((e as MouseEvent).button === 2) return; // the context menu is the browser's
+        e.preventDefault();
+        void call("source", m.id).catch((x) => r.error(errText(x)));
+      });
     return h(
       "li",
       { class: "md-item" },
