@@ -7,15 +7,14 @@
 //!
 //! Which prompt runs is a preset (see `presets`): clean ones keep the sense of
 //! what was said and are checked against it, rewrite ones (summary, task list)
-//! only against nonsense. The user's own presets and the import from the old
-//! Trispr Flow are in `modules.refinement.presets`.
+//! only against nonsense. The user's own presets (and the ones an older
+//! version imported from the old Trispr Flow) are in `modules.refinement.presets`.
 //!
 //! `module_call` methods: `status`, `state`, `test`, `select`, `create`,
-//! `duplicate`, `update`, `delete`, `import`.
+//! `duplicate`, `update`, `delete`.
 
 mod config;
 mod guard;
-mod import;
 mod presets;
 mod server;
 
@@ -51,7 +50,6 @@ fn server() -> &'static Server {
 fn config(ctx: &ModuleContext) -> Config {
     let mut cfg: Config = ctx.settings.get().module_config(NAME);
     presets::sanitize(&mut cfg.presets);
-    cfg.migrate();
     cfg
 }
 
@@ -90,23 +88,12 @@ fn edit<T>(
     let out = ctx.settings.edit_module(NAME, |_| {
         let mut cfg = config(ctx);
         let out = f(&mut cfg)?;
-        let patch = json!({ "preset": cfg.preset, "presets": cfg.presets, "legacy_seeded": cfg.legacy_seeded });
+        let patch = json!({ "preset": cfg.preset, "presets": cfg.presets });
         Ok((out, patch))
     })?;
     refresh_deadline(&config(ctx));
     ctx.bus.publish(Event::SettingsChanged);
     Ok(out)
-}
-
-/// Store what `Config::migrate` made of older settings (the old presets as the
-/// user's own). Once: afterwards the file is up to date.
-fn migrate(ctx: &ModuleContext) {
-    let stored: Config = ctx.settings.get().module_config(NAME);
-    if config(ctx) != stored {
-        if let Err(e) = edit(ctx, |_| Ok(())) {
-            log::warn!("refinement: settings not migrated: {e}");
-        }
-    }
 }
 
 /// One short English sentence for the stage trace (shown in the history): no
@@ -250,8 +237,6 @@ impl Module for Refinement {
     }
 
     fn init(&self, ctx: &ModuleContext) -> Result<(), String> {
-        // `update_settings` lets go of the write lock before it starts modules.
-        migrate(ctx);
         let cfg = config(ctx);
         refresh_deadline(&cfg);
         // Missing runtime or model: say it now, once, instead of at the first dictation.
@@ -377,7 +362,6 @@ impl Module for Refinement {
                 Ok(json!({
                     "presets": list,
                     "active": cfg.active().id,
-                    "old_path": import::old_path(),
                     "server_dir": cfg.server_dir,
                     "model_path": cfg.model_path,
                     "status": status(ctx, &cfg),
@@ -454,20 +438,6 @@ impl Module for Refinement {
                     }
                     Ok(Value::Null)
                 })
-            }
-            "import" => {
-                let path = match text("path").map(str::trim).filter(|p| !p.is_empty()) {
-                    Some(p) => std::path::PathBuf::from(p),
-                    None => import::old_path().ok_or(
-                        "No Trispr Flow settings found. Enter the path of its settings.json.",
-                    )?,
-                };
-                let old = import::read(&path)?;
-                let report = edit(ctx, |c| import::merge(c, &old))?;
-                Ok(
-                    json!({ "path": path, "added": report.added, "present": report.present,
-                           "skipped": report.skipped, "active": report.active }),
-                )
             }
             // Runs the real chain with a generous time limit, so a cold start
             // can finish. The reply says what the rules made of the answer.
@@ -560,9 +530,24 @@ mod tests {
     const TEXT: &str =
         "Also ich wollte kurz sagen dass wir das Update nächste Woche veröffentlichen";
 
+    /// The presets in the settings of a user who has the old app's five
+    /// (imported by an older version), with the flag that version set.
+    fn imported_presets() -> Value {
+        let lang = "Write the result in the same language as the transcript: a German transcript gives a German result, an English one an English result, and in a mixed transcript every part keeps its own language. Do not translate anything.";
+        let mk = |id: &str, name: &str, prompt: String, kind: &str, origin: &str| json!({"id": id, "name": name, "prompt": prompt, "kind": kind, "origin": origin});
+        json!([
+            mk("wording", "Wording", format!("You are editing a speech-to-text transcript. Improve grammar, punctuation, capitalization, and wording clarity while preserving meaning and tone. Return only the final corrected transcript.\n\n{lang}"), "clean", "user"),
+            mk("summary", "Summary", format!("Summarize this transcript into 3 to 6 concise bullet points. Preserve key facts, numbers, names, and decisions. Return only the bullet list.\n\n{lang}"), "rewrite", "user"),
+            mk("action_items", "Action items", format!("Convert this transcript into actionable tasks. Use bullets. Return only the action list.\n\n{lang}"), "rewrite", "user"),
+            mk("technical_specs", "Technical specs", format!("Rewrite this transcript in technical specification style. Return only the structured result.\n\n{lang}"), "rewrite", "user"),
+            mk("llm_prompt", "LLM prompt", "You are an expert prompt engineer. Convert the following spoken dictation into a precise, high-quality prompt for a large language model.\n\nRules:\n- Always write the resulting prompt in English, regardless of the input language.".into(), "rewrite", "user"),
+            mk("tf-team-mail", "Team mail", "Write a short mail to the team.".into(), "rewrite", "imported"),
+        ])
+    }
+
     fn ctx(extra: Value) -> ModuleContext {
         let mut s = Settings::default();
-        let mut m = json!({"enabled": true});
+        let mut m = json!({"enabled": true, "legacy_seeded": true, "presets": imported_presets()});
         m.as_object_mut()
             .unwrap()
             .extend(extra.as_object().cloned().unwrap_or_default());
@@ -834,7 +819,7 @@ mod tests {
     }
 
     #[test]
-    fn state_lists_two_built_in_presets_and_the_old_ones_as_the_users() {
+    fn state_lists_two_built_in_presets_then_the_users() {
         let _g = SERIAL.locked();
         let c = ctx(json!({}));
         let v = Refinement.command(&c, "state", Value::Null).unwrap();
@@ -850,7 +835,8 @@ mod tests {
                 "summary",
                 "action_items",
                 "technical_specs",
-                "llm_prompt"
+                "llm_prompt",
+                "tf-team-mail"
             ]
         );
         let kind_origin = |p: &Value| {
@@ -870,13 +856,17 @@ mod tests {
             .starts_with("Summarize this transcript"));
         assert!(v["status"]["state"].is_string());
         assert!(v["server_dir"].is_null() && v["model_path"].is_null());
+        assert!(v.get("old_path").is_none(), "no import any more");
     }
 
+    /// Settings of a user who imported the old app's presets with an older
+    /// version: they load as they are, the flag stays, nothing is seeded
+    /// again or dropped, and what the user deletes stays deleted after a restart.
     #[test]
-    fn the_old_presets_become_the_users_own_once_and_a_deleted_one_stays_deleted() {
+    fn settings_with_imported_presets_load_unchanged() {
         let _g = SERIAL.locked();
-        // Settings of 0.2: the active preset was a built-in one that is not any more.
         let c = ctx(json!({"preset": "action_items"}));
+        let before = c.settings.get().modules[NAME].clone();
         let active = stored(&c).active();
         assert_eq!(
             (active.name.as_str(), active.kind, active.origin),
@@ -886,23 +876,12 @@ mod tests {
                 presets::Origin::User
             )
         );
-        assert!(c.settings.get().modules[NAME]
-            .get("legacy_seeded")
-            .is_none());
-        // Starting the module stores the migration once.
+        assert_eq!(stored(&c).presets.len(), 6);
+        // Starting the module stores nothing: the settings are already as they should be.
         let changes = subscribe_changes(&c);
         let _r = registry(&c);
-        let m = c.settings.get().modules[NAME].clone();
-        assert_eq!(m["legacy_seeded"], true);
-        assert_eq!(m["presets"].as_array().unwrap().len(), 5);
-        assert_eq!(m["preset"], "action_items", "still active");
-        assert_eq!(changes.load(O::SeqCst), 1);
-        migrate(&c);
-        assert_eq!(
-            changes.load(O::SeqCst),
-            1,
-            "a second start finds nothing to do"
-        );
+        assert_eq!(c.settings.get().modules[NAME], before);
+        assert_eq!(changes.load(O::SeqCst), 0);
 
         // editable, kind changeable, deletable; deleting the active one falls back to minimal
         let call = |m: &str, a: Value| Refinement.command(&c, m, a);
@@ -917,11 +896,18 @@ mod tests {
         );
         call("delete", json!({"id": "action_items"})).unwrap();
         assert_eq!(stored(&c).preset, "minimal");
+        // the flag of the older version is still in the file, untouched
+        let m = c.settings.get().modules[NAME].clone();
+        assert_eq!(m["legacy_seeded"], true);
+        assert_eq!(m["presets"].as_array().unwrap().len(), 5);
         // "restart": the same settings, a new module start; the deleted one stays gone
         let _r = registry(&c);
-        migrate(&c);
         assert!(preset(&c, "action_items").is_none());
-        assert_eq!(stored(&c).presets.len(), 4);
+        assert_eq!(stored(&c).presets.len(), 5);
+        assert_eq!(
+            preset(&c, "tf-team-mail").map(|p| p.origin),
+            Some(presets::Origin::Imported)
+        );
         // the built-in ones stay built in
         assert!(call("delete", json!({"id": "copy_words"})).is_err());
     }
@@ -929,7 +915,7 @@ mod tests {
     #[test]
     fn create_makes_an_own_preset_the_active_one() {
         let _g = SERIAL.locked();
-        let c = ctx(json!({"legacy_seeded": true}));
+        let c = ctx(json!({}));
         let call = |a: Value| Refinement.command(&c, "create", a);
         let v =
             call(json!({"name": "Mail", "prompt": "Make it a mail.", "kind": "rewrite"})).unwrap();
@@ -1078,12 +1064,12 @@ mod tests {
         call("select", json!({"id": "user-1"})).unwrap();
         call("delete", json!({"id": "user-1"})).unwrap();
         let cfg = stored(&c);
-        assert_eq!((cfg.preset.as_str(), cfg.presets.len()), ("minimal", 5 + 2));
+        assert_eq!((cfg.preset.as_str(), cfg.presets.len()), ("minimal", 6 + 2));
         // the choice and the list are in the settings, the switch was not touched
         let m = &c.settings.get().modules[NAME];
         assert_eq!(m["enabled"], true);
         assert_eq!(m["preset"], "minimal");
-        assert_eq!(m["presets"].as_array().unwrap().len(), 7);
+        assert_eq!(m["presets"].as_array().unwrap().len(), 8);
     }
 
     #[test]
@@ -1117,8 +1103,8 @@ mod tests {
         let body = last_body(port);
         assert!(body.contains("Summarize this transcript"), "{body}");
         assert!(
-            body.contains(presets::KEEP_LANGUAGE),
-            "language line of the old app"
+            body.contains("same language as the transcript"),
+            "the language line is part of the stored prompt"
         );
 
         // nonsense is discarded for a rewrite too
@@ -1325,58 +1311,6 @@ mod tests {
         ] {
             assert_eq!(failure_reason(e), why, "{e}");
         }
-    }
-
-    #[test]
-    fn import_takes_the_old_presets_once_and_reports_counts() {
-        let _g = SERIAL.locked();
-        let c = ctx(json!({"preset": "copy_words", "legacy_seeded": true}));
-        let file = import::tests::write("command", &import::tests::old_file());
-        let call = |a: Value| Refinement.command(&c, "import", a);
-
-        let v = call(json!({"path": file})).unwrap();
-        assert_eq!(
-            (
-                v["added"].as_u64(),
-                v["present"].as_u64(),
-                v["skipped"].as_u64()
-            ),
-            (Some(5), Some(1), Some(0))
-        );
-        assert_eq!(v["active"], "Team mail");
-        let cfg = stored(&c);
-        assert_eq!(cfg.presets.len(), 5);
-        assert_eq!(cfg.preset, "tf-team-mail");
-        assert!(cfg
-            .presets
-            .iter()
-            .all(|p| p.kind == presets::Kind::Rewrite && p.origin == presets::Origin::Imported));
-        // the user switches one of them to clean: that stays through another import
-        Refinement
-            .command(&c, "update", json!({"id": "tf-team-mail", "kind": "clean"}))
-            .unwrap();
-
-        let v = call(json!({"path": file})).unwrap();
-        assert_eq!(v["added"], 0);
-        assert_eq!(stored(&c).presets.len(), 5, "nothing twice");
-        assert_eq!(stored(&c).presets[0].kind, presets::Kind::Clean);
-
-        // a broken or foreign file: an error, and nothing changed
-        let before = stored(&c);
-        std::fs::write(&file, "{ not json").unwrap();
-        assert!(call(json!({"path": file}))
-            .unwrap_err()
-            .ends_with("is not valid JSON."));
-        std::fs::write(&file, "{\"theme\": \"dark\"}").unwrap();
-        assert!(call(json!({"path": file}))
-            .unwrap_err()
-            .ends_with("is not a Trispr Flow settings file."));
-        assert_eq!(
-            call(json!({"path": r"Z:\nope\settings.json"})).unwrap_err(),
-            r"Z:\nope\settings.json: not found"
-        );
-        assert_eq!(stored(&c), before);
-        let _ = std::fs::remove_file(file);
     }
 
     #[test]

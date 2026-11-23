@@ -36,9 +36,6 @@ pub struct Config {
     pub preset: String,
     /// The user's own and the imported presets.
     pub presets: Vec<Preset>,
-    /// The old app's five presets were put into `presets` (`presets::seed`);
-    /// from then on a deleted one stays deleted.
-    pub legacy_seeded: bool,
     /// Time a clean preset may take before the raw text is pasted.
     ///
     /// 2.5 s: a warm Qwen3.5-4B answers a 50 word dictation in well under a
@@ -56,7 +53,6 @@ impl Default for Config {
             model_path: None,
             preset: presets::DEFAULT_ID.into(),
             presets: Vec::new(),
-            legacy_seeded: false,
             deadline_ms: 2500,
             rewrite_deadline_ms: 6000,
         }
@@ -71,20 +67,6 @@ impl Config {
     pub fn rewrite_deadline_ms(&self) -> u64 {
         self.rewrite_deadline_ms
             .clamp(MIN_DEADLINE_MS, MAX_DEADLINE_MS)
-    }
-
-    /// Bring settings of an older version up to date: the old app's presets
-    /// become the user's own (once). Pure: `mod.rs` stores the result when it
-    /// differs from the file.
-    pub fn migrate(&mut self) {
-        if !self.legacy_seeded {
-            presets::seed(&mut self.presets, None);
-            // A full list takes none of them, but the one in use must not be lost.
-            if presets::find(&self.presets, &self.preset).is_none() {
-                presets::seed(&mut self.presets, Some(&self.preset));
-            }
-            self.legacy_seeded = true;
-        }
     }
 
     /// The preset that runs now.
@@ -181,48 +163,18 @@ mod tests {
         // a deleted preset falls back to the default instead of failing
         c.preset = "gone".into();
         assert_eq!(c.active().id, "minimal");
-        // the old app's presets are the user's own now: "summary" still resolves
-        c.migrate();
-        c.preset = "summary".into();
-        assert_eq!(c.active().origin, presets::Origin::User);
-        assert!(c.legacy_seeded);
-        // migrating twice changes nothing
-        let once = c.clone();
-        c.migrate();
-        assert_eq!(c, once);
-    }
-
-    /// 40 own presets and an old preset in use: the migration must not mark
-    /// itself done and leave the active one on Minimal.
-    #[test]
-    fn a_full_list_still_keeps_the_active_old_preset() {
-        let mut c = Config {
-            presets: (0..presets::MAX_PRESETS)
-                .map(|n| mine(&format!("u{n}"), Kind::Clean))
-                .collect(),
-            preset: "summary".into(),
-            ..Config::default()
-        };
-        c.migrate();
-        assert!(c.legacy_seeded);
-        assert_eq!(c.active().id, "summary");
-        assert_eq!(c.active().kind, Kind::Rewrite);
-        // stored and read back (the settings read sanitizes): still there
-        presets::sanitize(&mut c.presets);
-        assert_eq!(c.active().id, "summary");
-        assert!(c
-            .presets
-            .iter()
-            .all(|p| p.id.starts_with('u') || p.id == "summary"));
-        assert_eq!(c.presets.len(), presets::MAX_PRESETS + 1);
     }
 
     #[test]
     fn the_deadline_follows_the_kind_and_is_clamped() {
         let mut c = Config::default();
-        c.migrate();
         assert_eq!(c.active_deadline_ms(), 2500);
+        c.presets.push(mine("summary", Kind::Rewrite));
         c.preset = "summary".into();
+        assert_eq!(c.active_deadline_ms(), c.rewrite_deadline_ms());
+        c.presets[0].kind = Kind::Grammar;
+        assert_eq!(c.active_deadline_ms(), c.deadline_ms());
+        c.presets[0].kind = Kind::Rewrite;
         assert_eq!(c.active_deadline_ms(), c.rewrite_deadline_ms());
         assert!(c.rewrite_deadline_ms() > c.deadline_ms());
         c.deadline_ms = 5;

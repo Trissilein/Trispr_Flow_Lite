@@ -1,8 +1,8 @@
 // Refinement in the settings window. The host draws the title and the switch; this adds the preset list
 // ("Active: <name>" on top, the list at full height up to 7 entries, then it scrolls with the active one in
 // view; on hover or focus each row shows its actions: Edit and Delete for own presets, Copy for built-in
-// ones), "New preset", the editor (only for own presets), the active prompt to read, and closed folds for the
-// import from the old app and the files. Then the status and the sample test.
+// ones), "New preset", the editor (only for own presets), the active prompt to read, and a closed fold for the
+// files. Then the status and the sample test.
 import type { FrontendModule } from "../index";
 import { engineInfo, moduleCall, onAppEvent, pickFile, pickFolder, updateSettings } from "../../core/ipc";
 import { row } from "../../settings/controls";
@@ -29,7 +29,6 @@ interface Status {
 interface State {
   presets: Preset[];
   active: string;
-  old_path: string | null;
   server_dir: string | null;
   model_path: string | null;
   status: Status;
@@ -43,13 +42,6 @@ interface TestResult {
   ms: number;
   preset: string;
   kind: Kind;
-}
-
-interface ImportResult {
-  added: number;
-  present: number;
-  skipped: number;
-  active: string | null;
 }
 
 const STATUS_TEXT: Record<Status["state"], string> = {
@@ -212,23 +204,6 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   );
   cancel.addEventListener("click", () => openEditor(null));
 
-  // ---- import ----
-  const importPath = h("input", { type: "text", class: "text", placeholder: "Path to the Trispr Flow settings.json", "aria-label": "Trispr Flow settings file", spellcheck: false, autocomplete: "off" });
-  const importMsg = h("p", { class: "hint", role: "status" });
-  const runImport = (): Promise<void> =>
-    run(async () => {
-      const r = await call<ImportResult>("import", { path: importPath.value.trim() || null });
-      const already = r.present ? ` ${r.present} already here.` : "";
-      const skipped = r.skipped ? ` ${r.skipped} skipped: prompt too long.` : "";
-      importMsg.textContent = `Imported ${r.added} ${r.added === 1 ? "preset" : "presets"}.${already}${skipped}`;
-    }, importMsg);
-  importPath.addEventListener("keydown", (e) => e.key === "Enter" && void runImport());
-  const importFold = fold(
-    { key: "refinement.import", title: "Import from Trispr Flow", note: "Your presets from the old app" },
-    h("div", { class: "pad rf-bar" }, importPath, button("Import", runImport), button("Browse…", () => pickFile([{ name: "Settings", extensions: ["json"] }], "Trispr Flow settings").then((p) => (p ? ((importPath.value = p), runImport()) : undefined)))),
-    h("div", { class: "pad" }, importMsg),
-  );
-
   // ---- files ----
   const runtimeFile = fileBox("server_dir", "Runtime folder (llama-server)", "The program that runs the model. Empty uses the installed one.", () => pickFolder("Refinement runtime folder"));
   const modelFile = fileBox("model_path", "Model file (.gguf)", "The language model that tidies your text. Empty uses the picked one.", () => pickFile([{ name: "GGUF model", extensions: ["gguf"] }], "Refinement model"));
@@ -297,7 +272,6 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     }
     paintList(state);
     paintStatus(state.status);
-    if (!importPath.value && state.old_path) importPath.value = state.old_path;
     runtimeFile.set(state.server_dir);
     modelFile.set(state.model_path);
     if (filesFold.details.open) void paintUse();
@@ -313,7 +287,6 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     h("div", { class: "pad rf-top" }, activeLine, list, h("div", { class: "rf-bar" }, newBtn), listErr),
     editor,
     promptFold.el,
-    importFold.el,
     filesFold.el,
     tryRow.el,
     out,

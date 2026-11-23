@@ -6,8 +6,9 @@
 //! `Grammar` (the same, except that a word may be corrected: das to dass) or
 //! `Rewrite` (only the basic checks of `guard::sane` apply, because a summary
 //! would break every clean rule). Only `minimal` and `copy_words` are built in (table below); every
-//! other preset is the user's, in `modules.refinement.presets`: own, imported,
-//! and the five of the old app (`LEGACY`, put there once by `seed`).
+//! other preset is the user's, in `modules.refinement.presets`: own, and the
+//! ones an older version imported from the old app (`Origin::Imported`, kept
+//! as they are).
 
 use serde::{Deserialize, Serialize};
 
@@ -16,20 +17,6 @@ pub const PROMPT_MINIMAL: &str = "You clean up dictated text. Remove filler word
 
 /// Also adds punctuation and paragraphs; closest to a clean result on Qwen, but it may translate a phrase.
 pub const PROMPT_COPY_WORDS: &str = "You are a copy editor for dictated text, not a translator and not a rewriter. Copy the input word for word, in the same language, in the same order. Only do these three things: (1) delete filler words such as \"ähm\", \"äh\", \"uh\", \"um\" and empty interjections like \"also,\" or \"genau,\" used as filler; (2) when the speaker corrects themselves (\"no wait\", \"nein\", \"ich meine\"), delete the corrected-away words and keep the correction; (3) add punctuation and capitalisation, and a blank line where the topic changes. Every other word must stay exactly as written. German sentences stay German, English sentences stay English, even when they alternate. Output only the resulting text.";
-
-/// The language line of the old app's presets (its "preserve source
-/// language"): the old app appended a line to every built-in preset except
-/// `llm_prompt`. Here it is part of the stored text, so what is sent is what
-/// the editor shows. The wording is stronger than the old line ("Detect the
-/// input language and keep it unchanged ..."): with Qwen3.5-4B that line let a
-/// summary of a German text come out in English (M10 text 08, 2026-11-23); this
-/// one kept German in the summary and the task list.
-macro_rules! keep_language {
-    () => {
-        "Write the result in the same language as the transcript: a German transcript gives a German result, an English one an English result, and in a mixed transcript every part keeps its own language. Do not translate anything."
-    };
-}
-pub const KEEP_LANGUAGE: &str = keep_language!();
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,49 +76,6 @@ pub const BUILTIN: &[Builtin] = &[
     },
 ];
 
-/// A preset of the old Trispr Flow that was built in here until 0.3. Now the
-/// user's own (editable, deletable): `seed` puts them into the list once.
-pub struct Legacy {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub prompt: &'static str,
-    pub kind: Kind,
-}
-
-/// The old app's five presets (English texts, unabridged, plus its language lock).
-pub const LEGACY: &[Legacy] = &[
-    Legacy {
-        id: "wording",
-        name: "Wording",
-        prompt: concat!("You are editing a speech-to-text transcript. Improve grammar, punctuation, capitalization, and wording clarity while preserving meaning and tone. Do not summarize. Do not add facts. Do not remove technical details. Keep names, numbers, units, and file paths unchanged unless clearly wrong. Return only the final corrected transcript.", "\n\n", keep_language!()),
-        kind: Kind::Grammar,
-    },
-    Legacy {
-        id: "summary",
-        name: "Summary",
-        prompt: concat!("Summarize this transcript into 3 to 6 concise bullet points. Preserve key facts, numbers, names, and decisions. Do not invent information. If something is uncertain, state it cautiously. Return only the bullet list.", "\n\n", keep_language!()),
-        kind: Kind::Rewrite,
-    },
-    Legacy {
-        id: "action_items",
-        name: "Action items",
-        prompt: concat!("Convert this transcript into actionable tasks. Use bullets with format: [Action] [Owner?] [Due?] [Notes]. Preserve technical wording and constraints. If owner or due date is missing, mark it as unknown. Return only the action list.", "\n\n", keep_language!()),
-        kind: Kind::Rewrite,
-    },
-    Legacy {
-        id: "technical_specs",
-        name: "Technical specs",
-        prompt: concat!("Rewrite this transcript in technical specification style. Keep exact numbers, units, versions, APIs, constraints, and file paths. Structure output with short sections: Goal, Inputs, Outputs, Constraints, Open Questions. Do not invent missing values. Return only the structured result.", "\n\n", keep_language!()),
-        kind: Kind::Rewrite,
-    },
-    Legacy {
-        id: "llm_prompt",
-        name: "LLM prompt",
-        prompt: "You are an expert prompt engineer. Convert the following spoken dictation into a precise, high-quality prompt for a large language model.\n\nA well-structured prompt must include:\n1. A clear role or persona (e.g. \"You are a...\")\n2. An unambiguous task description\n3. Relevant context, background, or constraints\n4. Desired output format (if applicable)\n\nRules:\n- Always write the resulting prompt in English, regardless of the input language.\n- Do not explain, comment, or add preamble.\n- Do not address the speaker or reference this conversation.\n- Return only the final ready-to-use prompt, nothing else.",
-        kind: Kind::Rewrite,
-    },
-];
-
 pub const DEFAULT_ID: &str = "minimal";
 pub const MAX_PRESETS: usize = 40;
 pub const MAX_NAME_CHARS: usize = 48;
@@ -140,47 +84,6 @@ pub const MAX_PROMPT_CHARS: usize = 4000;
 
 pub fn builtin(id: &str) -> Option<&'static Builtin> {
     BUILTIN.iter().find(|b| b.id == id)
-}
-
-pub fn legacy(id: &str) -> Option<&'static Legacy> {
-    LEGACY.iter().find(|l| l.id == id)
-}
-
-/// The old preset's text without the language lock: what the old app stored as
-/// the factory default, so an unchanged "override" can be told from a real one.
-pub fn factory_text(l: &Legacy) -> &str {
-    l.prompt
-        .strip_suffix(KEEP_LANGUAGE)
-        .map_or(l.prompt, str::trim_end)
-}
-
-/// Put the old app's presets (all, or only `only`) at the head of the user's
-/// list as their own, with their old ids, so an active one stays active. One
-/// whose id is there is left alone. The caller keeps a flag: what the user
-/// deletes afterwards must not come back. A full list takes only the one
-/// asked for with `only` (the active one), over the cap: it must not be lost.
-pub fn seed(stored: &mut Vec<Preset>, only: Option<&str>) {
-    let mut at = 0;
-    for l in LEGACY.iter().filter(|l| only.is_none_or(|o| o == l.id)) {
-        let full = stored.len() >= MAX_PRESETS && only.is_none();
-        if stored.iter().any(|p| p.id == l.id) || full {
-            continue;
-        }
-        let name = free_name(stored, l.name);
-        let (id, prompt, kind) = (l.id.into(), l.prompt.into(), l.kind);
-        let origin = Origin::User;
-        stored.insert(
-            at,
-            Preset {
-                id,
-                name,
-                prompt,
-                kind,
-                origin,
-            },
-        );
-        at += 1;
-    }
 }
 
 impl From<&Builtin> for Preset {
@@ -227,8 +130,8 @@ pub fn sanitize(list: &mut Vec<Preset>) {
             && builtin(&p.id).is_none()
             && seen.insert(p.id.clone())
     });
-    // The cap is for what the user adds; the old app's presets may sit above it.
-    list.truncate(MAX_PRESETS + LEGACY.len());
+    // The cap is for what the user adds; the five of an old import may sit above it.
+    list.truncate(MAX_PRESETS + 5);
 }
 
 fn name_taken(stored: &[Preset], name: &str, except: Option<&str>) -> bool {
@@ -382,78 +285,6 @@ mod tests {
         assert!(BUILTIN
             .iter()
             .all(|b| !b.prompt.is_empty() && !b.hint.is_empty() && b.hint.ends_with('.')));
-        // the five of the old app, so an import can name them
-        let old: Vec<_> = LEGACY.iter().map(|l| l.id).collect();
-        assert_eq!(
-            old,
-            [
-                "wording",
-                "summary",
-                "action_items",
-                "technical_specs",
-                "llm_prompt"
-            ]
-        );
-        assert!(old.iter().all(|id| builtin(id).is_none()));
-        assert_eq!(legacy("wording").unwrap().kind, Kind::Grammar);
-        assert_eq!(legacy("summary").unwrap().kind, Kind::Rewrite);
-    }
-
-    #[test]
-    fn the_old_texts_are_kept_whole_and_get_a_language_line_like_in_the_old_app() {
-        let wording = legacy("wording").unwrap();
-        assert!(wording
-            .prompt
-            .starts_with("You are editing a speech-to-text transcript."));
-        assert!(wording
-            .prompt
-            .contains("Return only the final corrected transcript."));
-        assert!(wording.prompt.ends_with(KEEP_LANGUAGE));
-        assert!(factory_text(wording).ends_with("corrected transcript."));
-        // the old app sent llm_prompt without the lock: it always answers in English
-        let llm = legacy("llm_prompt").unwrap();
-        assert!(!llm.prompt.contains(KEEP_LANGUAGE));
-        assert_eq!(factory_text(llm), llm.prompt);
-        assert!(llm
-            .prompt
-            .contains("Always write the resulting prompt in English"));
-    }
-
-    #[test]
-    fn seed_puts_the_old_presets_first_as_the_users_own_and_never_twice() {
-        let mut list = vec![user("user-1", "Mine", "p"), user("summary", "Taken", "q")];
-        seed(&mut list, None);
-        let ids: Vec<_> = list.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            [
-                "wording",
-                "action_items",
-                "technical_specs",
-                "llm_prompt",
-                "user-1",
-                "summary"
-            ],
-            "in front of the user's own, an id that is there stays as it is"
-        );
-        assert!(list[..4].iter().all(|p| p.origin == Origin::User));
-        assert_eq!(list[1].kind, Kind::Rewrite);
-        assert_eq!(list[1].prompt, legacy("action_items").unwrap().prompt);
-        assert_eq!(list[5].prompt, "q");
-        // one by one, with a name that is taken: a number
-        let mut one = vec![user("a", "summary", "x")];
-        seed(&mut one, Some("summary"));
-        assert_eq!(one[0].id, "summary");
-        assert_eq!(one[0].name, "Summary (2)");
-        assert_eq!(one.len(), 2);
-        seed(&mut one, Some("summary"));
-        assert_eq!(one.len(), 2);
-        // the list stays within its cap
-        let mut full: Vec<Preset> = (0..MAX_PRESETS)
-            .map(|n| user(&format!("u{n}"), &format!("P{n}"), "x"))
-            .collect();
-        seed(&mut full, None);
-        assert_eq!(full.len(), MAX_PRESETS);
     }
 
     #[test]
@@ -518,12 +349,12 @@ mod tests {
             .map(|n| user(&format!("u{n}"), &format!("P{n}"), "x"))
             .collect();
         assert!(add(&mut list, "One more", "x", Kind::Clean).is_err());
-        // what the user adds stops at the cap; the old app's five may sit above it
-        for n in 0..=LEGACY.len() {
+        // what the user adds stops at the cap; the five of an old import may sit above it
+        for n in 0..=5 {
             list.push(user(&format!("extra{n}"), &format!("Extra {n}"), "x"));
         }
         sanitize(&mut list);
-        assert_eq!(list.len(), MAX_PRESETS + LEGACY.len());
+        assert_eq!(list.len(), MAX_PRESETS + 5);
     }
 
     #[test]
