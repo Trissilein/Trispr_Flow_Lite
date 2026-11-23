@@ -311,7 +311,10 @@ const TAKE_RESERVE_S: usize = 30;
 struct Shared {
     recorder: Mutex<Recorder>,
     rate: AtomicU32,
+    /// Loudest 10 ms RMS since the last `level()` read, as bits + 1 (0: none
+    /// yet); `last_level` holds what that read returned.
     level: AtomicU32,
+    last_level: AtomicU32,
     broken: AtomicBool,
     open: AtomicBool,
     device: Mutex<Option<String>>,
@@ -360,7 +363,8 @@ impl Shared {
             let mut r = self.recorder.locked();
             r.push(mono);
             if r.is_recording() || self.metering.load(Ordering::Relaxed) {
-                self.level.store(rms(mono).to_bits(), Ordering::Relaxed);
+                self.level
+                    .fetch_max(rms(mono).to_bits() + 1, Ordering::Relaxed);
             }
             self.seq.fetch_add(1, Ordering::Relaxed)
         };
@@ -374,6 +378,11 @@ impl Shared {
                 }
             }
         }
+    }
+
+    fn reset_level(&self) {
+        self.level.store(0, Ordering::Relaxed);
+        self.last_level.store(0, Ordering::Relaxed);
     }
 
     fn mic_info(&self) -> MicInfo {
@@ -540,9 +549,15 @@ impl Capture {
         self.shared.metering.load(Ordering::Relaxed)
     }
 
-    /// Level of the last callback while recording, 0..1.
+    /// Loudest 10 ms RMS since the previous call (while recording or
+    /// metering), 0..1, so a 25 ms reader sees every peak; the previous value
+    /// when no buffer came in between. One reader at a time.
     pub fn level(&self) -> f32 {
-        f32::from_bits(self.shared.level.load(Ordering::Relaxed))
+        let new = self.shared.level.swap(0, Ordering::Relaxed);
+        if new != 0 {
+            self.shared.last_level.store(new - 1, Ordering::Relaxed);
+        }
+        f32::from_bits(self.shared.last_level.load(Ordering::Relaxed))
     }
 
     pub fn mic_info(&self) -> MicInfo {
@@ -660,7 +675,7 @@ impl Worker {
                     self.close();
                 }
                 if !on {
-                    self.shared.level.store(0, Ordering::Relaxed);
+                    self.shared.reset_level();
                 }
             }
         }
@@ -684,7 +699,7 @@ impl Worker {
             log::warn!("audio: stream reported an error, reopening");
             self.close();
         }
-        self.shared.level.store(0, Ordering::Relaxed);
+        self.shared.reset_level();
         self.shared.clipped.store(0, Ordering::Relaxed);
         // The take starts before a mode B stream plays, so its first buffer counts.
         {
@@ -702,7 +717,7 @@ impl Worker {
     }
 
     fn after_take(&mut self) {
-        self.shared.level.store(0, Ordering::Relaxed);
+        self.shared.reset_level();
         if let Some(c) = self.pending.take() {
             self.config = c;
             self.close();
@@ -1232,5 +1247,27 @@ mod tests {
         assert!(rx
             .try_iter()
             .all(|f| f.iter().all(|v| (v - 0.2).abs() < 0.01)));
+    }
+
+    /// The meter is read every 25 ms while buffers come every 10 ms: it
+    /// shows the loudest buffer in between, keeps it while none comes, and
+    /// shows silence as 0.
+    #[test]
+    fn level_is_the_peak_since_the_last_read() {
+        let cap = Capture::spawn(AudioConfig {
+            mode: MicMode::PushToTalk,
+            device: None,
+            preroll_ms: 0,
+        });
+        cap.shared.recorder.lock().unwrap().start();
+        cap.shared.push(&mut [0.5; 160]);
+        cap.shared.push(&mut [0.1; 160]);
+        assert!(
+            (cap.level() - 0.5).abs() < 1e-6,
+            "the peak, not the last buffer"
+        );
+        assert!((cap.level() - 0.5).abs() < 1e-6, "kept while nothing came");
+        cap.shared.push(&mut [0.0; 160]);
+        assert_eq!(cap.level(), 0.0);
     }
 }
