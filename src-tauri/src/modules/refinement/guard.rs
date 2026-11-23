@@ -13,6 +13,7 @@
 //! checks, word for word, that what carries the sense is still there
 //! (negations, numbers, names and nouns), unless the speaker took it back.
 
+use super::presets::Kind;
 use std::collections::{HashMap, HashSet};
 
 /// Below this many words the model is not asked: little to clean, much risk
@@ -65,6 +66,115 @@ fn en_count(words: &[String]) -> usize {
 pub fn check(input: &str, output: &str) -> Result<(), &'static str> {
     counts(input, output)?;
     meaning(input, output)
+}
+
+/// The rules that fit the preset: all of them for a clean one, the basic
+/// ones for a rewrite.
+pub fn check_for(kind: Kind, input: &str, output: &str) -> Result<(), &'static str> {
+    match kind {
+        Kind::Clean => check(input, output),
+        Kind::Rewrite => sane(input, output),
+    }
+}
+
+/// Words below which the model is not asked. A rewrite may work on little
+/// ("write an email to Jan" is a fine dictation for a prompt preset).
+pub fn min_words(kind: Kind) -> usize {
+    match kind {
+        Kind::Clean => MIN_WORDS,
+        Kind::Rewrite => 3,
+    }
+}
+
+/// A rewrite may change everything, so only what is never a result is caught:
+/// nothing, the model's thoughts, a chat reply to the speaker, a runaway text.
+/// Language, negations, numbers and names are NOT checked: a summary drops
+/// most of them by design.
+pub fn sane(input: &str, output: &str) -> Result<(), &'static str> {
+    let (wi, wo) = (words(input), words(output));
+    if wo.is_empty() {
+        return Err("empty result");
+    }
+    if output.contains("<think>") || output.contains("</think>") {
+        return Err("result contains the model's reasoning");
+    }
+    if chatty(&wi, &wo) {
+        return Err("model replied to the speaker instead of editing");
+    }
+    if wo.len() > MAX_REWRITE_BASE + MAX_REWRITE_FACTOR * wi.len() {
+        return Err("result far longer than the input");
+    }
+    if loops(&wo) {
+        return Err("result repeats itself");
+    }
+    Ok(())
+}
+
+/// Output words allowed: this plus a multiple of the input. A short dictation
+/// may grow into a long prompt (about 150 words), a task list into a spec.
+const MAX_REWRITE_BASE: usize = 400;
+const MAX_REWRITE_FACTOR: usize = 4;
+
+/// Openers of a chat reply ("Sure, here is ...") and sign-offs ("Let me know
+/// if ..."), as lower-case words. Only counted when the speaker did not say
+/// them: a dictation may well start with "Klar".
+const CHAT_OPENERS: &[&str] = &[
+    "sure",
+    "certainly",
+    "of course",
+    "here is",
+    "here's",
+    "here are",
+    "i'm sorry",
+    "i am sorry",
+    "i cannot",
+    "i can't",
+    "as an ai",
+    "natürlich",
+    "gerne",
+    "selbstverständlich",
+    "hier ist",
+    "hier sind",
+    "entschuldigung",
+    "es tut mir leid",
+    "ich kann nicht",
+    "als ki",
+];
+const CHAT_CLOSERS: &[&str] = &[
+    "let me know if",
+    "hope this helps",
+    "i hope this helps",
+    "feel free to ask",
+    "ich hoffe das hilft",
+    "sag bescheid",
+    "lass mich wissen",
+    "melde dich gerne",
+];
+
+fn chatty(input: &[String], output: &[String]) -> bool {
+    let head = |w: &[String]| w.iter().take(4).cloned().collect::<Vec<_>>().join(" ");
+    let (hi, ho) = (head(input), head(output));
+    let opens = |h: &str, p: &str| h == p || h.starts_with(&format!("{p} "));
+    if CHAT_OPENERS.iter().any(|p| opens(&ho, p) && !opens(&hi, p)) {
+        return true;
+    }
+    let tail = |w: &[String]| w[w.len().saturating_sub(12)..].join(" ");
+    let (ti, to) = (tail(input), tail(output));
+    CHAT_CLOSERS
+        .iter()
+        .any(|c| to.contains(c) && !ti.contains(c))
+}
+
+/// The same 12 words three times: a model stuck in a loop. Task lists repeat
+/// their template, but not for 12 words in a row.
+fn loops(words: &[String]) -> bool {
+    const SPAN: usize = 12;
+    let mut seen: HashMap<&[String], usize> = HashMap::new();
+    words.windows(SPAN).any(|w| {
+        let n = seen.entry(w).or_default();
+        *n += 1;
+        *n >= 3
+    })
 }
 
 /// Length, novelty and language share: the word-count rules.
@@ -583,5 +693,134 @@ mod tests {
             "answers {}, accepted before {old_ok}, after {new_ok}",
             rows.len()
         );
+    }
+
+    // ---- rewrite presets: only the basic rules ----
+
+    const SUMMARY_08: &str = "- Das Update erscheint übernächste Woche, weil der Build noch nicht durch ist.\n- Die Release Notes müssen vorher fertig sein.";
+
+    #[test]
+    fn a_summary_breaks_the_clean_rules_but_passes_the_basic_ones() {
+        // The reason for two kinds: a summary of M10 text 08 fails the clean rules.
+        assert!(
+            check(R08, SUMMARY_08).is_err(),
+            "clean rules would discard it"
+        );
+        assert_eq!(
+            check_for(Kind::Clean, R08, SUMMARY_08),
+            check(R08, SUMMARY_08)
+        );
+        assert_eq!(check_for(Kind::Rewrite, R08, SUMMARY_08), Ok(()));
+        assert_eq!(sane(R03, R03), Ok(()), "unchanged text is fine too");
+    }
+
+    #[test]
+    fn a_rewrite_may_translate_drop_negations_numbers_and_names() {
+        // Each of these is a reason to discard a clean result; for a rewrite it is the job.
+        let en = "- We must simplify the core loop.\n- Show the reward earlier.";
+        assert!(check(R03, en).is_err());
+        assert_eq!(sane(R03, en), Ok(()));
+        let said =
+            "Bitte lösche nicht die Produktionsdatenbank von Lukas Hänsel heute um 14:30 Uhr";
+        let short = "- Produktionsdatenbank löschen";
+        assert!(check(said, short).is_err());
+        assert_eq!(sane(said, short), Ok(()));
+        // a language model prompt grows a short dictation into a long text
+        let prompt = format!(
+            "You are a helpful assistant. {}",
+            (1..=12)
+                .map(|n| format!("Step {n}: write a clear, friendly email to Jan about part {n} of the release plan."))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        assert!(prompt.split_whitespace().count() > 100);
+        assert_eq!(sane("Schreib eine Mail an Jan", &prompt), Ok(()));
+    }
+
+    #[test]
+    fn nonsense_is_discarded_for_a_rewrite_too() {
+        assert_eq!(sane(R03, ""), Err("empty result"));
+        assert_eq!(sane(R03, " \n - "), Err("empty result"));
+        assert_eq!(
+            sane(R03, "<think>\nhm"),
+            Err("result contains the model's reasoning")
+        );
+        for chat in [
+            "Sure! Here is a summary:\n- Core loop",
+            "Certainly, the bullet points are: - Core loop",
+            "Hier ist die Zusammenfassung:\n- Core Loop vereinfachen",
+            "Natürlich! - Core Loop vereinfachen",
+            "I'm sorry, I cannot help with that.",
+            "Ich kann nicht sagen, was du meinst.",
+            "- Core Loop vereinfachen\nLet me know if you want more detail.",
+            "- Core Loop vereinfachen\nIch hoffe, das hilft. Sag Bescheid, wenn du mehr brauchst.",
+        ] {
+            assert_eq!(
+                sane(R03, chat),
+                Err("model replied to the speaker instead of editing"),
+                "{chat}"
+            );
+        }
+        // what the speaker said is not a chat reply
+        let said =
+            "Klar, wir machen das so wie besprochen und schicken die Unterlagen morgen früh raus";
+        assert_eq!(
+            sane(said, "Klar, wir schicken die Unterlagen morgen früh."),
+            Ok(())
+        );
+        assert_eq!(
+            sane(
+                "Hier ist der Plan für morgen früh",
+                "Hier ist der Plan für morgen früh."
+            ),
+            Ok(())
+        );
+        let long = "wort ".repeat(MAX_REWRITE_BASE + MAX_REWRITE_FACTOR * 10 + 1);
+        assert_eq!(
+            sane(
+                "eins zwei drei vier fünf sechs sieben acht neun zehn",
+                &long
+            ),
+            Err("result far longer than the input")
+        );
+        let looped =
+            "Der Build ist noch nicht durch, deshalb warten wir mit dem Update bis nächste Woche. "
+                .repeat(4);
+        assert_eq!(sane(R08, &looped), Err("result repeats itself"));
+        // a task list repeats its template, but never 12 words in a row
+        let tasks = "- Release Notes schreiben, Owner: unknown, Due: unknown, Notes: none\n- Changelog prüfen, Owner: unknown, Due: unknown, Notes: none\n- Update veröffentlichen, Owner: unknown, Due: unknown, Notes: none";
+        assert_eq!(sane(R08, tasks), Ok(()));
+    }
+
+    #[test]
+    fn the_minimum_length_depends_on_the_kind() {
+        assert_eq!(min_words(Kind::Clean), MIN_WORDS);
+        assert!(min_words(Kind::Rewrite) < MIN_WORDS);
+        assert!(word_count("Schreib eine Mail an Jan") >= min_words(Kind::Rewrite));
+    }
+
+    #[test]
+    fn a_reason_never_carries_the_dictated_text() {
+        // The reasons are static strings (the type says so); here the proof by output.
+        let secret = "Zebrafinkenquartett";
+        let input =
+            format!("Wir treffen {secret} nicht heute sondern morgen in Bremen wegen dem Budget");
+        let doubled = format!("{secret} {secret}");
+        for kind in [Kind::Clean, Kind::Rewrite] {
+            for output in [
+                "",
+                "I cannot help with that, sorry.",
+                &doubled,
+                &"x ".repeat(3000),
+            ] {
+                if let Err(why) = check_for(kind, &input, output) {
+                    assert!(
+                        !why.to_lowercase().contains(&secret.to_lowercase()),
+                        "{why}"
+                    );
+                    assert!(why.len() < 80, "{why}");
+                }
+            }
+        }
     }
 }

@@ -201,7 +201,7 @@ impl Server {
         // The first request compiles GPU kernels and caches the system prompt.
         if let Err(e) = chat(
             &conn,
-            cfg.system_prompt(),
+            &cfg.active().prompt,
             "Okay, das ist ein kurzer Test.",
             4,
             Duration::from_secs(60),
@@ -395,6 +395,18 @@ pub mod tests {
     /// Tests that point the module at a fake server serialise on this lock.
     pub static SERIAL: Mutex<()> = Mutex::new(());
 
+    /// Body of the last POST each fake server (by port) saw: what was sent to the model.
+    static BODIES: Mutex<Vec<(u16, String)>> = Mutex::new(Vec::new());
+
+    pub fn last_body(port: u16) -> String {
+        let all = BODIES.lock().unwrap_or_else(|e| e.into_inner());
+        all.iter()
+            .rev()
+            .find(|(p, _)| *p == port)
+            .map(|(_, b)| b.clone())
+            .unwrap_or_default()
+    }
+
     pub fn override_conn() -> Option<Conn> {
         OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -431,6 +443,10 @@ pub mod tests {
                     let mut body = vec![0u8; len];
                     let _ = reader.read_exact(&mut body);
                     let reply = if post {
+                        BODIES
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((port, String::from_utf8_lossy(&body).into_owned()));
                         h.fetch_add(1, Ordering::SeqCst);
                         std::thread::sleep(delay);
                         json!({"choices": [{"message": {"content": content}}]}).to_string()

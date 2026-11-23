@@ -5,16 +5,25 @@
 //! rewrite or a much shorter or longer text through) and keeps the model
 //! loaded only while it is needed (see `server`).
 //!
-//! `module_call` methods: `status`, `test`.
+//! Which prompt runs is a preset (see `presets`): clean ones keep the sense of
+//! what was said and are checked against it, rewrite ones (summary, task list)
+//! only against nonsense. The user's own presets and the import from the old
+//! Trispr Flow are in `modules.refinement.presets`.
+//!
+//! `module_call` methods: `status`, `state`, `test`, `select`, `duplicate`,
+//! `update`, `delete`, `import`.
 
 mod config;
 mod guard;
+mod import;
+mod presets;
 mod server;
 
 use super::{Module, ModuleContext};
 use crate::core::events::Event;
 use crate::core::pipeline::PipelineState;
 use config::Config;
+use presets::Kind;
 use serde_json::{json, Value};
 use server::{RunState, Server};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,11 +44,87 @@ fn server() -> &'static Server {
 }
 
 fn config(ctx: &ModuleContext) -> Config {
-    ctx.settings.get().module_config(NAME)
+    let mut cfg: Config = ctx.settings.get().module_config(NAME);
+    presets::sanitize(&mut cfg.presets);
+    cfg
 }
 
+/// The deadline of the active preset: a rewrite writes more, so it may wait longer.
 fn refresh_deadline(cfg: &Config) {
-    DEADLINE_MS.store(cfg.deadline_ms(), Ordering::Relaxed);
+    DEADLINE_MS.store(cfg.active_deadline_ms(), Ordering::Relaxed);
+}
+
+/// Change the presets and the choice under the settings write lock, so the
+/// settings window and a take never lose each other's change. Not for `init`:
+/// `update_settings` holds the lock while it starts modules.
+fn edit<T>(
+    ctx: &ModuleContext,
+    f: impl FnOnce(&mut Config) -> Result<T, String>,
+) -> Result<T, String> {
+    let out = {
+        let _serial = ctx.settings.write_lock();
+        let mut cfg = config(ctx);
+        let out = f(&mut cfg)?;
+        let patch = json!({ "modules": { NAME: {
+            "preset": cfg.preset, "presets": cfg.presets, "custom_prompt": cfg.custom_prompt,
+        } } });
+        let next = ctx.settings.preview(&patch)?;
+        ctx.settings.commit(next)?;
+        refresh_deadline(&cfg);
+        out
+    };
+    ctx.bus.publish(Event::SettingsChanged);
+    Ok(out)
+}
+
+/// The old single `custom_prompt` becomes a preset of its own and the active
+/// one, as clean (it was always checked like that), so nothing changes for the
+/// user. Runs once; a second call finds nothing to do.
+fn migrate_legacy(ctx: &ModuleContext) {
+    if config(ctx).custom_prompt.trim().is_empty() {
+        return;
+    }
+    let done = edit(ctx, |c| {
+        let prompt = c.custom_prompt.trim().to_string();
+        let id = match c.presets.iter().find(|p| p.prompt == prompt) {
+            Some(p) => p.id.clone(),
+            None => {
+                let name = presets::free_name(&c.presets, "My prompt");
+                presets::add(&mut c.presets, &name, &prompt, Kind::Clean)?
+            }
+        };
+        c.preset = id;
+        c.custom_prompt.clear();
+        Ok(())
+    });
+    if let Err(e) = done {
+        log::warn!("refinement: custom prompt not migrated: {e}");
+    }
+}
+
+/// One short English sentence for the stage trace (shown in the history): no
+/// text of the user, no paths. The full error goes to the log.
+fn failure_reason(e: &str) -> &'static str {
+    let starts = |p: &str| e.starts_with(p);
+    if starts("Refinement runtime not found") {
+        "refinement runtime not installed"
+    } else if starts("Refinement model not found") {
+        "refinement model file not found"
+    } else if starts("Refinement runtime could not start") {
+        "refinement runtime could not start"
+    } else if starts("Refinement runtime stopped") {
+        "refinement runtime stopped during start"
+    } else if starts("Refinement runtime did not answer") {
+        "refinement runtime did not start in time"
+    } else if starts("runtime start used up") {
+        "model start used up the time limit"
+    } else if starts("refinement request failed") {
+        "model did not answer in time"
+    } else if starts("refinement HTTP") {
+        "model server returned an error"
+    } else {
+        "refinement failed"
+    }
 }
 
 pub struct Refinement;
@@ -80,7 +165,7 @@ fn llama_build(exe: &std::path::Path) -> String {
 #[derive(Debug, PartialEq)]
 enum Outcome {
     /// Too short or too long to send; the input stays.
-    Skipped,
+    Skipped(&'static str),
     Accepted(String),
     Rejected {
         output: String,
@@ -90,9 +175,13 @@ enum Outcome {
 
 /// Refine `text`. `until` bounds the wait for the server and for the answer.
 fn run(ctx: &ModuleContext, cfg: &Config, text: &str, until: Instant) -> Result<Outcome, String> {
+    let preset = cfg.active();
     let text = text.trim();
-    if guard::word_count(text) < guard::MIN_WORDS || text.chars().count() > guard::MAX_INPUT_CHARS {
-        return Ok(Outcome::Skipped);
+    if guard::word_count(text) < guard::min_words(preset.kind) {
+        return Ok(Outcome::Skipped("text too short to refine"));
+    }
+    if text.chars().count() > guard::MAX_INPUT_CHARS {
+        return Ok(Outcome::Skipped("text too long to refine"));
     }
     let srv = server();
     let conn = srv.ensure_running(ctx, cfg)?;
@@ -102,15 +191,35 @@ fn run(ctx: &ModuleContext, cfg: &Config, text: &str, until: Instant) -> Result<
         .ok_or("runtime start used up the deadline")?;
     let answer = srv.request(
         &conn,
-        cfg.system_prompt(),
+        &preset.prompt,
         text,
-        config::max_tokens(text),
+        config::max_tokens(text, preset.kind),
         left,
     )?;
     let output = guard::tidy(&answer);
-    Ok(match guard::check(text, &output) {
+    Ok(match guard::check_for(preset.kind, text, &output) {
         Ok(()) => Outcome::Accepted(output),
         Err(reason) => Outcome::Rejected { output, reason },
+    })
+}
+
+/// Runtime state for the section's status line.
+fn status(cfg: &Config) -> Value {
+    let paths = config::resolve_paths(cfg);
+    let error = config::check_paths(&paths)
+        .err()
+        .or_else(|| server().last_error());
+    let state = match (&error, server().state()) {
+        (Some(_), _) => "error",
+        (None, RunState::Stopped) => "idle",
+        (None, RunState::Starting) => "starting",
+        (None, RunState::Running) => "running",
+    };
+    json!({
+        "state": state,
+        "error": error,
+        "model": paths.model.file_name().map(|n| n.to_string_lossy()),
+        "deadline_ms": cfg.active_deadline_ms(),
     })
 }
 
@@ -124,6 +233,9 @@ impl Module for Refinement {
     }
 
     fn init(&self, ctx: &ModuleContext) -> Result<(), String> {
+        // On its own thread: `update_settings` holds the write lock while it starts us.
+        let c = ctx.clone();
+        std::thread::spawn(move || migrate_legacy(&c));
         let cfg = config(ctx);
         refresh_deadline(&cfg);
         // Missing runtime or model: say it now, once, instead of at the first dictation.
@@ -175,11 +287,15 @@ impl Module for Refinement {
 
     fn transform_text(&self, ctx: &ModuleContext, text: &str) -> Result<String, String> {
         let cfg = config(ctx);
-        let until = Instant::now() + Duration::from_millis(cfg.deadline_ms());
-        match run(ctx, &cfg, text, until)? {
-            Outcome::Skipped => Err(super::skipped("text too short or too long")),
-            Outcome::Accepted(out) => Ok(out),
-            Outcome::Rejected { reason, .. } => Err(super::rejected(reason)),
+        let until = Instant::now() + Duration::from_millis(cfg.active_deadline_ms());
+        match run(ctx, &cfg, text, until) {
+            Ok(Outcome::Skipped(why)) => Err(super::skipped(why)),
+            Ok(Outcome::Accepted(out)) => Ok(out),
+            Ok(Outcome::Rejected { reason, .. }) => Err(super::rejected(reason)),
+            Err(e) => {
+                log::warn!("refinement: {e}");
+                Err(failure_reason(&e).into())
+            }
         }
     }
 
@@ -206,41 +322,105 @@ impl Module for Refinement {
 
     fn command(&self, ctx: &ModuleContext, method: &str, args: Value) -> Result<Value, String> {
         let cfg = config(ctx);
+        let text = |key: &str| args.get(key).and_then(Value::as_str);
+        let id = || text("id").ok_or_else(|| format!("{NAME}: 'id' missing"));
         match method {
-            "status" => {
-                let paths = config::resolve_paths(&cfg);
-                let error = config::check_paths(&paths)
-                    .err()
-                    .or_else(|| server().last_error());
-                let state = match (&error, server().state()) {
-                    (Some(_), _) => "error",
-                    (None, RunState::Stopped) => "idle",
-                    (None, RunState::Starting) => "starting",
-                    (None, RunState::Running) => "running",
-                };
+            "status" => Ok(status(&cfg)),
+            // Everything the section shows, in one call.
+            "state" => {
+                migrate_legacy(ctx);
+                let cfg = config(ctx);
+                let list: Vec<Value> = presets::all(&cfg.presets)
+                    .into_iter()
+                    .map(|p| {
+                        let hint = presets::builtin(&p.id).map(|b| b.hint);
+                        json!({ "id": p.id, "name": p.name, "prompt": p.prompt, "kind": p.kind,
+                                "origin": p.origin, "hint": hint })
+                    })
+                    .collect();
                 Ok(json!({
-                    "state": state,
-                    "error": error,
-                    "model": paths.model.file_name().map(|n| n.to_string_lossy()),
-                    "deadline_ms": cfg.deadline_ms(),
+                    "presets": list,
+                    "active": cfg.active().id,
+                    "old_path": import::old_path(),
+                    "status": status(&cfg),
                 }))
+            }
+            "select" => {
+                let id = id()?;
+                edit(ctx, |c| {
+                    presets::find(&c.presets, id).ok_or("This preset is gone.")?;
+                    c.preset = id.into();
+                    Ok(Value::Null)
+                })
+            }
+            // A copy of any preset (built-in too) as the user's own, made active.
+            "duplicate" => {
+                let id = id()?;
+                edit(ctx, |c| {
+                    let from = presets::find(&c.presets, id).ok_or("This preset is gone.")?;
+                    let name: String = format!("{} (copy)", from.name)
+                        .chars()
+                        .take(presets::MAX_NAME_CHARS)
+                        .collect();
+                    let name = presets::free_name(&c.presets, &name);
+                    let new = presets::add(&mut c.presets, &name, &from.prompt, from.kind)?;
+                    c.preset = new.clone();
+                    Ok(json!({ "id": new }))
+                })
+            }
+            "update" => {
+                let id = id()?;
+                let kind = match args.get("kind") {
+                    None | Some(Value::Null) => None,
+                    Some(k) => Some(
+                        serde_json::from_value::<Kind>(k.clone())
+                            .map_err(|_| "The kind is 'clean' or 'rewrite'.")?,
+                    ),
+                };
+                edit(ctx, |c| {
+                    presets::update(&mut c.presets, id, text("name"), text("prompt"), kind)?;
+                    Ok(Value::Null)
+                })
+            }
+            "delete" => {
+                let id = id()?;
+                edit(ctx, |c| {
+                    presets::remove(&mut c.presets, id)?;
+                    if c.preset == id {
+                        c.preset = presets::DEFAULT_ID.into();
+                    }
+                    Ok(Value::Null)
+                })
+            }
+            "import" => {
+                let path = match text("path").map(str::trim).filter(|p| !p.is_empty()) {
+                    Some(p) => std::path::PathBuf::from(p),
+                    None => import::old_path().ok_or(
+                        "No Trispr Flow settings found. Enter the path of its settings.json.",
+                    )?,
+                };
+                let old = import::read(&path)?;
+                let report = edit(ctx, |c| import::merge(c, &old))?;
+                Ok(
+                    json!({ "path": path, "added": report.added, "present": report.present,
+                           "skipped": report.skipped, "active": report.active }),
+                )
             }
             // Runs the real chain with a generous time limit, so a cold start
             // can finish. The reply says what the rules made of the answer.
             "test" => {
-                let input = args
-                    .get("text")
-                    .and_then(Value::as_str)
+                let input = text("text")
                     .filter(|t| !t.trim().is_empty())
                     .unwrap_or(SAMPLE);
+                let preset = cfg.active();
                 let t = Instant::now();
                 let outcome = run(ctx, &cfg, input, t + Duration::from_secs(120))?;
                 let ms = t.elapsed().as_millis() as u64;
                 let (output, accepted, note) = match outcome {
-                    Outcome::Skipped => (
+                    Outcome::Skipped(why) => (
                         input.to_string(),
                         false,
-                        "Text too short or too long to refine.".to_string(),
+                        format!("Not sent to the model: {why}."),
                     ),
                     Outcome::Accepted(o) => (o, true, String::new()),
                     Outcome::Rejected { output, reason } => (
@@ -250,7 +430,8 @@ impl Module for Refinement {
                     ),
                 };
                 Ok(
-                    json!({ "input": input, "output": output, "accepted": accepted, "note": note, "ms": ms }),
+                    json!({ "input": input, "output": output, "accepted": accepted,
+                           "note": note, "ms": ms, "preset": preset.name, "kind": preset.kind }),
                 )
             }
             _ => Err(format!("{NAME}: unknown method '{method}'")),
@@ -277,7 +458,7 @@ impl Module for Refinement {
 
 #[cfg(test)]
 mod tests {
-    use super::server::tests::{fake_server, set_override, SERIAL};
+    use super::server::tests::{fake_server, last_body, set_override, SERIAL};
     use super::*;
     use crate::core::events::EventBus;
     use crate::core::pipeline::TextStages;
@@ -339,7 +520,7 @@ mod tests {
         // Too short: the model is not asked at all.
         assert_eq!(
             run(&c, &cfg, "Okay, mach das.", until()).unwrap(),
-            Outcome::Skipped
+            Outcome::Skipped("text too short to refine")
         );
         assert_eq!(hits.load(O::SeqCst), 1);
 
@@ -487,11 +668,476 @@ mod tests {
                         input.trim()
                     )
                 }
-                Ok(Outcome::Skipped) => println!("SKIPPED"),
+                Ok(Outcome::Skipped(_)) => println!("SKIPPED"),
                 Err(e) => println!("ERROR: {e}"),
             }
         }
         server().stop();
+    }
+
+    fn stored(c: &ModuleContext) -> Config {
+        config(c)
+    }
+
+    fn subscribe_changes(c: &ModuleContext) -> Arc<std::sync::atomic::AtomicUsize> {
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n2 = n.clone();
+        c.bus.subscribe(move |e| {
+            if matches!(e, Event::SettingsChanged) {
+                n2.fetch_add(1, O::SeqCst);
+            }
+        });
+        n
+    }
+
+    #[test]
+    fn state_lists_the_built_in_presets_with_kind_and_hint() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let c = ctx(json!({}));
+        let v = Refinement.command(&c, "state", Value::Null).unwrap();
+        assert_eq!(v["active"], "minimal");
+        let list = v["presets"].as_array().unwrap();
+        assert_eq!(list.len(), presets::BUILTIN.len());
+        assert_eq!(list[0]["id"], "minimal");
+        assert_eq!(list[0]["kind"], "clean");
+        assert_eq!(list[0]["origin"], "built_in");
+        let summary = list.iter().find(|p| p["id"] == "summary").unwrap();
+        assert_eq!(summary["kind"], "rewrite");
+        assert!(summary["hint"].as_str().unwrap().ends_with('.'));
+        assert!(summary["prompt"]
+            .as_str()
+            .unwrap()
+            .starts_with("Summarize this transcript"));
+        assert!(v["status"]["state"].is_string());
+    }
+
+    #[test]
+    fn presets_are_created_changed_selected_and_deleted() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let c = ctx(json!({}));
+        let changes = subscribe_changes(&c);
+        let call = |m: &str, a: Value| Refinement.command(&c, m, a);
+
+        // a copy of a built-in one: the user's own, same kind, active at once
+        let v = call("duplicate", json!({"id": "summary"})).unwrap();
+        assert_eq!(v["id"], "user-1");
+        let cfg = stored(&c);
+        assert_eq!(cfg.preset, "user-1");
+        assert_eq!(cfg.presets[0].name, "Summary (copy)");
+        assert_eq!(cfg.presets[0].kind, presets::Kind::Rewrite);
+        assert_eq!(cfg.presets[0].origin, presets::Origin::User);
+        assert_eq!(
+            cfg.presets[0].prompt,
+            presets::builtin("summary").unwrap().prompt
+        );
+        assert_eq!(cfg.active_deadline_ms(), cfg.rewrite_deadline_ms());
+        assert_eq!(changes.load(O::SeqCst), 1, "the window is told");
+        // a second copy gets a free name
+        call("duplicate", json!({"id": "summary"})).unwrap();
+        assert_eq!(stored(&c).presets[1].name, "Summary (copy) (2)");
+
+        // rename, edit the prompt, change the kind
+        call(
+            "update",
+            json!({"id": "user-1", "name": "Short notes", "prompt": "Make three bullets.", "kind": "clean"}),
+        )
+        .unwrap();
+        let p = stored(&c).presets[0].clone();
+        assert_eq!(
+            (p.name.as_str(), p.prompt.as_str(), p.kind),
+            ("Short notes", "Make three bullets.", presets::Kind::Clean)
+        );
+        assert_eq!(
+            stored(&c).active().id,
+            "user-2",
+            "the last copy is the active one"
+        );
+        call("select", json!({"id": "user-1"})).unwrap();
+        assert_eq!(stored(&c).active().kind, presets::Kind::Clean);
+
+        // refused changes leave everything as it was
+        let before = stored(&c);
+        for (m, a) in [
+            ("update", json!({"id": "user-1", "name": ""})),
+            (
+                "update",
+                json!({"id": "user-1", "name": "summary (COPY) (2)"}),
+            ),
+            ("update", json!({"id": "user-1", "kind": "loud"})),
+            ("update", json!({"id": "summary", "name": "x"})),
+            ("update", json!({"id": "nope", "name": "x"})),
+            ("update", json!({"name": "x"})),
+            ("select", json!({"id": "nope"})),
+            ("delete", json!({"id": "summary"})),
+            ("delete", json!({"id": "nope"})),
+            ("duplicate", json!({"id": "nope"})),
+        ] {
+            assert!(call(m, a.clone()).is_err(), "{m} {a}");
+        }
+        assert_eq!(stored(&c), before);
+
+        // select a built-in one, then delete the active own one: back to the default
+        call("select", json!({"id": "copy_words"})).unwrap();
+        assert_eq!(stored(&c).preset, "copy_words");
+        call("select", json!({"id": "user-1"})).unwrap();
+        call("delete", json!({"id": "user-1"})).unwrap();
+        let cfg = stored(&c);
+        assert_eq!((cfg.preset.as_str(), cfg.presets.len()), ("minimal", 1));
+        // the choice and the list are in the settings, the switch was not touched
+        let m = &c.settings.get().modules[NAME];
+        assert_eq!(m["enabled"], true);
+        assert_eq!(m["preset"], "minimal");
+        assert_eq!(m["presets"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_old_custom_prompt_becomes_a_clean_preset_and_stays_active() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let c = ctx(
+            json!({"custom_prompt": "  Make it formal and keep every name.  ", "preset": "summary"}),
+        );
+        let before = stored(&c).active();
+        assert_eq!(before.prompt, "Make it formal and keep every name.");
+        assert_eq!(
+            before.kind,
+            presets::Kind::Clean,
+            "it was always checked like a clean one"
+        );
+
+        migrate_legacy(&c);
+        let cfg = stored(&c);
+        assert_eq!(cfg.custom_prompt, "");
+        assert_eq!(cfg.presets.len(), 1);
+        let p = &cfg.presets[0];
+        assert_eq!(
+            (p.name.as_str(), p.kind, p.origin),
+            ("My prompt", presets::Kind::Clean, presets::Origin::User)
+        );
+        let now = cfg.active();
+        assert_eq!(
+            (now.prompt, now.kind),
+            (before.prompt, before.kind),
+            "same behaviour"
+        );
+        assert_eq!(cfg.preset, p.id);
+        let m = &c.settings.get().modules[NAME];
+        assert_eq!(m["custom_prompt"], "", "stored, not only in memory");
+
+        // done once: nothing doubles
+        migrate_legacy(&c);
+        assert_eq!(stored(&c).presets.len(), 1);
+
+        // the same text is already a preset: that one is used
+        let c = ctx(json!({"custom_prompt": "Be brief.", "presets": [
+            {"id": "user-7", "name": "Brief", "prompt": "Be brief.", "kind": "rewrite", "origin": "user"}]}));
+        migrate_legacy(&c);
+        let cfg = stored(&c);
+        assert_eq!((cfg.presets.len(), cfg.preset.as_str()), (1, "user-7"));
+        assert_eq!(
+            cfg.active().kind,
+            presets::Kind::Rewrite,
+            "its own kind, nothing forced"
+        );
+    }
+
+    #[test]
+    fn a_rewrite_preset_sends_its_prompt_and_is_checked_by_the_basic_rules() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let until = || Instant::now() + Duration::from_secs(3);
+        let summary = "- Update nächste Woche";
+        let (conn, _) = fake_server(Duration::ZERO, summary);
+        let port = conn.port;
+        set_override(Some(conn));
+
+        // clean: a summary is discarded
+        let c = ctx(json!({"preset": "copy_words"}));
+        assert!(matches!(
+            run(&c, &config(&c), TEXT, until()).unwrap(),
+            Outcome::Rejected { .. }
+        ));
+        let body = last_body(port);
+        assert!(
+            body.contains("copy editor"),
+            "the active prompt is sent: {body}"
+        );
+        assert!(body.contains("\"max_tokens\":"), "{body}");
+
+        // rewrite: the same answer is the result, and the summary prompt went out
+        let c = ctx(json!({"preset": "summary"}));
+        assert_eq!(
+            run(&c, &config(&c), TEXT, until()).unwrap(),
+            Outcome::Accepted(summary.into())
+        );
+        let body = last_body(port);
+        assert!(body.contains("Summarize this transcript"), "{body}");
+        assert!(
+            body.contains(presets::KEEP_LANGUAGE),
+            "language line of the old app"
+        );
+
+        // nonsense is discarded for a rewrite too
+        let (conn, _) = fake_server(Duration::ZERO, "Sure! Here is a summary: - Update");
+        set_override(Some(conn));
+        assert_eq!(
+            run(&c, &config(&c), TEXT, until()).unwrap(),
+            Outcome::Rejected {
+                output: "Sure! Here is a summary: - Update".into(),
+                reason: "model replied to the speaker instead of editing"
+            }
+        );
+
+        // a rewrite works on a short text that a clean one leaves alone
+        let (conn, hits) = fake_server(
+            Duration::ZERO,
+            "You are a helpful writer. Write a short mail to Jan.",
+        );
+        set_override(Some(conn));
+        let c = ctx(json!({"preset": "llm_prompt"}));
+        assert!(matches!(
+            run(&c, &config(&c), "Schreib eine Mail an Jan", until()).unwrap(),
+            Outcome::Accepted(_)
+        ));
+        assert_eq!(hits.load(O::SeqCst), 1);
+        let c = ctx(json!({}));
+        assert_eq!(
+            run(&c, &config(&c), "Schreib eine Mail an Jan", until()).unwrap(),
+            Outcome::Skipped("text too short to refine")
+        );
+        assert_eq!(hits.load(O::SeqCst), 1);
+        set_override(None);
+    }
+
+    #[test]
+    fn the_stage_waits_as_long_as_its_kind_allows() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let c = ctx(json!({"deadline_ms": 900, "rewrite_deadline_ms": 4000}));
+        let r = registry(&c);
+        let deadline = || Refinement.text_stage().unwrap().as_millis();
+        assert_eq!(deadline(), 900);
+        let pick = |id: &str| {
+            Refinement
+                .command(&c, "select", json!({ "id": id }))
+                .unwrap()
+        };
+        pick("summary");
+        assert_eq!(
+            deadline(),
+            4000,
+            "a rewrite writes more, so it may wait longer"
+        );
+        pick("minimal");
+        assert_eq!(deadline(), 900);
+        // and the stage really waits that long: 1.2 s is too slow for clean, fine for rewrite
+        let answer = "- Update nächste Woche veröffentlichen";
+        let (conn, _) = fake_server(Duration::from_millis(1200), answer);
+        set_override(Some(conn));
+        pick("summary");
+        assert_eq!(r.run(TEXT), answer);
+        pick("minimal");
+        assert_eq!(r.run(TEXT), TEXT, "missed deadline: the raw text");
+        set_override(None);
+    }
+
+    #[test]
+    fn the_stage_trace_gives_short_reasons_without_the_dictated_text() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let one = |c: &ModuleContext, text: &str| {
+            let r = registry(c);
+            let (_, traces) = r.run_traced(text);
+            assert_eq!(traces.len(), 1);
+            traces.into_iter().next().unwrap()
+        };
+        let exe = std::env::current_exe().unwrap();
+        let c = ctx(json!({"model_path": exe.to_string_lossy()}));
+        let named = std::env::var_os("TFL_REFINE_MODEL").is_none();
+        let model_name = exe.file_name().unwrap().to_string_lossy().to_string();
+        let words: Vec<String> = TEXT.split_whitespace().map(|w| w.to_lowercase()).collect();
+        let clean = |reason: &Option<String>| {
+            let r = reason.as_deref().unwrap_or("").to_lowercase();
+            assert!(r.len() < 70, "{r}");
+            assert!(!r.contains('\\') && !r.contains(':'), "no path in {r}");
+            for w in words.iter().filter(|w| w.len() > 5) {
+                assert!(!r.contains(w.as_str()), "{r} repeats {w}");
+            }
+        };
+
+        // too short: skipped with a reason, no model named
+        let (conn, _) = fake_server(Duration::ZERO, "x");
+        set_override(Some(conn));
+        let t = one(&c, "Okay, mach das.");
+        assert_eq!(
+            (t.outcome, t.reason.as_deref(), t.model),
+            ("skipped", Some("text too short to refine"), None)
+        );
+
+        // the guard discards a translation
+        let (conn, _) = fake_server(
+            Duration::ZERO,
+            "I wanted to say briefly that we are releasing the update next week",
+        );
+        set_override(Some(conn));
+        let t = one(&c, TEXT);
+        assert_eq!(t.outcome, "rejected");
+        assert_eq!(
+            t.reason.as_deref(),
+            Some("result contains many words that were not spoken")
+        );
+        clean(&t.reason);
+        if named {
+            assert_eq!(
+                t.model.as_deref(),
+                Some(model_name.as_str()),
+                "the stage names the model file"
+            );
+            assert_eq!(Refinement.model(&c).as_deref(), Some(model_name.as_str()));
+        }
+
+        // accepted: changed, no reason
+        let (conn, _) = fake_server(
+            Duration::ZERO,
+            "Ich wollte kurz sagen, dass wir das Update nächste Woche veröffentlichen.",
+        );
+        set_override(Some(conn));
+        let t = one(&c, TEXT);
+        assert_eq!((t.outcome, t.reason), ("changed", None));
+
+        // a server that does not answer: a sentence, not the error text
+        set_override(Some(server::Conn {
+            port: 9,
+            api_key: "k".into(),
+        }));
+        let t = one(&c, TEXT);
+        assert_eq!(t.outcome, "failed");
+        assert_eq!(t.reason.as_deref(), Some("model did not answer in time"));
+        clean(&t.reason);
+        set_override(None);
+
+        // no runtime installed
+        if std::env::var_os("TFL_REFINE_DIR").is_none() {
+            let c = ctx(json!({"server_dir": r"Z:\nope"}));
+            let t = one(&c, TEXT);
+            assert_eq!(
+                (t.outcome, t.reason.as_deref()),
+                ("failed", Some("refinement runtime not installed"))
+            );
+        }
+    }
+
+    #[test]
+    fn failure_reasons_cover_the_errors_of_the_server_module() {
+        for (e, why) in [
+            (
+                "Refinement runtime not found at C:\\x\\llama-server.exe. Set it.",
+                "refinement runtime not installed",
+            ),
+            (
+                "Refinement model not found at C:\\m.gguf. Set it.",
+                "refinement model file not found",
+            ),
+            (
+                "Refinement runtime could not start: os error 5",
+                "refinement runtime could not start",
+            ),
+            (
+                "Refinement runtime stopped during start (exit code: 1). Last log lines: x",
+                "refinement runtime stopped during start",
+            ),
+            (
+                "Refinement runtime did not answer within 120 s.",
+                "refinement runtime did not start in time",
+            ),
+            (
+                "runtime start used up the deadline",
+                "model start used up the time limit",
+            ),
+            (
+                "refinement request failed: http://127.0.0.1:8232/v1: timed out",
+                "model did not answer in time",
+            ),
+            ("refinement HTTP 500", "model server returned an error"),
+            (
+                "something else with Zebrafinkenquartett",
+                "refinement failed",
+            ),
+        ] {
+            assert_eq!(failure_reason(e), why, "{e}");
+        }
+    }
+
+    #[test]
+    fn import_takes_the_old_presets_once_and_reports_counts() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let c = ctx(json!({"preset": "copy_words"}));
+        let file = import::tests::write("command", &import::tests::old_file());
+        let call = |a: Value| Refinement.command(&c, "import", a);
+
+        let v = call(json!({"path": file})).unwrap();
+        assert_eq!(
+            (
+                v["added"].as_u64(),
+                v["present"].as_u64(),
+                v["skipped"].as_u64()
+            ),
+            (Some(5), Some(1), Some(0))
+        );
+        assert_eq!(v["active"], "Team mail");
+        let cfg = stored(&c);
+        assert_eq!(cfg.presets.len(), 5);
+        assert_eq!(cfg.preset, "tf-team-mail");
+        assert!(cfg
+            .presets
+            .iter()
+            .all(|p| p.kind == presets::Kind::Rewrite && p.origin == presets::Origin::Imported));
+        // the user switches one of them to clean: that stays through another import
+        Refinement
+            .command(&c, "update", json!({"id": "tf-team-mail", "kind": "clean"}))
+            .unwrap();
+
+        let v = call(json!({"path": file})).unwrap();
+        assert_eq!(v["added"], 0);
+        assert_eq!(stored(&c).presets.len(), 5, "nothing twice");
+        assert_eq!(stored(&c).presets[0].kind, presets::Kind::Clean);
+
+        // a broken or foreign file: an error, and nothing changed
+        let before = stored(&c);
+        std::fs::write(&file, "{ not json").unwrap();
+        assert!(call(json!({"path": file})).unwrap_err().contains("no JSON"));
+        std::fs::write(&file, "{\"theme\": \"dark\"}").unwrap();
+        assert!(call(json!({"path": file}))
+            .unwrap_err()
+            .contains("no Trispr Flow refinement settings"));
+        assert!(call(json!({"path": r"Z:\nope\settings.json"})).is_err());
+        assert_eq!(stored(&c), before);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn the_test_call_names_the_preset_and_what_the_rules_made_of_it() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let c = ctx(json!({"preset": "summary"}));
+        let (conn, _) = fake_server(
+            Duration::ZERO,
+            "- Update übernächste Woche\n- Meeting am Donnerstag",
+        );
+        set_override(Some(conn));
+        let v = Refinement.command(&c, "test", Value::Null).unwrap();
+        assert_eq!(
+            (
+                v["accepted"].as_bool(),
+                v["kind"].as_str(),
+                v["preset"].as_str()
+            ),
+            (Some(true), Some("rewrite"), Some("Summary"))
+        );
+        // the same answer under a clean preset: discarded, with the reason
+        let c = ctx(json!({"preset": "minimal"}));
+        let v = Refinement.command(&c, "test", Value::Null).unwrap();
+        assert_eq!(v["accepted"], false);
+        assert!(v["note"]
+            .as_str()
+            .unwrap()
+            .starts_with("Result would be discarded:"));
+        set_override(None);
     }
 
     #[test]

@@ -1,14 +1,10 @@
-//! Settings of the refinement module (`modules.refinement`), the two prompt
-//! presets and where the runtime and the model are found.
+//! Settings of the refinement module (`modules.refinement`): which preset is
+//! active, the user's own presets, the deadlines, and where the runtime and
+//! the model are found. The presets themselves are in `presets`.
 
+use super::presets::{self, Kind, Preset};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-
-/// Measured in M10 (docs/TECH-CHECK.md): the only prompt that never translated.
-pub const PROMPT_MINIMAL: &str = "You clean up dictated text. Remove filler words (for example \"ähm\", \"äh\", \"uh\", \"um\") and spoken self-corrections: when the speaker corrects themselves, keep only the corrected version. Keep the language of every sentence exactly as spoken: German stays German, English stays English, mixed stays mixed. Never translate. Never add, answer, explain or reorder anything. Keep all other words unchanged. Output only the cleaned text.";
-
-/// Also adds punctuation and paragraphs; closest to a clean result on Qwen, but it may translate a phrase.
-pub const PROMPT_COPY_WORDS: &str = "You are a copy editor for dictated text, not a translator and not a rewriter. Copy the input word for word, in the same language, in the same order. Only do these three things: (1) delete filler words such as \"ähm\", \"äh\", \"uh\", \"um\" and empty interjections like \"also,\" or \"genau,\" used as filler; (2) when the speaker corrects themselves (\"no wait\", \"nein\", \"ich meine\"), delete the corrected-away words and keep the correction; (3) add punctuation and capitalisation, and a blank line where the topic changes. Every other word must stay exactly as written. German sentences stay German, English sentences stay English, even when they alternate. Output only the resulting text.";
 
 /// Dev defaults of the build PC, only with the `dev-paths` feature (see
 /// Cargo.toml); without it the updater's installed paths or the user's own.
@@ -27,16 +23,6 @@ const DEV_MODEL: &str = "";
 pub const MIN_DEADLINE_MS: u64 = 500;
 pub const MAX_DEADLINE_MS: u64 = 15_000;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Preset {
-    /// b-minimal: fillers and self-corrections out, nothing else.
-    #[default]
-    Minimal,
-    /// e-copy-words: same plus punctuation and paragraphs.
-    CopyWords,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -44,15 +30,23 @@ pub struct Config {
     pub server_dir: Option<String>,
     /// GGUF model file. None = development default.
     pub model_path: Option<String>,
-    pub preset: Preset,
-    /// Replaces the preset when it has text.
+    /// Id of the active preset: a built-in one or one of `presets`. An id
+    /// that is gone (a deleted preset) means `minimal`.
+    pub preset: String,
+    /// The user's own and the imported presets.
+    pub presets: Vec<Preset>,
+    /// Before the presets could be edited this replaced the preset. It is
+    /// turned into a preset when the module starts (`migrate_legacy`), and
+    /// until then it still applies, as a clean one.
     pub custom_prompt: String,
-    /// Time the text stage may take before the raw text is pasted.
+    /// Time a clean preset may take before the raw text is pasted.
     ///
     /// 2.5 s: a warm Qwen3.5-4B answers a 50 word dictation in well under a
     /// second (see docs/TECH-CHECK.md T4), so 2.5 s leaves room for a long
     /// take and a busy GPU, while a miss still costs less than a breath.
     pub deadline_ms: u64,
+    /// The same for a rewrite preset, which writes more text (see docs/TECH-CHECK.md).
+    pub rewrite_deadline_ms: u64,
 }
 
 impl Default for Config {
@@ -60,9 +54,11 @@ impl Default for Config {
         Self {
             server_dir: None,
             model_path: None,
-            preset: Preset::Minimal,
+            preset: presets::DEFAULT_ID.into(),
+            presets: Vec::new(),
             custom_prompt: String::new(),
             deadline_ms: 2500,
+            rewrite_deadline_ms: 6000,
         }
     }
 }
@@ -72,14 +68,33 @@ impl Config {
         self.deadline_ms.clamp(MIN_DEADLINE_MS, MAX_DEADLINE_MS)
     }
 
-    pub fn system_prompt(&self) -> &str {
+    pub fn rewrite_deadline_ms(&self) -> u64 {
+        self.rewrite_deadline_ms
+            .clamp(MIN_DEADLINE_MS, MAX_DEADLINE_MS)
+    }
+
+    /// The preset that runs now.
+    pub fn active(&self) -> Preset {
         let custom = self.custom_prompt.trim();
         if !custom.is_empty() {
-            return custom;
+            return Preset {
+                id: "custom".into(),
+                name: "Custom prompt".into(),
+                prompt: custom.into(),
+                kind: Kind::Clean,
+                origin: presets::Origin::User,
+            };
         }
-        match self.preset {
-            Preset::Minimal => PROMPT_MINIMAL,
-            Preset::CopyWords => PROMPT_COPY_WORDS,
+        presets::find(&self.presets, &self.preset)
+            .or_else(|| presets::find(&self.presets, presets::DEFAULT_ID))
+            .expect("the default preset is built in")
+    }
+
+    /// Deadline for the active preset.
+    pub fn active_deadline_ms(&self) -> u64 {
+        match self.active().kind {
+            Kind::Clean => self.deadline_ms(),
+            Kind::Rewrite => self.rewrite_deadline_ms(),
         }
     }
 }
@@ -123,53 +138,66 @@ pub fn check_paths(p: &Paths) -> Result<(), String> {
     Ok(())
 }
 
-/// Answer budget for one text: the cleaned text is never longer than the
-/// input, so about one token per 3 characters plus headroom is enough.
-pub fn max_tokens(text: &str) -> u32 {
-    ((text.chars().count() / 2) as u32 + 64).min(1536)
+/// Answer budget for one text. A clean answer is never longer than the input,
+/// so about one token per 3 characters plus headroom is enough; a rewrite may
+/// write more than it was given (a spec, a prompt), but not without limit.
+pub fn max_tokens(text: &str, kind: Kind) -> u32 {
+    let chars = text.chars().count();
+    match kind {
+        Kind::Clean => ((chars / 2) as u32 + 64).min(1536),
+        Kind::Rewrite => ((chars * 3 / 4) as u32 + 256).min(1536),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::settings::Settings;
+    use presets::{Origin, PROMPT_COPY_WORDS, PROMPT_MINIMAL};
     use serde_json::json;
 
-    #[test]
-    fn presets_match_the_measured_prompt_files() {
-        let dir = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../tools/measure/dictations/prompts/"
-        );
-        for (name, text) in [
-            ("b-minimal.txt", PROMPT_MINIMAL),
-            ("e-copy-words.txt", PROMPT_COPY_WORDS),
-        ] {
-            let file = std::fs::read_to_string(format!("{dir}{name}")).unwrap();
-            assert_eq!(file.trim(), text, "{name} drifted from the constant");
+    fn mine(id: &str, kind: Kind) -> Preset {
+        Preset {
+            id: id.into(),
+            name: format!("Name {id}"),
+            prompt: format!("Prompt {id}"),
+            kind,
+            origin: Origin::User,
         }
     }
 
     #[test]
     fn prompt_choice() {
         let mut c = Config::default();
-        assert_eq!(c.system_prompt(), PROMPT_MINIMAL);
-        c.preset = Preset::CopyWords;
-        assert_eq!(c.system_prompt(), PROMPT_COPY_WORDS);
+        assert_eq!(c.active().prompt, PROMPT_MINIMAL);
+        c.preset = "copy_words".into();
+        assert_eq!(c.active().prompt, PROMPT_COPY_WORDS);
+        c.presets.push(mine("user-1", Kind::Rewrite));
+        c.preset = "user-1".into();
+        assert_eq!(c.active().prompt, "Prompt user-1");
+        assert_eq!(c.active().kind, Kind::Rewrite);
+        // a deleted preset falls back to the default instead of failing
+        c.preset = "gone".into();
+        assert_eq!(c.active().id, "minimal");
+        // the old custom prompt still applies until it is migrated, as a clean one
         c.custom_prompt = "  Make it formal.  ".into();
-        assert_eq!(c.system_prompt(), "Make it formal.");
+        assert_eq!(c.active().prompt, "Make it formal.");
+        assert_eq!(c.active().kind, Kind::Clean);
         c.custom_prompt = "   ".into();
-        assert_eq!(c.system_prompt(), PROMPT_COPY_WORDS);
+        assert_eq!(c.active().id, "minimal");
     }
 
     #[test]
-    fn deadline_is_clamped() {
+    fn the_deadline_follows_the_kind_and_is_clamped() {
         let mut c = Config::default();
-        assert_eq!(c.deadline_ms(), 2500);
+        assert_eq!(c.active_deadline_ms(), 2500);
+        c.preset = "summary".into();
+        assert_eq!(c.active_deadline_ms(), c.rewrite_deadline_ms());
+        assert!(c.rewrite_deadline_ms() > c.deadline_ms());
         c.deadline_ms = 5;
+        c.rewrite_deadline_ms = 10_000_000;
         assert_eq!(c.deadline_ms(), MIN_DEADLINE_MS);
-        c.deadline_ms = 10_000_000;
-        assert_eq!(c.deadline_ms(), MAX_DEADLINE_MS);
+        assert_eq!(c.rewrite_deadline_ms(), MAX_DEADLINE_MS);
     }
 
     #[test]
@@ -177,14 +205,33 @@ mod tests {
         let mut s = Settings::default();
         s.modules.insert(
             "refinement".into(),
-            json!({"enabled": true, "preset": "copy_words", "deadline_ms": "oops", "custom_prompt": "x"}),
+            json!({"enabled": true, "preset": "copy_words", "deadline_ms": "oops", "custom_prompt": "x",
+                   "presets": [{"id": "user-1", "name": "A", "prompt": "p", "kind": "rewrite", "origin": "imported"}]}),
         );
         let c: Config = s.module_config("refinement");
-        assert_eq!(c.preset, Preset::CopyWords);
+        assert_eq!(c.preset, "copy_words");
         assert_eq!(c.deadline_ms, 2500, "wrong type keeps the default");
         assert_eq!(c.custom_prompt, "x");
+        assert_eq!(c.presets[0].kind, Kind::Rewrite);
+        assert_eq!(c.presets[0].origin, Origin::Imported);
         let none: Config = Settings::default().module_config("refinement");
         assert_eq!(none, Config::default());
+        // a file written before presets existed: "preset" was an enum name
+        let mut old = Settings::default();
+        old.modules.insert(
+            "refinement".into(),
+            json!({"enabled": true, "preset": "minimal", "custom_prompt": ""}),
+        );
+        let c: Config = old.module_config("refinement");
+        assert_eq!((c.preset.as_str(), c.presets.len()), ("minimal", 0));
+        // a damaged list is dropped as a whole, the rest stays
+        let mut bad = Settings::default();
+        bad.modules.insert(
+            "refinement".into(),
+            json!({"enabled": true, "preset": "summary", "presets": "oops"}),
+        );
+        let c: Config = bad.module_config("refinement");
+        assert_eq!((c.preset.as_str(), c.presets.len()), ("summary", 0));
     }
 
     #[test]
@@ -209,8 +256,12 @@ mod tests {
 
     #[test]
     fn token_budget_scales_and_caps() {
-        assert_eq!(max_tokens(""), 64);
-        assert_eq!(max_tokens(&"a".repeat(400)), 264);
-        assert_eq!(max_tokens(&"a".repeat(100_000)), 1536);
+        assert_eq!(max_tokens("", Kind::Clean), 64);
+        assert_eq!(max_tokens(&"a".repeat(400), Kind::Clean), 264);
+        assert_eq!(max_tokens(&"a".repeat(100_000), Kind::Clean), 1536);
+        // a rewrite gets room to write more than it was given
+        assert_eq!(max_tokens(&"a".repeat(400), Kind::Rewrite), 556);
+        assert!(max_tokens("kurz", Kind::Rewrite) > max_tokens("kurz", Kind::Clean));
+        assert_eq!(max_tokens(&"a".repeat(100_000), Kind::Rewrite), 1536);
     }
 }
