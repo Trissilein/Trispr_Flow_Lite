@@ -278,13 +278,10 @@ impl Captured {
     }
 }
 
-/// `get_status().microphone`: the open (or last) device; `silent` when it
-/// has been open over half a second and every sample was 0.
+/// `get_status().microphone`: `silent` when the stream has been open over
+/// half a second and every sample was 0.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct MicInfo {
-    pub device: Option<String>,
-    pub rate: u32,
-    pub open: bool,
     pub silent: bool,
 }
 
@@ -307,7 +304,6 @@ struct Shared {
     last_level: AtomicU32,
     broken: AtomicBool,
     open: AtomicBool,
-    device: Mutex<Option<String>>,
     /// Loudest sample since the stream opened (f32 bits order like floats).
     peak: AtomicU32,
     frames: AtomicU64,
@@ -383,9 +379,6 @@ impl Shared {
         let rate = self.rate.load(Ordering::Relaxed);
         let open = self.open.load(Ordering::Relaxed);
         MicInfo {
-            device: self.device.locked().clone(),
-            rate,
-            open,
             silent: open
                 && self.frames.load(Ordering::Relaxed) > rate as u64 / 2
                 && self.peak.load(Ordering::Relaxed) == 0,
@@ -761,7 +754,6 @@ impl Worker {
     fn open(&mut self) -> Result<(), String> {
         if self.fed {
             self.set_rate(self.shared.rate.load(Ordering::Relaxed));
-            *self.shared.device.locked() = Some("test feed".into());
             self.shared.open.store(true, Ordering::Relaxed);
             return Ok(());
         }
@@ -802,7 +794,6 @@ impl Worker {
             config.channels,
             self.config.mode
         );
-        *self.shared.device.locked() = Some(name);
         self.shared.open.store(true, Ordering::Relaxed);
         self.stream = Some(stream);
         Ok(())
@@ -1186,11 +1177,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(150));
         assert!(cap.metering(g));
         assert!(cap.level() > 0.2, "{}", cap.level());
-        assert!(cap.mic_info().open);
+        assert!(cap.shared.open.load(Ordering::Relaxed));
         cap.meter(false);
         std::thread::sleep(Duration::from_millis(100));
         assert!(
-            !cap.mic_info().open,
+            !cap.shared.open.load(Ordering::Relaxed),
             "mode B: the test closed the stream again"
         );
         assert_eq!(cap.level(), 0.0);
@@ -1243,7 +1234,6 @@ mod tests {
             take.duration_ms()
         );
         assert!(rx.try_iter().count() > 20);
-        assert_eq!(cap.mic_info().device.as_deref(), Some("test feed"));
     }
 
     #[test]

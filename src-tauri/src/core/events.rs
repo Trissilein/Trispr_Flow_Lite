@@ -21,20 +21,14 @@ pub enum Event {
     },
     /// Final text of one dictation, before the paste.
     TextReady {
-        raw: String,
         text: String,
-        id: u64,
         duration_ms: u64,
-        language: Option<String>,
-        at_ms: u64,
     },
     /// Preview text while recording (live transcript module).
     Partial {
         text: String,
     },
     Pasted {
-        chars: usize,
-        id: u64,
         /// Window the text went to (HWND as a number), if known.
         target: Option<isize>,
     },

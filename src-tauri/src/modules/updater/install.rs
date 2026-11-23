@@ -437,16 +437,9 @@ fn llama_test(exe: &Path, model: &Path, log_dir: &Path) -> Result<(), String> {
         model,
         &log,
     )?;
-    let http = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(2))
-        .build();
     let pid = kid.0.id();
     wait_for(&mut kid, Duration::from_secs(120), &log, || {
-        child::owns_port(pid, port)
-            && http
-                .get(&format!("http://127.0.0.1:{port}/health"))
-                .call()
-                .is_ok_and(|r| r.status() == 200)
+        child::owns_port(pid, port) && child::health_ok(port)
     })
 }
 

@@ -91,27 +91,6 @@ impl StageKind {
 /// The paste step; `paste::paste` in the app, a recorder in the self-test.
 pub type PasteFn = Arc<dyn Fn(&str) -> Result<Option<isize>, String> + Send + Sync>;
 
-impl Input {
-    /// Variant name for logs; never the text or audio inside.
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Input::PttDown(_) => "PttDown",
-            Input::PttUp(_) => "PttUp",
-            Input::Toggle(_) => "Toggle",
-            Input::ExternalStart(_) => "ExternalStart",
-            Input::ExternalStop(_) => "ExternalStop",
-            Input::Cancel => "Cancel",
-            Input::TimeLimit(_) => "TimeLimit",
-            Input::CaptureFailed(_) => "CaptureFailed",
-            Input::Captured(_) => "Captured",
-            Input::Transcribed(_) => "Transcribed",
-            Input::EngineRestarted => "EngineRestarted",
-            Input::Refined(..) => "Refined",
-            Input::Pasted(_) => "Pasted",
-        }
-    }
-}
-
 #[derive(Debug, PartialEq)]
 pub enum Action {
     StartCapture,
@@ -160,7 +139,6 @@ pub struct Machine {
     peak_rms: f32,
     voiced_ms: u64,
     id: u64,
-    pasted_chars: usize,
     stage: StageKind,
     /// The protocol of the running take, sent as `dictation_done` at its end.
     take: Dictation,
@@ -276,16 +254,12 @@ impl Machine {
                 self.deliver(text, o);
             }
             (S::Pasting, Input::Pasted(Ok(target))) => {
-                o.push(Action::Publish(Event::Pasted {
-                    chars: self.pasted_chars,
-                    id: self.id,
-                    target,
-                }));
+                o.push(Action::Publish(Event::Pasted { target }));
                 self.finish("pasted", None, o)
             }
             (S::Pasting, Input::Pasted(Err(msg))) => self.fail("paste", msg, o),
-            // Only the variant name: inputs carry dictated text and audio.
-            (_, other) => log::debug!("pipeline: ignored {} in {:?}", other.kind(), self.state),
+            // Never the input itself: it carries dictated text and audio.
+            _ => log::debug!("pipeline: ignored input in {:?}", self.state),
         }
         out
     }
@@ -315,17 +289,12 @@ impl Machine {
     }
 
     fn deliver(&mut self, text: String, out: &mut Vec<Action>) {
-        self.pasted_chars = text.chars().count();
         self.id += 1;
         self.take.id = Some(self.id);
         self.take.text = Some(text.clone());
         out.push(Action::Publish(Event::TextReady {
-            raw: self.take.raw.clone().unwrap_or_default(),
             text: text.clone(),
-            id: self.id,
             duration_ms: self.take.take_ms,
-            language: self.take.language.clone(),
-            at_ms: self.take.at_ms,
         }));
         self.go(PipelineState::Pasting, out);
         out.push(Action::Paste(text));
@@ -442,12 +411,7 @@ fn worker_or(
 }
 
 fn os_spawn(name: &str) -> impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()> + '_ {
-    move |f| {
-        std::thread::Builder::new()
-            .name(name.into())
-            .spawn(f)
-            .map(|_| ())
-    }
+    move |f| crate::core::spawn(name, f)
 }
 
 fn worker(name: &str, tx: &Sender<Input>, f: impl FnOnce() + Send + 'static, fail: Input) {
@@ -607,25 +571,11 @@ mod tests {
         }
     }
 
-    /// (raw, text, duration_ms, language) of the TextReady event, if any.
-    fn ready(actions: &[Action]) -> Option<(String, String, u64, Option<String>, u64)> {
+    /// (text, duration_ms) of the TextReady event, if any.
+    fn ready(actions: &[Action]) -> Option<(String, u64)> {
         actions.iter().find_map(|a| match a {
-            Action::Publish(Event::TextReady {
-                raw,
-                text,
-                duration_ms,
-                language,
-                id,
-                at_ms,
-            }) => {
-                assert!(*at_ms > 0);
-                Some((
-                    raw.clone(),
-                    text.clone(),
-                    *duration_ms,
-                    language.clone(),
-                    *id,
-                ))
+            Action::Publish(Event::TextReady { text, duration_ms }) => {
+                Some((text.clone(), *duration_ms))
             }
             _ => None,
         })
@@ -685,11 +635,7 @@ mod tests {
         assert!(a.contains(&Action::Transcribe(vec![0.1; 16])));
         assert!(a.contains(&Action::Paste(JFK.trim().into())));
         a.extend(m.on(Input::Pasted(Ok(None)), false));
-        assert!(a.contains(&Action::Publish(Event::Pasted {
-            chars: JFK.trim().chars().count(),
-            id: 1,
-            target: None,
-        })));
+        assert!(a.contains(&Action::Publish(Event::Pasted { target: None })));
         assert_eq!(
             states(&a),
             vec![S::Recording, S::Transcribing, S::Pasting, S::Idle]
@@ -698,14 +644,10 @@ mod tests {
     }
 
     #[test]
-    fn text_ready_carries_raw_and_clean() {
+    fn text_ready_carries_the_clean_text() {
         let mut m = Machine::default();
         let a = ptt_run(&mut m, false, " hallo welt");
-        let (raw, text, duration, language, id) = ready(&a).unwrap();
-        assert_eq!((raw.as_str(), text.as_str()), (" hallo welt", "Hallo welt"));
-        assert_eq!(duration, 2000);
-        assert_eq!(language.as_deref(), Some("english"));
-        assert_eq!(id, 1);
+        assert_eq!(ready(&a), Some(("Hallo welt".into(), 2000)));
     }
 
     #[test]
@@ -716,8 +658,7 @@ mod tests {
         assert!(a.contains(&Action::Refine(JFK.trim().into())));
         a.extend(m.on(Input::Refined("Refined.".into(), vec![]), true));
         assert!(a.contains(&Action::Paste("Refined.".into())));
-        let (raw, text, ..) = ready(&a).unwrap();
-        assert_eq!((raw.as_str(), text.as_str()), (JFK, "Refined."));
+        assert_eq!(ready(&a).unwrap().0, "Refined.");
         a.extend(m.on(Input::Pasted(Ok(None)), true));
         assert_eq!(
             states(&a),
@@ -905,9 +846,9 @@ mod tests {
     fn ids_count_up() {
         let mut m = Machine::default();
         for want in 1..=3 {
-            let a = ptt_run(&mut m, false, JFK);
-            assert_eq!(ready(&a).unwrap().4, want);
-            m.on(Input::Pasted(Ok(None)), false);
+            let mut a = ptt_run(&mut m, false, JFK);
+            a.extend(m.on(Input::Pasted(Ok(None)), false));
+            assert_eq!(done(&a).id, Some(want));
         }
     }
 
@@ -951,11 +892,7 @@ mod tests {
             vec![S::Recording, S::Transcribing, S::Pasting, S::Idle],
             "no Refining for a silent stage"
         );
-        assert!(a.contains(&Action::Publish(Event::Pasted {
-            chars: 6,
-            id: 1,
-            target: Some(42)
-        })));
+        assert!(a.contains(&Action::Publish(Event::Pasted { target: Some(42) })));
     }
 
     #[test]
@@ -1085,7 +1022,7 @@ mod tests {
         assert_eq!(d.language.as_deref(), Some("english"));
         assert_eq!(d.stages[0].model.as_deref(), Some("Qwen.gguf"));
         assert!(d.at_ms > 0);
-        assert_eq!((d.stats.dictations, d.stats.pasted), (1, 1));
+        assert_eq!(d.stats.dictations, 1);
         assert_eq!(d.stats.avg_refine_ms, Some(310));
     }
 
@@ -1144,7 +1081,6 @@ mod tests {
             (d.id, d.raw.as_deref(), d.transcribe_ms),
             (None, None, None)
         );
-        assert_eq!(d.stats.cancelled, 1);
     }
 
     #[test]
@@ -1191,7 +1127,6 @@ mod tests {
         a.extend(m.on(Input::Pasted(Ok(None)), false));
         let d = done(&a);
         assert_eq!((d.outcome, d.engine_restarts), ("pasted", 1));
-        assert_eq!(d.stats.engine_restarts, 1);
         // A restart that did not help: failed, still counted.
         m.on(Input::PttDown(3000), false);
         m.on(Input::PttUp(5000), false);
@@ -1199,7 +1134,6 @@ mod tests {
         m.on(Input::EngineRestarted, false);
         let d = done(&m.on(Input::Transcribed(Err("engine gone".into())), false));
         assert_eq!((d.outcome, d.engine_restarts), ("failed", 1));
-        assert_eq!(d.stats.engine_restarts, 2);
         // Outside a transcription it means nothing.
         assert!(m.on(Input::EngineRestarted, false).is_empty());
     }
@@ -1217,10 +1151,7 @@ mod tests {
         let mut a = ptt_run(&mut m, false, JFK);
         a.extend(m.on(Input::Pasted(Ok(None)), false));
         let d = done(&a);
-        assert_eq!(
-            (d.stats.dictations, d.stats.failed, d.stats.pasted),
-            (2, 1, 1)
-        );
+        assert_eq!(d.stats.dictations, 2);
         assert_eq!(d.reason, None);
         let v = serde_json::to_value(Event::DictationDone(Box::new(d))).unwrap();
         assert_eq!(v["type"], "dictation_done");

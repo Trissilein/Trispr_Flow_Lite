@@ -1027,10 +1027,13 @@ mod tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let h = hits.clone();
         let launcher: Launcher = Arc::new(move |_, port, _| {
-            let l = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            // `port` was free a moment ago; a second test run on this PC can
+            // take it first (AddrInUse). Then that program is the usurper
+            // and nothing listens for us: the outcome is the same.
+            let l = TcpListener::bind(("127.0.0.1", port));
             let h = h.clone();
             std::thread::spawn(move || {
-                for mut stream in l.incoming().flatten() {
+                for mut stream in l.iter().flat_map(TcpListener::incoming).flatten() {
                     h.fetch_add(1, Ordering::SeqCst);
                     let body = "<title>Whisper.cpp Server</title>";
                     let _ = write!(

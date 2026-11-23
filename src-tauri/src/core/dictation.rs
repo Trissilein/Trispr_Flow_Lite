@@ -33,7 +33,7 @@ pub struct StageTrace {
 /// One take from key press to its end, whatever the end was.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Dictation {
-    /// `id` of its `text_ready` and `pasted`; `None` without a text.
+    /// Counts up per take with a text; `None` without one.
     pub id: Option<u64>,
     pub at_ms: u64,
     /// Key held (or toggle on), without pre-roll and grace.
@@ -75,11 +75,6 @@ impl Dictation {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Stats {
     pub dictations: u64,
-    pub pasted: u64,
-    pub dropped: u64,
-    pub cancelled: u64,
-    pub failed: u64,
-    pub engine_restarts: u64,
     /// Means over the last `window` transcriptions and refinements.
     pub avg_transcribe_ms: Option<u64>,
     pub avg_refine_ms: Option<u64>,
@@ -108,13 +103,6 @@ impl RunningStats {
         let s = &mut self.stats;
         s.window = STATS_WINDOW;
         s.dictations += 1;
-        match d.outcome {
-            "pasted" => s.pasted += 1,
-            "cancelled" => s.cancelled += 1,
-            "dropped" => s.dropped += 1,
-            _ => s.failed += 1,
-        }
-        s.engine_restarts += u64::from(d.engine_restarts);
         if let Some(ms) = d.transcribe_ms {
             s.avg_transcribe_ms = push(&mut self.transcribe, ms);
         }
@@ -142,16 +130,13 @@ mod tests {
     fn counts_and_rolling_means() {
         let mut r = RunningStats::default();
         let s = r.add(&d("pasted", Some(100), None));
-        assert_eq!((s.dictations, s.pasted), (1, 1));
+        assert_eq!(s.dictations, 1);
         assert_eq!(s.avg_transcribe_ms, Some(100));
         assert_eq!(s.avg_refine_ms, None, "no refinement yet");
         r.add(&d("cancelled", None, None));
         r.add(&d("dropped", Some(300), None));
         let s = r.add(&d("failed", None, Some(500)));
-        assert_eq!(
-            (s.dictations, s.pasted, s.cancelled, s.dropped, s.failed),
-            (4, 1, 1, 1, 1)
-        );
+        assert_eq!(s.dictations, 4);
         assert_eq!(
             s.avg_transcribe_ms,
             Some(200),

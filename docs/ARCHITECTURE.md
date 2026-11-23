@@ -111,7 +111,7 @@ One JSON file `%LOCALAPPDATA%\TrisprFlowLite\settings.json` (`TFL_DATA_DIR` over
 | `engine_dir`, `model_path` | null | the user's own paths. Resolution (`engine::resolve_paths_with`): env `TFL_ENGINE_DIR`/`TFL_MODEL` (debug and `dev-paths` builds only, `core::dev_env`), this setting, what an enabled module answers through `Module::resolve_path` (the updater's installed components), then the development default (only with the `dev-paths` feature). The first that exists wins; none at all gives "Setup needed" |
 | `engine_idle_timeout_s` | 300 | engine stops after this, VRAM returns |
 | `autostart` | false | per-user Run entry in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Trispr Flow Lite` (the name the generated uninstaller removes); follows a moved exe |
-| `first_run_done` | false | until true the settings window opens by itself at start (first-run card); takes over the old `modules.settings_window.first_run_done` marker |
+| `first_run_done` | false | until true the settings window opens by itself at start (first-run card); |
 | `max_take_s` | 300 | longest take, 10 to 3600; 5 minutes is far above a dictation and holds about 58 MB of 48 kHz audio |
 | `accent_color` | `#17bedb` | UI accent |
 | `theme` | `system` | `system` (follow Windows), `light`, `dark`; any other value is refused. Only the frontend reads it |
@@ -127,10 +127,10 @@ Rust `core::events::Event`, sent to every enabled module (on its own thread, que
 |---|---|
 | `state_changed { state }` | every pipeline transition. `recording` is published before the capture starts (the level meter needs the state), so a subscriber that opens a tap on it cannot miss the start; `tap_take` then delivers the ring that the take begins with |
 | `level { rms }` | 40 per second while recording (20 for the microphone test): the loudest 10 ms RMS since the previous event, after the microphone boost |
-| `text_ready { raw, text, id, duration_ms, language, at_ms }` | final text of a dictation, before the paste. `id` counts from 1 per run, `duration_ms` is the key-hold time, `language` the settings code (null for auto), `at_ms` the Unix time of the take start |
-| `dictation_done { … }` | the whole protocol of every take, at its end (pasted, cancelled, dropped, failed), after `pasted`/`dropped`/`error` and before `state_changed(idle)`. Fields (flat): `id` (of `text_ready`, null without text), `at_ms`, `take_ms`, `language`, `raw` (Whisper), `cleaned` (after the rules), `text` (final), `stages: [{module, outcome, reason?, ms, model?}]` with `outcome` `changed`, `unchanged`, `rejected`, `failed`, `timeout`, `skipped`, `transcribe_ms` (the request alone), `refine_ms` (stages that ran and are not silent), `whisper_model`, `engine_restarts` (engine restarts this take needed, 0 normally), stage `output` (only for `rejected`: the text the stage proposed and discarded; protocol only, never logged), `outcome` `pasted`/`cancelled`/`dropped`/`failed`, `reason` (dropped: `too_short`, `silence`, `hallucination`, `empty`; failed: `<stage>: <message>`), `stats` (as in `get_status`). Texts never go into the log |
+| `text_ready { text, duration_ms }` | final text of a dictation, before the paste. `duration_ms` is the key-hold time; the rest of the take (raw text, language, id, start time) is in `dictation_done` |
+| `dictation_done { … }` | the whole protocol of every take, at its end (pasted, cancelled, dropped, failed), after `pasted`/`dropped`/`error` and before `state_changed(idle)`. Fields (flat): `id` (counts from 1 per run, null without text), `at_ms`, `take_ms`, `language`, `raw` (Whisper), `cleaned` (after the rules), `text` (final), `stages: [{module, outcome, reason?, ms, model?}]` with `outcome` `changed`, `unchanged`, `rejected`, `failed`, `timeout`, `skipped`, `transcribe_ms` (the request alone), `refine_ms` (stages that ran and are not silent), `whisper_model`, `engine_restarts` (engine restarts this take needed, 0 normally), stage `output` (only for `rejected`: the text the stage proposed and discarded; protocol only, never logged), `outcome` `pasted`/`cancelled`/`dropped`/`failed`, `reason` (dropped: `too_short`, `silence`, `hallucination`, `empty`; failed: `<stage>: <message>`), `stats` (as in `get_status`). Texts never go into the log |
 | `partial { text }` | preview text while recording (published by the live transcript module) |
-| `pasted { chars, id, target }` | paste done; `id` of the `text_ready`, `target` the window the text went to (HWND as a number, read just before Ctrl+V) |
+| `pasted { target }` | paste done; `target` the window the text went to (HWND as a number, read just before Ctrl+V) |
 | `dropped { reason }` | `too_short`, `cancelled`, `empty`, `hallucination`, `silence` |
 | `error { stage, message }` | `microphone`, `transcription`, `paste`, `hotkey`, or a module name |
 | `settings_changed` | after `update_settings` |
@@ -143,9 +143,8 @@ Rust `core::events::Event`, sent to every enabled module (on its own thread, que
 |---|---|---|
 | `get_settings` | | `Settings` |
 | `update_settings` | `patch` (merge patch) | saved `Settings`; re-registers hotkeys, reconfigures audio, restarts the engine on path change, switches modules. Error: `{ field, message }` (`field` null when no single field is to blame). Every `modules.<name>` must be an object and its `enabled` a boolean (`field` names the path) |
-| `get_status` | | `{ version, state, engine_running, last_error, data_dir, modules: [{name, enabled}], microphone: { device, rate, open, silent }, hotkeys_paused, stats: { dictations, pasted, dropped, cancelled, failed, engine_restarts, avg_transcribe_ms, avg_refine_ms, window }, last }`; `last` is the last `dictation_done` without texts (`raw`/`cleaned` only "same or not", no stage `output`), null before the first take: a window opened later draws the same header; averages over the last `window` (20) dictations, null before the first |
+| `get_status` | | `{ version, state, engine_running, last_error, data_dir, modules: [{name, enabled}], microphone: { silent }, hotkeys_paused, stats: { dictations, avg_transcribe_ms, avg_refine_ms, window }, last }`; `last` is the last `dictation_done` without texts (`raw`/`cleaned` only "same or not", no stage `output`), null before the first take: a window opened later draws the same header; averages over the last `window` (20) dictations, null before the first |
 | `list_input_devices_detailed` | | `[{ name, is_default }]` |
-| `open_settings` | | opens or focuses the settings window (880 x 640, between 720 x 480 and 1280 x 960), centred on the monitor under the mouse pointer |
 | `open_module_window` | `module` | opens or focuses the window of an enabled module (`Module::window`) |
 | `system_stats` | | `{ gpu, vram_total_mb, vram_used_mb, vram_app_mb, ram_app_mb, processes: [{pid, name, ram_mb, vram_mb}], ms }`, read once per call. GPU = the hardware adapter with the most dedicated memory; `vram_used_mb` all programs on it; `vram_app_mb` and `ram_app_mb` this app and every process it started (WebView2, engine, refinement). RAM is the private working set. First call in a run about 0.5 s (counter library loads), later about 15 ms. Nothing polls: call it only while a window shows the figures |
 | `free_memory` | | the old app's purge: stops the speech engine and, through `Module::free_memory`, the module runtimes (refinement), so their graphics memory is free; the next dictation starts them again (refinement warms up at `Recording`, the engine on the request). Returns the same shape as `system_stats`, read after the stop. While a dictation runs: error "Memory can be freed only while no dictation runs." |
@@ -174,11 +173,11 @@ Tray menu: status line, Settings, module windows (title of `Module::window`), th
 
 ### Window permissions
 
-`build.rs` lists the 16 app commands (`AppManifest::commands`), which makes Tauri check every call of an app command against the window's capability (before, any window could call any command). One capability file per window in `src-tauri/capabilities/` names the `allow-<command>` permissions and `core:event:allow-listen` / `allow-unlisten` (events from Rust); `core:default` is gone, so no window can use the tray, menu, path, app, image or window commands or `emit`.
+`build.rs` lists the 15 app commands (`AppManifest::commands`), which makes Tauri check every call of an app command against the window's capability (before, any window could call any command). One capability file per window in `src-tauri/capabilities/` names the `allow-<command>` permissions and `core:event:allow-listen` / `allow-unlisten` (events from Rust); `core:default` is gone, so no window can use the tray, menu, path, app, image or window commands or `emit`.
 
 | Window | Commands |
 |---|---|
-| `settings` | all 16, plus `dialog:allow-open` |
+| `settings` | all 15, plus `dialog:allow-open` |
 | `module-history` | `get_settings`, `update_settings`, `get_status`, `system_stats`, `free_memory`, `module_call`, `open_path`, plus `dialog:allow-open` |
 | `overlay` | `get_settings`, `module_call` |
 | `module-overlay-grid` | `module_call` only (and no events) |
@@ -285,7 +284,7 @@ New trait methods always get a default implementation, so existing modules do no
 | Name | Type | Use |
 |---|---|---|
 | event `dictation_done` | `Dictation` (flat), see Events | History entries and the flow line; one per take, whatever its end |
-| `get_status().stats`, `dictation_done.stats` | `Stats { dictations, pasted, dropped, cancelled, failed, avg_transcribe_ms, avg_refine_ms, window }` | header strip averages without polling |
+| `get_status().stats`, `dictation_done.stats` | `Stats { dictations, avg_transcribe_ms, avg_refine_ms, window }` | header strip averages without polling |
 | `system_stats` / `systemStats()` | `SystemStats` | VRAM and RAM in the header strip, only while a window shows them |
 | `engine_info` / `engineInfo()` | `EngineReport` | "Engine" section |
 | `Module::info(ctx) -> Vec<(String, String)>` | trait default empty | technical facts of a module (refinement: Runtime, Model) |
@@ -302,7 +301,6 @@ New trait methods always get a default implementation, so existing modules do no
 | Name | Type | Use |
 |---|---|---|
 | `dictation_done.engine_restarts` | `u32` | engine restarts this take needed (failed request or engine had ended); 0 normally. Flow line: mark the Whisper step |
-| `stats.engine_restarts` | `u64` | restarts since app start |
 | `StageTrace.output` | `Option<String>` | for `rejected` only: the discarded proposal |
 | `StageTrace.detail`, `Module::stage_detail(ctx) -> Option<String>` | trait default None | what a stage ran with; refinement: "Summary (rewrite)" |
 | `update_settings` releases the settings write lock before `Registry::sync` | behaviour | `init` may call `ctx.settings.update` |
@@ -314,7 +312,7 @@ New trait methods always get a default implementation, so existing modules do no
 
 ## Changed in core for wave R4a (reduction, 2026-11-23)
 
-New, for core and modules: `core::Lock` (`.locked()`), `core::spawn`, `core::unix_ms`, `core::child` (`free_port`, `owns_port`, `spawn_logged`, `log_tail`), `SettingsStore::edit_module`, `engine::post_inference` (one `/inference` request; the updater's self-test uses it), `platform::gpu_adapters` (for `system_stats`; the `windows` crate lost `Win32_Graphics_Dxgi`). Settings `theme` and `mic_gain_db` (`Capture::set_gain_db`, `audio::apply_gain`).
+New, for core and modules: `core::Lock` (`.locked()`), `core::spawn`, `core::unix_ms`, `core::child` (`free_port`, `owns_port`, `health_ok`, `spawn_logged`, `log_tail`), `SettingsStore::edit_module`, `engine::post_inference` (one `/inference` request; the updater's self-test uses it), `platform::gpu_adapters` (for `system_stats`; the `windows` crate lost `Win32_Graphics_Dxgi`). Settings `theme` and `mic_gain_db` (`Capture::set_gain_db`, `audio::apply_gain`).
 
 Gone (no caller; the full build reported them as dead once the per-item `allow(dead_code)` lines were replaced by one crate-level allow for builds without all modules): `Capture::tap_closable` and `TapCloser`, `modules::rejected` (use `rejected_with`), `HotkeyEvent` (hotkeys send pipeline inputs), `logging::init`'s echo flag. Test-only now: `TextStages::run`, `Recorder::new`/`ring_len`. Pipeline inputs with a time are tuple variants (`Input::PttDown(at_ms)`). `get_status`, `engine_info` and `list_input_devices_detailed` answer the same JSON built with `json!`.
 

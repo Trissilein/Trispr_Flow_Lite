@@ -544,12 +544,8 @@ mod tests {
     fn learning_window_only_with_learning_on() {
         let _g = SERIAL.locked();
         let ready = Event::TextReady {
-            raw: "x".into(),
             text: "Hallo Kodex".into(),
-            id: 1,
             duration_ms: 900,
-            language: None,
-            at_ms: 0,
         };
         let c = ctx(json!({}));
         Vocab.on_event(&c, &ready);

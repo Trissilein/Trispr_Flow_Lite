@@ -314,26 +314,9 @@ pub fn parse_tolerant(text: &str) -> Option<Settings> {
     if !value.is_object() {
         return None;
     }
-    let value = migrate(value);
     let mut settings = tolerant_from_value(Settings::default(), &value);
     settings.normalize();
     Some(settings)
-}
-
-/// Schema migrations. Schema 1 is the first; later versions add steps here.
-fn migrate(mut value: Value) -> Value {
-    // 0.2.0: the first-run marker moves from the settings window's makeshift
-    // `modules.settings_window.first_run_done` to its own field.
-    let old = value
-        .pointer("/modules/settings_window/first_run_done")
-        .and_then(Value::as_bool);
-    if let (Some(done), Some(obj)) = (old, value.as_object_mut()) {
-        obj.entry("first_run_done").or_insert(Value::Bool(done));
-        if let Some(m) = obj.get_mut("modules").and_then(Value::as_object_mut) {
-            m.remove("settings_window");
-        }
-    }
-    value
 }
 
 #[cfg(test)]
@@ -520,18 +503,6 @@ mod tests {
             .preview(&json!({"modules": {"vad": {"enabled": true, "sensitivity": 3}}}))
             .unwrap();
         assert_eq!(good.check_modules(), Ok(()));
-    }
-
-    #[test]
-    fn old_first_run_marker_is_taken_over() {
-        let s = parse_tolerant(
-            r#"{"modules": {"settings_window": {"first_run_done": true}, "vad": {"enabled": false}}}"#,
-        )
-        .unwrap();
-        assert!(s.first_run_done);
-        assert!(!s.modules.contains_key("settings_window"));
-        assert!(s.modules.contains_key("vad"));
-        assert!(!parse_tolerant("{}").unwrap().first_run_done);
     }
 
     #[test]

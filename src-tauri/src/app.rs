@@ -60,7 +60,6 @@ pub fn run() {
             update_settings,
             get_status,
             list_input_devices_detailed,
-            open_settings,
             module_call,
             probe_hotkey,
             pause_hotkeys,
@@ -540,12 +539,6 @@ async fn list_input_devices_detailed() -> Vec<Value> {
     let mark =
         |name: String| json!({ "is_default": Some(&name) == default.as_ref(), "name": name });
     audio::input_device_names().into_iter().map(mark).collect()
-}
-
-/// Async: creating a window from a sync command deadlocks on Windows.
-#[tauri::command]
-async fn open_settings(app: AppHandle) {
-    open_settings_window(&app);
 }
 
 #[tauri::command]

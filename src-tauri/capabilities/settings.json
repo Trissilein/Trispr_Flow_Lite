@@ -10,7 +10,6 @@
     "allow-update-settings",
     "allow-get-status",
     "allow-list-input-devices-detailed",
-    "allow-open-settings",
     "allow-module-call",
     "allow-probe-hotkey",
     "allow-pause-hotkeys",

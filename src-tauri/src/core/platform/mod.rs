@@ -30,13 +30,10 @@ pub struct SystemStats {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GpuAdapter {
     pub name: String,
-    pub vendor_id: u32,
     /// `luid_0x…_0x…`, as in the GPU performance counter names.
     pub luid: String,
     /// Dedicated video memory in bytes.
     pub vram: u64,
-    /// The driver version as Windows numbers it (4 parts), if it answered.
-    pub driver: Option<[u16; 4]>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]

@@ -1,13 +1,14 @@
 //! What the server children have in common (`whisper-server` in
 //! `engine.rs`, `llama-server` in the refinement module): a port, a hidden
 //! start with output into a log file inside the app's Job Object, and the
-//! last log lines for an error message.
+//! last log lines for an error message, and llama-server's health check.
 
 use crate::core::{errors, platform};
 use std::io::Read;
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 /// `preferred` when it is free, else (and for 0) any free port. When the
 /// system gives none the error says so: a child must not start on port 0.
@@ -36,6 +37,16 @@ fn pick_port(preferred: u16, bind: impl Fn(u16) -> std::io::Result<u16>) -> Resu
 pub fn owns_port(pid: u32, port: u16) -> bool {
     let owners = platform::tcp_listeners(port);
     !owners.is_empty() && owners.iter().all(|&p| p == pid)
+}
+
+/// `llama-server` answers `/health` with 200.
+pub fn health_ok(port: u16) -> bool {
+    ureq::AgentBuilder::new()
+        .timeout(Duration::from_millis(500))
+        .build()
+        .get(&format!("http://127.0.0.1:{port}/health"))
+        .call()
+        .is_ok_and(|r| r.status() == 200)
 }
 
 /// Start `cmd` without a console, stdin closed, stdout and stderr into the

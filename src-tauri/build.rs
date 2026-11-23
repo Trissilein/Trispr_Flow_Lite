@@ -6,7 +6,6 @@ const COMMANDS: &[&str] = &[
     "update_settings",
     "get_status",
     "list_input_devices_detailed",
-    "open_settings",
     "module_call",
     "probe_hotkey",
     "pause_hotkeys",

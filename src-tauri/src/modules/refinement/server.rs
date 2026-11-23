@@ -167,7 +167,7 @@ impl Server {
 
         // Our child must hold the port: a program that bound it first gets no request.
         self.wait_started(&conn, &log_path, started, &|port| {
-            child::owns_port(pid, port) && health_ok(port)
+            child::owns_port(pid, port) && child::health_ok(port)
         })
         .map_err(|e| self.fail(ctx, e))?;
         log::info!(
@@ -351,17 +351,6 @@ fn random_key() -> String {
     format!("{:016x}{:016x}", h(1), h(2))
 }
 
-fn health_ok(port: u16) -> bool {
-    matches!(
-        ureq::AgentBuilder::new()
-            .timeout(Duration::from_millis(500))
-            .build()
-            .get(&format!("http://127.0.0.1:{port}/health"))
-            .call(),
-        Ok(r) if r.status() == 200
-    )
-}
-
 fn timed_out(t: &ureq::Transport) -> bool {
     std::error::Error::source(t)
         .and_then(|s| s.downcast_ref::<std::io::Error>())
@@ -514,7 +503,7 @@ pub mod tests {
         let out = chat(&conn, "sys", "hallo welt", 16, Duration::from_secs(2)).unwrap();
         assert_eq!(out, "Hallo Welt.");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
-        assert!(health_ok(conn.port));
+        assert!(child::health_ok(conn.port));
     }
 
     #[test]
@@ -542,7 +531,7 @@ pub mod tests {
             api_key: "k".into(),
         };
         assert!(chat(&conn, "s", "u", 4, Duration::from_secs(1)).is_err());
-        assert!(!health_ok(port));
+        assert!(!child::health_ok(port));
     }
 
     #[test]
@@ -676,7 +665,7 @@ pub mod tests {
         let (foreign, hits) = fake_server(Duration::ZERO, "x");
         running_with_child(server, &foreign);
         let probe = |port: u16| {
-            let ok = health_ok(port);
+            let ok = child::health_ok(port);
             if let Some(c) = server.lock().child.as_mut() {
                 let _ = c.kill();
                 let _ = c.wait();
@@ -693,7 +682,7 @@ pub mod tests {
         // A child that lives is ready.
         running_with_child(server, &foreign);
         server
-            .wait_started(&foreign, &log, Instant::now(), &health_ok)
+            .wait_started(&foreign, &log, Instant::now(), &child::health_ok)
             .unwrap();
         server.stop();
     }

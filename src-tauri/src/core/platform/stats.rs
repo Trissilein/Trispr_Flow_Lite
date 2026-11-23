@@ -96,14 +96,11 @@ struct AdapterDesc1 {
 }
 
 const IID_IDXGI_FACTORY1: GUID = GUID::from_u128(0x770aae78_f26f_4dba_a829_253c83d1b387);
-const IID_IDXGI_DEVICE: GUID = GUID::from_u128(0x54ec77fa_1377_44e6_8c32_88fd5f44c84c);
 const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
 // vtable slots: IUnknown 0..2, IDXGIObject 3..6, IDXGIFactory 7..11,
-// IDXGIFactory1::EnumAdapters1 12; IDXGIAdapter::CheckInterfaceSupport 9,
-// IDXGIAdapter1::GetDesc1 10.
+// IDXGIFactory1::EnumAdapters1 12; IDXGIAdapter1::GetDesc1 10.
 const RELEASE: usize = 2;
 const ENUM_ADAPTERS1: usize = 12;
-const CHECK_INTERFACE: usize = 9;
 const GET_DESC1: usize = 10;
 
 /// Function pointer `slot` of a COM object's vtable.
@@ -152,23 +149,13 @@ pub fn gpu_adapters() -> Vec<GpuAdapter> {
                     i += 1;
                     let get: unsafe extern "system" fn(*mut c_void, *mut AdapterDesc1) -> i32 =
                         std::mem::transmute(slot(a, GET_DESC1));
-                    let check: unsafe extern "system" fn(
-                        *mut c_void,
-                        *const GUID,
-                        *mut i64,
-                    ) -> i32 = std::mem::transmute(slot(a, CHECK_INTERFACE));
                     let mut d: AdapterDesc1 = std::mem::zeroed();
-                    let mut v = 0i64;
                     if get(a, &mut d) >= 0 && d.flags & DXGI_ADAPTER_FLAG_SOFTWARE == 0 {
                         let len = d.description.iter().position(|&c| c == 0).unwrap_or(128);
-                        let driver = (check(a, &IID_IDXGI_DEVICE, &mut v) >= 0)
-                            .then(|| [48, 32, 16, 0].map(|s| (v as u64 >> s) as u16));
                         out.push(GpuAdapter {
                             name: String::from_utf16_lossy(&d.description[..len]),
-                            vendor_id: d.vendor_id,
                             luid: gpu_luid(d.luid_high as u32, d.luid_low),
                             vram: d.dedicated_video_memory as u64,
-                            driver,
                         });
                     }
                     release(a);
