@@ -410,50 +410,38 @@ fn meaning(input: &str, output: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// One spoken word swapped for a look-alike ("refinen" to "refinieren",
+/// A spoken word swapped for a look-alike ("refinen" to "refinieren",
 /// "bittere" to "bittre"): a clean preset removes words, it does not correct
 /// them, and English words in a German sentence are what such "corrections"
-/// hit. A swap for an unlike word ("wollte" to "möchte") stays allowed, see
-/// `a_swapped_verb_form_passes_on_purpose`. Numbers and take-backs have their own rules.
+/// hit. Order does not matter: an input word the output lacks next to an output
+/// word the input lacks that looks like it is a swap, however far the model
+/// moved words around it. A swap for an unlike word ("wollte" to "möchte")
+/// stays allowed, see `a_swapped_verb_form_passes_on_purpose`. Numbers and
+/// take-backs have their own rules. Hyphenated words are left out here (`meaning`
+/// checks their parts; "Jan Erik" for "Jan-Erik" is not a swap).
 fn respelled(ti: &[Tok], to: &[Tok]) -> bool {
-    let free = free_zones(ti);
-    let (a, b): (Vec<&str>, Vec<&str>) = (
-        ti.iter().map(|t| t.lower.as_str()).collect(),
-        to.iter().map(|t| t.lower.as_str()).collect(),
-    );
-    // Longest common subsequence, then walk it: a lone input word facing a
-    // lone output word between two matches is a swap.
-    let mut lcs = vec![vec![0u16; b.len() + 1]; a.len() + 1];
-    for i in (0..a.len()).rev() {
-        for j in (0..b.len()).rev() {
-            lcs[i][j] = if a[i] == b[j] {
-                lcs[i + 1][j + 1] + 1
-            } else {
-                lcs[i + 1][j].max(lcs[i][j + 1])
-            };
-        }
+    // Output words still unclaimed; words that must stay claim theirs first.
+    let mut novel: HashMap<&str, usize> = HashMap::new();
+    for t in to {
+        *novel.entry(&t.lower).or_default() += 1;
     }
-    let (mut i, mut j, mut gap) = (0, 0, (Vec::new(), Vec::new()));
-    let swap = |gap: &(Vec<usize>, Vec<&str>)| match (&gap.0[..], &gap.1[..]) {
-        ([x], [y]) => !free[*x] && number(&ti[*x].core).is_none() && look_alike(a[*x], y),
-        _ => false,
-    };
-    while i < a.len() || j < b.len() {
-        if i < a.len() && j < b.len() && a[i] == b[j] {
-            if swap(&gap) {
-                return true;
+    let mut spoken: Vec<_> = ti.iter().zip(free_zones(ti)).collect();
+    spoken.sort_by_key(|(_, free)| *free);
+    let mut lost = Vec::new();
+    for (t, free) in spoken {
+        match novel.get_mut(t.lower.as_str()) {
+            Some(n) if *n > 0 => *n -= 1,
+            _ if !free && number(&t.core).is_none() && !t.lower.contains('-') => {
+                lost.push(t.lower.as_str())
             }
-            gap = (Vec::new(), Vec::new());
-            (i, j) = (i + 1, j + 1);
-        } else if j >= b.len() || (i < a.len() && lcs[i + 1][j] >= lcs[i][j + 1]) {
-            gap.0.push(i);
-            i += 1;
-        } else {
-            gap.1.push(b[j]);
-            j += 1;
+            _ => {}
         }
     }
-    swap(&gap)
+    lost.iter().any(|x| {
+        novel
+            .iter()
+            .any(|(y, n)| *n > 0 && !y.contains('-') && look_alike(x, y))
+    })
 }
 
 /// Different words within half their length of edits of each other; a
@@ -647,6 +635,35 @@ mod tests {
         assert_eq!(check(said, clean), Ok(()));
         assert!(!look_alike("2.4", "2,4") && !look_alike("wollte", "möchte"));
         assert!(!look_alike("e-mail", "email") && !look_alike("gibt's", "gibts"));
+    }
+
+    /// Real-model run (0.4.0, Minimal-like preset of kind Clean): "gestern" moved in
+    /// the same step, so the gap was "den Kollegen" against "Kollegen" and the swap
+    /// den -> dem slipped through the sequence walk.
+    #[test]
+    fn a_respelled_word_is_found_when_words_moved_around_it() {
+        let why = Err("result changes the spelling of a spoken word");
+        let g2 = "Ich habe gestern den Kollegen das neue Ticket gegeben und wegen dem Bild konnten wir nicht früher anfangen.";
+        let model = g2.replace("gestern den Kollegen", "dem Kollegen gestern");
+        assert_eq!(check_for(Kind::Clean, g2, &model), why);
+        assert_eq!(check_for(Kind::Grammar, g2, &model), Ok(()), "grammar may");
+        // an English word in a German sentence, the model also moves "noch"
+        let en = "Wir müssen den Prompt refinen, bevor wir ihn noch morgen ausrollen.";
+        let model = "Wir müssen den Prompt noch refinieren, bevor wir ihn morgen ausrollen.";
+        assert_eq!(check_for(Kind::Clean, en, model), why);
+        // dropped and inserted words around the swap
+        let model = "Wir müssen jetzt den Prompt refinieren, bevor wir ihn ausrollen.";
+        assert_eq!(check_for(Kind::Clean, en, model), why);
+        // what must pass: words moved, fillers out, a take-back resolved
+        let moved = g2.replace("gestern den Kollegen", "den Kollegen gestern");
+        assert_eq!(check_for(Kind::Clean, g2, &moved), Ok(()));
+        let en_moved = "Wir müssen den Prompt noch refinen, bevor wir ihn morgen ausrollen.";
+        assert_eq!(check_for(Kind::Clean, en, en_moved), Ok(()));
+        let filler = "Also ähm wir müssen den Prompt refinen, bevor wir ihn noch morgen ausrollen.";
+        assert_eq!(check_for(Kind::Clean, filler, en_moved), Ok(()));
+        let said = "Wir veröffentlichen das Update nächste Woche, nein warte, übernächste Woche, und dann die Notes.";
+        let clean = "Wir veröffentlichen übernächste Woche das Update, und dann die Notes.";
+        assert_eq!(check_for(Kind::Clean, said, clean), Ok(()));
     }
 
     /// A grammar preset corrects words (das, dass); a copy edit may not respell

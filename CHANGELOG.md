@@ -4,6 +4,7 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- Refinement fix: a clean preset also discards a respelled spoken word when the model moved other words in the same step ("gestern den Kollegen" became "dem Kollegen gestern" and was accepted); the spelling rule now compares the words, not their places.
 - Fix: a window opened later (History) shows the last dictation's flow and result in its header at once, like the settings window, instead of "No dictation yet".
 - Overlay fix: the dot grows around its centre, which is the overlay's anchor, instead of upwards from a fixed bottom edge (the live text line sits under the largest dot as before); the working ring is centred on the same point.
 - Fixes: Esc no longer stays registered system-wide after a take that ended within milliseconds; an unclosed `*` or `[` in dictation ("the * operator") no longer deletes the rest of the text; a refinement or vocabulary stage that crashes no longer stays skipped until restart; "Free memory" shows the refinement runtime stopped at once; the error under "Free memory" clears on the next reading; the microphone test no longer doubles its level loop after quick blur and focus, and a new take no longer inherits the previous take's time limit; a changed idle time reaches a running speech engine; `--selftest` no longer writes settings or History; the result tag no longer says "Unchanged" when another stage changed the text or failed; recording a new hotkey no longer risks leaving the hotkeys off.
