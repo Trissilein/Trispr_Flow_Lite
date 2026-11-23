@@ -4,8 +4,9 @@
 //! A preset is either `Clean` (the guard rules of `guard::check` apply: the
 //! answer must keep the sense of what was said) or `Rewrite` (only the basic
 //! checks of `guard::sane` apply, because a summary would break every clean
-//! rule). Built-in presets live in the table below; the user's own and the
-//! imported ones live in `modules.refinement.presets`.
+//! rule). Only `minimal` and `copy_words` are built in (table below); every
+//! other preset is the user's, in `modules.refinement.presets`: own, imported,
+//! and the five of the old app (`LEGACY`, put there once by `seed`).
 
 use serde::{Deserialize, Serialize};
 
@@ -66,8 +67,7 @@ pub struct Builtin {
     pub kind: Kind,
 }
 
-/// The old app's five presets (English texts, unabridged, plus its language
-/// lock) and the two measured ones. Order is the order in the list.
+/// The two measured presets, the only built-in ones. Order is the order in the list.
 pub const BUILTIN: &[Builtin] = &[
     Builtin {
         id: "minimal",
@@ -83,38 +83,46 @@ pub const BUILTIN: &[Builtin] = &[
         prompt: PROMPT_COPY_WORDS,
         kind: Kind::Clean,
     },
-    Builtin {
+];
+
+/// A preset of the old Trispr Flow that was built in here until 0.3. Now the
+/// user's own (editable, deletable): `seed` puts them into the list once.
+pub struct Legacy {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub prompt: &'static str,
+    pub kind: Kind,
+}
+
+/// The old app's five presets (English texts, unabridged, plus its language lock).
+pub const LEGACY: &[Legacy] = &[
+    Legacy {
         id: "wording",
         name: "Wording",
-        hint: "Fixes grammar and wording, keeps meaning and tone. From Trispr Flow; the small default model rewords a lot, so many results are discarded.",
         prompt: concat!("You are editing a speech-to-text transcript. Improve grammar, punctuation, capitalization, and wording clarity while preserving meaning and tone. Do not summarize. Do not add facts. Do not remove technical details. Keep names, numbers, units, and file paths unchanged unless clearly wrong. Return only the final corrected transcript.", "\n\n", keep_language!()),
         kind: Kind::Clean,
     },
-    Builtin {
+    Legacy {
         id: "summary",
         name: "Summary",
-        hint: "Turns the dictation into 3 to 6 bullet points.",
         prompt: concat!("Summarize this transcript into 3 to 6 concise bullet points. Preserve key facts, numbers, names, and decisions. Do not invent information. If something is uncertain, state it cautiously. Return only the bullet list.", "\n\n", keep_language!()),
         kind: Kind::Rewrite,
     },
-    Builtin {
+    Legacy {
         id: "action_items",
         name: "Action items",
-        hint: "Turns the dictation into a task list with owner and due date where they were spoken.",
         prompt: concat!("Convert this transcript into actionable tasks. Use bullets with format: [Action] [Owner?] [Due?] [Notes]. Preserve technical wording and constraints. If owner or due date is missing, mark it as unknown. Return only the action list.", "\n\n", keep_language!()),
         kind: Kind::Rewrite,
     },
-    Builtin {
+    Legacy {
         id: "technical_specs",
         name: "Technical specs",
-        hint: "Rewrites the dictation as a short technical specification with fixed sections.",
         prompt: concat!("Rewrite this transcript in technical specification style. Keep exact numbers, units, versions, APIs, constraints, and file paths. Structure output with short sections: Goal, Inputs, Outputs, Constraints, Open Questions. Do not invent missing values. Return only the structured result.", "\n\n", keep_language!()),
         kind: Kind::Rewrite,
     },
-    Builtin {
+    Legacy {
         id: "llm_prompt",
         name: "LLM prompt",
-        hint: "Turns the dictation into a ready-to-use prompt for a language model, always in English.",
         prompt: "You are an expert prompt engineer. Convert the following spoken dictation into a precise, high-quality prompt for a large language model.\n\nA well-structured prompt must include:\n1. A clear role or persona (e.g. \"You are a...\")\n2. An unambiguous task description\n3. Relevant context, background, or constraints\n4. Desired output format (if applicable)\n\nRules:\n- Always write the resulting prompt in English, regardless of the input language.\n- Do not explain, comment, or add preamble.\n- Do not address the speaker or reference this conversation.\n- Return only the final ready-to-use prompt, nothing else.",
         kind: Kind::Rewrite,
     },
@@ -130,12 +138,43 @@ pub fn builtin(id: &str) -> Option<&'static Builtin> {
     BUILTIN.iter().find(|b| b.id == id)
 }
 
-/// The built-in text without the language lock: what the old app stored as the
-/// factory default, so an unchanged "override" can be told from a real one.
-pub fn factory_text(b: &Builtin) -> &str {
-    b.prompt
+pub fn legacy(id: &str) -> Option<&'static Legacy> {
+    LEGACY.iter().find(|l| l.id == id)
+}
+
+/// The old preset's text without the language lock: what the old app stored as
+/// the factory default, so an unchanged "override" can be told from a real one.
+pub fn factory_text(l: &Legacy) -> &str {
+    l.prompt
         .strip_suffix(KEEP_LANGUAGE)
-        .map_or(b.prompt, str::trim_end)
+        .map_or(l.prompt, str::trim_end)
+}
+
+/// Put the old app's presets (all, or only `only`) at the head of the user's
+/// list as their own, with their old ids, so an active one stays active. One
+/// whose id is there is left alone. The caller keeps a flag: what the user
+/// deletes afterwards must not come back.
+pub fn seed(stored: &mut Vec<Preset>, only: Option<&str>) {
+    let mut at = 0;
+    for l in LEGACY.iter().filter(|l| only.is_none_or(|o| o == l.id)) {
+        if stored.iter().any(|p| p.id == l.id) || stored.len() >= MAX_PRESETS {
+            continue;
+        }
+        let name = free_name(stored, l.name);
+        let (id, prompt, kind) = (l.id.into(), l.prompt.into(), l.kind);
+        let origin = Origin::User;
+        stored.insert(
+            at,
+            Preset {
+                id,
+                name,
+                prompt,
+                kind,
+                origin,
+            },
+        );
+        at += 1;
+    }
 }
 
 impl From<&Builtin> for Preset {
@@ -329,38 +368,33 @@ mod tests {
     }
 
     #[test]
-    fn built_ins_are_unique_complete_and_sorted_clean_first() {
+    fn only_the_two_measured_presets_are_built_in() {
         let ids: Vec<_> = BUILTIN.iter().map(|b| b.id).collect();
-        let mut sorted = ids.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted.len(), ids.len(), "ids are unique");
+        assert_eq!(ids, ["minimal", "copy_words"]);
         assert_eq!(ids[0], DEFAULT_ID);
         assert!(BUILTIN
             .iter()
             .all(|b| !b.prompt.is_empty() && !b.hint.is_empty() && b.hint.ends_with('.')));
-        // clean presets come first, as the list shows them
-        let first_rewrite = BUILTIN.iter().position(|b| b.kind == Kind::Rewrite);
-        assert!(BUILTIN[first_rewrite.unwrap()..]
-            .iter()
-            .all(|b| b.kind == Kind::Rewrite));
         // the five of the old app, so an import can name them
-        for old in [
-            "wording",
-            "summary",
-            "technical_specs",
-            "action_items",
-            "llm_prompt",
-        ] {
-            assert!(builtin(old).is_some(), "{old}");
-        }
-        assert_eq!(builtin("wording").unwrap().kind, Kind::Clean);
-        assert_eq!(builtin("summary").unwrap().kind, Kind::Rewrite);
+        let old: Vec<_> = LEGACY.iter().map(|l| l.id).collect();
+        assert_eq!(
+            old,
+            [
+                "wording",
+                "summary",
+                "action_items",
+                "technical_specs",
+                "llm_prompt"
+            ]
+        );
+        assert!(old.iter().all(|id| builtin(id).is_none()));
+        assert_eq!(legacy("wording").unwrap().kind, Kind::Clean);
+        assert_eq!(legacy("summary").unwrap().kind, Kind::Rewrite);
     }
 
     #[test]
     fn the_old_texts_are_kept_whole_and_get_a_language_line_like_in_the_old_app() {
-        let wording = builtin("wording").unwrap();
+        let wording = legacy("wording").unwrap();
         assert!(wording
             .prompt
             .starts_with("You are editing a speech-to-text transcript."));
@@ -370,12 +404,49 @@ mod tests {
         assert!(wording.prompt.ends_with(KEEP_LANGUAGE));
         assert!(factory_text(wording).ends_with("corrected transcript."));
         // the old app sent llm_prompt without the lock: it always answers in English
-        let llm = builtin("llm_prompt").unwrap();
+        let llm = legacy("llm_prompt").unwrap();
         assert!(!llm.prompt.contains(KEEP_LANGUAGE));
         assert_eq!(factory_text(llm), llm.prompt);
         assert!(llm
             .prompt
             .contains("Always write the resulting prompt in English"));
+    }
+
+    #[test]
+    fn seed_puts_the_old_presets_first_as_the_users_own_and_never_twice() {
+        let mut list = vec![user("user-1", "Mine", "p"), user("summary", "Taken", "q")];
+        seed(&mut list, None);
+        let ids: Vec<_> = list.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "wording",
+                "action_items",
+                "technical_specs",
+                "llm_prompt",
+                "user-1",
+                "summary"
+            ],
+            "in front of the user's own, an id that is there stays as it is"
+        );
+        assert!(list[..4].iter().all(|p| p.origin == Origin::User));
+        assert_eq!(list[1].kind, Kind::Rewrite);
+        assert_eq!(list[1].prompt, legacy("action_items").unwrap().prompt);
+        assert_eq!(list[5].prompt, "q");
+        // one by one, with a name that is taken: a number
+        let mut one = vec![user("a", "summary", "x")];
+        seed(&mut one, Some("summary"));
+        assert_eq!(one[0].id, "summary");
+        assert_eq!(one[0].name, "Summary (2)");
+        assert_eq!(one.len(), 2);
+        seed(&mut one, Some("summary"));
+        assert_eq!(one.len(), 2);
+        // the list stays within its cap
+        let mut full: Vec<Preset> = (0..MAX_PRESETS)
+            .map(|n| user(&format!("u{n}"), &format!("P{n}"), "x"))
+            .collect();
+        seed(&mut full, None);
+        assert_eq!(full.len(), MAX_PRESETS);
     }
 
     #[test]
@@ -394,7 +465,7 @@ mod tests {
             ("", "x", "Give the preset a name."),
             ("a", "  ", "The prompt is empty."),
             ("my STYLE", "x", "Another preset already has this name."),
-            ("summary", "x", "Another preset already has this name."),
+            ("copy WORDS", "x", "Another preset already has this name."),
         ] {
             assert_eq!(add(&mut list, name, prompt, Kind::Clean).unwrap_err(), why);
         }
@@ -424,7 +495,7 @@ mod tests {
 
         remove(&mut list, "user-1").unwrap();
         assert!(remove(&mut list, "user-1").is_err());
-        assert!(remove(&mut list, "summary").is_err());
+        assert!(remove(&mut list, "copy_words").is_err());
         assert_eq!(list.len(), 1);
         // ids are not reused while one of them is taken
         assert_eq!(add(&mut list, "Third", "x", Kind::Clean).unwrap(), "user-1");
@@ -453,7 +524,7 @@ mod tests {
             user("", "No id", "text"),
             user("b", " ", "text"),
             user("c", "No prompt", "  "),
-            user("summary", "Shadow", "text"),
+            user("copy_words", "Shadow", "text"),
             Preset {
                 origin: Origin::BuiltIn,
                 ..user("d", "Claims built-in", "text")
@@ -468,7 +539,7 @@ mod tests {
     #[test]
     fn find_looks_at_built_ins_first_and_all_lists_them_first() {
         let stored = vec![user("user-1", "Mine", "p")];
-        assert_eq!(find(&stored, "summary").unwrap().origin, Origin::BuiltIn);
+        assert_eq!(find(&stored, "copy_words").unwrap().origin, Origin::BuiltIn);
         assert_eq!(find(&stored, "user-1").unwrap().name, "Mine");
         assert!(find(&stored, "gone").is_none());
         let all = all(&stored);
@@ -478,8 +549,8 @@ mod tests {
 
     #[test]
     fn a_free_name_gets_a_number() {
-        let stored = vec![user("a", "Summary (2)", "x")];
+        let stored = vec![user("a", "Copy words (2)", "x")];
         assert_eq!(free_name(&stored, "Mine"), "Mine");
-        assert_eq!(free_name(&stored, "Summary"), "Summary (3)");
+        assert_eq!(free_name(&stored, "Copy words"), "Copy words (3)");
     }
 }

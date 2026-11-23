@@ -10,8 +10,8 @@
 //! only against nonsense. The user's own presets and the import from the old
 //! Trispr Flow are in `modules.refinement.presets`.
 //!
-//! `module_call` methods: `status`, `state`, `test`, `select`, `duplicate`,
-//! `update`, `delete`, `import`.
+//! `module_call` methods: `status`, `state`, `test`, `select`, `create`,
+//! `duplicate`, `update`, `delete`, `import`.
 
 mod config;
 mod guard;
@@ -21,6 +21,7 @@ mod server;
 
 use super::{Module, ModuleContext};
 use crate::core::events::Event;
+use crate::core::paths::{check_file, check_folder};
 use crate::core::pipeline::PipelineState;
 use config::Config;
 use presets::Kind;
@@ -46,6 +47,7 @@ fn server() -> &'static Server {
 fn config(ctx: &ModuleContext) -> Config {
     let mut cfg: Config = ctx.settings.get().module_config(NAME);
     presets::sanitize(&mut cfg.presets);
+    cfg.migrate();
     cfg
 }
 
@@ -67,6 +69,7 @@ fn edit<T>(
         let out = f(&mut cfg)?;
         let patch = json!({ "modules": { NAME: {
             "preset": cfg.preset, "presets": cfg.presets, "custom_prompt": cfg.custom_prompt,
+            "legacy_seeded": cfg.legacy_seeded,
         } } });
         let next = ctx.settings.preview(&patch)?;
         ctx.settings.commit(next)?;
@@ -77,28 +80,14 @@ fn edit<T>(
     Ok(out)
 }
 
-/// The old single `custom_prompt` becomes a preset of its own and the active
-/// one, as clean (it was always checked like that), so nothing changes for the
-/// user. Runs once; a second call finds nothing to do.
-fn migrate_legacy(ctx: &ModuleContext) {
-    if config(ctx).custom_prompt.trim().is_empty() {
-        return;
-    }
-    let done = edit(ctx, |c| {
-        let prompt = c.custom_prompt.trim().to_string();
-        let id = match c.presets.iter().find(|p| p.prompt == prompt) {
-            Some(p) => p.id.clone(),
-            None => {
-                let name = presets::free_name(&c.presets, "My prompt");
-                presets::add(&mut c.presets, &name, &prompt, Kind::Clean)?
-            }
-        };
-        c.preset = id;
-        c.custom_prompt.clear();
-        Ok(())
-    });
-    if let Err(e) = done {
-        log::warn!("refinement: custom prompt not migrated: {e}");
+/// Store what `Config::migrate` made of older settings (the old presets as the
+/// user's own, the old custom prompt). Once: afterwards the file is up to date.
+fn migrate(ctx: &ModuleContext) {
+    let stored: Config = ctx.settings.get().module_config(NAME);
+    if config(ctx) != stored {
+        if let Err(e) = edit(ctx, |_| Ok(())) {
+            log::warn!("refinement: settings not migrated: {e}");
+        }
     }
 }
 
@@ -243,7 +232,7 @@ impl Module for Refinement {
 
     fn init(&self, ctx: &ModuleContext) -> Result<(), String> {
         // `update_settings` lets go of the write lock before it starts modules.
-        migrate_legacy(ctx);
+        migrate(ctx);
         let cfg = config(ctx);
         refresh_deadline(&cfg);
         // Missing runtime or model: say it now, once, instead of at the first dictation.
@@ -339,11 +328,7 @@ impl Module for Refinement {
     /// The active preset and its kind, e.g. "Summary (rewrite)".
     fn stage_detail(&self, ctx: &ModuleContext) -> Option<String> {
         let p = config(ctx).active();
-        let kind = match p.kind {
-            presets::Kind::Clean => "clean",
-            presets::Kind::Rewrite => "rewrite",
-        };
-        Some(format!("{} ({kind})", p.name))
+        Some(format!("{} ({})", p.name, kind_word(p.kind)))
     }
 
     fn model(&self, ctx: &ModuleContext) -> Option<String> {
@@ -382,6 +367,31 @@ impl Module for Refinement {
                     presets::find(&c.presets, id).ok_or("This preset is gone.")?;
                     c.preset = id.into();
                     Ok(Value::Null)
+                })
+            }
+            // A new own preset, made active; blanks take a name and the Minimal prompt.
+            "create" => {
+                let kind = match args.get("kind") {
+                    None | Some(Value::Null) => Kind::Clean,
+                    Some(k) => serde_json::from_value(k.clone())
+                        .map_err(|_| "The kind is 'clean' or 'rewrite'.")?,
+                };
+                let blank = |k: &str, d: &'static str| {
+                    text(k)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or(d)
+                };
+                edit(ctx, |c| {
+                    let name = presets::free_name(&c.presets, blank("name", "New preset"));
+                    let new = presets::add(
+                        &mut c.presets,
+                        &name,
+                        blank("prompt", presets::PROMPT_MINIMAL),
+                        kind,
+                    )?;
+                    c.preset = new.clone();
+                    Ok(json!({ "id": new }))
                 })
             }
             // A copy of any preset (built-in too) as the user's own, made active.
@@ -475,6 +485,29 @@ impl Module for Refinement {
 
     /// What this module would use, so the updater sees a runtime or model
     /// that is already here (env, settings or dev default) and downloads nothing.
+    /// A changed runtime folder must hold `llama-server.exe`, a changed model must be a `.gguf`.
+    fn check_settings(&self, before: &Value, after: &Value) -> Result<(), (String, String)> {
+        let changed = |k: &str| {
+            let v = |x: &Value| {
+                x.get(k)
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+            };
+            let new = v(after).filter(|s| !s.is_empty());
+            (new != v(before).filter(|s| !s.is_empty()))
+                .then_some(new)
+                .flatten()
+        };
+        let field = |k: &str, r: Result<(), String>| r.map_err(|m| (k.to_string(), m));
+        if let Some(d) = changed("server_dir") {
+            field("server_dir", check_folder(&d, Some("llama-server.exe")))?;
+        }
+        if let Some(m) = changed("model_path") {
+            field("model_path", check_file(&m, &["gguf"]))?;
+        }
+        Ok(())
+    }
+
     fn resolve_path(&self, ctx: &ModuleContext, key: &str) -> Option<std::path::PathBuf> {
         let p = config::resolve_paths(&config(ctx));
         match key {
@@ -724,20 +757,41 @@ mod tests {
         n
     }
 
+    fn preset(c: &ModuleContext, id: &str) -> Option<presets::Preset> {
+        stored(c).presets.into_iter().find(|p| p.id == id)
+    }
+
     #[test]
-    fn state_lists_the_built_in_presets_with_kind_and_hint() {
+    fn state_lists_two_built_in_presets_and_the_old_ones_as_the_users() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let c = ctx(json!({}));
         let v = Refinement.command(&c, "state", Value::Null).unwrap();
         assert_eq!(v["active"], "minimal");
         let list = v["presets"].as_array().unwrap();
-        assert_eq!(list.len(), presets::BUILTIN.len());
-        assert_eq!(list[0]["id"], "minimal");
-        assert_eq!(list[0]["kind"], "clean");
-        assert_eq!(list[0]["origin"], "built_in");
-        let summary = list.iter().find(|p| p["id"] == "summary").unwrap();
-        assert_eq!(summary["kind"], "rewrite");
-        assert!(summary["hint"].as_str().unwrap().ends_with('.'));
+        let ids: Vec<_> = list.iter().map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(
+            ids,
+            [
+                "minimal",
+                "copy_words",
+                "wording",
+                "summary",
+                "action_items",
+                "technical_specs",
+                "llm_prompt"
+            ]
+        );
+        let kind_origin = |p: &Value| {
+            (
+                p["kind"].as_str().unwrap().to_string(),
+                p["origin"].as_str().unwrap().to_string(),
+            )
+        };
+        assert_eq!(kind_origin(&list[0]), ("clean".into(), "built_in".into()));
+        assert!(list[0]["hint"].as_str().unwrap().ends_with('.'));
+        let summary = &list[3];
+        assert_eq!(kind_origin(summary), ("rewrite".into(), "user".into()));
+        assert!(summary["hint"].is_null());
         assert!(summary["prompt"]
             .as_str()
             .unwrap()
@@ -747,29 +801,164 @@ mod tests {
     }
 
     #[test]
-    fn presets_are_created_changed_selected_and_deleted() {
+    fn the_old_presets_become_the_users_own_once_and_a_deleted_one_stays_deleted() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // Settings of 0.2: the active preset was a built-in one that is not any more.
+        let c = ctx(json!({"preset": "action_items"}));
+        let active = stored(&c).active();
+        assert_eq!(
+            (active.name.as_str(), active.kind, active.origin),
+            (
+                "Action items",
+                presets::Kind::Rewrite,
+                presets::Origin::User
+            )
+        );
+        assert!(c.settings.get().modules[NAME]
+            .get("legacy_seeded")
+            .is_none());
+        // Starting the module stores the migration once.
+        let changes = subscribe_changes(&c);
+        let _r = registry(&c);
+        let m = c.settings.get().modules[NAME].clone();
+        assert_eq!(m["legacy_seeded"], true);
+        assert_eq!(m["presets"].as_array().unwrap().len(), 5);
+        assert_eq!(m["preset"], "action_items", "still active");
+        assert_eq!(changes.load(O::SeqCst), 1);
+        migrate(&c);
+        assert_eq!(
+            changes.load(O::SeqCst),
+            1,
+            "a second start finds nothing to do"
+        );
+
+        // editable, kind changeable, deletable; deleting the active one falls back to minimal
+        let call = |m: &str, a: Value| Refinement.command(&c, m, a);
+        call(
+            "update",
+            json!({"id": "wording", "name": "Polish", "kind": "rewrite"}),
+        )
+        .unwrap();
+        assert_eq!(
+            preset(&c, "wording").map(|p| (p.name, p.kind)),
+            Some(("Polish".into(), presets::Kind::Rewrite))
+        );
+        call("delete", json!({"id": "action_items"})).unwrap();
+        assert_eq!(stored(&c).preset, "minimal");
+        // "restart": the same settings, a new module start; the deleted one stays gone
+        let _r = registry(&c);
+        migrate(&c);
+        assert!(preset(&c, "action_items").is_none());
+        assert_eq!(stored(&c).presets.len(), 4);
+        // the built-in ones stay built in
+        assert!(call("delete", json!({"id": "copy_words"})).is_err());
+    }
+
+    #[test]
+    fn create_makes_an_own_preset_the_active_one() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let c = ctx(json!({"legacy_seeded": true}));
+        let call = |a: Value| Refinement.command(&c, "create", a);
+        let v =
+            call(json!({"name": "Mail", "prompt": "Make it a mail.", "kind": "rewrite"})).unwrap();
+        assert_eq!(v["id"], "user-1");
+        let p = preset(&c, "user-1").unwrap();
+        assert_eq!(
+            (p.name.as_str(), p.prompt.as_str(), p.kind, p.origin),
+            (
+                "Mail",
+                "Make it a mail.",
+                presets::Kind::Rewrite,
+                presets::Origin::User
+            )
+        );
+        assert_eq!(stored(&c).preset, "user-1");
+        assert_eq!(
+            stored(&c).active_deadline_ms(),
+            stored(&c).rewrite_deadline_ms()
+        );
+        // blanks: a free name, the Minimal prompt, clean
+        assert_eq!(call(json!({})).unwrap()["id"], "user-2");
+        let p = preset(&c, "user-2").unwrap();
+        assert_eq!(
+            (p.name.as_str(), p.prompt.as_str(), p.kind),
+            ("New preset", presets::PROMPT_MINIMAL, presets::Kind::Clean)
+        );
+        assert_eq!(call(json!({"name": "  "})).unwrap()["id"], "user-3");
+        assert_eq!(preset(&c, "user-3").unwrap().name, "New preset (2)");
+        // a taken name gets a number, like a copy
+        assert_eq!(call(json!({"name": "mail"})).unwrap()["id"], "user-4");
+        assert_eq!(preset(&c, "user-4").unwrap().name, "mail (2)");
+        // refused: a bad kind, a name that is too long; nothing changes
+        let before = stored(&c);
+        for a in [
+            json!({"name": "x", "kind": "loud"}),
+            json!({"name": "n".repeat(49)}),
+        ] {
+            assert!(call(a.clone()).is_err(), "{a}");
+        }
+        assert_eq!(stored(&c), before);
+    }
+
+    #[test]
+    fn changing_the_kind_changes_the_guard_and_the_deadline() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let c = ctx(json!({"deadline_ms": 900, "rewrite_deadline_ms": 4000, "preset": "summary"}));
+        let call = |m: &str, a: Value| Refinement.command(&c, m, a).unwrap();
+        let until = || Instant::now() + Duration::from_secs(3);
+        let summary = "- Update nächste Woche";
+        let (conn, _) = fake_server(Duration::ZERO, summary);
+        set_override(Some(conn));
+        let _r = registry(&c);
+        assert_eq!(Refinement.text_stage().unwrap().as_millis(), 4000);
+        assert_eq!(
+            run(&c, &config(&c), TEXT, until()).unwrap(),
+            Outcome::Accepted(summary.into())
+        );
+        // the same preset as a clean one: the same answer is discarded, the stage waits less
+        call("update", json!({"id": "summary", "kind": "clean"}));
+        assert_eq!(Refinement.text_stage().unwrap().as_millis(), 900);
+        assert!(matches!(
+            run(&c, &config(&c), TEXT, until()).unwrap(),
+            Outcome::Rejected { .. }
+        ));
+        call("update", json!({"id": "summary", "kind": "rewrite"}));
+        assert_eq!(Refinement.text_stage().unwrap().as_millis(), 4000);
+        set_override(None);
+    }
+
+    #[test]
+    fn presets_are_copied_changed_selected_and_deleted() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let c = ctx(json!({}));
         let changes = subscribe_changes(&c);
         let call = |m: &str, a: Value| Refinement.command(&c, m, a);
 
-        // a copy of a built-in one: the user's own, same kind, active at once
+        // a copy of one of the old presets: the user's own, same kind, active at once
         let v = call("duplicate", json!({"id": "summary"})).unwrap();
         assert_eq!(v["id"], "user-1");
         let cfg = stored(&c);
         assert_eq!(cfg.preset, "user-1");
-        assert_eq!(cfg.presets[0].name, "Summary (copy)");
-        assert_eq!(cfg.presets[0].kind, presets::Kind::Rewrite);
-        assert_eq!(cfg.presets[0].origin, presets::Origin::User);
+        let p = preset(&c, "user-1").unwrap();
         assert_eq!(
-            cfg.presets[0].prompt,
-            presets::builtin("summary").unwrap().prompt
+            (p.name.as_str(), p.kind, p.origin),
+            (
+                "Summary (copy)",
+                presets::Kind::Rewrite,
+                presets::Origin::User
+            )
         );
+        assert_eq!(p.prompt, preset(&c, "summary").unwrap().prompt);
         assert_eq!(cfg.active_deadline_ms(), cfg.rewrite_deadline_ms());
         assert_eq!(changes.load(O::SeqCst), 1, "the window is told");
-        // a second copy gets a free name
+        // a second copy gets a free name; a built-in one can be copied too
         call("duplicate", json!({"id": "summary"})).unwrap();
-        assert_eq!(stored(&c).presets[1].name, "Summary (copy) (2)");
+        assert_eq!(preset(&c, "user-2").unwrap().name, "Summary (copy) (2)");
+        call("duplicate", json!({"id": "copy_words"})).unwrap();
+        assert_eq!(
+            preset(&c, "user-3").unwrap().prompt,
+            presets::PROMPT_COPY_WORDS
+        );
 
         // rename, edit the prompt, change the kind
         call(
@@ -777,14 +966,14 @@ mod tests {
             json!({"id": "user-1", "name": "Short notes", "prompt": "Make three bullets.", "kind": "clean"}),
         )
         .unwrap();
-        let p = stored(&c).presets[0].clone();
+        let p = preset(&c, "user-1").unwrap();
         assert_eq!(
             (p.name.as_str(), p.prompt.as_str(), p.kind),
             ("Short notes", "Make three bullets.", presets::Kind::Clean)
         );
         assert_eq!(
             stored(&c).active().id,
-            "user-2",
+            "user-3",
             "the last copy is the active one"
         );
         call("select", json!({"id": "user-1"})).unwrap();
@@ -799,11 +988,11 @@ mod tests {
                 json!({"id": "user-1", "name": "summary (COPY) (2)"}),
             ),
             ("update", json!({"id": "user-1", "kind": "loud"})),
-            ("update", json!({"id": "summary", "name": "x"})),
+            ("update", json!({"id": "minimal", "name": "x"})),
             ("update", json!({"id": "nope", "name": "x"})),
             ("update", json!({"name": "x"})),
             ("select", json!({"id": "nope"})),
-            ("delete", json!({"id": "summary"})),
+            ("delete", json!({"id": "copy_words"})),
             ("delete", json!({"id": "nope"})),
             ("duplicate", json!({"id": "nope"})),
         ] {
@@ -817,19 +1006,19 @@ mod tests {
         call("select", json!({"id": "user-1"})).unwrap();
         call("delete", json!({"id": "user-1"})).unwrap();
         let cfg = stored(&c);
-        assert_eq!((cfg.preset.as_str(), cfg.presets.len()), ("minimal", 1));
+        assert_eq!((cfg.preset.as_str(), cfg.presets.len()), ("minimal", 5 + 2));
         // the choice and the list are in the settings, the switch was not touched
         let m = &c.settings.get().modules[NAME];
         assert_eq!(m["enabled"], true);
         assert_eq!(m["preset"], "minimal");
-        assert_eq!(m["presets"].as_array().unwrap().len(), 1);
+        assert_eq!(m["presets"].as_array().unwrap().len(), 7);
     }
 
     #[test]
     fn the_old_custom_prompt_becomes_a_clean_preset_and_stays_active() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let c = ctx(
-            json!({"custom_prompt": "  Make it formal and keep every name.  ", "preset": "summary"}),
+            json!({"custom_prompt": "  Make it formal and keep every name.  ", "preset": "summary", "legacy_seeded": true}),
         );
         let before = stored(&c).active();
         assert_eq!(before.prompt, "Make it formal and keep every name.");
@@ -839,7 +1028,7 @@ mod tests {
             "it was always checked like a clean one"
         );
 
-        // Starting the module does it (init), the way `Registry::sync` calls it.
+        // Starting the module stores it (init), the way `Registry::sync` calls it.
         let _r = registry(&c);
         let cfg = stored(&c);
         assert_eq!(cfg.custom_prompt, "");
@@ -860,13 +1049,15 @@ mod tests {
         assert_eq!(m["custom_prompt"], "", "stored, not only in memory");
 
         // done once: nothing doubles
-        migrate_legacy(&c);
+        migrate(&c);
         assert_eq!(stored(&c).presets.len(), 1);
 
         // the same text is already a preset: that one is used
-        let c = ctx(json!({"custom_prompt": "Be brief.", "presets": [
-            {"id": "user-7", "name": "Brief", "prompt": "Be brief.", "kind": "rewrite", "origin": "user"}]}));
-        migrate_legacy(&c);
+        let c = ctx(
+            json!({"legacy_seeded": true, "custom_prompt": "Be brief.", "presets": [
+            {"id": "user-7", "name": "Brief", "prompt": "Be brief.", "kind": "rewrite", "origin": "user"}]}),
+        );
+        migrate(&c);
         let cfg = stored(&c);
         assert_eq!((cfg.presets.len(), cfg.preset.as_str()), (1, "user-7"));
         assert_eq!(
@@ -1120,7 +1311,7 @@ mod tests {
     #[test]
     fn import_takes_the_old_presets_once_and_reports_counts() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let c = ctx(json!({"preset": "copy_words"}));
+        let c = ctx(json!({"preset": "copy_words", "legacy_seeded": true}));
         let file = import::tests::write("command", &import::tests::old_file());
         let call = |a: Value| Refinement.command(&c, "import", a);
 
@@ -1196,6 +1387,59 @@ mod tests {
             .unwrap()
             .starts_with("Result would be discarded:"));
         set_override(None);
+    }
+
+    #[test]
+    fn changed_runtime_and_model_paths_must_fit() {
+        let dir = std::env::temp_dir().join(format!("tfl-refine-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (exe, model, text) = (
+            dir.join("llama-server.exe"),
+            dir.join("m.gguf"),
+            dir.join("m.bin"),
+        );
+        for f in [&exe, &model, &text] {
+            std::fs::write(f, "x").unwrap();
+        }
+        let check = |before: Value, after: Value| Refinement.check_settings(&before, &after);
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        // good values, and nothing set at all
+        check(
+            Value::Null,
+            json!({"server_dir": s(&dir), "model_path": s(&model)}),
+        )
+        .unwrap();
+        check(
+            json!({"server_dir": "Z:gone"}),
+            json!({"server_dir": null, "model_path": ""}),
+        )
+        .unwrap();
+        // a folder without the runtime, a file that is not a model, a folder that is not there
+        let (field, msg) =
+            check(Value::Null, json!({"server_dir": s(&std::env::temp_dir())})).unwrap_err();
+        assert_eq!(
+            (field.as_str(), msg.as_str()),
+            ("server_dir", "This folder has no llama-server.exe.")
+        );
+        let (field, msg) = check(Value::Null, json!({"model_path": s(&text)})).unwrap_err();
+        assert_eq!(
+            (field.as_str(), msg.as_str()),
+            ("model_path", "Choose a .gguf file.")
+        );
+        assert_eq!(
+            check(Value::Null, json!({"server_dir": "Z:gone"}))
+                .unwrap_err()
+                .0,
+            "server_dir"
+        );
+        // only a change is checked: a path that went away does not block saving the rest
+        let gone = json!({"server_dir": "Z:gone", "model_path": "Z:gone.gguf"});
+        check(
+            gone.clone(),
+            json!({"server_dir": "Z:gone", "model_path": "Z:gone.gguf", "preset": "minimal"}),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

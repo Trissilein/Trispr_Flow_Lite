@@ -25,15 +25,6 @@ use std::path::{Path, PathBuf};
 /// What the old app puts into `custom_prompt` while it is empty.
 const OLD_DEFAULT_CUSTOM: &str = "Refine this voice transcription: fix punctuation, capitalization, and obvious errors. Keep the original meaning. Output only the refined text.";
 
-/// The old app's built-in presets: only these can have an override.
-const OLD_BUILTIN: [&str; 5] = [
-    "wording",
-    "summary",
-    "technical_specs",
-    "action_items",
-    "llm_prompt",
-];
-
 /// The old app's settings file, when one exists. Asked at run time: a tool
 /// process sees a virtualised AppData, the app sees the real one.
 pub fn old_path() -> Option<PathBuf> {
@@ -130,12 +121,11 @@ pub fn read(path: &Path) -> Result<Old, String> {
         .flatten()
         .filter_map(|(k, v)| {
             let (k, prompt) = (k.trim().to_lowercase(), v.as_str()?.trim());
-            (OLD_BUILTIN.contains(&k.as_str()) && !prompt.is_empty())
-                .then(|| (k, prompt.to_string()))
+            (presets::legacy(&k).is_some() && !prompt.is_empty()).then(|| (k, prompt.to_string()))
         })
         .collect();
     // The file's key order is not guaranteed; the list here must not depend on it.
-    overrides.sort_by_key(|(k, _)| OLD_BUILTIN.iter().position(|b| *b == k.as_str()));
+    overrides.sort_by_key(|(k, _)| presets::LEGACY.iter().position(|l| l.id == k));
     let custom =
         Some(text(ai, "custom_prompt")).filter(|c| !c.is_empty() && c != OLD_DEFAULT_CUSTOM);
     let active = Some(text(ai, "active_prompt_preset_id"))
@@ -213,7 +203,7 @@ pub fn merge(cfg: &mut Config, old: &Old) -> Result<Report, String> {
     }
     let mut edited = std::collections::HashMap::new();
     for (id, prompt) in &old.overrides {
-        let Some(b) = presets::builtin(id) else {
+        let Some(b) = presets::legacy(id) else {
             continue;
         };
         if prompt == presets::factory_text(b) {
@@ -244,12 +234,16 @@ pub fn merge(cfg: &mut Config, old: &Old) -> Result<Report, String> {
     let active = match old.active.strip_prefix("user:") {
         Some(id) => user.get(slug(id).as_str()).cloned(),
         None if old.active == "custom" => custom,
-        None if OLD_BUILTIN.contains(&old.active.as_str()) => Some(
-            edited
-                .get(old.active.as_str())
-                .cloned()
-                .unwrap_or_else(|| old.active.clone()),
-        ),
+        // The old app's own preset: ours has the same id (put back when deleted).
+        None if presets::legacy(&old.active).is_some() => {
+            presets::seed(&mut cfg.presets, Some(&old.active));
+            Some(
+                edited
+                    .get(old.active.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| old.active.clone()),
+            )
+        }
         None => None,
     };
     if let Some(p) = active.and_then(|id| presets::find(&cfg.presets, &id)) {
@@ -363,9 +357,11 @@ pub mod tests {
     fn imports_everything_as_rewrite_and_names_the_overrides() {
         let p = write("merge", &old_file());
         let mut cfg = Config::default();
+        presets::seed(&mut cfg.presets, None);
         let r = merge(&mut cfg, &read(&p).unwrap()).unwrap();
         // 2 user presets + 3 overrides; the custom prompt is the active user preset's text
         assert_eq!((r.added, r.present, r.skipped), (5, 1, 0));
+        cfg.presets.drain(..5); // the old app's own, here already
         assert!(cfg
             .presets
             .iter()
@@ -379,11 +375,6 @@ pub mod tests {
                 "Summary (edited in Trispr Flow)",
                 "LLM prompt (edited in Trispr Flow)"
             ]
-        );
-        // the built-in presets are untouched
-        assert_eq!(
-            presets::find(&cfg.presets, "summary").unwrap().prompt,
-            presets::builtin("summary").unwrap().prompt
         );
         // the language line goes to an override, not to a user preset or llm_prompt
         let by_id = |id: &str| presets::find(&cfg.presets, id).unwrap().prompt;
@@ -500,13 +491,18 @@ pub mod tests {
             cfg.preset, "wording",
             "the old app's built-in choice still carries over"
         );
+        assert_eq!(
+            cfg.presets[0].id, "wording",
+            "as the user's own, put back when it was deleted"
+        );
+        assert_eq!(cfg.presets[0].origin, Origin::User);
         let _ = std::fs::remove_file(p);
     }
 
     #[test]
     fn unchanged_overrides_and_overlong_prompts_are_not_imported() {
         let mut v = old_file();
-        let factory = presets::factory_text(presets::builtin("summary").unwrap()).to_string();
+        let factory = presets::factory_text(presets::legacy("summary").unwrap()).to_string();
         v["ai_fallback"]["prompt_preset_overrides"] = json!({ "summary": factory });
         v["ai_fallback"]["prompt_presets"] = json!([{ "id": "huge", "name": "Huge", "prompt": "x".repeat(presets::MAX_PROMPT_CHARS + 1) }]);
         v["ai_fallback"]["custom_prompt"] = json!("");

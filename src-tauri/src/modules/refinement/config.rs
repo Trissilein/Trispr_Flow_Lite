@@ -35,10 +35,12 @@ pub struct Config {
     pub preset: String,
     /// The user's own and the imported presets.
     pub presets: Vec<Preset>,
-    /// Before the presets could be edited this replaced the preset. It is
-    /// turned into a preset when the module starts (`migrate_legacy`), and
-    /// until then it still applies, as a clean one.
+    /// Before the presets could be edited this replaced the preset; `migrate`
+    /// turns it into a preset and empties it.
     pub custom_prompt: String,
+    /// The old app's five presets were put into `presets` (`presets::seed`);
+    /// from then on a deleted one stays deleted.
+    pub legacy_seeded: bool,
     /// Time a clean preset may take before the raw text is pasted.
     ///
     /// 2.5 s: a warm Qwen3.5-4B answers a 50 word dictation in well under a
@@ -57,6 +59,7 @@ impl Default for Config {
             preset: presets::DEFAULT_ID.into(),
             presets: Vec::new(),
             custom_prompt: String::new(),
+            legacy_seeded: false,
             deadline_ms: 2500,
             rewrite_deadline_ms: 6000,
         }
@@ -73,18 +76,32 @@ impl Config {
             .clamp(MIN_DEADLINE_MS, MAX_DEADLINE_MS)
     }
 
+    /// Bring settings of an older version up to date: the old app's presets
+    /// become the user's own (once), and the old single custom prompt becomes a
+    /// clean preset of its own and the active one, so nothing changes for the
+    /// user. Pure: `mod.rs` stores the result when it differs from the file.
+    pub fn migrate(&mut self) {
+        if !self.legacy_seeded {
+            presets::seed(&mut self.presets, None);
+            self.legacy_seeded = true;
+        }
+        let prompt = std::mem::take(&mut self.custom_prompt).trim().to_string();
+        if prompt.is_empty() {
+            return;
+        }
+        self.preset = match self.presets.iter().find(|p| p.prompt == prompt) {
+            Some(p) => p.id.clone(),
+            None => {
+                let name = presets::free_name(&self.presets, "My prompt");
+                // Only fails when the list is full: then the prompt is let go.
+                presets::add(&mut self.presets, &name, &prompt, Kind::Clean)
+                    .unwrap_or_else(|_| self.preset.clone())
+            }
+        };
+    }
+
     /// The preset that runs now.
     pub fn active(&self) -> Preset {
-        let custom = self.custom_prompt.trim();
-        if !custom.is_empty() {
-            return Preset {
-                id: "custom".into(),
-                name: "Custom prompt".into(),
-                prompt: custom.into(),
-                kind: Kind::Clean,
-                origin: presets::Origin::User,
-            };
-        }
         presets::find(&self.presets, &self.preset)
             .or_else(|| presets::find(&self.presets, presets::DEFAULT_ID))
             .expect("the default preset is built in")
@@ -179,17 +196,25 @@ mod tests {
         // a deleted preset falls back to the default instead of failing
         c.preset = "gone".into();
         assert_eq!(c.active().id, "minimal");
-        // the old custom prompt still applies until it is migrated, as a clean one
+        // the old custom prompt becomes a clean preset of its own
         c.custom_prompt = "  Make it formal.  ".into();
+        c.migrate();
         assert_eq!(c.active().prompt, "Make it formal.");
         assert_eq!(c.active().kind, Kind::Clean);
-        c.custom_prompt = "   ".into();
-        assert_eq!(c.active().id, "minimal");
+        assert!(c.custom_prompt.is_empty() && c.legacy_seeded);
+        // the old app's presets are the user's own now: "summary" still resolves
+        c.preset = "summary".into();
+        assert_eq!(c.active().origin, presets::Origin::User);
+        // migrating twice changes nothing
+        let once = c.clone();
+        c.migrate();
+        assert_eq!(c, once);
     }
 
     #[test]
     fn the_deadline_follows_the_kind_and_is_clamped() {
         let mut c = Config::default();
+        c.migrate();
         assert_eq!(c.active_deadline_ms(), 2500);
         c.preset = "summary".into();
         assert_eq!(c.active_deadline_ms(), c.rewrite_deadline_ms());
