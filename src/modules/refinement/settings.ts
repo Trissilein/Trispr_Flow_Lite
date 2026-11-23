@@ -1,10 +1,13 @@
-// Settings section of the refinement module. The host draws the title and the
-// on/off switch; this adds the preset list, the editor, the import from the
-// old app, the status and the test. Markup uses the settings page's classes
-// (row, mode, text, select, btn, pathfield); refinement.css adds a few lines.
+// Refinement in the settings window. The host draws the title and the switch; this adds the preset list
+// ("Active: <name>" on top, the list at full height up to 7 entries, then it scrolls with the active one in
+// view; on hover or focus each row shows its actions: Edit and Delete for own presets, Copy for built-in
+// ones), "New preset", the editor (only for own presets), the active prompt to read, and closed folds for the
+// import from the old app and the files. Then the status and the sample test.
 import type { FrontendModule } from "../index";
 import { moduleCall, onAppEvent, pickFile, pickFolder, updateSettings } from "../../core/ipc";
-import { changedWords } from "./diff";
+import { row } from "../../settings/controls";
+import { diffTags, wordDiff } from "../../ui/diff";
+import { button, errText, fold, h } from "../../ui/dom";
 import "./refinement.css";
 
 type Kind = "clean" | "rewrite";
@@ -56,319 +59,221 @@ const STATUS_TEXT: Record<Status["state"], string> = {
   error: "Error",
 };
 
-const KIND_LABEL: Record<Kind, string> = { clean: "Clean", rewrite: "Rewrite" };
+const KIND_HINT: Record<Kind, string> = {
+  clean: "Checked against what you said; a translation or rewrite is thrown away.",
+  rewrite: "May change anything; only checked for empty or runaway answers.",
+};
 
-const EXPLAIN = "Clean presets are checked against what you said; rewrite presets may change it all.";
+/** Clean is the normal case and gets no tag; rewrite gets a neutral one. */
+const kindTag = (p: Preset): HTMLElement | null => (p.kind === "rewrite" ? h("span", { class: "tag", title: KIND_HINT.rewrite }, "Rewrite") : null);
 
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  props: Partial<HTMLElementTagNameMap[K]> & { class?: string } = {},
-  ...kids: (Node | string)[]
-): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  const { class: cls, ...rest } = props;
-  if (cls) node.className = cls;
-  Object.assign(node, rest);
-  node.append(...kids);
-  return node;
-}
-
-const message = (e: unknown): string =>
-  typeof e === "string" ? e : ((e as { message?: string } | null)?.message ?? "Something went wrong.");
-
-const label = (name: string, hint: string): HTMLElement =>
-  el("div", { class: "row-text" }, el("p", { class: "label" }, name), el("p", { class: "hint" }, hint));
-
-/** Row whose content takes the full width under its text. */
-const block = (name: string, hint: string, ...kids: HTMLElement[]): HTMLElement => el("div", { class: "row stack rf" }, label(name, hint), ...kids);
-
-/** A closed section: one line (title and a short hint) until it is opened. */
-function more(title: string, hint: string, ...kids: HTMLElement[]) {
-  const t = el("span", { class: "label" }, title);
-  const h = el("span", { class: "hint" }, hint);
-  const d = el("details", { class: "row stack rf rf-more" }, el("summary", {}, t, h), el("div", { class: "rf-body" }, ...kids));
-  return { el: d, title: t, hint: h };
-}
-
-const button = (text: string, extra = "btn sub"): HTMLButtonElement => el("button", { type: "button", class: extra }, text);
-
-/** Button label that says "Saved" for a moment after the action worked. */
-function flash(b: HTMLButtonElement, done: string): void {
-  const was = b.dataset.label ?? b.textContent ?? "";
-  b.dataset.label = was;
-  b.textContent = done;
-  b.dataset.flash = "";
-  setTimeout(() => {
-    b.textContent = was;
-    delete b.dataset.flash;
-  }, 1500);
+/** A path field that saves on Enter or its Save button (inside the field), with Browse. */
+function fileBox(key: "server_dir" | "model_path", name: string, pick: () => Promise<string | null>) {
+  const input = h("input", { type: "text", class: "text", placeholder: "Default", "aria-label": name, spellcheck: false, autocomplete: "off" });
+  const ok = h("button", { type: "button", class: "btn sub sm", "aria-label": `Save ${name}` }, "Save");
+  const err = h("p", { class: "err", role: "alert", hidden: true });
+  let stored = "";
+  let edited = false;
+  let saved = false;
+  const paint = (): void => {
+    const dirty = input.value.trim() !== stored;
+    ok.dataset.state = saved ? "saved" : dirty ? "dirty" : "idle";
+    ok.textContent = saved ? "Saved" : "Save";
+    ok.disabled = !dirty && !saved;
+  };
+  const commit = async (value: string): Promise<void> => {
+    const v = value.trim();
+    if (v === stored) return;
+    try {
+      await updateSettings({ modules: { refinement: { [key]: v || null } } });
+    } catch (e) {
+      return void ((err.textContent = errText(e)), (err.hidden = false));
+    }
+    (err.hidden = true), (stored = v), (edited = false), (saved = true);
+    paint();
+    setTimeout(() => ((saved = false), paint()), 1500);
+  };
+  input.addEventListener("input", () => ((edited = true), paint()));
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") void commit(input.value);
+    else if (e.key === "Escape" && edited) ((edited = false), (input.value = stored), paint());
+  });
+  ok.addEventListener("click", () => void commit(input.value));
+  const browse = button("Browse…", () => pick().then((p) => (p ? ((input.value = p), commit(p)) : undefined)));
+  return {
+    el: h("div", { class: "row stack" }, h("p", { class: "label" }, name), h("div", { class: "pathfield" }, h("div", { class: "path-in" }, input, ok), browse), err),
+    set(v: string | null): void {
+      stored = v ?? "";
+      if (!edited) input.value = stored;
+      paint();
+    },
+  };
 }
 
 async function mountSettings(host: HTMLElement): Promise<void> {
   const call = <T,>(method: string, args: unknown = null) => moduleCall<T>("refinement", method, args);
-
-  // ---- status ----
-  // The status is the hint line of the "Try it" row: one row less.
-  const status = el("p", { class: "hint" });
-  const paintStatus = (s: Status): void => {
-    status.textContent = s.state === "error" ? `Error: ${s.error ?? "unknown"}` : STATUS_TEXT[s.state];
-    status.classList.toggle("bad", s.state === "error");
-  };
+  let state: State | undefined;
+  /** The own preset in the editor, or null when the editor is closed. */
+  let editing: string | null = null;
 
   // ---- list ----
-  const list = el("div", { class: "modes rf-list", role: "radiogroup", ariaLabel: "Preset" });
-  let listKey = "";
-  const paintList = (s: State): void => {
-    const key = JSON.stringify(s.presets.map((p) => [p.id, p.name, p.kind, p.origin, p.hint, p.hint ? "" : p.prompt.slice(0, 120)]));
-    if (key !== listKey) {
-      const hadFocus = list.contains(document.activeElement);
-      listKey = key;
-      list.replaceChildren(
-        ...s.presets.map((p) => {
-          const radio = el("input", { type: "radio", name: "rf-preset", value: p.id });
-          radio.addEventListener("change", () => void act(() => call("select", { id: p.id })));
-          const tags = [el("span", { class: "rf-tag", title: p.kind === "clean" ? "Result is checked against what you said" : "Result may differ from what you said" }, KIND_LABEL[p.kind])];
-          tags[0].dataset.kind = p.kind;
-          if (p.origin === "imported") tags.push(el("span", { class: "rf-tag" }, "Imported"));
-          return el(
-            "label",
-            { class: "mode" },
-            radio,
-            el("span", { class: "mode-title" }, p.name, ...tags),
-            el("span", { class: "hint", title: p.hint ?? p.prompt }, p.hint ?? p.prompt.replace(/\s+/g, " ")),
-          );
-        }),
-      );
-      if (hadFocus) list.querySelector<HTMLInputElement>("input:checked")?.focus();
-    }
-    list.querySelectorAll<HTMLInputElement>("input").forEach((r) => (r.checked = r.value === s.active));
-    // The list scrolls by itself from 7 entries on: keep the chosen one in view.
-    const row = list.querySelector<HTMLElement>(".mode:has(:checked)");
-    if (row && (row.offsetTop < list.scrollTop || row.offsetTop + row.offsetHeight > list.scrollTop + list.clientHeight)) list.scrollTop = row.offsetTop - 4;
-  };
+  const activeLine = h("p", { class: "label" });
+  const listErr = h("p", { class: "err", role: "alert", hidden: true });
+  const list = h("div", { class: "rf-list", role: "radiogroup", "aria-label": "Preset" });
+  const newBtn = button("New preset", () => run(async () => openEditor((await call<{ id: string }>("create", {})).id), listErr), "btn sub sm");
 
-  // ---- editor ----
-  const name = el("input", { type: "text", class: "text", ariaLabel: "Preset name", spellcheck: false, maxLength: 48 });
-  const kind = el("select", { class: "select", ariaLabel: "Kind of preset" });
-  kind.append(el("option", { value: "clean" }, "Clean: keeps what you said"), el("option", { value: "rewrite" }, "Rewrite: may change anything"));
-  const prompt = el("textarea", { class: "text", ariaLabel: "Prompt", spellcheck: false, rows: 7 });
-  const save = button("Save", "btn");
-  const copy = button("Make a copy");
-  const del = button("Delete");
-  const editErr = el("p", { class: "err", role: "alert", hidden: true });
-  const builtinNote = el("p", { class: "hint" }, "Built-in presets cannot be changed. Make a copy to edit the prompt.");
-  const promptBox = more("Prompt", "", el("div", { class: "rf-edit" }, el("div", { class: "rf-bar" }, name, kind), prompt, builtinNote, editErr, el("div", { class: "rf-bar" }, save, copy, del)));
-  let loaded: Preset | undefined;
-  const differs = (p: Preset): boolean => name.value.trim() !== p.name || prompt.value.trim() !== p.prompt || kind.value !== p.kind;
-  const dirty = (): boolean => !!loaded && loaded.origin !== "built_in" && differs(loaded);
-  const paintSave = (): void => {
-    save.disabled = !dirty();
+  /** Delete asks in place: the first click arms it for 3 s, the second deletes. */
+  function deleteButton(p: Preset): HTMLButtonElement {
+    const b = h("button", { type: "button", class: "btn danger sm" }, "Delete");
+    let armed: ReturnType<typeof setTimeout> | undefined;
+    b.addEventListener("click", () => {
+      if (!armed) return void ((b.textContent = "Delete?"), (armed = setTimeout(() => ((armed = undefined), (b.textContent = "Delete")), 3000)));
+      clearTimeout(armed);
+      if (editing === p.id) editing = null;
+      void run(() => call("delete", { id: p.id }), listErr);
+    });
+    return b;
+  }
+
+  function paintList(s: State): void {
+    const hadFocus = list.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.id : undefined;
+    const active = s.presets.find((p) => p.id === s.active);
+    activeLine.replaceChildren(`Active: ${active?.name ?? "none"}`, " ", active ? (kindTag(active) ?? "") : "");
+    list.replaceChildren(
+      ...s.presets.map((p) => {
+        const radio = h("input", { type: "radio", name: "rf-preset", value: p.id, checked: p.id === s.active, "data-id": p.id });
+        radio.addEventListener("change", () => void run(() => call("select", { id: p.id }), listErr));
+        const own = p.origin !== "built_in";
+        const acts = own
+          ? [h("button", { type: "button", class: "btn sub sm", onclick: () => openEditor(p.id) }, "Edit"), deleteButton(p)]
+          : [button("Copy", () => run(async () => openEditor((await call<{ id: string }>("duplicate", { id: p.id })).id), listErr), "btn sub sm")];
+        const text = p.hint ?? p.prompt.replace(/\s+/g, " ");
+        return h(
+          "div",
+          { class: "rf-row", "data-on": p.id === s.active ? "1" : undefined },
+          h("label", {}, radio, h("span", { class: "rf-name" }, p.name), kindTag(p), !own && h("span", { class: "tag" }, "Built in"), h("span", { class: "hint", title: p.prompt }, text)),
+          h("span", { class: "rf-acts" }, ...acts),
+        );
+      }),
+    );
+    if (hadFocus) list.querySelector<HTMLInputElement>(`input[data-id="${hadFocus}"]`)?.focus();
+    scrollActive();
+  }
+  /** Past 7 entries the list scrolls: keep the active one in view, also when the section becomes visible. */
+  const scrollActive = (): void => {
+    const on = list.querySelector<HTMLElement>("[data-on]");
+    if (on && (on.offsetTop < list.scrollTop || on.offsetTop + on.offsetHeight > list.scrollTop + list.clientHeight)) list.scrollTop = on.offsetTop - list.clientHeight / 2;
   };
-  const load = (p: Preset): void => {
-    loaded = p;
-    const own = p.origin !== "built_in";
-    [name, kind, prompt].forEach((c) => ((c as HTMLInputElement).disabled = !own));
+  new ResizeObserver(scrollActive).observe(list);
+
+  // ---- editor (own presets only) and the active prompt to read ----
+  const name = h("input", { type: "text", class: "text", "aria-label": "Preset name", spellcheck: false, maxLength: 48 });
+  const kind = h("select", { class: "select", "aria-label": "Kind of preset" }, h("option", { value: "clean" }, "Clean"), h("option", { value: "rewrite" }, "Rewrite"));
+  const kindHint = h("p", { class: "hint" });
+  const prompt = h("textarea", { class: "text", "aria-label": "Prompt", spellcheck: false, rows: 7 });
+  const editErr = h("p", { class: "err", role: "alert", hidden: true });
+  const save = h("button", { type: "button", class: "btn" }, "Save");
+  const cancel = h("button", { type: "button", class: "btn sub" }, "Close");
+  const editor = h("div", { class: "pad rf-edit", hidden: true }, h("div", { class: "rf-bar" }, name, kind), kindHint, prompt, editErr, h("div", { class: "rf-bar" }, save, cancel));
+  const readPrompt = h("p", { class: "pad rf-prompt" });
+  const promptFold = fold({ key: "refinement.prompt", title: "Prompt", note: "What the active preset asks the model" }, readPrompt);
+
+  const loaded = (): Preset | undefined => state?.presets.find((p) => p.id === editing);
+  const paintSave = (): void => {
+    const p = loaded();
+    kindHint.textContent = KIND_HINT[kind.value as Kind];
+    save.disabled = !p || (name.value.trim() === p.name && prompt.value.trim() === p.prompt && kind.value === p.kind);
+  };
+  function openEditor(id: string | null): void {
+    editing = id;
+    const p = loaded();
+    editor.hidden = !p;
+    editErr.hidden = true;
+    if (!p) return;
     name.value = p.name;
     kind.value = p.kind;
     prompt.value = p.prompt;
-    save.hidden = del.hidden = !own;
-    copy.textContent = own ? "Make a copy" : "Make an editable copy";
-    builtinNote.hidden = own;
-    promptBox.title.textContent = own ? "Edit prompt" : "View prompt";
-    promptBox.hint.textContent = own ? p.name : `${p.name}, built in`;
-    editErr.hidden = true;
-    resetDelete();
     paintSave();
-  };
+    name.focus();
+  }
   [name, kind, prompt].forEach((c) => c.addEventListener("input", paintSave));
   save.addEventListener("click", () =>
-    void act(async () => {
-      if (!loaded) return;
-      await call("update", { id: loaded.id, name: name.value, prompt: prompt.value, kind: kind.value });
-      flash(save, "Saved");
+    void run(async () => {
+      await call("update", { id: editing, name: name.value, prompt: prompt.value, kind: kind.value });
+      editing = null;
+      editor.hidden = true;
     }, editErr),
   );
-  copy.addEventListener("click", () => void act(() => call("duplicate", { id: loaded?.id }), editErr));
-  // Deleting cannot be undone: the first click asks, the second deletes.
-  let armed: ReturnType<typeof setTimeout> | undefined;
-  function resetDelete(): void {
-    clearTimeout(armed);
-    armed = undefined;
-    del.textContent = "Delete";
-  }
-  del.addEventListener("click", () => {
-    if (!armed) {
-      del.textContent = "Click again to delete";
-      armed = setTimeout(resetDelete, 3000);
-      return;
-    }
-    resetDelete();
-    void act(() => call("delete", { id: loaded?.id }), editErr);
-  });
+  cancel.addEventListener("click", () => openEditor(null));
 
   // ---- import ----
-  const importPath = el("input", { type: "text", class: "text", placeholder: "Path to the Trispr Flow settings.json", ariaLabel: "Trispr Flow settings file", spellcheck: false, autocomplete: "off" });
-  const importOk = el("button", { type: "button", class: "path-ok" }, "Import");
-  const importBrowse = button("Browse…");
-  const importMsg = el("p", { class: "hint", hidden: true });
-  const importErr = el("p", { class: "err", role: "alert", hidden: true });
-  const paintImport = (done = false): void => {
-    importOk.dataset.state = done ? "saved" : importPath.value.trim() ? "dirty" : "idle";
-    importOk.textContent = done ? "Imported" : "Import";
-    importOk.disabled = !done && !importPath.value.trim();
-  };
-  const runImport = async (): Promise<void> => {
-    importErr.hidden = importMsg.hidden = true;
-    try {
+  const importPath = h("input", { type: "text", class: "text", placeholder: "Path to the Trispr Flow settings.json", "aria-label": "Trispr Flow settings file", spellcheck: false, autocomplete: "off" });
+  const importMsg = h("p", { class: "hint", role: "status" });
+  const runImport = (): Promise<void> =>
+    run(async () => {
       const r = await call<ImportResult>("import", { path: importPath.value.trim() || null });
       const already = r.present ? ` ${r.present} already here.` : "";
       const skipped = r.skipped ? ` ${r.skipped} skipped: prompt too long.` : "";
-      const active = r.active ? ` Active preset: ${r.active}.` : "";
-      importMsg.textContent = `Imported ${r.added} ${r.added === 1 ? "preset" : "presets"}.${already}${skipped}${active}`;
-      importMsg.hidden = false;
-      paintImport(true);
-      setTimeout(() => paintImport(), 1500);
-    } catch (e) {
-      importErr.textContent = message(e);
-      importErr.hidden = false;
-    }
-  };
-  const importBox = more(
-    "Import from Trispr Flow",
-    "Your own and edited presets from the old app",
-    el("p", { class: "hint" }, "Imported presets are rewrite until you change them. Nothing is imported twice."),
-    el("div", { class: "pathfield", role: "group" }, el("div", { class: "path-in" }, importPath, importOk), importBrowse),
-    importMsg,
-    importErr,
-  );
-  importPath.addEventListener("input", () => paintImport());
+      importMsg.textContent = `Imported ${r.added} ${r.added === 1 ? "preset" : "presets"}.${already}${skipped}`;
+    }, importMsg);
   importPath.addEventListener("keydown", (e) => e.key === "Enter" && void runImport());
-  importOk.addEventListener("click", () => void runImport());
-  importBrowse.addEventListener("click", () => {
-    pickFile([{ name: "Settings", extensions: ["json"] }], "Trispr Flow settings").then(
-      (p) => p && ((importPath.value = p), paintImport(), void runImport()),
-      (e) => ((importErr.textContent = message(e)), (importErr.hidden = false)),
-    );
-  });
+  const importFold = fold(
+    { key: "refinement.import", title: "Import from Trispr Flow", note: "Your presets from the old app" },
+    h("div", { class: "pad rf-bar" }, importPath, button("Import", runImport), button("Browse…", () => pickFile([{ name: "Settings", extensions: ["json"] }], "Trispr Flow settings").then((p) => (p ? ((importPath.value = p), runImport()) : undefined)))),
+    h("div", { class: "pad" }, importMsg),
+  );
 
   // ---- files ----
-  function fileBox(key: "server_dir" | "model_path", name: string, pick: () => Promise<string | null>) {
-    const input = el("input", { type: "text", class: "text", placeholder: "Default", ariaLabel: name, spellcheck: false, autocomplete: "off" });
-    const ok = el("button", { type: "button", class: "path-ok", ariaLabel: `Save ${name}` }, "Save");
-    const browse = button("Browse…");
-    const err = el("p", { class: "err", role: "alert", hidden: true });
-    let stored = "";
-    let edited = false;
-    let saved = false;
-    const paint = (): void => {
-      const dirty = input.value.trim() !== stored;
-      ok.dataset.state = saved ? "saved" : dirty ? "dirty" : "idle";
-      ok.textContent = saved ? "Saved" : "Save";
-      ok.disabled = !dirty && !saved;
-    };
-    const commit = async (value: string): Promise<void> => {
-      const v = value.trim();
-      if (v === stored) return;
-      try {
-        await updateSettings({ modules: { refinement: { [key]: v || null } } });
-      } catch (e) {
-        err.textContent = message(e);
-        err.hidden = false;
-        return;
-      }
-      (err.hidden = true), (stored = v), (edited = false), (saved = true);
-      paint();
-      setTimeout(() => ((saved = false), paint()), 1500);
-    };
-    input.addEventListener("input", () => ((edited = true), paint()));
-    input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") void commit(input.value);
-      else if (e.key === "Escape" && edited) ((edited = false), (input.value = stored), paint());
-    });
-    ok.addEventListener("click", () => void commit(input.value));
-    browse.addEventListener("click", () =>
-      pick().then(
-        (p) => p && ((input.value = p), void commit(p)),
-        (e) => ((err.textContent = message(e)), (err.hidden = false)),
-      ),
-    );
-    const field = el("div", { class: "pathfield", role: "group" }, el("div", { class: "path-in" }, input, ok), browse);
-    field.setAttribute("data-key", `modules.refinement.${key}`);
-    return {
-      el: el("div", { class: "rf-file" }, el("p", { class: "hint" }, name), field, err),
-      set(v: string | null): void {
-        stored = v ?? "";
-        if (!edited) input.value = stored;
-        paint();
-      },
-      focus: () => input.focus(),
-    };
-  }
   const runtimeFile = fileBox("server_dir", "Runtime folder (llama-server)", () => pickFolder("Refinement runtime folder"));
   const modelFile = fileBox("model_path", "Model file (.gguf)", () => pickFile([{ name: "GGUF model", extensions: ["gguf"] }], "Refinement model"));
-  const filesBox = more("Runtime and model files", "Where llama-server and the model are; empty uses the default", runtimeFile.el, modelFile.el);
-  // "Change..." in the Updates block lands here.
-  window.addEventListener("tfl:goto", (e) => {
-    const { section, field } = (e as CustomEvent<{ section: string; field?: string }>).detail;
-    if (section !== "refinement" || (field && !field.startsWith("modules.refinement."))) return;
-    filesBox.el.open = true;
-    (filesBox.el.querySelector<HTMLInputElement>(`[data-key="${field ?? ""}"] input`) ?? filesBox.el.querySelector("input"))?.focus();
-  });
+  const filesFold = fold({ key: "refinement.files", title: "Runtime and model files", note: "Empty uses the default" }, runtimeFile.el, modelFile.el);
 
   // ---- test ----
-  const test = button("Try with sample text");
-  const out = el("div", { class: "rf-out", hidden: true });
-  const part = (label: string, body: string): Node[] => [el("p", { class: "hint" }, label), el("p", {}, body)];
-  /** What the model changed, as chips: shown for clean presets, where "what changed" is the question. */
-  const changes = (before: string, after: string): Node[] => {
-    const { chips, more } = changedWords(before, after);
-    if (!chips.length) return [el("p", { class: "hint" }, "No words changed (punctuation and case may have)")];
-    return [
-      el("p", { class: "hint" }, "Changed words"),
-      el("p", { class: "rf-chips" }, ...chips.map((c) => el("span", { class: `rf-chip ${c.kind}` }, c.word)), ...(more ? [el("span", { class: "hint" }, `+${more} more`)] : [])),
-    ];
-  };
-  test.addEventListener("click", () =>
-    void (async () => {
-      test.disabled = true;
-      out.hidden = false;
-      out.replaceChildren(el("p", { class: "hint" }, "Working. The first run loads the model and can take several seconds."));
-      try {
-        const r = await call<TestResult>("test", {});
-        const verdict = !r.accepted
-          ? `${r.note} Your text would be pasted as spoken.`
-          : r.kind === "clean"
-            ? "Passed the checks: same language, and negations, numbers and names are still there. Wording and verb forms can still change."
-            : "Passed the basic checks (not empty, not a chat reply, not runaway). A rewrite is not compared with your wording.";
-        out.replaceChildren(
-          ...part("Input", r.input),
-          ...part(`Output (${r.preset})`, r.output),
-          ...(r.kind === "clean" ? changes(r.input, r.output) : []),
-          el("p", { class: r.accepted ? "rf-ok" : "bad" }, verdict),
-          el("p", { class: "hint" }, `${r.ms} ms`),
-        );
-      } catch (e) {
-        out.replaceChildren(el("p", { class: "bad" }, message(e)));
-      }
-      test.disabled = false;
-      void refreshStatus();
-    })(),
-  );
+  const status = h("span", {});
+  const out = h("div", { class: "pad rf-out", hidden: true });
+  const part = (label: string, body: string): Node[] => [h("p", { class: "hint" }, label), h("p", {}, body)];
+  const test = button("Try with sample text", async () => {
+    out.hidden = false;
+    out.replaceChildren(h("p", { class: "hint" }, "Working. The first run loads the model and can take several seconds."));
+    try {
+      const r = await call<TestResult>("test", {});
+      const verdict = !r.accepted
+        ? `${r.note} Your text would be pasted as spoken.`
+        : r.kind === "clean"
+          ? "Passed the checks: same language; negations, numbers and names kept."
+          : "Passed the basic checks. A rewrite is not compared with your wording.";
+      const d = wordDiff(r.input, r.output);
+      out.replaceChildren(
+        ...part("Input", r.input),
+        ...part(`Output (${r.preset})`, r.output),
+        ...(r.kind === "clean" ? [h("p", { class: "hint" }, d.chips.length ? "Changed words" : "No words changed (punctuation and case may have)"), h("div", { class: "tags" }, ...diffTags(d, h))] : []),
+        h("p", { class: r.accepted ? "" : "bad" }, verdict),
+        h("p", { class: "hint" }, `${r.ms} ms`),
+      );
+    } catch (e) {
+      out.replaceChildren(h("p", { class: "bad" }, errText(e)));
+    }
+    void refresh();
+  });
 
   // ---- wiring ----
-  async function act(f: () => Promise<unknown>, err?: HTMLElement): Promise<void> {
+  async function run(f: () => Promise<unknown>, err: HTMLElement): Promise<void> {
     try {
       await f();
-      if (err) err.hidden = true;
-      await refresh();
+      if (err.classList.contains("err")) err.hidden = true;
     } catch (e) {
-      if (err) ((err.textContent = message(e)), (err.hidden = false));
-      else void refresh(); // a radio that failed goes back to the stored choice
+      err.textContent = errText(e);
+      err.hidden = false;
     }
+    await refresh(); // a radio that failed goes back to the stored choice
+  }
+
+  function paintStatus(s: Status): void {
+    status.textContent = s.state === "error" ? `Error: ${s.error ?? "unknown"}` : STATUS_TEXT[s.state];
+    status.classList.toggle("bad", s.state === "error");
   }
 
   async function refresh(): Promise<void> {
-    let state: State;
     try {
       state = await call<State>("state");
     } catch {
@@ -377,37 +282,30 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     paintList(state);
     paintStatus(state.status);
     if (!importPath.value && state.old_path) importPath.value = state.old_path;
-    paintImport();
     runtimeFile.set(state.server_dir);
     modelFile.set(state.model_path);
-    const active = state.presets.find((p) => p.id === state.active);
-    // Show the stored preset unless the user is in the middle of an edit (what was just saved counts as stored).
-    const changed = !loaded || loaded.id !== active?.id || JSON.stringify(loaded) !== JSON.stringify(active);
-    if (active && changed && (!loaded || loaded.id !== active.id || !dirty() || !differs(active))) load(active);
-    test.disabled = false;
+    const active = state.presets.find((p) => p.id === state!.active);
+    readPrompt.textContent = active?.prompt ?? "";
+    promptFold.setNote(active ? `What “${active.name}” asks the model` : "");
+    if (editing && !loaded()) openEditor(null);
   }
 
-  async function refreshStatus(): Promise<void> {
-    try {
-      paintStatus(await call<Status>("status"));
-    } catch {
-      /* switched off */
-    }
-  }
-
+  const tryRow = row("Try it", "", test);
+  tryRow.el.querySelector(".hint")!.append(status);
   host.replaceChildren(
-    block("Preset", EXPLAIN, list),
-    promptBox.el,
-    importBox.el,
-    filesBox.el,
-    el("div", { class: "row" }, el("div", { class: "row-text" }, el("p", { class: "label" }, "Try it"), status), el("div", { class: "row-control" }, test), out),
+    h("div", { class: "pad rf-top" }, activeLine, list, h("div", { class: "rf-bar" }, newBtn), listErr),
+    editor,
+    promptFold.el,
+    importFold.el,
+    filesFold.el,
+    tryRow.el,
+    out,
   );
-  paintImport();
   await refresh();
   // Lists change only through calls; status only when a take starts or ends. No timer.
   void onAppEvent((e) => {
     if (e.type === "settings_changed") void refresh();
-    else if (e.type === "state_changed" || (e.type === "error" && e.stage === "refinement")) void refreshStatus();
+    else if (e.type === "state_changed" || (e.type === "error" && e.stage === "refinement")) void call<Status>("status").then(paintStatus, () => undefined);
   });
   refreshSection = refresh;
 }
