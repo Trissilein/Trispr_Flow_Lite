@@ -1,4 +1,4 @@
-// Number formats of the header strip and the Engine section. Pure; no runtime imports (Node runs the
+// Number formats of the header strip and the footer strip. Pure; no runtime imports (Node runs the
 // tests on this file as it is). Units follow a no-break space, so "50 ms" never breaks across lines.
 import type { DictationStats, SystemStats } from "../core/types";
 
@@ -28,8 +28,8 @@ export function averages(s: DictationStats | null): { text: string; title: strin
   };
 }
 
-/** The memory line of the Engine section: "VRAM 5.1 / 15.9 GB, this app 3.0 GB · RAM 1.3 GB" and the GPU as tooltip. */
-export function memoryText(s: SystemStats): { text: string; title: string } {
-  const vram = s.vram_used_mb == null || s.vram_total_mb == null ? DASH : `${(s.vram_used_mb / 1024).toFixed(1)} / ${fmtMb(s.vram_total_mb)}, this app ${fmtMb(s.vram_app_mb)}`;
-  return { text: `VRAM ${vram} · RAM ${fmtMb(s.ram_app_mb)}`, title: `${s.gpu ?? "GPU"}: used by all programs, then by this app. RAM: this app, its engines and windows.` };
+/** The footer figures: video memory (all programs, then this app) and the memory of this app; the GPU as tooltip. */
+export function memoryText(s: SystemStats): { video: string; app: string; title: string } {
+  const used = s.vram_used_mb == null || s.vram_total_mb == null ? DASH : `${(s.vram_used_mb / 1024).toFixed(1)} / ${fmtMb(s.vram_total_mb)} (this app ${fmtMb(s.vram_app_mb)})`;
+  return { video: `Video memory ${used}`, app: `App memory ${fmtMb(s.ram_app_mb)}`, title: `${s.gpu ?? "GPU"}: video memory used by all programs, then by this app. App memory: this app, its engines and windows.` };
 }

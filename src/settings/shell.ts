@@ -6,8 +6,6 @@ export interface Section {
   id: string;
   title: string;
   el: HTMLElement;
-  /** Called each time the section is shown (the Engine section reads memory then). */
-  onShow?(): void;
 }
 
 export interface Link {
@@ -43,7 +41,6 @@ export function buildShell(sections: Section[], first: string, links: Link[] = [
       if (on) tab.scrollIntoView({ block: "nearest", inline: "nearest" }); // the top row of a narrow window scrolls
       if (on && focus) tab.focus();
     }
-    panels.get(id)?.onShow?.();
     pane.scrollTop = 0;
   };
 

@@ -1,6 +1,6 @@
 // Building blocks of the settings page: rows, switches, selects, sliders, text fields.
 import type { Settings } from "../core/types";
-import { errText, h, helpMark } from "../ui/dom";
+import { button, errText, h, helpMark } from "../ui/dom";
 import { bind, errorSlot, save, setError, settings } from "./store";
 
 let counter = 0;
@@ -136,4 +136,24 @@ export function pathField(key: "engine_dir" | "model_path", label: string, place
     paint();
   });
   return h("div", { class: "pathfield", id, role: "group", "data-key": key }, h("div", { class: "path-in" }, input, ok), browse);
+}
+
+/** A slider whose value the caller saves (`save` on release, `live` while it moves). Shown with its unit. */
+export function rangeInput(min: number, max: number, step: number, value: number, unit: string, save: (v: number) => void, live?: (v: number) => void): HTMLElement {
+  const input = h("input", { type: "range", class: "range", min: String(min), max: String(max), step: String(step), value: String(value) });
+  const out = h("output", { class: "val" }, `${value} ${unit}`);
+  input.addEventListener("input", () => {
+    out.textContent = `${input.value} ${unit}`;
+    live?.(Number(input.value));
+  });
+  input.addEventListener("change", () => save(Number(input.value)));
+  return h("div", { class: "slider" }, input, out);
+}
+
+/** A colour with a way back to the default, which is not stored: `save("")`. */
+export function colourInput(stored: unknown, fallback: () => string, save: (v: string) => unknown): HTMLElement {
+  const input = h("input", { type: "color", class: "color", value: typeof stored === "string" && /^#[0-9a-f]{6}$/i.test(stored) ? stored : fallback() });
+  input.addEventListener("change", () => void save(input.value));
+  const reset = button("Default", async () => ((input.value = fallback()), await save("")), "btn sub sm");
+  return h("div", { class: "slider" }, input, reset);
 }

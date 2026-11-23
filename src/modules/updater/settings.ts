@@ -1,5 +1,6 @@
-// Updates, a closed fold in the Engine section: one status line, the components with version and state
-// (an own folder: its path as tooltip and "Open folder"), "Check now", progress, and the CUDA option when
+// Updates, a closed fold in the Engine section: what a component is, one status line with "Check now", one
+// row per component (name, state, action; an own folder: its path as tooltip and "Open folder"), what the
+// states mean, progress, and the CUDA option when
 // card, driver and a published pack allow it. `mountSetupCard` is the first-run card ("setup needed" ->
 // Download -> progress -> ready) for the top of the settings window. No timer: the section listens to
 // `tfl:updater`, which the module sends on every change and at most four times a second while downloading.
@@ -92,23 +93,32 @@ function progress(): { node: HTMLElement; show(s: UpdaterStatus): void } {
   };
 }
 
+/** Name, state, action: always three cells. A version shows only where it means something (not the model "1"). */
 function item(c: Item): HTMLElement {
   const own = c.state === "external" && c.path;
-  const state = h("span", { class: "hint", title: own ? c.path : (c.reason ?? "") }, c.reason ?? STATE_TEXT[c.state]);
-  const open = own && button("Open folder", () => openPath(c.folder ?? c.path ?? ""), "btn sub sm");
-  return h("li", { class: "up-item" }, h("span", {}, c.title), h("span", { class: "val mono" }, c.state === "external" ? "" : (c.installed ?? c.version)), state, open);
+  const v = c.state === "external" || c.state === "off" ? "" : (c.installed ?? c.version);
+  const text = c.reason ?? STATE_TEXT[c.state];
+  const state = h("span", { class: "hint", title: own ? c.path : (c.reason ?? "") }, /\d\.\d|^b\d/.test(v) ? `${text} (${v})` : text);
+  const open = own ? button("Open folder", () => openPath(c.folder ?? c.path ?? ""), "btn sub sm") : h("span", {});
+  return h("li", { class: "up-item" }, h("span", {}, c.title), state, open);
 }
 
 async function mountSettings(host: HTMLElement): Promise<void> {
-  const line = h("p", { class: "label", role: "status" });
+  const line = h("p", { class: "label", role: "status" }, "Updates are off.");
   const trust = h("p", { class: "hint" });
   const note = h("p", { class: "hint" });
   const bar = progress();
   const list = h("ul", { class: "up-list" });
-  const check = button("Check now", () => call("check").then(render));
+  const check = button("Check now", () => call("check").then(render), "btn sub sm");
   const fetchBig = button("Download", () => call("install").then(render));
+  fetchBig.hidden = true;
   const cuda = h("div", { hidden: true });
 
+  /** Switched off: the options stay, disabled (fold rule); nothing to list. */
+  const off = (): void => {
+    line.textContent = "Updates are off.";
+    list.replaceChildren();
+  };
   function render(s: UpdaterStatus): void {
     line.textContent = s.line;
     line.classList.toggle("bad", !!s.live.error);
@@ -130,10 +140,26 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     }
   }
 
-  host.append(h("div", { class: "pad up" }, line, trust, bar.node, list, h("div", { class: "up-actions" }, check, fetchBig), note), cuda);
-  render(await call("status"));
+  const legend = h(
+    "div",
+    { class: "up-legend" },
+    ...[
+      "Your own folder: you set the path yourself, so the app leaves it alone.",
+      "Not needed: not in use now, because another model is picked.",
+      "Check now: looks for newer versions in the list built into this app.",
+    ].map((t) => h("p", { class: "hint" }, t)),
+  );
+  host.append(
+    h("div", { class: "pad up" }, h("p", { class: "hint" }, "A component is a file the app needs: the speech engine, the refinement runtime or a model."), h("div", { class: "up-head" }, line, check, fetchBig), trust, bar.node, list, legend, note),
+    cuda,
+  );
+  const load = (): Promise<void> => call("status").then(render, off);
+  await load();
   onStatus(render);
+  reload = load;
 }
+
+let reload: (() => Promise<void>) | undefined;
 
 /**
  * First-run card: renders into `host` only while the speech engine or model
@@ -180,6 +206,7 @@ export const updater: FrontendModule = {
   title: "Updates",
   description: "Installs the speech engine and models at tested versions.",
   mountSettings,
+  onEnabledChange: (on) => on && void reload?.(),
   mountSetup: mountSetupCard,
   mountTop: mountModels,
 };

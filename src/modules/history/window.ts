@@ -9,6 +9,7 @@ import { getSettings, moduleCall, onAppEvent, openPath, pickFolder, updateSettin
 import type { AppEvent } from "../../core/types";
 import { diffTags, wordDiff } from "../../ui/diff";
 import { errText, h } from "../../ui/dom";
+import { mountFooter } from "../../ui/footer";
 import { mountHeader } from "../../ui/header";
 import { applyLook } from "../../ui/theme";
 import { dayLabel, differs, seconds, splitMatches, stageLine, statusFull, whisperLine, type StageTrace } from "./logic";
@@ -357,6 +358,8 @@ async function main(app: HTMLElement): Promise<void> {
 const app = document.getElementById("app");
 const header = document.getElementById("app-header");
 if (header) mountHeader(header);
+const footer = document.getElementById("app-footer");
+if (footer) mountFooter(footer);
 if (app) {
   main(app).catch((e) => app.append(h("p", { class: "err", role: "alert" }, `Could not load the history: ${errText(e)}`)));
 }

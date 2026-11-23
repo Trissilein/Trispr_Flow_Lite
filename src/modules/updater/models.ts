@@ -1,10 +1,11 @@
-// Model picker at the top of the Engine section: one dropdown per kind of model (speech, refinement). Each
-// entry shows name, size, state, its action and a link to the page it is downloaded from. Opening the list
+// Model picker at the top of the Engine section: one dropdown per kind of model (speech, refinement). The row
+// carries the file name of the model in use (for an own file: where to change it). Each entry shows name,
+// size, state, its action and a link to the page it is downloaded from. Opening the list
 // or moving through it does nothing; only "Use" and "Download" act, and a pick takes effect with the next
 // dictation. The list is `components/manifest.json` (entries with `choice`). Repaints on `tfl:updater`.
-import { getStatus, moduleCall } from "../../core/ipc";
+import { engineInfo, getStatus, moduleCall } from "../../core/ipc";
 import { row } from "../../settings/controls";
-import { button, errText, h } from "../../ui/dom";
+import { button, errText, h, linkTo } from "../../ui/dom";
 import { gb, onStatus, type UpdaterStatus } from "./settings";
 
 export interface Model {
@@ -49,6 +50,18 @@ function picker(key: string, first: UpdaterStatus, paintAll: (s: UpdaterStatus) 
   document.addEventListener("click", (e) => void (box.contains(e.target as Node) || open(false)));
   const r = row(first.models.find((m) => m.group === key)!.title, "", box);
   const hint = r.el.querySelector(".hint")!;
+  // The file the engine loads, from engine_info; read again when the pick changes.
+  let file: string | undefined;
+  let read = "";
+  let last: (() => void) | undefined;
+  const readFile = (): void =>
+    void engineInfo().then(
+      (r) => {
+        file = key === "model_path" ? (r.whisper.model ?? undefined) : r.modules.find((m) => m.module === key.split(".")[1])?.items.find((i) => i.label === "Model")?.value;
+        last?.();
+      },
+      () => undefined,
+    );
   const act = (method: string, id: string) => call(method, id).then((s) => (r.error(null), paintAll(s)), (e) => r.error(errText(e)));
 
   function entry(m: Model, s: UpdaterStatus): HTMLElement {
@@ -56,7 +69,7 @@ function picker(key: string, first: UpdaterStatus, paintAll: (s: UpdaterStatus) 
     const use = !m.used && (m.here || m.default) && button("Use", () => act("use", m.id), "btn sm");
     const get = !m.here && m.available && button("Download", () => act("download", m.id), "btn sub sm");
     for (const b of [use, get]) if (b) b.disabled = s.busy;
-    const source = h("a", { class: "md-link", href: m.page, title: m.page }, "Source");
+    const source = h("a", { class: "link", href: m.page, title: m.page }, "Source");
     source.addEventListener("click", (e) => (e.preventDefault(), void call("source", m.id).catch((x) => r.error(errText(x)))));
     return h(
       "li",
@@ -74,7 +87,11 @@ function picker(key: string, first: UpdaterStatus, paintAll: (s: UpdaterStatus) 
       const all = s.models.filter((m) => m.group === key);
       const used = all.find((m) => m.used) ?? all[0];
       const own = all.find((m) => m.own)?.own;
-      hint.textContent = own ? `Your own file is used (Advanced): ${own.split(/[\\/]/).pop()}` : (used.note ?? "");
+      const name = own ? own.split(/[\\/]/).pop() : (file ?? used.name);
+      const change = key === "model_path" ? linkTo("Change in Advanced", "engine", "engine.advanced") : linkTo("Change under Refinement", key.split(".")[1], "refinement.files");
+      last = () => hint.replaceChildren(own ? `Your own file: ${name}. ` : `${name}${used.default ? " (default)" : ""}`, ...(own ? [change] : []));
+      last();
+      if (read !== used.id + own) ((read = used.id + own), readFile());
       toggle.textContent = `${used.name} · ${gb(used.size)}`;
       list.replaceChildren(...all.map((m) => entry(m, s)));
     },

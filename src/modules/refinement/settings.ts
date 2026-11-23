@@ -4,10 +4,10 @@
 // ones), "New preset", the editor (only for own presets), the active prompt to read, and closed folds for the
 // import from the old app and the files. Then the status and the sample test.
 import type { FrontendModule } from "../index";
-import { moduleCall, onAppEvent, pickFile, pickFolder, updateSettings } from "../../core/ipc";
+import { engineInfo, moduleCall, onAppEvent, pickFile, pickFolder, updateSettings } from "../../core/ipc";
 import { row } from "../../settings/controls";
 import { diffTags, wordDiff } from "../../ui/diff";
-import { button, errText, fold, h } from "../../ui/dom";
+import { button, errText, fold, h, linkTo } from "../../ui/dom";
 import "./refinement.css";
 
 type Kind = "clean" | "rewrite";
@@ -68,7 +68,7 @@ const KIND_HINT: Record<Kind, string> = {
 const kindTag = (p: Preset): HTMLElement | null => (p.kind === "rewrite" ? h("span", { class: "tag", title: KIND_HINT.rewrite }, "Rewrite") : null);
 
 /** A path field that saves on Enter or its Save button (inside the field), with Browse. */
-function fileBox(key: "server_dir" | "model_path", name: string, pick: () => Promise<string | null>) {
+function fileBox(key: "server_dir" | "model_path", name: string, hint: string, pick: () => Promise<string | null>) {
   const input = h("input", { type: "text", class: "text", placeholder: "Default", "aria-label": name, spellcheck: false, autocomplete: "off" });
   const ok = h("button", { type: "button", class: "btn sub sm", "aria-label": `Save ${name}` }, "Save");
   const err = h("p", { class: "err", role: "alert", hidden: true });
@@ -99,9 +99,14 @@ function fileBox(key: "server_dir" | "model_path", name: string, pick: () => Pro
     else if (e.key === "Escape" && edited) ((edited = false), (input.value = stored), paint());
   });
   ok.addEventListener("click", () => void commit(input.value));
+  const inUse = h("p", { class: "hint" });
   const browse = button("Browse…", () => pick().then((p) => (p ? ((input.value = p), commit(p)) : undefined)));
   return {
-    el: h("div", { class: "row stack" }, h("p", { class: "label" }, name), h("div", { class: "pathfield" }, h("div", { class: "path-in" }, input, ok), browse), err),
+    el: h("div", { class: "row stack" }, h("div", {}, h("p", { class: "label" }, name), h("p", { class: "hint" }, hint), inUse), h("div", { class: "pathfield" }, h("div", { class: "path-in" }, input, ok), browse), err),
+    /** What runs right now and where it comes from; `more` is a link to the place that changes it. */
+    use(text: string, more?: HTMLElement): void {
+      inUse.replaceChildren(`In use: ${text}`, ...(more ? [" · ", more] : []));
+    },
     set(v: string | null): void {
       stored = v ?? "";
       if (!edited) input.value = stored;
@@ -224,9 +229,19 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   );
 
   // ---- files ----
-  const runtimeFile = fileBox("server_dir", "Runtime folder (llama-server)", () => pickFolder("Refinement runtime folder"));
-  const modelFile = fileBox("model_path", "Model file (.gguf)", () => pickFile([{ name: "GGUF model", extensions: ["gguf"] }], "Refinement model"));
-  const filesFold = fold({ key: "refinement.files", title: "Runtime and model files", note: "Empty uses the default" }, runtimeFile.el, modelFile.el);
+  const runtimeFile = fileBox("server_dir", "Runtime folder (llama-server)", "The program that runs the model. Empty uses the installed one.", () => pickFolder("Refinement runtime folder"));
+  const modelFile = fileBox("model_path", "Model file (.gguf)", "The language model that tidies your text. Empty uses the picked one.", () => pickFile([{ name: "GGUF model", extensions: ["gguf"] }], "Refinement model"));
+  const filesFold = fold({ key: "refinement.files", title: "Runtime and model files", note: "What runs now, and your own paths" }, runtimeFile.el, modelFile.el);
+  /** What is in use right now and where it comes from; read only while the fold is open. */
+  async function paintUse(): Promise<void> {
+    const [info, upd] = await Promise.all([engineInfo().catch(() => null), moduleCall<{ models: { group: string; used: boolean; default: boolean }[] }>("updater", "status").catch(() => null)]);
+    const items = info?.modules.find((m) => m.module === "refinement")?.items ?? [];
+    const get = (label: string): string => items.find((i) => i.label === label)?.value ?? "unknown";
+    const picked = upd?.models.find((m) => m.group === "modules.refinement.model_path" && m.used);
+    runtimeFile.use(`${get("Runtime")} · ${state?.server_dir ? "your own folder" : "default"}`);
+    modelFile.use(`${get("Model")} · ${state?.model_path ? "your own file" : picked && !picked.default ? "picked in Engine" : "default"}`, state?.model_path || !picked ? undefined : linkTo("Pick in Engine", "engine"));
+  }
+  filesFold.details.addEventListener("toggle", () => filesFold.details.open && void paintUse());
 
   // ---- test ----
   const status = h("span", {});
@@ -284,6 +299,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     if (!importPath.value && state.old_path) importPath.value = state.old_path;
     runtimeFile.set(state.server_dir);
     modelFile.set(state.model_path);
+    if (filesFold.details.open) void paintUse();
     const active = state.presets.find((p) => p.id === state!.active);
     readPrompt.textContent = active?.prompt ?? "";
     promptFold.setNote(active ? `What “${active.name}” asks the model` : "");

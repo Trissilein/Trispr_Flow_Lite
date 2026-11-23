@@ -63,7 +63,7 @@ export const helpMark = (text: string): HTMLElement => h("span", { class: "help"
 export function fold(o: { key: string; title: string; note?: string; open?: boolean; control?: HTMLElement; help?: string }, ...body: Kid[]) {
   const store = `tfl.fold.${o.key}`;
   const note = h("span", { class: "hint" }, o.note ?? "");
-  const details = h("details", { class: "fold" }, h("summary", {}, h("b", {}, o.title), note, o.help && helpMark(o.help)), h("div", { class: "fold-body" }, ...body));
+  const details = h("details", { class: "fold", "data-fold": o.key }, h("summary", {}, h("b", {}, o.title), note, o.help && helpMark(o.help)), h("div", { class: "fold-body" }, ...body));
   let saved: string | null = null;
   try {
     saved = localStorage.getItem(store);
@@ -80,6 +80,10 @@ export function fold(o: { key: string; title: string; note?: string; open?: bool
   });
   return { el: o.control ? h("div", { class: "fold-box" }, details, o.control) : details, details, setNote: (t: string) => void (note.textContent = t) };
 }
+
+/** A link-like button that shows another place in the settings window: a section, and a fold in it. */
+export const linkTo = (text: string, section: string, foldKey?: string): HTMLElement =>
+  h("button", { type: "button", class: "link", onclick: () => document.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section, foldKey } })) }, text);
 
 /** Level bar for `level` events: rises at once, falls by 0.1 per event so peaks stay readable; null empties it. */
 export function meter(cls = "meter"): { el: HTMLElement; feed(rms: number | null): void } {

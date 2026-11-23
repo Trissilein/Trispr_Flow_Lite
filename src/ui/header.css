@@ -19,3 +19,7 @@
 .flow[data-tight="2"] .step:is([data-s="ok"], [data-s="unchanged"], [data-s="idle"]) { display: none; }
 .avg { flex: none; margin: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 @media (max-width: 560px) { .hdr { padding: 0 var(--s4); } }
+/* Footer strip (src/ui/footer.ts): memory figures left, "Free memory" right. */
+.ftr { display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--s4); height: 40px; padding: 0 var(--s5); border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ftr p { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); min-width: 0; margin: 0; overflow: hidden; }
+@media (max-width: 560px) { .ftr { padding: 0 var(--s4); } }

@@ -18,7 +18,7 @@ export interface Step {
   flag?: boolean;
 }
 
-export type ResultKind = "raw" | "refined" | "cancelled" | "dropped" | "failed";
+export type ResultKind = "raw" | "refined" | "unchanged" | "cancelled" | "dropped" | "failed";
 
 export interface Flow {
   steps: Step[];
@@ -145,11 +145,12 @@ export function onDone(flow: Flow, d: Done): Flow {
     }
   });
 
-  const refined = d.stages.some((t) => t.module === REFINING && t.outcome === "changed");
+  const ran = d.stages.find((t) => t.module === REFINING)?.outcome;
+  const refined = ran === "changed";
   const bad = d.stages.find((t) => t.outcome === "rejected" || t.outcome === "failed" || t.outcome === "timeout");
   const result: Flow["result"] =
     d.outcome === "pasted"
-      ? { kind: refined ? "refined" : "raw", why: bad ? `Raw text was pasted: ${titleCase(bad.module)} ${bad.outcome === "rejected" ? "was rejected" : bad.outcome === "timeout" ? "took too long" : "failed"}.` : undefined, short: bad && SHORT[bad.outcome] }
+      ? { kind: refined ? "refined" : ran === "unchanged" ? "unchanged" : "raw", why: ran === "unchanged" ? "Refinement ran and kept your text as it was." : bad ? `Raw text was pasted: ${titleCase(bad.module)} ${bad.outcome === "rejected" ? "was rejected" : bad.outcome === "timeout" ? "took too long" : "failed"}.` : undefined, short: bad && SHORT[bad.outcome] }
       : { kind: d.outcome, why: reasonText, short: d.outcome === "failed" ? (d.reason ?? "").split(":")[0] || undefined : SHORT[d.reason ?? ""] };
   return { steps, result };
 }
@@ -173,7 +174,7 @@ function stageStep(base: Step, t: Done["stages"][number] | undefined): Step {
   }
 }
 
-export const RESULT_LABEL: Record<ResultKind, string> = { raw: "Raw", refined: "Refined", cancelled: "Cancelled", dropped: "Dropped", failed: "Failed" };
+export const RESULT_LABEL: Record<ResultKind, string> = { raw: "Raw", refined: "Refined", unchanged: "Unchanged", cancelled: "Cancelled", dropped: "Dropped", failed: "Failed" };
 
 /** Short reasons for the result tag ("Raw · guard"). */
 const SHORT: Record<string, string> = { rejected: "guard", timeout: "timeout", failed: "failed", too_short: "too short", silence: "silence", hallucination: "filtered", empty: "no text" };

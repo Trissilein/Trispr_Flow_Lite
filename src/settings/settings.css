@@ -31,6 +31,7 @@ h3 { font-size: 16px; font-weight: 500; }
 .row-control { display: flex; align-items: center; justify-content: flex-end; gap: var(--s2); min-width: 0; }
 .row.stack { grid-template-columns: 1fr; }
 .err { grid-column: 1 / -1; color: var(--danger); }
+.link { padding: 0; border: 0; background: none; color: var(--accent-ink); font: inherit; text-decoration: underline; cursor: pointer; }
 .val { font-variant-numeric: tabular-nums; }
 .mono { font-family: var(--mono); font-size: 12px; }
 .bad { color: var(--danger); }
@@ -54,6 +55,9 @@ h3 { font-size: 16px; font-weight: 500; }
 textarea.text { width: 100%; height: auto; padding: var(--s2) var(--s3); resize: vertical; }
 .text::placeholder { color: var(--muted); }
 :disabled { opacity: 0.45; cursor: default; }
+/* A module body switched off (fold rule): the whole fieldset is greyed once, not each control again. */
+fieldset.module-body { min-width: 0; margin: 0; padding: 0; border: 0; }
+fieldset.module-body:disabled :disabled { opacity: 1; }
 [aria-invalid] { border-color: var(--danger); }
 .color { width: 48px; padding: var(--s1); cursor: pointer; }
 .color::-webkit-color-swatch-wrapper { padding: 0; }

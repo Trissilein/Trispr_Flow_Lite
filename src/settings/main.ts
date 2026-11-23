@@ -6,6 +6,7 @@ import { getStatus, onAppEvent, openModuleWindow, resumeHotkeys } from "../core/
 import type { AppEvent, MicMode, ModuleInfo, Status } from "../core/types";
 import { frontendModules, type FrontendModule } from "../modules";
 import { errText, fold, h, titleCase } from "../ui/dom";
+import { mountFooter } from "../ui/footer";
 import { mountHeader } from "../ui/header";
 import { applyLook } from "../ui/theme";
 import { card, group, row, select, slider, toggle, uid } from "./controls";
@@ -13,6 +14,7 @@ import { firstRunCard } from "./firstrun";
 import { hotkeyRow } from "./hotkey";
 import { engineGroup, type Engine } from "./engine";
 import { deviceRow, feedLevel, levelMeter, refreshMic } from "./mic";
+import { bodyState } from "./rules";
 import { buildShell, type Link, type Section, type Shell } from "./shell";
 import { bind, errorSlot, reload, save, setError, settings } from "./store";
 
@@ -67,17 +69,19 @@ function micGroup(): HTMLElement {
 }
 
 /** One module. Own section: its switch on top, its settings below (hidden while it is off). Inside another
- * section: a fold with the switch in its title line, or one row when the module has nothing more to set. */
+ * section: a fold with the switch in its title line (its options stay visible, disabled while it is off: see
+ * rules.ts), or one row when the module has nothing more to set. */
 async function moduleBlock(info: ModuleInfo, mod: FrontendModule | undefined, nested: boolean): Promise<HTMLElement> {
   const title = mod?.title ?? titleCase(info.name);
-  const host = h("div", { class: "module-body" });
+  const host = h("fieldset", { class: "module-body" });
   let was: boolean | undefined;
+  const place = (on: boolean): void => void Object.assign(host, bodyState(nested, on, host.childElementCount > 0));
   const sw = toggle(
     (s) => s.modules[info.name]?.enabled ?? info.enabled,
     (on) => ({ modules: { [info.name]: { enabled: on } } }),
     `module:${info.name}`,
     (on) => {
-      host.hidden = !on || !host.childElementCount;
+      place(on);
       if (was !== undefined && was !== on) mod?.onEnabledChange?.(on);
       was = on;
     },
@@ -90,7 +94,7 @@ async function moduleBlock(info: ModuleInfo, mod: FrontendModule | undefined, ne
     } catch (e) {
       host.replaceChildren(h("p", { class: "err pad" }, `Settings of this module did not load: ${errText(e)}`));
     }
-    host.hidden = !sw.checked || !host.childElementCount;
+    place(sw.checked);
   }
   const head = row(nested ? title : "Enabled", description, sw, `module:${info.name}`, mod?.help).el;
   if (!nested) return h("section", { class: "group" }, h("h2", {}, title), card(head, host));
@@ -171,7 +175,7 @@ async function main(): Promise<void> {
   const placed: (Section & { order: number })[] = [
     { id: "dictation", title: "Dictation", el: dictationGroup(), order: 10 },
     { id: "microphone", title: "Microphone", el: micGroup(), order: 20 },
-    { id: "engine", title: "Engine", el: engine.el, order: 900, onShow: engine.show },
+    { id: "engine", title: "Engine", el: engine.el, order: 900 },
     { id: "appearance", title: "Appearance", el: appearanceGroup(), order: 910 },
     { id: "about", title: "About", el: about.el, order: 920 },
   ];
@@ -186,7 +190,7 @@ async function main(): Promise<void> {
     const target = placed.find((p) => p.id === mod!.section);
     const block = await moduleBlock(info, mod, !!target);
     const top = h("div", {});
-    if (target && (await mod!.mountTop?.(top).catch(() => false))) target.el.querySelector("h2")?.after(top);
+    if (target && (await mod!.mountTop?.(top).catch(() => false))) (target.el.querySelector("h2")?.after(top), engine?.refresh());
     if (target) target.el.append(block);
     else placed.push({ id: info.name, title: mod?.title ?? titleCase(info.name), el: block, order: mod?.order ?? 500 });
   }
@@ -214,6 +218,14 @@ async function main(): Promise<void> {
   placed.sort((a, b) => a.order - b.order);
   shell = buildShell(placed, placed[0].id, links);
   app.append(shell.el);
+  mountFooter(app);
+  // "Change under Engine": a link elsewhere asks for a section and, in it, a fold to open.
+  document.addEventListener("tfl:goto", (e) => {
+    const { section, foldKey } = (e as CustomEvent<{ section: string; foldKey?: string }>).detail;
+    shell?.select(section);
+    const fold = foldKey ? document.querySelector<HTMLDetailsElement>(`[data-fold="${foldKey}"]`) : null;
+    if (fold) ((fold.open = true), fold.scrollIntoView({ block: "nearest" }));
+  });
 }
 
 main().catch((e) => {

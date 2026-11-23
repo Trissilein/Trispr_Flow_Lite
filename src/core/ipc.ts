@@ -46,6 +46,10 @@ export const openModuleWindow = (module: string) => invoke<void>("open_module_wi
  * Nothing polls by itself: call it only while a window shows the figures. */
 export const systemStats = () => invoke<SystemStats>("system_stats");
 
+/** Stops the speech engine and the refinement runtime so their video memory is free; they start again with the next
+ * dictation. Answers like `systemStats` (read after the stop). */
+export const freeMemory = () => invoke<SystemStats>("free_memory");
+
 /** Speech engine and module technology (versions, backend, models, running). */
 export const engineInfo = () => invoke<EngineReport>("engine_info");
 

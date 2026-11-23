@@ -1,11 +1,11 @@
-// Engine section: what technology runs (speech engine and version, backend, model, the facts each module
-// reports) and the memory it takes, read when the section opens or on Refresh. The two time limits and the
-// folder and file paths sit in the closed "Advanced" fold; Updates (a module) docks between the two.
-import { engineInfo, pickFile, pickFolder, systemStats } from "../core/ipc";
+// Engine section: what technology runs (speech engine and version, backend, the facts each module reports).
+// Which model is in use is the picker's business (updater module, file name in its row); memory is in the
+// footer strip. The two time limits and the speech engine folder and model file sit in the closed "Advanced"
+// fold (the only place to set them); Updates (a module) docks after it.
+import { engineInfo, pickFile, pickFolder } from "../core/ipc";
 import type { EngineReport } from "../core/types";
 import { frontendModules } from "../modules";
-import { button, fold, h, titleCase } from "../ui/dom";
-import { memoryText } from "../ui/metrics";
+import { fold, h, titleCase } from "../ui/dom";
 import { card, group, pathField, row, select, uid } from "./controls";
 
 const IDLE_OPTIONS: [string, string][] = [
@@ -49,21 +49,13 @@ export interface Engine {
   el: HTMLElement;
   /** Read `engine_info` again (engine started or stopped, settings changed, window in front). */
   refresh(): void;
-  /** The section became visible: read memory once. */
-  show(): void;
 }
 
 export function engineGroup(): Engine {
   const engine = fact("Speech engine", "Speech recognition runs on this PC.");
   const state = fact("State", "Starts with your first dictation.");
   const model = fact("Speech model", "Loaded by the engine.");
-  const readMemory = (): Promise<void> =>
-    systemStats().then(
-      (s) => memory.set(memoryText(s).text, undefined, memoryText(s).title),
-      () => memory.set("Not available"),
-    );
-  const memory = fact("Memory", "Read on request.", button("Refresh", readMemory, "btn sub sm"));
-  const facts = card(engine.el, state.el, model.el, memory.el);
+  const facts = card(engine.el, state.el);
 
   const modelFilters = [{ name: "Whisper model", extensions: ["bin"] }];
   const stack = (label: string, hint: string, field: HTMLElement, key: string): HTMLElement => {
@@ -75,8 +67,8 @@ export function engineGroup(): Engine {
     { key: "engine.advanced", title: "Advanced", note: "Time limits, engine folder, model file" },
     row("Stop after idle", "Frees graphics memory after this time without dictation.", select("engine_idle_timeout_s", IDLE_OPTIONS, String, Number, (v) => `${Math.round(Number(v) / 60)} minutes`), "engine_idle_timeout_s").el,
     row("Longest recording", "A recording ends by itself after this time.", select("max_take_s", TAKE_OPTIONS, String, Number, (v) => `${v} seconds`), "max_take_s").el,
-    stack("Engine folder", "Folder with whisper-server. Empty uses the default.", pathField("engine_dir", "engine folder", "Default", pickFolder), "engine_dir"),
-    stack("Model file", "Whisper model (.bin). Empty uses the default.", pathField("model_path", "model file", "Default", () => pickFile(modelFilters)), "model_path"),
+    stack("Engine folder", "The speech engine (whisper-server). Empty uses the default.", pathField("engine_dir", "engine folder", "Default", pickFolder), "engine_dir"),
+    stack("Model file", "The Whisper speech model (.bin). Empty uses the picked one.", pathField("model_path", "model file", "Default", () => pickFile(modelFilters)), "model_path"),
   );
   const el = group("Engine", facts, card(advanced.el));
 
@@ -95,22 +87,22 @@ export function engineGroup(): Engine {
     facts.replaceChildren(
       engine.el,
       state.el,
-      model.el,
+      // With the model picker the file name is in its row; without it (no updater) the fact stays.
+      ...(el.querySelector(".md") ? [] : [model.el]),
       ...r.modules.flatMap((m) => {
         const title = frontendModules.find((f) => f.name === m.module)?.title ?? titleCase(m.module);
-        return m.items.map((i) => {
+        return m.items.filter((i) => i.label.toLowerCase() !== "model").map((i) => {
           const f = fact(`${title} ${i.label.toLowerCase()}`, "");
           // A module that reports its running state does so as an item labelled "State"; it gets the same dot as the speech engine.
           f.set(i.label.toLowerCase() === "state" ? running(/^(running|ready|loaded)/i.test(i.value), i.value) : i.value);
           return f.el;
         });
       }),
-      memory.el,
     );
   }
 
   const refresh = (): void => void engineInfo().then(paint, () => state.set("Not available"));
   refresh();
   window.addEventListener("focus", refresh);
-  return { el, refresh, show: () => void readMemory() };
+  return { el, refresh };
 }

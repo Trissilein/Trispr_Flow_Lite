@@ -1,4 +1,4 @@
-// Hands-free in the settings window: a fold inside the Microphone section, the switch in its title. Inside:
+// Hands-free in the settings window: a fold inside the Microphone section, the switch in its title. Inside (always, disabled while off):
 // the sensitivity, a live "hearing speech / silence" display, pause, and the notes that say why hands-free does
 // not work right now, each with its fix. The display asks four times a second, only while it is on screen.
 import { getSettings, moduleCall, onAppEvent, updateSettings } from "../../core/ipc";
@@ -33,7 +33,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   range.addEventListener("change", () => void updateSettings({ modules: { vad: { sensitivity: Number(range.value) } } }).catch(() => undefined));
 
   const dot = h("span", { class: "dot" });
-  const heard = h("span", {});
+  const heard = h("span", {}, "Off");
   const pause = button("Pause", async () => {
     const st = await moduleCall<Status>("vad", "status");
     await moduleCall("vad", "pause", { on: !st.paused });
@@ -50,7 +50,8 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     try {
       st = await moduleCall<Status>("vad", "status");
     } catch {
-      return; // switched off while the window is open: the page hides this part
+      // Switched off: the options stay, disabled (fold rule), and show "Off".
+      return void ((heard.textContent = "Off"), (dot.dataset.state = "idle"));
     }
     pause.textContent = st.paused ? "Resume" : "Pause";
     heard.textContent = st.paused ? "Paused" : st.problem === "mic_mode" ? "Not listening" : st.problem === "no_audio" ? "No audio" : st.hearing ? "Hearing speech" : "Silence";
@@ -77,20 +78,21 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     row("Pause", "Stops listening, for a call. Resume or restart to go on.", pause).el,
   );
 
-  // Poll only while this part is on screen: no timer when the module is off, the fold is closed or the window hidden.
+  // Poll only while this part is on screen and on: no timer when the module is off, the fold is closed or the window hidden.
   let timer: number | undefined;
   const stop = (): void => {
     window.clearInterval(timer);
     timer = undefined;
   };
+  const live = (): boolean => host.checkVisibility() && !host.matches(":disabled") && !document.hidden;
   const sync = (): void => {
-    if (!host.checkVisibility() || document.hidden) stop();
+    if (!live()) stop();
     else if (timer === undefined) {
       void refresh();
-      timer = window.setInterval(() => (host.checkVisibility() ? void refresh() : stop()), POLL_MS);
+      timer = window.setInterval(() => (live() ? void refresh() : stop()), POLL_MS);
     }
   };
-  new MutationObserver(sync).observe(document.body, { attributes: true, subtree: true, attributeFilter: ["hidden", "open"] });
+  new MutationObserver(sync).observe(document.body, { attributes: true, subtree: true, attributeFilter: ["hidden", "open", "disabled"] });
   document.addEventListener("visibilitychange", sync);
   window.addEventListener("pagehide", stop);
   // Settings changes (mic mode switched elsewhere) show at once, not at the next tick.

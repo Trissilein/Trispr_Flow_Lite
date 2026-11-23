@@ -66,13 +66,18 @@ test("refined: refinement changed the text", () => {
   assert.equal(resultText(f.result), "Refined");
 });
 
-test("unchanged: the refinement kept the text, the result is raw", () => {
+test("unchanged: the refinement ran and kept the text, the result is Unchanged, not Raw", () => {
   const f = onDone(idleFlow(both), done({ raw: "Same.", cleaned: "Same.", stages: [trace("vocab", "unchanged"), trace("refinement", "unchanged")] }));
   assert.equal(f.steps.find((s) => s.id === "refinement").state, "unchanged");
   assert.equal(f.steps.find((s) => s.id === "rules").state, "unchanged", "rules had nothing to do");
   assert.ok(f.steps.every((s) => s.note === undefined), "a step that went normally has no note");
-  assert.equal(f.result.kind, "raw");
-  assert.equal(f.result.why, undefined, "nothing went wrong");
+  assert.equal(f.result.kind, "unchanged");
+  assert.equal(resultText(f.result), "Unchanged");
+  assert.match(f.result.why, /ran and kept/);
+  const off = onDone(idleFlow(["vocab"]), done());
+  assert.equal(resultText(off.result), "Raw", "without a refinement step the text is raw");
+  const skipped = onDone(idleFlow(both), done({ stages: [trace("refinement", "skipped", { reason: "no model" })] }));
+  assert.equal(resultText(skipped.result), "Raw", "a skipped refinement is raw");
 });
 
 test("rejected: the guard threw the answer away, raw was pasted", () => {
@@ -166,7 +171,7 @@ test("the result tag names a short reason where the take went differently", () =
   assert.equal(tag({ stages: [trace("refinement", "rejected")] }), "Raw · guard");
   assert.equal(tag({ stages: [trace("refinement", "timeout")] }), "Raw · timeout");
   assert.equal(tag({ stages: [trace("refinement", "failed")] }), "Raw · failed");
-  assert.equal(tag({ stages: [trace("refinement", "unchanged")] }), "Raw");
+  assert.equal(tag({ stages: [trace("refinement", "unchanged")] }), "Unchanged");
   assert.equal(tag({ outcome: "dropped", reason: "too_short", raw: null, cleaned: null }), "Dropped · too short");
   assert.equal(tag({ outcome: "dropped", reason: "hallucination" }), "Dropped · filtered");
   assert.equal(tag({ outcome: "failed", reason: "paste: clipboard busy" }), "Failed · paste");
