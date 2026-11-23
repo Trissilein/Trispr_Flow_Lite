@@ -64,12 +64,24 @@ Overlay
 - Live text under the bar: the space is too small (four or five German words). The width of the text area must be adjustable; also colour and font size of the live text. These options appear only when live transcript is on.
 - The colour of the refinement pulse cannot be set. He looked for it.
 
+Added by the owner the same evening:
+- Overlay dot and bar run at one or two frames per second in real use ("fürchterlich"). The card runs fine. Top priority; hardware acceleration if needed.
+- One opacity slider for all three overlay styles (card, dot, bar).
+- Microphone boost (input gain) under Microphone, as the old app had it.
+
 Engine
 - More choice here: dropdowns for speech model and refinement model, each entry with the download link behind it. A minimal model manager in the spirit of the old app's, not its 25,000 lines.
 - This needs a higher line budget. Plan: raise it for the feature, then win it back in the reduction pass.
 
 Appearance
 - Theme: dark, light, follow Windows.
+
+UI review (2026-11-23, real app, three design skills): `.agents/UI-REVIEW.md` holds the 30 findings with measurements and the design system that is now binding (spacing 4/8/12/16/24/32, type 12/14/16/20, colour tokens in `base.css`, one `.btn`, one `.tag`, one card, hints one line). Decided by the owner: header variant A, one line of 40 px (state, level only while recording, flow of the last dictation, "Avg … · …" on the right), no Customize menu; VRAM and RAM move into the Engine section with a refresh.
+
+R4 waves and file ownership:
+- R4a (parallel): frontend agent owns all of `src/**` (design system, header A, navigation, hints, theme, preset list); core agent owns the core and shrinks it; modules agent owns `src-tauri/src/modules/{refinement,history,vocab,updater,vad,live_transcript}/**` and shrinks them. Nobody touches the overlay in R4a.
+- R4b (parallel): overlay (feel, opacity, snap grid, live text options, pulse colour); model picker and minimal model manager.
+- Reduction target for R4a: Rust at most 13,500 lines and TypeScript at most 3,600 before any R4b feature lands. Behaviour and tests stay; a deleted test needs a reason in the report.
 
 Order proposed by the orchestrator: (1) reduction pass first, because Rust is at 14,866 of 15,000 and TypeScript at 3,957 of 4,000; (2) the small ones: navigation changes, preset handling, kind selector, live transcript hints; (3) overlay feel and its options; (4) theme; (5) model picker and minimal model manager, with the Qwen research before it.
 
