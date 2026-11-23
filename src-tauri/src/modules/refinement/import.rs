@@ -82,19 +82,37 @@ fn slug(id: &str) -> String {
     s.trim_matches('-').to_string()
 }
 
+/// One English sentence for a file that cannot be read. The system's own text
+/// follows the Windows language ("... os error 3" in German); it goes to the
+/// log only.
+pub fn read_error(kind: std::io::ErrorKind, path: &Path) -> String {
+    use std::io::ErrorKind::*;
+    let p = path.display();
+    match kind {
+        NotFound => format!("There is no file at {p}."),
+        PermissionDenied => format!("No permission to read {p}."),
+        InvalidData => format!("{p} is not valid JSON."),
+        _ => format!("{p} could not be read."),
+    }
+}
+
 pub fn read(path: &Path) -> Result<Old, String> {
-    let file = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if path.is_dir() {
+        return Err(format!(
+            "{} is a folder. Choose the settings.json inside it.",
+            path.display()
+        ));
+    }
+    let file = std::fs::read_to_string(path).map_err(|e| {
+        log::warn!("refinement import: {}: {e}", path.display());
+        read_error(e.kind(), path)
+    })?;
     let v: Value = serde_json::from_str(&file)
-        .map_err(|_| format!("{} is not a settings file (no JSON)", path.display()))?;
+        .map_err(|_| format!("{} is not valid JSON.", path.display()))?;
     let ai = v
         .get("ai_fallback")
         .filter(|a| a.is_object())
-        .ok_or_else(|| {
-            format!(
-                "{} holds no Trispr Flow refinement settings",
-                path.display()
-            )
-        })?;
+        .ok_or_else(|| format!("{} is not a Trispr Flow settings file.", path.display()))?;
     let presets = ai
         .get("prompt_presets")
         .and_then(Value::as_array)
@@ -517,19 +535,55 @@ pub mod tests {
     }
 
     #[test]
-    fn wrong_files_give_a_clear_error() {
+    fn wrong_files_give_a_clear_english_error_by_kind() {
         let p = write("foreign", &json!({ "theme": "dark" }));
+        let name = p.display().to_string();
+        assert_eq!(
+            read(&p).unwrap_err(),
+            format!("{name} is not a Trispr Flow settings file.")
+        );
+        std::fs::write(&p, "not json {").unwrap();
+        assert_eq!(read(&p).unwrap_err(), format!("{name} is not valid JSON."));
+        std::fs::write(&p, "").unwrap();
+        assert_eq!(read(&p).unwrap_err(), format!("{name} is not valid JSON."));
+        std::fs::write(&p, [0xff_u8, 0xfe, 0x00, 0x9c]).unwrap();
+        assert_eq!(
+            read(&p).unwrap_err(),
+            format!("{name} is not valid JSON."),
+            "no text at all"
+        );
+        let _ = std::fs::remove_file(&p);
+        // a path that is not there: the system says it in the Windows language, we do not
+        assert_eq!(
+            read(&p).unwrap_err(),
+            format!("There is no file at {name}.")
+        );
+        let dir = std::env::temp_dir();
+        assert!(read(&dir).unwrap_err().contains("is a folder"));
+        let p = write("array", &json!({ "ai_fallback": [1, 2] }));
         assert!(read(&p)
             .unwrap_err()
-            .contains("holds no Trispr Flow refinement settings"));
-        std::fs::write(&p, "not json {").unwrap();
-        assert!(read(&p).unwrap_err().contains("no JSON"));
-        std::fs::write(&p, "").unwrap();
-        assert!(read(&p).unwrap_err().contains("no JSON"));
-        let _ = std::fs::remove_file(&p);
-        assert!(read(&p).is_err(), "missing file");
-        let p = write("array", &json!({ "ai_fallback": [1, 2] }));
-        assert!(read(&p).is_err(), "wrong shape");
+            .ends_with("is not a Trispr Flow settings file."));
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn io_errors_are_named_by_kind_and_never_carry_the_system_text() {
+        use std::io::ErrorKind::*;
+        let p = Path::new("C:/x/settings.json");
+        for (kind, text) in [
+            (NotFound, "There is no file at C:/x/settings.json."),
+            (
+                PermissionDenied,
+                "No permission to read C:/x/settings.json.",
+            ),
+            (InvalidData, "C:/x/settings.json is not valid JSON."),
+            (TimedOut, "C:/x/settings.json could not be read."),
+            (Other, "C:/x/settings.json could not be read."),
+        ] {
+            let msg = read_error(kind, p);
+            assert_eq!(msg, text);
+            assert!(msg.is_ascii() && !msg.contains("os error"), "{msg}");
+        }
     }
 }

@@ -72,14 +72,14 @@ pub const BUILTIN: &[Builtin] = &[
     Builtin {
         id: "minimal",
         name: "Minimal",
-        hint: "Removes fillers and self-corrections, changes nothing else. The safest choice.",
+        hint: "Removes fillers and self-corrections, changes nothing else. The safest choice; verb forms may still change (wollte to möchte).",
         prompt: PROMPT_MINIMAL,
         kind: Kind::Clean,
     },
     Builtin {
         id: "copy_words",
         name: "Copy words",
-        hint: "Also adds punctuation and paragraphs. It can reword a phrase now and then; such results are discarded.",
+        hint: "Also adds punctuation and paragraphs. It can reword a phrase now and then; such results are discarded, small changes like wollte to möchte are not.",
         prompt: PROMPT_COPY_WORDS,
         kind: Kind::Clean,
     },

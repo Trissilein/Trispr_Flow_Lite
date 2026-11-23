@@ -793,6 +793,17 @@ mod tests {
     }
 
     #[test]
+    fn a_swapped_verb_form_passes_on_purpose() {
+        // Known limit. A rule that keeps modal verbs (wollte, möchte, soll, kann ...) in their
+        // form would catch "wollte" -> "möchte", but it also discards all 5 Qwen answers to
+        // M10 text 08, which say "möchte" and are otherwise good (accepted 68 -> 63 in
+        // `m10_answers_before_and_after`). The sample test shows such a change as chips instead.
+        let said = "Also ich wollte kurz sagen, dass wir das Update veröffentlichen";
+        let model = "Ich möchte kurz sagen, dass wir das Update veröffentlichen";
+        assert_eq!(check(said, model), Ok(()));
+    }
+
+    #[test]
     fn the_minimum_length_depends_on_the_kind() {
         assert_eq!(min_words(Kind::Clean), MIN_WORDS);
         assert!(min_words(Kind::Rewrite) < MIN_WORDS);

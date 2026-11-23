@@ -242,9 +242,8 @@ impl Module for Refinement {
     }
 
     fn init(&self, ctx: &ModuleContext) -> Result<(), String> {
-        // On its own thread: `update_settings` holds the write lock while it starts us.
-        let c = ctx.clone();
-        std::thread::spawn(move || migrate_legacy(&c));
+        // `update_settings` lets go of the write lock before it starts modules.
+        migrate_legacy(ctx);
         let cfg = config(ctx);
         refresh_deadline(&cfg);
         // Missing runtime or model: say it now, once, instead of at the first dictation.
@@ -353,8 +352,6 @@ impl Module for Refinement {
             "status" => Ok(status(&cfg)),
             // Everything the section shows, in one call.
             "state" => {
-                migrate_legacy(ctx);
-                let cfg = config(ctx);
                 let list: Vec<Value> = presets::all(&cfg.presets)
                     .into_iter()
                     .map(|p| {
@@ -367,6 +364,8 @@ impl Module for Refinement {
                     "presets": list,
                     "active": cfg.active().id,
                     "old_path": import::old_path(),
+                    "server_dir": cfg.server_dir,
+                    "model_path": cfg.model_path,
                     "status": status(&cfg),
                 }))
             }
@@ -737,6 +736,7 @@ mod tests {
             .unwrap()
             .starts_with("Summarize this transcript"));
         assert!(v["status"]["state"].is_string());
+        assert!(v["server_dir"].is_null() && v["model_path"].is_null());
     }
 
     #[test]
@@ -832,7 +832,8 @@ mod tests {
             "it was always checked like a clean one"
         );
 
-        migrate_legacy(&c);
+        // Starting the module does it (init), the way `Registry::sync` calls it.
+        let _r = registry(&c);
         let cfg = stored(&c);
         assert_eq!(cfg.custom_prompt, "");
         assert_eq!(cfg.presets.len(), 1);
@@ -1146,12 +1147,17 @@ ope"}));
         // a broken or foreign file: an error, and nothing changed
         let before = stored(&c);
         std::fs::write(&file, "{ not json").unwrap();
-        assert!(call(json!({"path": file})).unwrap_err().contains("no JSON"));
+        assert!(call(json!({"path": file}))
+            .unwrap_err()
+            .ends_with("is not valid JSON."));
         std::fs::write(&file, "{\"theme\": \"dark\"}").unwrap();
         assert!(call(json!({"path": file}))
             .unwrap_err()
-            .contains("no Trispr Flow refinement settings"));
-        assert!(call(json!({"path": r"Z:\nope\settings.json"})).is_err());
+            .ends_with("is not a Trispr Flow settings file."));
+        assert_eq!(
+            call(json!({"path": r"Z:\nope\settings.json"})).unwrap_err(),
+            r"There is no file at Z:\nope\settings.json."
+        );
         assert_eq!(stored(&c), before);
         let _ = std::fs::remove_file(file);
     }
