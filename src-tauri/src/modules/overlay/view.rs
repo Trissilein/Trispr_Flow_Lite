@@ -42,6 +42,9 @@ const CARD_MIN_OPACITY: f64 = 0.6;
 const CARD_IDLE_OPACITY: f64 = 0.5;
 pub const OPACITY_DEFAULT: u8 = 90;
 pub const OPACITY_MIN: u8 = 20;
+/// A sample (a setting being tuned) stays on screen this long after its last change.
+pub const SAMPLE_FOR: Duration = Duration::from_secs(1);
+const SAMPLE_TEXT: &str = "This is how the live text looks while you speak, and where it wraps. Every new word pushes the older ones out.";
 
 pub const LIVE_MIN: u32 = 240;
 pub const LIVE_MAX: u32 = 800;
@@ -185,6 +188,8 @@ pub struct View {
     pub opacity: f64,
     /// Move mode: the overlay is in the horizontal snap zone and will land in the centre.
     pub centred: bool,
+    /// A sample: the meter stands at a fixed level.
+    pub still: bool,
     /// The point of the window that sits on the anchor, logical px: the centre
     /// of the meter, or of the card (it grows to both sides).
     #[serde(skip)]
@@ -232,6 +237,7 @@ impl View {
             max: m.max,
             opacity: f64::from(OPACITY_DEFAULT) / 100.0,
             centred: false,
+            still: false,
             origin: (w / 2.0, m.rest_y),
         }
     }
@@ -265,6 +271,7 @@ impl View {
             max: 0.0,
             opacity: f64::from(OPACITY_DEFAULT) / 100.0,
             centred: false,
+            still: false,
             origin: (w / 2.0, HEAD / 2.0),
         }
     }
@@ -334,6 +341,7 @@ pub struct Model {
     opts: Options,
     move_mode: bool,
     centred: bool,
+    sample: Option<(Kind, Instant)>,
     flash: Option<Flash>,
     /// Preview of the running take and the most lines it has needed so far.
     partial: String,
@@ -348,6 +356,7 @@ impl Model {
             opts,
             move_mode: false,
             centred: false,
+            sample: None,
             flash: None,
             partial: String::new(),
             lines_seen: 0,
@@ -361,6 +370,14 @@ impl Model {
     pub fn set_move_mode(&mut self, on: bool) {
         self.move_mode = on;
         self.centred = false;
+        self.sample = None;
+    }
+
+    /// Show the look of a take (`Recording` or `Refining`) until `SAMPLE_FOR` after the last call. Only between takes.
+    pub fn preview(&mut self, kind: Kind, now: Instant) {
+        if self.state == PipelineState::Idle {
+            self.sample = Some((kind, now + SAMPLE_FOR));
+        }
     }
 
     #[cfg(test)]
@@ -379,6 +396,7 @@ impl Model {
                         // A new take replaces the last message and any move mode.
                         self.flash = None;
                         self.move_mode = false;
+                        self.sample = None;
                     }
                     PipelineState::Transcribing => self.busy = Kind::Transcribing,
                     PipelineState::Refining => self.busy = Kind::Refining,
@@ -418,8 +436,11 @@ impl Model {
         }
     }
 
-    /// Drop an expired flash.
+    /// Drop an expired flash or sample.
     pub fn tick(&mut self, now: Instant) {
+        if self.sample.is_some_and(|(_, t)| t <= now) {
+            self.sample = None;
+        }
         if self
             .flash
             .as_ref()
@@ -432,7 +453,8 @@ impl Model {
 
     /// When `tick` next has work; `None` means the model needs no timer.
     pub fn deadline(&self) -> Option<Instant> {
-        self.flash.as_ref().and_then(|f| f.until)
+        let flash = self.flash.as_ref().and_then(|f| f.until);
+        flash.into_iter().chain(self.sample.map(|(_, t)| t)).min()
     }
 
     /// Move mode: whether the window is in the snap zone (the worker measures it while dragged).
@@ -453,6 +475,23 @@ impl Model {
             v.centred = v.kind == Kind::Move && self.centred;
         }
         v
+    }
+
+    /// A take as it looks now, with a sample line when live text is on.
+    fn sampled(&self, kind: Kind) -> View {
+        let (style, w) = (self.opts.style, self.opts.live_width);
+        let live = kind == Kind::Recording && self.opts.live;
+        let lines = match (live, style) {
+            (false, _) => 0,
+            (true, Style::Card) => wrap_lines(SAMPLE_TEXT, f64::from(w)).clamp(1, LIVE_MAX_LINES),
+            _ => 1,
+        };
+        let text = format!("{kind:?}");
+        let note = if live { SAMPLE_TEXT } else { "" };
+        View {
+            still: kind == Kind::Recording,
+            ..View::build(style, kind, &text, note, lines, w)
+        }
     }
 
     fn look(&self) -> View {
@@ -497,14 +536,11 @@ impl Model {
             } else if card {
                 plain(Kind::Move, "Drag to move")
             } else {
-                // With live text on, the hint is a sample line: width, size and colour show while you set them.
-                let hint = if self.opts.live {
-                    "Drag to move. Live text looks like this."
-                } else {
-                    "Drag to move"
-                };
-                View::build(style, Kind::Move, "Drag to move", hint, 1, w)
+                View::build(style, Kind::Move, "Drag to move", "Drag to move", 1, w)
             };
+        }
+        if let Some((kind, _)) = self.sample {
+            return self.sampled(kind);
         }
         if let Some(f) = &self.flash {
             return if card {
@@ -1360,5 +1396,56 @@ mod tests {
             (Some(16.0), Some(128.0))
         );
         assert!(d.get("origin").is_none());
+    }
+
+    #[test]
+    fn a_sample_looks_like_a_take_not_like_move_mode_and_ends_by_itself() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        for o in [COMPACT, DOTS, BARS] {
+            let mut m = Model::new(o.with_opacity(30));
+            m.preview(Kind::Recording, t0);
+            let v = m.view();
+            assert_eq!(v.kind, Kind::Recording, "the look of a take");
+            assert!(!v.interactive && v.still, "no frame, no drag");
+            let want = if o.style == Style::Card { 0.6 } else { 0.3 };
+            assert!((v.opacity - want).abs() < 1e-9, "at the chosen opacity");
+            assert_eq!(m.deadline(), Some(t0 + SAMPLE_FOR));
+            // Every change moves the end; nothing before it.
+            m.preview(Kind::Recording, t0 + ms(600));
+            m.tick(t0 + ms(1500));
+            assert_eq!(m.view().kind, Kind::Recording);
+            assert_eq!(m.deadline(), Some(t0 + ms(1600)));
+            m.tick(t0 + ms(1600));
+            assert_eq!(m.view(), View::hidden());
+            assert_eq!(m.deadline(), None, "no timer once it is over");
+        }
+    }
+
+    #[test]
+    fn samples_show_live_text_and_pulse_and_who_wins() {
+        let t0 = Instant::now();
+        for o in [LIVE, DOTS, BARS] {
+            let mut m = Model::new(o);
+            m.preview(Kind::Recording, t0);
+            let v = m.view();
+            assert_eq!((v.kind, v.preview.as_str()), (Kind::Recording, SAMPLE_TEXT));
+            assert!(v.lines >= 1 && !v.interactive);
+            m.preview(Kind::Refining, t0);
+            assert_eq!(m.view().kind, Kind::Refining);
+            assert!(m.view().preview.is_empty());
+            // Move mode and a real take win; a sample asked for during a take is ignored.
+            m.set_move_mode(true);
+            assert_eq!(m.view().kind, Kind::Move);
+            m.set_move_mode(false);
+            assert_eq!(m.view(), View::hidden(), "move mode ended the sample");
+            state(&mut m, PipelineState::Recording, t0);
+            m.preview(Kind::Recording, t0);
+            state(&mut m, PipelineState::Idle, t0);
+            assert_eq!(m.view(), View::hidden());
+        }
+        let mut m = Model::new(COMPACT);
+        m.preview(Kind::Recording, t0);
+        assert!(m.view().preview.is_empty(), "no live text, no sample line");
     }
 }

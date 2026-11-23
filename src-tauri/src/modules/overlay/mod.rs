@@ -92,8 +92,8 @@ enum Msg {
     /// Look where the cursor is (throttled, from level events).
     Check,
     MoveMode(bool),
-    /// The opacity slider moves: show it at once, saved later by the settings page.
-    Opacity(u8),
+    /// A setting is being tuned: show a sample of it, with this opacity if given (saved later by the settings page).
+    Preview(Kind, Option<u8>),
     Stop,
 }
 
@@ -191,13 +191,16 @@ impl Module for Overlay {
                 send(Msg::MoveMode(on));
                 Ok(Value::Null)
             }
-            // The settings page while its opacity slider moves: move mode at that opacity.
-            "preview_opacity" => {
-                let v = args
-                    .get("opacity")
-                    .and_then(Value::as_u64)
-                    .ok_or("opacity")?;
-                send(Msg::Opacity(v.min(100) as u8));
+            // The settings page while a slider or colour moves: a sample for a second, no move mode.
+            // `what` "pulse": refining; otherwise a take (with live text when that is on), at `opacity` if given.
+            "preview" | "preview_opacity" => {
+                let kind = if args["what"] == "pulse" {
+                    Kind::Refining
+                } else {
+                    Kind::Recording
+                };
+                let opacity = args["opacity"].as_u64().map(|v| v.min(100) as u8);
+                send(Msg::Preview(kind, opacity));
                 Ok(Value::Null)
             }
             // Test hooks, off unless TFL_OVERLAY_TEST is set. `inject`: publish an
@@ -400,12 +403,12 @@ impl Worker {
             }
             Msg::Check => self.follow_tick(now),
             Msg::MoveMode(on) => self.model.set_move_mode(on),
-            Msg::Opacity(v) => {
-                self.cfg.opacity = v;
-                self.model.set_options(self.options());
-                if self.shown.kind != Kind::Move {
-                    self.model.set_move_mode(true);
+            Msg::Preview(kind, opacity) => {
+                if let Some(v) = opacity {
+                    self.cfg.opacity = v;
+                    self.model.set_options(self.options());
                 }
+                self.model.preview(kind, now);
             }
             Msg::Stop => return false,
         }

@@ -28,6 +28,8 @@ interface View {
   max: number;
   opacity: number;
   centred: boolean;
+  /** A sample of a setting being tuned: the meter stands still at a fixed level. */
+  still: boolean;
 }
 
 const byId = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -95,8 +97,9 @@ function stopMeter(): void {
 
 function render(v: View): void {
   // The level survives a new view of the same take (text appeared), or the meter would twitch.
-  if (v.kind !== "recording" || view?.kind !== "recording" || v.style !== view.style) stopMeter();
+  if (v.kind !== "recording" || view?.kind !== "recording" || v.style !== view.style || v.still !== view.still) stopMeter();
   view = v;
+  if (v.still) level = 0.6; // drawn once below, no frame loop
   const card = v.style === "card";
   pill.hidden = !card || v.kind === "hidden";
   hal.hidden = card || v.kind === "hidden";
@@ -104,7 +107,9 @@ function render(v: View): void {
   box.dataset.kind = v.kind;
   box.toggleAttribute("data-drag", v.interactive);
   box.toggleAttribute("data-centred", v.centred);
-  box.style.opacity = String(v.opacity);
+  // Move mode is chrome, always opaque (the Done button, the frame, the hint); the meter inside shows the chosen opacity.
+  box.style.opacity = v.kind === "move" ? "1" : String(v.opacity);
+  box.style.setProperty("--mo", String(v.opacity));
   if (card) {
     label.textContent = v.text;
     preview.textContent = v.preview;
