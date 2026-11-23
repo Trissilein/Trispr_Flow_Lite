@@ -379,11 +379,6 @@ impl Model {
         }
     }
 
-    #[cfg(test)]
-    pub fn move_mode(&self) -> bool {
-        self.move_mode
-    }
-
     pub fn on_event(&mut self, event: &Event, now: Instant) {
         match event {
             Event::StateChanged { state } => {
@@ -510,22 +505,19 @@ impl Model {
                 if !self.opts.live || self.partial.trim().is_empty() {
                     return plain(Kind::Recording, "Recording");
                 }
-                return if card {
-                    View::build(
-                        style,
-                        Kind::Recording,
-                        "Recording",
-                        &self.partial,
-                        self.lines_seen.max(1),
-                        w,
-                    )
-                } else {
-                    View::build(style, Kind::Recording, "Recording", &self.partial, 1, w)
-                };
+                // The meter styles ignore the line count.
+                return View::build(
+                    style,
+                    Kind::Recording,
+                    "Recording",
+                    &self.partial,
+                    self.lines_seen.max(1),
+                    w,
+                );
             }
             PipelineState::Transcribing => return plain(Kind::Transcribing, "Transcribing"),
             PipelineState::Refining => return plain(Kind::Refining, "Refining"),
-            PipelineState::Pasting => return plain(self.busy, busy_text(self.busy)),
+            PipelineState::Pasting => return plain(self.busy, &format!("{:?}", self.busy)),
             PipelineState::Idle => {}
         }
         if self.move_mode {
@@ -561,14 +553,6 @@ impl Model {
     }
 }
 
-fn busy_text(kind: Kind) -> &'static str {
-    if kind == Kind::Refining {
-        "Refining"
-    } else {
-        "Transcribing"
-    }
-}
-
 fn dropped_text(reason: &str) -> &'static str {
     match reason {
         "too_short" => "Too short",
@@ -594,10 +578,6 @@ fn tail(text: &str, max: usize) -> String {
     }
 }
 
-fn collapse(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn cut_at(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
@@ -615,7 +595,7 @@ fn error_flash(stage: &str, message: &str) -> Flash {
     if let Some(first) = stage.get(..1) {
         stage = first.to_uppercase() + &stage[1..];
     }
-    let flat = collapse(message);
+    let flat = message.split_whitespace().collect::<Vec<_>>().join(" ");
     let one = if stage.is_empty() {
         flat.clone()
     } else {
@@ -863,7 +843,7 @@ mod tests {
         state(&mut m, PipelineState::Recording, t0);
         assert_eq!(m.view().kind, Kind::Recording);
         state(&mut m, PipelineState::Idle, t0);
-        assert!(!m.move_mode());
+        assert!(!m.move_mode);
         assert_eq!(m.view(), View::hidden());
     }
 

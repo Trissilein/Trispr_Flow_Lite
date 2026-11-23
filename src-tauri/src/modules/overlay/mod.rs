@@ -351,7 +351,7 @@ impl Worker {
         match msg {
             Msg::Event(Event::SettingsChanged) => {
                 (self.cfg, self.live) = read_config(&self.settings);
-                self.model.set_options(self.options());
+                self.model.set_options(options(&self.cfg, self.live));
             }
             Msg::Event(e) => self.model.on_event(&e, now),
             Msg::Check => self.follow_tick(),
@@ -361,10 +361,6 @@ impl Worker {
             Msg::Stop => return false,
         }
         true
-    }
-
-    fn options(&self) -> Options {
-        options(&self.cfg, self.live)
     }
 
     /// Show what the model says, if that changed.
@@ -639,7 +635,7 @@ impl Worker {
             let width = width.clamp(f64::from(LIVE_MIN), f64::from(LIVE_MAX)) as u32;
             self.store(json!({ "live_width": width }));
             self.cfg.live_width = width;
-            self.model.set_options(self.options());
+            self.model.set_options(options(&self.cfg, self.live));
         }
     }
 
