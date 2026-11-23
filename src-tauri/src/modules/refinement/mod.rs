@@ -64,19 +64,13 @@ fn edit<T>(
     ctx: &ModuleContext,
     f: impl FnOnce(&mut Config) -> Result<T, String>,
 ) -> Result<T, String> {
-    let out = {
-        let _serial = ctx.settings.write_lock();
+    let out = ctx.settings.edit_module(NAME, |_| {
         let mut cfg = config(ctx);
         let out = f(&mut cfg)?;
-        let patch = json!({ "modules": { NAME: {
-            "preset": cfg.preset, "presets": cfg.presets,
-            "legacy_seeded": cfg.legacy_seeded,
-        } } });
-        let next = ctx.settings.preview(&patch)?;
-        ctx.settings.commit(next)?;
-        refresh_deadline(&cfg);
-        out
-    };
+        let patch = json!({ "preset": cfg.preset, "presets": cfg.presets, "legacy_seeded": cfg.legacy_seeded });
+        Ok((out, patch))
+    })?;
+    refresh_deadline(&config(ctx));
     ctx.bus.publish(Event::SettingsChanged);
     Ok(out)
 }

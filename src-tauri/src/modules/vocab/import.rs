@@ -8,17 +8,9 @@
 use super::words::{clean, Rule};
 use crate::core::errors::io_message;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-/// The old app's settings file, when one exists. Asked at run time: a tool
-/// process sees a virtualised AppData, the app sees the real one.
-pub fn old_path() -> Option<PathBuf> {
-    let dir = match std::env::var_os("TRISPR_DATA_DIR") {
-        Some(d) => PathBuf::from(d),
-        None => PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Trispr Flow"),
-    };
-    Some(dir.join("settings.json")).filter(|p| p.is_file())
-}
+pub use crate::core::paths::old_app_settings as old_path;
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Old {
@@ -78,6 +70,7 @@ pub fn read(path: &Path) -> Result<Old, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::path::PathBuf;
 
     fn file(name: &str, v: &Value) -> PathBuf {
         let p = std::env::temp_dir().join(format!(

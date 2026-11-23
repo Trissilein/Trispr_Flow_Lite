@@ -52,6 +52,16 @@ pub fn normalize(p: &Path) -> PathBuf {
     out
 }
 
+/// The old app's (Trispr Flow) settings file, when there is one, for the
+/// imports. Asked at run time: a tool process sees a virtualised AppData.
+pub fn old_app_settings() -> Option<PathBuf> {
+    let dir = match std::env::var_os("TRISPR_DATA_DIR") {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Trispr Flow"),
+    };
+    Some(dir.join("settings.json")).filter(|p| p.is_file())
+}
+
 /// A folder that exists and, when `must_contain` is given, holds that file.
 pub fn check_folder(path: &str, must_contain: Option<&str>) -> Result<(), String> {
     let p = Path::new(path.trim());

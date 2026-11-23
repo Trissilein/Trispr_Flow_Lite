@@ -223,6 +223,19 @@ impl SettingsStore {
         Ok(next)
     }
 
+    /// For a module: under the write lock, `f` reads the settings and returns
+    /// its result and a patch for `modules.<name>`, which is then saved.
+    pub fn edit_module<T>(
+        &self,
+        name: &str,
+        f: impl FnOnce(&Settings) -> Result<(T, Value), String>,
+    ) -> Result<T, String> {
+        let _serial = self.write_lock();
+        let (out, patch) = f(&self.get())?;
+        self.commit(self.preview(&serde_json::json!({ "modules": { name: patch } }))?)?;
+        Ok(out)
+    }
+
     /// One writer at a time across `preview` and `commit`.
     pub fn write_lock(&self) -> std::sync::MutexGuard<'_, ()> {
         self.writer.locked()

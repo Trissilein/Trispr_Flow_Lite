@@ -176,22 +176,15 @@ fn edit<T>(
     ctx: &ModuleContext,
     f: impl FnOnce(&mut Config) -> Result<T, String>,
 ) -> Result<T, String> {
-    let out = {
-        let _serial = ctx.settings.write_lock();
+    let out = ctx.settings.edit_module(NAME, |_| {
         let mut cfg = config(ctx);
         let out = f(&mut cfg)?;
         cfg.cap();
         let mut lists = serde_json::to_value(&cfg).map_err(|e| e.to_string())?;
-        if let Some(o) = lists.as_object_mut() {
-            o.remove("learning");
-        }
-        let next = ctx
-            .settings
-            .preview(&json!({ "modules": { NAME: lists } }))?;
-        ctx.settings.commit(next)?;
-        refresh(&cfg);
-        out
-    };
+        lists.as_object_mut().map(|o| o.remove("learning"));
+        Ok((out, lists))
+    })?;
+    refresh(&config(ctx));
     ctx.bus.publish(Event::SettingsChanged);
     Ok(out)
 }

@@ -21,20 +21,12 @@ use super::presets::{self, Kind, Origin, Preset, KEEP_LANGUAGE};
 use crate::core::errors::io_message;
 use serde::Serialize;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// What the old app puts into `custom_prompt` while it is empty.
 const OLD_DEFAULT_CUSTOM: &str = "Refine this voice transcription: fix punctuation, capitalization, and obvious errors. Keep the original meaning. Output only the refined text.";
 
-/// The old app's settings file, when one exists. Asked at run time: a tool
-/// process sees a virtualised AppData, the app sees the real one.
-pub fn old_path() -> Option<PathBuf> {
-    let dir = match std::env::var_os("TRISPR_DATA_DIR") {
-        Some(d) => PathBuf::from(d),
-        None => PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Trispr Flow"),
-    };
-    Some(dir.join("settings.json")).filter(|p| p.is_file())
-}
+pub use crate::core::paths::old_app_settings as old_path;
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Old {
@@ -242,6 +234,7 @@ pub fn merge(cfg: &mut Config, old: &Old) -> Result<Report, String> {
 pub mod tests {
     use super::*;
     use serde_json::json;
+    use std::path::PathBuf;
 
     /// A settings file in the shape `ai_fallback/models.rs` of the old app
     /// writes: all fields of `AIFallbackSettings`, the custom prompt merged
