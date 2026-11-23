@@ -39,4 +39,5 @@
 .res[data-r="refined"] { border-color: var(--accent); color: var(--accent); }
 .res[data-r="failed"] { border-color: var(--danger); color: var(--danger); }
 
+@media (max-width: 760px) { .hdr-row { column-gap: 14px; } .hdr .meter { width: 72px; } .chips { flex-basis: 160px; column-gap: 14px; } }
 @media (max-width: 560px) { .hdr { padding: 12px 16px; } }
