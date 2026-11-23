@@ -43,6 +43,36 @@ He uses the tool and likes it: dictation works, Vulkan feels as fast as CUDA. Hi
 - Windows only on DISPLAY2, unfocused. He may be playing or working on DISPLAY1.
 - A change the user can see gets a line in `CHANGELOG.md` under "Unreleased" (report the line; the core agent writes it).
 
+## Next iteration (R4): the owner's feedback after using the R1 + R2 build, 2026-11-23
+
+Not started. This is the plan; nothing below is built. Where it adds options, the owner asked for them himself after use, so they override "no sliders" from the decisions above.
+
+Refinement
+- Qwen stays the default: he finds it very good in daily use. Add a model picker. Check whether a newer Qwen variant fits better (research, no download without his click).
+- The presets taken from the old app (Wording, Summary, Action items, Technical specs, LLM prompt) become custom presets: editable and deletable. Built in are only Minimal and Copy words.
+- Bug: the kind selector (Clean / Rewrite) of a built-in preset looks like a dropdown but never changes. Either make it work (on custom presets) or show plain text for built-ins.
+
+Navigation
+- History gets its own entry at the bottom of the left navigation, visibly different from the sections: it opens an external window, it does not swap the content on the right.
+- Hands-free mode moves under Microphone. It is not a section of its own.
+- Live transcript: the two info rows ("Where you see it", "What it costs") are text without interaction. Turn them into a help tooltip or a question-mark hint.
+
+Overlay
+- Dot and bar feel laggy while animating. Rise and fall must be more aggressive (faster expansion, faster fall-off).
+- A transparency setting is missing. He wants it back.
+- Moving: the old app showed a grid and snapped to the centre. Bring that back.
+- Live text under the bar: the space is too small (four or five German words). The width of the text area must be adjustable; also colour and font size of the live text. These options appear only when live transcript is on.
+- The colour of the refinement pulse cannot be set. He looked for it.
+
+Engine
+- More choice here: dropdowns for speech model and refinement model, each entry with the download link behind it. A minimal model manager in the spirit of the old app's, not its 25,000 lines.
+- This needs a higher line budget. Plan: raise it for the feature, then win it back in the reduction pass.
+
+Appearance
+- Theme: dark, light, follow Windows.
+
+Order proposed by the orchestrator: (1) reduction pass first, because Rust is at 14,866 of 15,000 and TypeScript at 3,957 of 4,000; (2) the small ones: navigation changes, preset handling, kind selector, live transcript hints; (3) overlay feel and its options; (4) theme; (5) model picker and minimal model manager, with the Qwen research before it.
+
 ## Findings (append after each wave)
 
 Wave R1 (2026-11-23):
