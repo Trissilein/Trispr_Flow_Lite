@@ -6,6 +6,13 @@ All user-visible changes. Newest first.
 
 ### Changed
 
+- Settings window: navigation on the left, one section at a time instead of one long page. Modules have their own section with the switch on top; Updates sits in Engine.
+- Hotkey recording reads the key by keyboard layout: on a German keyboard the Y key is shown and registered as Y. Keys that depend on the layout (umlauts, #, <) are refused with a message.
+- Engine folder and model file: Browse button for the Windows dialog and a Save button inside the field (also Enter); the field shows "Saved" and no longer saves while typing.
+- Overlay follows the mouse cursor to the monitor it is on, also during a dictation. Its position is stored as one spot relative to the monitor, so it sits at the same place on every monitor; an earlier position is converted automatically.
+- Overlay style: Card (as before), Dot or Bar (a half-transparent meter without a capsule that follows your voice, rings while transcribing, a pulse while refining, a grey line for live text and short messages). The old Layout choice is gone: the card shows live text whenever the Live transcript module is on.
+- Overlay settings: style, show when idle, move overlay. "Reset position" is removed.
+- Tray menu: Settings comes first, then module windows and module entries, Quit last.
 - Installer: choose "all users" (Program Files, one administrator prompt) or "only me" (no administrator rights needed for that choice on a standard account); the folder can still be changed. The exe sits in the root of the install folder. Before, it was current user only.
 - `npm run bundle` builds into `src-tauri/target/installer` and no longer overwrites the developer test exe in `target/release`.
 

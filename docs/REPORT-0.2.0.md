@@ -18,7 +18,7 @@ D:\GIT\Trispr_Flow_Lite\out\trispr-flow-lite-dev.exe
 6. Tray: right click, check status, settings, quit.
 7. Settings, Modules: switch on Vocabulary, add the correction `Kodex` to `Codex`, dictate "Der Kodex ist neu".
 8. Switch on Hands-free, speak without a key, pause for a second.
-9. Switch on Live transcript and set the overlay layout to "live". Use "Move overlay" to drag it to the second monitor.
+9. Switch on Live transcript and set the overlay layout to "live". Use "Move overlay" to drag it to the second monitor. (Changed 2026-11-23, rework R1: the layout choice is gone; the card shows live text whenever Live transcript is on, and the overlay follows the mouse cursor to its monitor.)
 10. Switch on Refinement. On this PC no download starts, the model is found locally.
 
 If something fails: `%LOCALAPPDATA%\TrisprFlowLite\logs\app.log`. The log holds no dictated text.

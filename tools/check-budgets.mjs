@@ -1,4 +1,4 @@
-// Line budgets (docs/PLAN.md): Rust under 8,000, TypeScript under 4,000, one
+// Line budgets (docs/PLAN.md): Rust under 15,000 (raised 2026-11-23), TypeScript under 4,000, one
 // stylesheet under 800. Reports, never fails. Run: npm run budget
 //
 // How Rust is counted (two numbers per area):
@@ -14,7 +14,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, sep, dirname, basename } from "node:path";
 
 const root = join(import.meta.dirname, "..");
-const BUDGET = { rust: 8000, ts: 4000, css: 800 };
+const BUDGET = { rust: 15000, ts: 4000, css: 800 };
 
 function walk(dir, ext) {
   const out = [];

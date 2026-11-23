@@ -78,17 +78,17 @@ One sentence: hold a key, speak, release, and clean text appears in the active w
 - Ollama management: model browser, backup, rollback, replace, version catalogue, import from file, registry and web page scraping, update checks.
 - Whisper model management beyond the short list: quantize, custom download URL, custom storage directory, hidden external models.
 - Expert mode. With about 20 settings it is no longer needed.
-- Refinement inspector and animated pipeline graph.
+- Refinement inspector and animated pipeline graph. (Changed 2026-11-23, rework decision: brought back in a slim form, the inspector as the history word diff, the graph as the flow line from record over Whisper, rules and refinement to output.)
 - Topic detection and topic keywords.
 - Activation words.
-- GPU statistics in the header and the purge button.
+- GPU statistics in the header and the purge button. (Changed 2026-11-23, rework decision: GPU statistics come back as an on-demand header strip in the windows, read only while a window is open; the purge button stays out.)
 - Frontend watchdog with self-restart, crash dump registry setup, legacy data migration.
 - whisper-cli fallback path.
 - Installer variants, custom NSIS pages, the hard-coded `settings.json` in `hooks.nsh`.
 
 ### Settings target: about 20 values (from 123)
 
-`hotkey_ptt`, `hotkey_toggle`, `mode`, `vad_sensitivity`, `input_device`, `language`, `whisper_model`, `refinement_enabled`, `refinement_model`, `refinement_preset`, `refinement_custom_prompt`, `overlay_preset`, `overlay_rect`, `accent_color`, `live_transcript`, `audio_cues`, `vocab_learning`, `custom_vocab`, `learned_terms`, `export_format`, `autostart`, `window_state`.
+`hotkey_ptt`, `hotkey_toggle`, `mode`, `vad_sensitivity`, `input_device`, `language`, `whisper_model`, `refinement_enabled`, `refinement_model`, `refinement_preset`, `refinement_custom_prompt`, `overlay_preset`, `overlay_rect` (changed 2026-11-23: now `overlay.style` and one `overlay.anchor` in percent of the monitor's work area), `accent_color`, `live_transcript`, `audio_cues`, `vocab_learning`, `custom_vocab`, `learned_terms`, `export_format`, `autostart`, `window_state`.
 
 Rule for new settings after 1.0: a setting is added only when a real user needs a different value than the default.
 
@@ -98,7 +98,7 @@ These are targets. The technical check sets the final numbers.
 
 | Budget | Target |
 |---|---|
-| Rust | under 8,000 lines |
+| Rust | under 8,000 lines; raised to 15,000 on 2026-11-23 (the owner) until the review and reduction pass after the rework |
 | TypeScript | under 4,000 lines, one stylesheet under 800 lines |
 | Commands | about 15 |
 | Idle CPU | 0 % with no timers running |

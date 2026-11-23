@@ -6,7 +6,7 @@ Trispr Flow Lite: local dictation for Windows (Tauri 2, Rust backend, plain Type
 
 - `src-tauri/src/core/` is what dictation cannot work without. `src-tauri/src/modules/<name>/` is optional: one Cargo feature plus an `enabled` setting each, one `Module` trait, registered in one place. Core never names a module. `--no-default-features` must still build a working app.
 - Frontend mirrors this: `src/core/`, `src/modules/<name>/`. Module commands go through `module_call`; do not add Tauri commands.
-- No periodic timers at idle. Budgets: Rust 8,000 lines, TypeScript 4,000, stylesheet 800 (`npm run budget`). Add a setting only when a real user needs it.
+- No periodic timers at idle. Budgets: Rust 15,000 lines (raised 2026-11-23 until the reduction pass), TypeScript 4,000, stylesheet 800 (`npm run budget`). Add a setting only when a real user needs it.
 - UI strings are English only, sentence case, no emoji.
 
 ## Commands

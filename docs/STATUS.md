@@ -10,7 +10,7 @@ Version 0.2.0 is built on branch `build/mvp-1` (PLAN steps 1 to 10 in a first fo
 
 1. Manual checks by the owner on the home PC (the agents have no interactive desktop): hold `Ctrl+Alt+D`, speak, release into Notepad, a browser field and a terminal; toggle `Ctrl+Alt+Shift+D`; Esc during a take; overlay position and drag; settings window, first-run card, microphone bars without a key; refinement and hands-free on; tray menu; autostart on and off (check `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Trispr Flow Lite`; the uninstaller must remove it); install `out\Trispr Flow Lite_0.2.0_x64-setup.exe` once and uninstall it, in both modes (all users, only me; check the install folder, `uninstall.exe`, the start menu entry, autostart and that the uninstall removes them again).
 2. Publish the engine pack (`whisper-vulkan` in `components/manifest.json` is `available: false`) in the public releases repository, then take `dev-paths` out of the Cargo `default` features. Until then only `npm run app` (with `dev-paths`) reaches a dictation on this PC; the installer build reports "Setup needed".
-3. Decide the line budget (see "Budget" below).
+3. Line budget: decided 2026-11-23, 15,000 Rust lines until the reduction pass (see "Budget" below).
 4. Open measurements: M2 (Vulkan on an AMD GPU), M3 (preview model on mixed German and English), M7 (hooks only after a paste), M8 (installer on clean virtual machines), M10 (refinement prompt and model on real dictations).
 5. Then step 11: one week of daily use by the group.
 
@@ -96,7 +96,7 @@ Not started. Open topics collected so far:
 | vocab | 1307 | 1063 |
 | total | 11790 | 9715 |
 
-The PLAN budget of 8,000 Rust lines is exceeded with the full scope. Decision for the owner: raise the budget or cut. TypeScript 2294 of 4000, CSS 635 of 800 lines.
+The PLAN budget of 8,000 Rust lines was exceeded with the full scope. Decided 2026-11-23 (the owner): raised to 15,000 for now; a review and reduction pass follows the rework. TypeScript 2294 of 4000, CSS 635 of 800 lines.
 
 ## Decisions
 
