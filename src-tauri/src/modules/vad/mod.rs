@@ -1,20 +1,13 @@
 //! Hands-free mode: starts a take when you speak and ends it after a pause.
 //! Default OFF, one user setting (`sensitivity`, 1 to 5).
 //!
-//! The module listens to the capture tap (16 kHz frames), runs the detector
-//! (`detect`, rules in `control`) and calls `start_take` / `stop_take` on the
-//! pipeline. The take is an ordinary one: the ring-buffer pre-roll puts the
-//! start of the sentence into it, the grace time keeps the end, cleanup and
-//! paste work as for the hotkeys. It needs the microphone mode "always open":
-//! in mode B no frames flow between takes, so nothing could be heard.
-//!
-//! No timers: the worker thread blocks on the tap. It exists only while the
-//! module is on AND the mode is "always open" (`sync_worker`): a worker in
-//! mode B could not be woken (a blocked `recv` sees the stop flag only with
-//! the next frame) and would pile up with every on/off. With the module off
-//! the thread is gone and the audio callback does no extra work. Core wish:
-//! a tap handle with `close()`, so that even a worker that was running when
-//! the mode switched could be woken at once.
+//! The worker listens to the capture tap (16 kHz frames), runs the detector
+//! (`detect`, rules in `control`) and calls `start_take` / `stop_take`. The
+//! take is an ordinary one (pre-roll, grace time, cleanup and paste as for the
+//! hotkeys). It needs mic mode "always open": in mode B no frames flow between
+//! takes. No timers: the worker blocks on the tap and exists only while the
+//! module is on AND the mode is "always open" (`sync_worker`); in mode B a
+//! blocked `recv` could not be woken, so none is started there.
 //!
 //! `module_call` methods: `status`, `pause` (`{ on: bool }`, not persisted).
 

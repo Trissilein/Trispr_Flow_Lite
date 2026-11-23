@@ -9,24 +9,16 @@
 //!
 //! Rules that keep the dictation first:
 //! - No work outside `Recording`: the tap is subscribed when a take starts and
-//!   dropped when it ends (the collector thread checks every 100 ms, because
-//!   in mic mode B no frames arrive after the take). With the module on and
-//!   nobody speaking nothing runs, no timer, no thread.
-//! - `transcribe_background` never starts the engine and never queues:
-//!   `busy` and `engine not running` are skipped without a word. At most one
-//!   request in flight (the engine refuses a second).
+//!   dropped when it ends (the collector checks every 100 ms, because in mic
+//!   mode B no frames arrive after the take). Nobody speaking: no timer, no thread.
+//! - `transcribe_background` never starts the engine and never queues: `busy`
+//!   and `engine not running` are skipped silently, at most one request in flight.
 //! - Requests run on their own thread. A take that ends does not wait for the
 //!   request in flight; its answer is dropped. The dictation that follows
-//!   starts after the grace time (default 300 ms) and waits for the request
-//!   only if that is still running then.
-//! - The pace follows the measured request time (`session.rs`), and a machine
-//!   that needs more than 1.2 s per request switches the preview off.
-//!
-//! What the tap gives: frames from the moment of subscription. The take of the
-//! pipeline also holds the pre-roll (mic mode A, up to `preroll_ms` before the
-//! key press) and the few milliseconds before this module reacts to the state
-//! change. The preview misses those; the final text has them. Core wish:
-//! seed a new tap with the running take.
+//!   starts after the grace time and waits only if that request still runs.
+//! - The pace follows the measured request time (`session.rs`); a machine that
+//!   needs more than 1.2 s per request switches the preview off.
+//! - `tap_take` hands over the pre-roll too, so the preview has what the take has.
 //!
 //! `module_call` methods: `status` (stats of the last take).
 
