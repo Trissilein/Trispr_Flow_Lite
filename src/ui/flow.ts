@@ -14,6 +14,8 @@ export interface Step {
   ms?: number;
   /** Why, for the tooltip and the screen reader. */
   why?: string;
+  /** Something unusual happened in an otherwise normal step (the engine had to restart). */
+  flag?: boolean;
 }
 
 export type ResultKind = "raw" | "refined" | "cancelled" | "dropped" | "failed";
@@ -25,7 +27,7 @@ export interface Flow {
 }
 
 /** What `dictation_done` gives the flow. */
-export type Done = Pick<Dictation, "outcome" | "reason" | "take_ms" | "raw" | "cleaned" | "stages" | "transcribe_ms">;
+export type Done = Pick<Dictation, "outcome" | "reason" | "take_ms" | "raw" | "cleaned" | "stages" | "transcribe_ms" | "engine_restarts">;
 
 /** Text stages the flow knows by name, in the order they run. Others are appended as they appear. */
 const STAGE_LABELS: [string, string][] = [
@@ -125,9 +127,14 @@ export function onDone(flow: Flow, d: Done): Flow {
         return d.outcome === "failed"
           ? { ...base, state: "failed", note: "failed", why: reasonText }
           : { ...base, state: "stopped", note: d.outcome === "cancelled" ? "cancelled" : "too short", why: d.outcome === "cancelled" ? "Cancelled with Esc." : reasonText };
-      case "whisper":
-        if (!atStop) return { ...base, state: "ok", ms: d.transcribe_ms ?? undefined };
-        return d.outcome === "failed" ? { ...base, state: "failed", note: "failed", why: reasonText } : { ...base, state: "stopped", note: "no text", why: reasonText };
+      case "whisper": {
+        const n = d.engine_restarts ?? 0;
+        const restarted = n > 0 ? [n === 1 ? "Speech engine restarted once." : `Speech engine restarted ${n} times.`] : [];
+        const mark = { flag: n > 0 || undefined };
+        const why = [...restarted, ...(atStop && reasonText ? [reasonText] : [])].join(" ") || undefined;
+        if (!atStop) return { ...base, ...mark, state: "ok", ms: d.transcribe_ms ?? undefined, why };
+        return d.outcome === "failed" ? { ...base, ...mark, state: "failed", note: "failed", why } : { ...base, ...mark, state: "stopped", note: "no text", why };
+      }
       case "rules":
         if (atStop) return { ...base, state: "stopped", note: d.reason === "silence" ? "silence" : "filtered", why: reasonText };
         return d.raw !== d.cleaned ? { ...base, state: "ok", note: "edited" } : { ...base, state: "unchanged", note: "unchanged" };

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CHIPS, createPoller, figure, fmtMb, fmtMs, parsePrefs, shortPath, wantsMemory } from "./metrics.ts";
+import { CHIPS, createPoller, dropToFit, figure, fmtMb, fmtMs, parsePrefs, parseReading, shortPath, wantsMemory } from "./metrics.ts";
 
 const stats = { dictations: 7, pasted: 5, dropped: 1, cancelled: 1, failed: 0, avg_transcribe_ms: 412.4, avg_refine_ms: 1840, window: 20 };
 const sys = { gpu: "RTX 5070 Ti", vram_total_mb: 16303, vram_used_mb: 5222, vram_app_mb: 3100, ram_app_mb: 1290, processes: [], ms: 15 };
@@ -25,14 +25,43 @@ test("figures: averages, count, memory, and placeholders before the first read",
   assert.equal(figure("refine", stats, null).value, "1.8 s");
   assert.equal(figure("transcribe", { ...stats, avg_transcribe_ms: null }, null).value, "\u2013");
   assert.equal(figure("refine", null, null).value, "\u2013");
-  assert.equal(figure("dictations", stats, null).value, "7");
-  assert.match(figure("dictations", stats, null).title, /5 pasted, 1 dropped, 1 cancelled, 0 failed/);
   assert.equal(figure("vram", stats, null).value, "\u2013", "placeholder while the first read runs");
-  assert.equal(figure("vram", stats, sys).value, "5.1 GB of 15.9 GB");
+  assert.equal(figure("vram", stats, sys).value, "5.1/15.9 GB", "short enough to sit next to the others");
   assert.match(figure("vram", stats, sys).title, /3\.0 GB of it by this app/);
   assert.equal(figure("vram", stats, { ...sys, vram_total_mb: null }).value, "\u2013", "no GPU figures: dash, not NaN");
   assert.equal(figure("ram", stats, sys).value, "1.3 GB");
+  assert.equal(figure("ram", stats, { ...sys, ram_app_mb: 127 }).value, "127 MB");
   assert.equal(figure("ram", stats, { ...sys, ram_app_mb: null }).value, "\u2013");
+});
+
+test("a memory figure that is not read now keeps its last value, dimmed", () => {
+  assert.equal(figure("vram", stats, sys, true).dim, false);
+  const old = figure("vram", stats, sys, false);
+  assert.deepEqual([old.value, old.dim], ["5.1/15.9 GB", true]);
+  assert.equal(figure("ram", stats, sys, false).dim, true);
+  assert.equal(figure("ram", stats, null, false).dim, undefined, "nothing read yet: a dash, not dimmed");
+  assert.equal(figure("ram", stats, null, false).value, "–");
+  assert.match(figure("ram", stats, null, false).title, /while this window is in front/);
+});
+
+test("the last reading is taken back only while it is young and whole", () => {
+  const raw = JSON.stringify({ sys, at: 1_000_000 });
+  assert.deepEqual(parseReading(raw, 1_000_000 + 60_000)?.at, 1_000_000);
+  assert.equal(parseReading(raw, 1_000_000 + 31 * 60_000), null, "too old");
+  assert.equal(parseReading(raw, 999_000), null, "from the future");
+  assert.equal(parseReading("{nope", 1), null);
+  assert.equal(parseReading(null, 1), null);
+  assert.equal(parseReading(JSON.stringify({ at: 5 }), 6), null, "no figures");
+});
+
+test("a row that is too narrow drops the figure with the lowest priority first", () => {
+  const all = ["transcribe", "refine", "vram", "ram"];
+  assert.deepEqual(dropToFit(all, () => true), all, "room: nothing leaves");
+  assert.deepEqual(dropToFit(all, (on) => on.length <= 3), ["transcribe", "refine", "vram"]);
+  assert.deepEqual(dropToFit(all, (on) => on.length <= 2), ["transcribe", "refine"]);
+  assert.deepEqual(dropToFit(["ram", "transcribe"], (on) => !on.includes("ram")), ["transcribe"], "the order of the input does not matter");
+  assert.deepEqual(dropToFit(all, (on) => on.length <= 1), ["transcribe"]);
+  assert.deepEqual(dropToFit(all, () => false), [], "never an endless loop");
 });
 
 test("paths keep the drive and the last folders", () => {
@@ -47,7 +76,8 @@ test("choices: sparse defaults, junk falls back, memory off", () => {
   const d = parsePrefs(null);
   assert.deepEqual(Object.keys(d), CHIPS.map((c) => c.id));
   assert.equal(d.state && d.level && d.transcribe && d.refine && d.flow, true);
-  assert.equal(d.vram || d.ram || d.dictations, false);
+  assert.equal(CHIPS.length, 7, "seven choices");
+  assert.equal(d.vram || d.ram, false);
   assert.deepEqual(parsePrefs("{nope"), d);
   assert.deepEqual(parsePrefs("[1]"), d);
   assert.equal(parsePrefs(JSON.stringify({ ram: true })).ram, true);

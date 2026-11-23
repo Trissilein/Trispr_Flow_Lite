@@ -1,18 +1,20 @@
 /* Header strip (src/ui/header.ts): state, level, key figures, flow line. Also holds .dot and .meter, which the settings page reuses. */
 .hdr { display: grid; flex: none; gap: 8px; padding: 12px 24px; border-bottom: 1px solid var(--border); }
-.hdr-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; min-width: 0; }
-.hdr h1 { margin: 0; font-size: 16px; font-weight: 500; }
-.state { display: flex; align-items: center; gap: 8px; min-width: 96px; margin: 0; color: var(--muted); }
+.hdr-row { display: flex; align-items: center; gap: 16px; min-width: 0; min-height: 30px; }
+.hdr h1 { flex: none; margin: 0; font-size: 16px; font-weight: 500; }
+.state { display: flex; flex: none; align-items: center; gap: 8px; width: 100px; margin: 0; overflow: hidden; color: var(--muted); white-space: nowrap; }
 .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 .dot[data-state="on"], .dot[data-state="recording"] { background: var(--accent); }
 .dot[data-state="error"] { background: var(--danger); }
 .dot[data-state="transcribing"], .dot[data-state="refining"], .dot[data-state="pasting"] { background: var(--text); }
-.meter { width: 120px; height: 8px; border-radius: 4px; background: var(--raised, #232734); overflow: hidden; }
+.meter { flex: none; width: 80px; height: 8px; border-radius: 4px; background: var(--raised, #232734); overflow: hidden; }
 .meter.wide { width: 200px; }
 .meter i { display: block; height: 100%; background: var(--accent); transform: scaleX(0); transform-origin: left; transition: transform 60ms linear; }
-.chips { display: flex; flex: 1 1 260px; flex-wrap: wrap; gap: 4px 20px; margin: 0; padding: 0; list-style: none; color: var(--muted); }
+.chips { display: flex; flex: 1 1 0; gap: 16px; min-width: 0; margin: 0; padding: 0; overflow: hidden; list-style: none; color: var(--muted); white-space: nowrap; }
+.chip { flex: none; }
+.chip.dim b { opacity: 0.55; }
 .chip b { margin-left: 2px; color: var(--text); font-weight: 500; font-variant-numeric: tabular-nums; }
-.hdr-menu { margin-left: auto; padding: 4px 12px; border: 1px solid var(--border); border-radius: 6px; background: none; color: var(--muted); font: inherit; cursor: pointer; }
+.hdr-menu { flex: none; margin-left: auto; padding: 4px 12px; border: 1px solid var(--border); border-radius: 6px; background: none; color: var(--muted); font: inherit; cursor: pointer; }
 .hdr-menu:hover, .hdr-menu:focus-visible { border-color: var(--muted); color: var(--text); }
 .hdr-pop { inset: auto; margin: 0; padding: 12px 16px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); }
 .hdr-list { display: grid; gap: 8px; margin: 0; padding: 0; border: 0; }
@@ -21,11 +23,14 @@
 .hdr-list input { margin: 0; accent-color: var(--accent); }
 
 /* flow line: one row; the note under each name says what happened, the tooltip says why */
-.flow { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 0; margin: 0; padding: 0; list-style: none; }
-.flow li { display: flex; align-items: baseline; gap: 6px; }
+.flow { display: flex; align-items: center; height: 26px; margin: 0; padding: 0; overflow: hidden; list-style: none; white-space: nowrap; }
+.flow li { display: flex; flex: none; align-items: baseline; gap: 6px; }
+.flow[data-tight="1"] .t, .flow[data-tight="2"] .t, .flow[data-tight="2"] .arr { display: none; }
+.flow[data-tight="2"] .step { margin-right: 14px; }
 .arr { margin: 0 6px 0 4px; color: var(--muted); font-style: normal; opacity: 0.5; }
 .flow small { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .step { position: relative; padding-bottom: 3px; }
+.step[data-f] > span { text-decoration: underline dotted var(--muted); text-underline-offset: 4px; }
 .step[data-s="idle"] { color: var(--muted); opacity: 0.55; }
 .step[data-s="unchanged"], .step[data-s="stopped"] { color: var(--muted); }
 .step[data-s="bypassed"] { color: var(--muted); font-style: italic; }
@@ -34,10 +39,10 @@
 .step[data-s="active"] { color: var(--text); box-shadow: inset 0 -2px var(--border); }
 .step[data-s="active"]::after { content: ""; position: absolute; left: 0; bottom: 0; width: 40%; height: 2px; background: var(--accent); animation: hdr-run 1.4s ease-in-out infinite alternate; }
 @keyframes hdr-run { to { transform: translateX(150%); } }
-.res { margin-left: 14px; padding: 0 10px; border: 1px solid var(--border); border-radius: 10px; color: var(--muted); font-size: 13px; }
+.res { margin-left: 14px; padding: 0 10px; line-height: 18px; border: 1px solid var(--border); border-radius: 10px; color: var(--muted); font-size: 13px; }
 .res[data-r="raw"] { color: var(--text); }
 .res[data-r="refined"] { border-color: var(--accent); color: var(--accent); }
 .res[data-r="failed"] { border-color: var(--danger); color: var(--danger); }
 
-@media (max-width: 760px) { .hdr-row { column-gap: 14px; } .hdr .meter { width: 72px; } .chips { flex-basis: 160px; column-gap: 14px; } }
+@media (max-width: 760px) { .hdr .meter { width: 64px; } }
 @media (max-width: 560px) { .hdr { padding: 12px 16px; } }

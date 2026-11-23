@@ -12,6 +12,7 @@ const done = (o = {}) => ({
   cleaned: "Hello world.",
   stages: [],
   transcribe_ms: 410,
+  engine_restarts: 0,
   ...o,
 });
 const states = (f) => Object.fromEntries(f.steps.map((s) => [s.id, s.state]));
@@ -142,4 +143,18 @@ test("failed: the step named in the reason failed, earlier steps are done", () =
   assert.equal(m.steps[0].state, "failed");
   const p = onDone(idleFlow(both), done({ outcome: "failed", reason: "paste: clipboard busy", stages: [trace("refinement", "changed")] }));
   assert.deepEqual([p.steps[4].state, p.steps[5].state], ["ok", "failed"]);
+});
+
+test("an engine restart during the take is marked at the Whisper step", () => {
+  const f = onDone(idleFlow(both), done({ engine_restarts: 1 }));
+  const w = f.steps.find((s) => s.id === "whisper");
+  assert.equal(w.state, "ok");
+  assert.equal(w.flag, true);
+  assert.match(stepText(w), /Speech engine restarted once./);
+  assert.equal(f.steps.find((s) => s.id === "rules").flag, undefined, "only that step");
+  assert.match(stepText(onDone(idleFlow(both), done({ engine_restarts: 2 })).steps[1]), /restarted 2 times/);
+  assert.equal(onDone(idleFlow(both), done()).steps[1].flag, undefined, "no restart: no mark");
+  const gone = onDone(idleFlow(both), done({ engine_restarts: 1, outcome: "failed", reason: "transcription: still broken", raw: null, cleaned: null, transcribe_ms: null }));
+  assert.equal(gone.steps[1].state, "failed");
+  assert.match(stepText(gone.steps[1]), /restarted once. still broken|restarted once..*still broken/, "restart and cause both stay");
 });

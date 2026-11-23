@@ -29,7 +29,7 @@ export function shortPath(path: string, max = 52): string {
   return `${parts[0]}${sep}\u2026${sep}${tail}`;
 }
 
-export type ChipId = "state" | "level" | "transcribe" | "refine" | "dictations" | "vram" | "ram" | "flow";
+export type ChipId = "state" | "level" | "transcribe" | "refine" | "vram" | "ram" | "flow";
 
 /** What the menu offers, in order. `on`: shown until the user says otherwise. Memory is off: it costs a read. */
 export const CHIPS: { id: ChipId; label: string; on: boolean }[] = [
@@ -37,7 +37,6 @@ export const CHIPS: { id: ChipId; label: string; on: boolean }[] = [
   { id: "level", label: "Input level", on: true },
   { id: "transcribe", label: "Transcription time", on: true },
   { id: "refine", label: "Refinement time", on: true },
-  { id: "dictations", label: "Dictations", on: false },
   { id: "vram", label: "Video memory", on: false },
   { id: "ram", label: "App memory", on: false },
   { id: "flow", label: "Flow line", on: true },
@@ -61,10 +60,36 @@ export interface Figure {
   value: string;
   /** Longer explanation for the tooltip. */
   title: string;
+  /** An old reading, shown dimmed: the window is not in front, so nothing is read now. */
+  dim?: boolean;
 }
 
-/** The text of one figure. `sys` is null until the first memory read has come back. */
-export function figure(id: "transcribe" | "refine" | "dictations" | "vram" | "ram", stats: DictationStats | null, sys: SystemStats | null): Figure {
+/** Figures in the order they are kept when the row is too narrow; the last one leaves first. */
+export const KEEP_ORDER: ChipId[] = ["transcribe", "refine", "vram", "ram"];
+
+/** The figures that fit: drops the one with the lowest priority until `fits(shown)` says yes. */
+export function dropToFit(shown: ChipId[], fits: (shown: ChipId[]) => boolean): ChipId[] {
+  const left = [...shown];
+  while (left.length && !fits(left)) {
+    const rank = (id: ChipId): number => KEEP_ORDER.indexOf(id);
+    left.splice(left.indexOf(left.reduce((a, b) => (rank(b) > rank(a) ? b : a))), 1);
+  }
+  return left;
+}
+
+/** A stored memory reading `{ sys, at }`, or null when it is missing, damaged or older than `maxAgeMs`. */
+export function parseReading(raw: string | null, now: number, maxAgeMs = 30 * 60_000): { sys: SystemStats; at: number } | null {
+  try {
+    const o = raw ? JSON.parse(raw) : null;
+    if (o && typeof o.at === "number" && now - o.at >= 0 && now - o.at <= maxAgeMs && o.sys && typeof o.sys === "object") return { sys: o.sys as SystemStats, at: o.at };
+  } catch {
+    // damaged value: no reading
+  }
+  return null;
+}
+
+/** The text of one figure. `sys` is null until a memory read has come back; `fresh` is false while the window is not in front. */
+export function figure(id: "transcribe" | "refine" | "vram" | "ram", stats: DictationStats | null, sys: SystemStats | null, fresh = true): Figure {
   const avg = (ms: number | null | undefined, what: string): Figure => ({
     value: fmtMs(ms),
     title: stats && ms != null ? `Average ${what} time of the last ${Math.min(stats.window, Math.max(stats.dictations, 1))} dictations` : `No ${what} time yet`,
@@ -74,19 +99,22 @@ export function figure(id: "transcribe" | "refine" | "dictations" | "vram" | "ra
       return avg(stats?.avg_transcribe_ms, "transcription");
     case "refine":
       return avg(stats?.avg_refine_ms, "refinement");
-    case "dictations":
-      return {
-        value: stats ? String(stats.dictations) : "\u2013",
-        title: stats ? `Since the app started: ${stats.pasted} pasted, ${stats.dropped} dropped, ${stats.cancelled} cancelled, ${stats.failed} failed` : "Since the app started",
-      };
     case "vram": {
       const used = sys?.vram_used_mb;
       const total = sys?.vram_total_mb;
-      if (!sys || used == null || total == null) return { value: "\u2013", title: "Video memory in use, all programs" };
-      return { value: `${fmtMb(used)} of ${fmtMb(total)}`, title: `${sys.gpu ?? "GPU"}: ${fmtMb(used)} in use by all programs, ${fmtMb(sys.vram_app_mb)} of it by this app` };
+      if (!sys || used == null || total == null) return { value: "\u2013", title: "Video memory in use. Read while this window is in front." };
+      const gb = (mb: number): string => (mb / 1024).toFixed(1);
+      return {
+        value: `${gb(used)}/${gb(total)} GB`,
+        title: `${sys.gpu ?? "GPU"}: ${fmtMb(used)} in use by all programs, ${fmtMb(sys.vram_app_mb)} of it by this app`,
+        dim: !fresh,
+      };
     }
-    case "ram":
-      return { value: fmtMb(sys?.ram_app_mb), title: "Memory held by this app, its speech engine and its windows" };
+    case "ram": {
+      const mb = sys?.ram_app_mb;
+      if (mb == null) return { value: "\u2013", title: "Memory held by this app. Read while this window is in front." };
+      return { value: fmtMb(mb), title: "Memory held by this app, its speech engine and its windows", dim: !fresh };
+    }
   }
 }
 
