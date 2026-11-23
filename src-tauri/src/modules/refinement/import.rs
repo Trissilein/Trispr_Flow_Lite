@@ -18,6 +18,7 @@
 
 use super::config::Config;
 use super::presets::{self, Kind, Origin, Preset, KEEP_LANGUAGE};
+use crate::core::errors::io_message;
 use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -73,20 +74,6 @@ fn slug(id: &str) -> String {
     s.trim_matches('-').to_string()
 }
 
-/// One English sentence for a file that cannot be read. The system's own text
-/// follows the Windows language ("... os error 3" in German); it goes to the
-/// log only.
-pub fn read_error(kind: std::io::ErrorKind, path: &Path) -> String {
-    use std::io::ErrorKind::*;
-    let p = path.display();
-    match kind {
-        NotFound => format!("There is no file at {p}."),
-        PermissionDenied => format!("No permission to read {p}."),
-        InvalidData => format!("{p} is not valid JSON."),
-        _ => format!("{p} could not be read."),
-    }
-}
-
 pub fn read(path: &Path) -> Result<Old, String> {
     if path.is_dir() {
         return Err(format!(
@@ -94,10 +81,8 @@ pub fn read(path: &Path) -> Result<Old, String> {
             path.display()
         ));
     }
-    let file = std::fs::read_to_string(path).map_err(|e| {
-        log::warn!("refinement import: {}: {e}", path.display());
-        read_error(e.kind(), path)
-    })?;
+    let file =
+        std::fs::read_to_string(path).map_err(|e| io_message(&path.display().to_string(), &e))?;
     let v: Value = serde_json::from_str(&file)
         .map_err(|_| format!("{} is not valid JSON.", path.display()))?;
     let ai = v
@@ -545,15 +530,12 @@ pub mod tests {
         std::fs::write(&p, [0xff_u8, 0xfe, 0x00, 0x9c]).unwrap();
         assert_eq!(
             read(&p).unwrap_err(),
-            format!("{name} is not valid JSON."),
-            "no text at all"
+            format!("{name}: invalid data"),
+            "no text at all: named by the kind of error"
         );
         let _ = std::fs::remove_file(&p);
         // a path that is not there: the system says it in the Windows language, we do not
-        assert_eq!(
-            read(&p).unwrap_err(),
-            format!("There is no file at {name}.")
-        );
+        assert_eq!(read(&p).unwrap_err(), format!("{name}: not found"));
         let dir = std::env::temp_dir();
         assert!(read(&dir).unwrap_err().contains("is a folder"));
         let p = write("array", &json!({ "ai_fallback": [1, 2] }));
@@ -561,25 +543,5 @@ pub mod tests {
             .unwrap_err()
             .ends_with("is not a Trispr Flow settings file."));
         let _ = std::fs::remove_file(p);
-    }
-
-    #[test]
-    fn io_errors_are_named_by_kind_and_never_carry_the_system_text() {
-        use std::io::ErrorKind::*;
-        let p = Path::new("C:/x/settings.json");
-        for (kind, text) in [
-            (NotFound, "There is no file at C:/x/settings.json."),
-            (
-                PermissionDenied,
-                "No permission to read C:/x/settings.json.",
-            ),
-            (InvalidData, "C:/x/settings.json is not valid JSON."),
-            (TimedOut, "C:/x/settings.json could not be read."),
-            (Other, "C:/x/settings.json could not be read."),
-        ] {
-            let msg = read_error(kind, p);
-            assert_eq!(msg, text);
-            assert!(msg.is_ascii() && !msg.contains("os error"), "{msg}");
-        }
     }
 }

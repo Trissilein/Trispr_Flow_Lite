@@ -1354,7 +1354,7 @@ mod tests {
             .ends_with("is not a Trispr Flow settings file."));
         assert_eq!(
             call(json!({"path": r"Z:\nope\settings.json"})).unwrap_err(),
-            r"There is no file at Z:\nope\settings.json."
+            r"Z:\nope\settings.json: not found"
         );
         assert_eq!(stored(&c), before);
         let _ = std::fs::remove_file(file);
