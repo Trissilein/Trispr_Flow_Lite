@@ -15,7 +15,7 @@ pub enum Event {
     StateChanged {
         state: PipelineState,
     },
-    /// Microphone level 0..1, about 20 per second, only while recording.
+    /// Microphone level 0..1, about 40 per second while recording (20 for the microphone test).
     Level {
         rms: f32,
     },

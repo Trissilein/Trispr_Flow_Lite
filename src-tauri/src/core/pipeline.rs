@@ -471,7 +471,8 @@ fn execute(
             let settings = d.settings.get();
             let limit = Duration::from_secs(settings.max_take_s as u64);
             d.engine.warm_async(settings);
-            // Level meter and time limit, only while recording.
+            // Level meter (40 a second: the overlay animates between them) and time limit,
+            // only while recording.
             let (capture, bus, st, tx2) =
                 (d.capture.clone(), d.bus.clone(), state.clone(), tx.clone());
             let started = Instant::now();
@@ -485,7 +486,7 @@ fn execute(
                     bus.publish(Event::Level {
                         rms: capture.level(),
                     });
-                    std::thread::sleep(Duration::from_millis(50));
+                    std::thread::sleep(Duration::from_millis(25));
                 }
             };
             worker_or(os_spawn("level"), "level", level, || {
