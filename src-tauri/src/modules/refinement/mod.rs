@@ -478,6 +478,11 @@ impl Module for Refinement {
         server().stop();
     }
 
+    /// The next take starts the runtime again (warm-up at `Recording`).
+    fn free_memory(&self, _ctx: &ModuleContext) {
+        server().stop();
+    }
+
     /// What this module would use, so the updater sees a runtime or model
     /// that is already here (env, settings or dev default) and downloads nothing.
     /// A changed runtime folder must hold `llama-server.exe`, a changed model must be a `.gguf`.
@@ -695,7 +700,8 @@ mod tests {
     /// Real server, real model: the eight reference texts of M10 through the
     /// module. Prints input, answer, verdict and time per text.
     /// `cargo test --release refinement::tests::reference_texts -- --ignored --nocapture`
-    /// Env: `TFL_REFINE_PRESET` (`minimal` or `copy_words`), `TFL_REFINE_DIR`, `TFL_REFINE_MODEL`.
+    /// Env: `TFL_REFINE_PRESET` (`minimal` or `copy_words`), `TFL_REFINE_DIR`, `TFL_REFINE_MODEL`,
+    /// `TFL_REFINE_TEXTS` (a file with one text per line, run after the eight).
     #[test]
     #[ignore = "needs llama-server and the model; run by hand"]
     fn reference_texts_with_the_real_model() {
@@ -713,13 +719,21 @@ mod tests {
             "preset={preset} server ready after {} ms",
             t.elapsed().as_millis()
         );
-        for n in 1..=8 {
-            let input = std::fs::read_to_string(format!("{dir}0{n}.txt")).unwrap();
+        let own = std::env::var("TFL_REFINE_TEXTS").map_or(String::new(), |f| {
+            std::fs::read_to_string(f).expect("TFL_REFINE_TEXTS")
+        });
+        let refs = (1..=8).map(|n| std::fs::read_to_string(format!("{dir}0{n}.txt")).unwrap());
+        let own = own
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(String::from);
+        for (i, input) in refs.chain(own).enumerate() {
+            let n = i + 1;
             let t = Instant::now();
             let r = run(&c, &cfg, &input, t + Duration::from_secs(60));
             let ms = t.elapsed().as_millis();
             println!(
-                "--- 0{n}: {ms} ms (deadline {} ms)",
+                "--- {n:02}: {ms} ms (deadline {} ms)",
                 cfg.active_deadline_ms()
             );
             match r {

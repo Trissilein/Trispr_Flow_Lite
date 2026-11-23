@@ -69,6 +69,7 @@ pub fn run() {
             mic_test_start,
             mic_test_stop,
             system_stats,
+            free_memory,
             engine_info,
             open_path,
             open_module_window
@@ -484,6 +485,32 @@ async fn system_stats() -> platform::SystemStats {
     platform::system_stats()
 }
 
+/// "Free memory": stop the speech engine and the modules' runtimes
+/// (`Module::free_memory`), so their graphics memory is free; the next
+/// dictation starts them again. Refused while a dictation runs.
+pub fn free_memory_now(
+    state: PipelineState,
+    engine: &Engine,
+    registry: &Registry,
+) -> Result<(), String> {
+    if state != PipelineState::Idle {
+        return Err("Memory can be freed only while no dictation runs.".into());
+    }
+    // ponytail: no lock against a take that starts in this very moment; it
+    // restarts what it needs, as after the idle stop.
+    engine.stop();
+    registry.free_memory();
+    log::info!("memory: speech engine and module runtimes stopped on request");
+    Ok(())
+}
+
+/// `free_memory_now`, then the same figures as `system_stats`.
+#[tauri::command]
+async fn free_memory(core: State<'_, Arc<Core>>) -> Result<platform::SystemStats, String> {
+    free_memory_now(core.pipeline.state(), &core.engine, &core.registry)?;
+    Ok(platform::system_stats())
+}
+
 #[tauri::command]
 async fn engine_info(core: State<'_, Arc<Core>>) -> Result<Value, String> {
     let mut whisper = core.engine.info(&core.settings.get());
@@ -599,4 +626,22 @@ async fn mic_test_start(core: State<'_, Arc<Core>>) -> Result<(), String> {
 async fn mic_test_stop(core: State<'_, Arc<Core>>) -> Result<(), String> {
     mic_test(core.inner(), false);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_memory_is_refused_during_a_dictation() {
+        let engine = Engine::new(Arc::new(EventBus::default()), std::env::temp_dir());
+        let registry = Registry::new(Vec::new());
+        use PipelineState as S;
+        for s in [S::Recording, S::Transcribing, S::Refining, S::Pasting] {
+            let e = free_memory_now(s, &engine, &registry).unwrap_err();
+            assert_eq!(e, "Memory can be freed only while no dictation runs.");
+        }
+        assert_eq!(free_memory_now(S::Idle, &engine, &registry), Ok(()));
+        assert!(!engine.is_running());
+    }
 }

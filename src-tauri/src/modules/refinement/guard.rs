@@ -63,7 +63,11 @@ fn en_count(words: &[String]) -> usize {
 /// Why the model result must not be used, or `Ok` when it may replace the input.
 pub fn check(input: &str, output: &str) -> Result<(), &'static str> {
     counts(input, output)?;
-    meaning(input, output)
+    meaning(input, output)?;
+    if respelled(&tokens(input), &tokens(output)) {
+        return Err("result changes the spelling of a spoken word");
+    }
+    Ok(())
 }
 
 /// The rules that fit the preset: all of them for a clean one, the basic
@@ -290,7 +294,8 @@ struct Need {
     free: bool,
 }
 
-fn needs(toks: &[Tok]) -> Vec<Need> {
+/// Per token: inside a take-back (the marker and the words before it).
+fn free_zones(toks: &[Tok]) -> Vec<bool> {
     let mut free = vec![false; toks.len()];
     for i in 0..toks.len() {
         if let Some(len) = marker_at(toks, i) {
@@ -298,8 +303,12 @@ fn needs(toks: &[Tok]) -> Vec<Need> {
             free[i.saturating_sub(ZONE_BEFORE)..to].fill(true);
         }
     }
+    free
+}
+
+fn needs(toks: &[Tok]) -> Vec<Need> {
     let mut out = Vec::new();
-    for (t, free) in toks.iter().zip(free) {
+    for (t, free) in toks.iter().zip(free_zones(toks)) {
         let (keys, why) = if let Some(n) = negation(&t.lower) {
             (vec![format!("neg:{n}")], "result drops a negation")
         } else if let Some(n) = number(&t.core) {
@@ -397,6 +406,76 @@ fn meaning(input: &str, output: &str) -> Result<(), &'static str> {
         return Err("result changes the form of address");
     }
     Ok(())
+}
+
+/// One spoken word swapped for a look-alike ("refinen" to "refinieren",
+/// "bittere" to "bittre"): a clean preset removes words, it does not correct
+/// them, and English words in a German sentence are what such "corrections"
+/// hit. A swap for an unlike word ("wollte" to "möchte") stays allowed, see
+/// `a_swapped_verb_form_passes_on_purpose`. Numbers and take-backs have their own rules.
+fn respelled(ti: &[Tok], to: &[Tok]) -> bool {
+    let free = free_zones(ti);
+    let (a, b): (Vec<&str>, Vec<&str>) = (
+        ti.iter().map(|t| t.lower.as_str()).collect(),
+        to.iter().map(|t| t.lower.as_str()).collect(),
+    );
+    // Longest common subsequence, then walk it: a lone input word facing a
+    // lone output word between two matches is a swap.
+    let mut lcs = vec![vec![0u16; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            lcs[i][j] = if a[i] == b[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j, mut gap) = (0, 0, (Vec::new(), Vec::new()));
+    let swap = |gap: &(Vec<usize>, Vec<&str>)| match (&gap.0[..], &gap.1[..]) {
+        ([x], [y]) => !free[*x] && number(&ti[*x].core).is_none() && look_alike(a[*x], y),
+        _ => false,
+    };
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            if swap(&gap) {
+                return true;
+            }
+            gap = (Vec::new(), Vec::new());
+            (i, j) = (i + 1, j + 1);
+        } else if j >= b.len() || (i < a.len() && lcs[i + 1][j] >= lcs[i][j + 1]) {
+            gap.0.push(i);
+            i += 1;
+        } else {
+            gap.1.push(b[j]);
+            j += 1;
+        }
+    }
+    swap(&gap)
+}
+
+/// Different words within half their length of edits of each other; a
+/// hyphen or apostrophe alone ("E-Mail", "gibt's") is spelling, not a new word.
+fn look_alike(x: &str, y: &str) -> bool {
+    let letters =
+        |s: &str| -> Vec<char> { s.chars().filter(|c| !matches!(c, '-' | '\'')).collect() };
+    let (x, y) = (letters(x), letters(y));
+    if x == y || y.iter().any(char::is_ascii_digit) {
+        return false;
+    }
+    let mut row: Vec<usize> = (0..=y.len()).collect();
+    for (i, cx) in x.iter().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cy) in y.iter().enumerate() {
+            let next = (prev + usize::from(cx != cy))
+                .min(row[j] + 1)
+                .min(row[j + 1] + 1);
+            prev = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[y.len()] * 2 <= x.len().max(y.len())
 }
 
 /// Model output as plain text: trimmed, no reasoning block left over.
@@ -529,14 +608,43 @@ mod tests {
             ),
             Err("result drops a negation")
         );
-        // Same word in another form is the same word.
+        // Same word in another form is the same negation (the spelling rule
+        // below discards the swap itself).
         assert_eq!(
-            check(
+            meaning(
                 "Das ist kein Problem heute Morgen",
                 "Das ist keine Problem heute Morgen"
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn a_spoken_word_corrected_into_a_look_alike_is_discarded() {
+        // R5: Qwen with Minimal turned an English verb with a German ending into German.
+        let said = "Wir müssen den Prompt noch refinen, bevor wir ihn morgen ausrollen.";
+        let why = Err("result changes the spelling of a spoken word");
+        assert_eq!(check(said, &said.replace("refinen", "refinieren")), why);
+        let said = "Das war eine bittere Erfahrung für das ganze Team heute.";
+        assert_eq!(check(said, &said.replace("bittere", "bittre")), why);
+        // at the very end too
+        let said = "Hast du die Mail von gestern schon lesen?";
+        assert_eq!(check(said, &said.replace("lesen", "gelesen")), why);
+        // What stays allowed: fillers out, punctuation, an unlike word, a take-back.
+        let filler = "Also ähm wir müssen den Prompt noch refinen bevor wir ihn ausrollen";
+        let clean = "Wir müssen den Prompt noch refinen, bevor wir ihn ausrollen.";
+        assert_eq!(check(filler, clean), Ok(()));
+        let said = "Also ich wollte kurz sagen, dass wir das Update veröffentlichen";
+        assert_eq!(
+            check(said, &said.replace("Also ich wollte", "Ich möchte")),
+            Ok(())
+        );
+        assert!(look_alike("nächste", "übernächste"), "a take-back is free");
+        let said = "Wir veröffentlichen das Update nächste Woche, nein, übernächste Woche, und dann die Notes.";
+        let clean = "Wir veröffentlichen das Update übernächste Woche, und dann die Notes.";
+        assert_eq!(check(said, clean), Ok(()));
+        assert!(!look_alike("2.4", "2,4") && !look_alike("wollte", "möchte"));
+        assert!(!look_alike("e-mail", "email") && !look_alike("gibt's", "gibts"));
     }
 
     #[test]

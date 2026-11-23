@@ -56,6 +56,8 @@ out\trispr-flow-lite-dev.exe --selftest D:\GIT\whisper.cpp\samples\jfk.wav
 
 Exit code 0 when text came out and was not dropped. Text stages run in their real order and are listed under `stages` with ms and outcome; then `text_ready` goes over the bus and the module queues are drained, so History writes an entry. Modules are on or off as in `settings.json` of the data folder (`TFL_DATA_DIR`).
 
+`--free` adds what the "Free memory" button does after the take (`app::free_memory_now`: refused while recording, then engine and refinement runtime stopped) and one more take as the app runs it. `free` in the JSON lists the app's processes and its video memory before and after, and the stages of the next take; `ok` needs the refusal, only the app's own process left, and text from the next take. Use `TFL_REFINE_WAIT=1` so the refinement runtime runs before the stop.
+
 The whole running chain without a microphone:
 
 ```

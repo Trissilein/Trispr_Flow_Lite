@@ -20,6 +20,7 @@ Local leftovers on the office PC, not in git: `spikes/` (11 GB: llama-server, tw
 
 ## Done
 
+- 2026-11-23: R5-CORE: why dictations ended "Raw" (the model ran and changed nothing: `unchanged`, shown as Raw by the flow line; "skipped" was a take under 6 words; see TECH-CHECK "R5"), guard rule against a spoken word swapped for a look-alike (English words in German sentences), command `free_memory` with the hook `Module::free_memory` and `--selftest <wav> --free`.
 - 2026-11-23: Built version 0.3.0 (rework R4): reduction pass, design system, header strip, theme, microphone boost, overlay look (live text size, width and colour, pulse colour, centred card, idle marker), model picker, five fixes from the Codex review (pick during a dictation, one lock for the component state, no port 0, pre-roll clipping, active old preset with 40 own presets). `npm run check` passes; nothing was run on a real desktop by the agents.
 - 2026-11-21: Built version 0.2.0: core loop, overlay, refinement, hands-free, history, vocabulary, live transcript, component updater, settings window with first run, NSIS installer (not run). Proof per wave in the commit messages and `.agents/BUILD-BRIEF.md` findings.
 

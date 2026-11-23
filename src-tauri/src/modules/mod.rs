@@ -187,6 +187,9 @@ pub trait Module: Send + Sync {
     }
     /// Switched off or app exit; a running `on_event` may still finish.
     fn shutdown(&self, _ctx: &ModuleContext) {}
+    /// "Free memory", only between dictations: stop what holds graphics
+    /// memory; the next use starts it again.
+    fn free_memory(&self, _ctx: &ModuleContext) {}
     fn engine_prompt(&self, _ctx: &ModuleContext) -> Option<String> {
         None
     }
@@ -428,6 +431,13 @@ impl Registry {
             if self.is_active(m.name()) {
                 self.stop(m, ctx);
             }
+        }
+    }
+
+    /// `Module::free_memory` of every enabled module.
+    pub fn free_memory(&self) {
+        if let Some(ctx) = self.ctx.get() {
+            self.enabled().for_each(|m| m.free_memory(ctx));
         }
     }
 
@@ -784,6 +794,42 @@ mod tests {
             data_dir: std::env::temp_dir(),
         });
         (r, m, bus)
+    }
+
+    #[test]
+    fn free_memory_reaches_enabled_modules_only() {
+        #[derive(Default)]
+        struct Freed(AtomicUsize);
+        impl Module for Freed {
+            fn name(&self) -> &'static str {
+                "freed"
+            }
+            fn default_enabled(&self) -> bool {
+                true
+            }
+            fn free_memory(&self, _: &ModuleContext) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let m = Arc::new(Freed::default());
+        let settings = Arc::new(SettingsStore::in_memory(Settings::default()));
+        let r = Registry::new(vec![m.clone()]);
+        r.start(ModuleContext {
+            app: None,
+            settings: settings.clone(),
+            bus: Arc::new(EventBus::default()),
+            data_dir: std::env::temp_dir(),
+        });
+        r.free_memory();
+        assert_eq!(m.0.load(Ordering::SeqCst), 1);
+        settings
+            .update(&json!({"modules": {"freed": {"enabled": false}}}), |_| {
+                Ok(())
+            })
+            .unwrap();
+        r.sync();
+        r.free_memory();
+        assert_eq!(m.0.load(Ordering::SeqCst), 1, "switched off: not asked");
     }
 
     #[test]

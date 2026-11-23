@@ -428,6 +428,29 @@ Read by eye:
 - Result: no model and prompt combination keeps texts 03 and 06 in their language and also cleans text 08 correctly. Closest: Qwen with e (fails one phrase in 03), Gemma with d (language correct, correction not resolved).
 - Not tried: a two-step run (first remove corrections, then punctuation), a larger model, real Whisper text. Each prompt ran once.
 
+## R5: refinement in real use (2026-11-23)
+
+Question: why did the owner's dictations show "Raw" (refinement dimmed) and once "Refinement skipped", and why did the refinement "correct" an English word in a German sentence? Evidence from his real `history.jsonl` and `logs\app.log` (read through `\localhost\C$\...`: a tool process of the Claude app sees `%LOCALAPPDATA%\TrisprFlowLite` with an old private copy of `settings.json` and `app.log` from 13:48; `history.jsonl` was real), then self-tests with the real models.
+
+Refinement stages of all 95 runs in his history (preset Minimal unless noted): 70 `unchanged`, 13 `changed` (2 of them with rewrite presets), 9 `skipped` (text too short, under 6 words), 3 `rejected` (negation, name), 1 `timeout`. Never "paused after repeated timeouts".
+
+- "Raw" with refinement dimmed is `unchanged`: the model ran (124 to 974 ms) and returned the text as it was. Minimal only removes fillers and self-corrections, and Whisper's text rarely has any. The flow line shows every result that is not `changed` as "Raw" (`src/ui/flow.ts`: `refined` only for `changed`). Self-test with two German TTS takes: `unchanged` every time, 15 words in 173 to 182 ms, 94 words in 919 to 1029 ms (warm).
+- "Refinement skipped" is `skipped: text too short to refine` (a 2-word take at 16:07 local). By design (`guard::MIN_WORDS` = 6).
+- The one `timeout`: a 49 s take of 99 words at 16:02:55 local, 15 s after live transcript was switched on. Warm, 94 words take about 0.95 s, so 2.5 s was not short by length; the cause of this one miss is not proven (other GPU work, live transcript). The model switch to turbo q8 at 16:07 changed nothing: every later run answered.
+- The rule "three misses skip the stage for three dictations" did not fire. When it fires, the stage trace says `skipped: paused after repeated timeouts` and the stage runs again after three dictations by itself (`repeated_misses_skip_the_stage`).
+- Cold start: with the runtime stopped (30 min idle or "Free memory") a dictation shorter than the model start (about 2.1 to 2.7 s) misses the deadline; the app starts the model at `Recording`, so it only hits very short takes. Self-test without warm-up: `timeout` at 2511 ms.
+
+The English word: in his history the Minimal preset swapped single spoken words for look-alikes in 4 of 11 clean runs that changed something (an English verb with a German ending made German, two German words "corrected", one inflected). The prompt already says "Keep all other words unchanged".
+
+| Fix | Stored M10 answers (80) accepted | His 11 clean changes accepted | Own 8 mixed sentences (Qwen, Minimal) | Text 08 (fillers, take-back) |
+|---|---|---|---|---|
+| before | 68 | 11 | 8 accepted, 1 with a wrong word ("forwarde" to "fordere") | cleaned |
+| guard rule `respelled` | 68 (same grid) | 7 (the 4 swaps discarded) | 7 accepted, the wrong word discarded; English kept in all 7 | cleaned |
+| plus prompt sentence "not even one English word ... do not correct spelling or grammar" | not measurable on stored answers | | same 7 plus the same wrong word | not cleaned any more (fillers and both versions stay) |
+| plus only "not even one English word ..." | | | same wrong word | not cleaned any more |
+
+Kept: the guard rule. The prompt sentences were reverted: they made text 08 worse and did not stop the wrong word. What only the model can solve: it still writes the wrong word; the guard turns that into the raw text, which then keeps its fillers too. Qwen kept the English words of the 7 other mixed sentences with the old prompt.
+
 ## M5 on the home PC (2026-11-21)
 
 Tool `tools/measure/m5-mic` (Rust, `cpal` 0.15, WASAPI shared mode, same API calls as the old app's `audio.rs`), run by `tools/measure/m5-run.ps1`. Condition: clean. `Wow`, `WowVoiceProxy`, `Battle.net`, the old Trispr Flow, `whisper-server`, `ollama` and `llama-server` were not running (checked before the run; the script refuses to start otherwise). The run was hidden and the foreground window did not change. Both devices: 48000 Hz, 2 channels, f32. Raw files: `spikes/m5/m5-DEVPC-20261121-1338-1.csv` (default device) and `-2.csv` (RODE), not in git.

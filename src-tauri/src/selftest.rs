@@ -7,6 +7,7 @@
 //! text must still come with one restart. `--live`: the WAV with 2 s of
 //! silence around it is fed in real time into `Capture` (mode A, hands-free
 //! on in memory): tap -> VAD -> pipeline -> engine -> stages -> paste.
+//! `--free`: after the take, "Free memory" and one more take (see `free_and_again`).
 
 use crate::core::audio::{apply_gain, AudioConfig, Capture, Captured};
 use crate::core::dictation::Dictation;
@@ -50,14 +51,15 @@ pub fn read_wav(path: &str) -> Result<(Vec<f32>, u32, u16), String> {
     Ok((mono.collect(), spec.sample_rate, spec.channels))
 }
 
-pub fn run(path: Option<&str>, live: bool, kill_engine: bool) -> i32 {
+pub fn run(path: Option<&str>, live: bool, kill_engine: bool, free: bool) -> i32 {
     platform::attach_parent_console();
     let out = match path {
         Some(p) if live => live_chain(p),
-        Some(p) => chain(p, kill_engine),
-        None => {
-            Err("usage: trispr-flow-lite --selftest <file.wav> [--live | --kill-engine]".into())
-        }
+        Some(p) => chain(p, kill_engine, free),
+        None => Err(
+            "usage: trispr-flow-lite --selftest <file.wav> [--live | --kill-engine | --free]"
+                .into(),
+        ),
     }
     .unwrap_or_else(|e| json!({ "ok": false, "error": e }));
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
@@ -73,7 +75,44 @@ fn context(settings: &Arc<SettingsStore>, bus: &Arc<EventBus>, dir: &Path) -> Mo
     }
 }
 
-fn chain(path: &str, kill_engine: bool) -> Result<Value, String> {
+/// `--free`: what "Free memory" does after the dictation (processes of this
+/// app before and after), then the next take as the app runs it: `Recording`
+/// warms the stages up, the engine starts on the request.
+fn free_and_again(
+    engine: &Arc<Engine>,
+    registry: &Registry,
+    bus: &EventBus,
+    captured: &Captured,
+    s: &crate::core::settings::Settings,
+) -> Value {
+    let names = |st: &platform::SystemStats| -> Vec<String> {
+        st.processes.iter().map(|p| p.name.clone()).collect()
+    };
+    let before = platform::system_stats();
+    let refused = crate::app::free_memory_now(PipelineState::Recording, engine, registry).err();
+    let freed = crate::app::free_memory_now(PipelineState::Idle, engine, registry);
+    let after = platform::system_stats();
+    let t = Instant::now();
+    bus.publish(Event::StateChanged {
+        state: PipelineState::Recording,
+    });
+    let next = engine
+        .transcribe(s, &captured.samples, registry.engine_prompt().as_deref())
+        .map(|tr| registry.run_traced(&crate::core::cleanup::clean(&tr.text)));
+    let (ok, stages) = match &next {
+        Ok((text, stages)) => (!text.is_empty(), json!(stages)),
+        Err(e) => (false, json!(e)),
+    };
+    json!({
+        "ok": ok && freed.is_ok() && refused.is_some() && after.processes.len() == 1,
+        "refused_while_recording": refused, "freed": freed.err(),
+        "processes_before": names(&before), "processes_after": names(&after),
+        "vram_app_mb_before": before.vram_app_mb, "vram_app_mb_after": after.vram_app_mb,
+        "next_take": { "stages": stages, "ms": ms(t) },
+    })
+}
+
+fn chain(path: &str, kill_engine: bool, free: bool) -> Result<Value, String> {
     let total = Instant::now();
     let dir = data_dir();
     logging::init(&dir.join("logs"));
@@ -152,6 +191,7 @@ fn chain(path: &str, kill_engine: bool) -> Result<Value, String> {
         }
     }
     let d = done.ok_or("the state machine ended without dictation_done")?;
+    let free = free.then(|| free_and_again(&engine, &registry, &bus, &captured, &s));
     let flushed = registry.flush(FLUSH);
     let (tech, modules) = (registry.tech_info(), registry.infos());
     registry.shutdown_all();
@@ -161,7 +201,9 @@ fn chain(path: &str, kill_engine: bool) -> Result<Value, String> {
         StageKind::Visible => "Refining",
     };
     Ok(json!({
-        "ok": d.outcome == "pasted" && d.text.as_deref().is_some_and(|t| !t.is_empty()),
+        "ok": d.outcome == "pasted" && d.text.as_deref().is_some_and(|t| !t.is_empty())
+            && free.as_ref().is_none_or(|f| f["ok"] == true),
+        "free": free,
         "file": path,
         "audio": { "rate": rate, "channels": channels, "duration_ms": captured.duration_ms(), "peak_rms": captured.peak_rms, "voiced_ms": captured.voiced_ms },
         "raw": d.raw, "text": d.text, "language": d.language, "prompt": prompt,
