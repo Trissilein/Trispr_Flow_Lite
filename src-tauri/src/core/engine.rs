@@ -341,7 +341,7 @@ impl Engine {
             break;
         }
         check_paths(&paths)?;
-        let port = child::free_port(PREFERRED_PORT);
+        let port = child::free_port(PREFERRED_PORT)?;
         let log_path = self.log_dir.join("whisper-server.log");
         let started = Instant::now();
         let child = child::spawn_logged((self.launcher)(&paths, port), &log_path, "Speech engine")?;

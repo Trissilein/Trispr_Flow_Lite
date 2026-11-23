@@ -453,7 +453,8 @@ fn run(ctx: &ModuleContext, job: Job) {
         st.last_check_ms = now_ms();
         rt().last_check_ms
             .store(st.last_check_ms, Ordering::Relaxed);
-        let _ = l.save(&st);
+        record_check(&l, &st);
+        st = l.load();
         set_live(ctx, |x| x.note = note, false);
     }
     let (m, _) = current_manifest();
@@ -485,9 +486,7 @@ fn run(ctx: &ModuleContext, job: Job) {
             set_live(ctx, |x| (x.done, x.total) = (done, total), false)
         }) {
             Ok(_) => {
-                let mut st = l.load();
-                st.pending.insert(c.id.clone(), c.version.clone());
-                let _ = l.save(&st);
+                let _ = l.edit(|st| st.pending.insert(c.id.clone(), c.version.clone()));
                 rt().has_pending.store(true, Ordering::Relaxed);
                 log::info!("updater: {} {} downloaded and unpacked", c.id, c.version);
             }
@@ -504,6 +503,16 @@ fn run(ctx: &ModuleContext, job: Job) {
     if job == Job::Install || job == Job::CheckNow {
         log::info!("updater: done");
     }
+}
+
+/// What a check found (when, the newest manifest sequence) goes into the state
+/// as a change of those two fields, not as the snapshot taken before the
+/// network call: a model picked meanwhile stays picked.
+fn record_check(l: &Layout, seen: &State) {
+    let _ = l.edit(|s| {
+        s.last_check_ms = seen.last_check_ms;
+        s.last_sequence = s.last_sequence.max(seen.last_sequence);
+    });
 }
 
 /// Test and switch in every pending version, in manifest order, each one
@@ -546,10 +555,10 @@ fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: 
                 .map(|p| p.display().to_string());
         }
         if let Err(e) = install::test(c, &dir, &s, &ctx.data_dir.join("logs")) {
-            let mut st = l.load();
-            st.pending.remove(&c.id);
-            st.failed.insert(c.id.clone(), c.version.clone());
-            let _ = l.save(&st);
+            let _ = l.edit(|st| {
+                st.pending.remove(&c.id);
+                st.failed.insert(c.id.clone(), c.version.clone());
+            });
             set_live(ctx, |x| x.error = Some(e), true);
             continue;
         }
@@ -728,9 +737,12 @@ fn source_page(url: &str) -> String {
 /// "Use" in the model picker: remember the pick and fill the setting at once
 /// (the user's own file stays, `apply_settings`). The default may always be
 /// picked; another model only once it is installed. Nothing is downloaded.
-/// It takes effect with the next dictation: an idle engine is stopped now.
+/// It takes effect with the next dictation: an idle engine is stopped now,
+/// and during a dictation nothing is saved (the live text and the final text
+/// of one dictation must come from one model).
 fn pick_model(ctx: &ModuleContext, id: &str) -> Result<(), String> {
     let l = Layout::new(&ctx.data_dir);
+    let _g = l.guard();
     let mut st = l.load();
     let (m, _) = current_manifest();
     let c = m
@@ -748,6 +760,9 @@ fn pick_model(ctx: &ModuleContext, id: &str) -> Result<(), String> {
     if dir.is_none() && first != Some(true) {
         return Err(format!("{} is not downloaded yet.", c.title));
     }
+    if !swap_allowed(ctx, true) {
+        return Err("Dictation is running; try again when it is done.".into());
+    }
     st.chosen.insert(key.to_string(), id.to_string());
     l.save(&st)?;
     match dir {
@@ -762,7 +777,6 @@ fn pick_model(ctx: &ModuleContext, id: &str) -> Result<(), String> {
             }
         }
     }
-    swap_allowed(ctx, true);
     // Windows that show the model in use (Engine facts) read it again.
     ctx.bus.publish(Event::SettingsChanged);
     Ok(())
@@ -979,12 +993,12 @@ impl Module for Updater {
                     .get("on")
                     .and_then(Value::as_bool)
                     .ok_or("opt_in needs `on`")?;
-                let mut st = l.load();
-                st.opt_in.retain(|x| x != id);
-                if on {
-                    st.opt_in.push(id.to_string());
-                }
-                l.save(&st)?;
+                l.edit(|st| {
+                    st.opt_in.retain(|x| x != id);
+                    if on {
+                        st.opt_in.push(id.to_string());
+                    }
+                })?;
                 if on {
                     spawn(ctx, Job::CheckNow);
                 } else if swap_allowed(ctx, true) {
@@ -1654,6 +1668,97 @@ one"
             source_page(e["url"].as_str().unwrap()),
             "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/blob/main/Qwen3.5-2B-Q4_K_M.gguf"
         );
+    }
+
+    /// A check that took its snapshot before a pick must not bring the old
+    /// pick back when it saves.
+    #[test]
+    fn a_check_does_not_undo_a_pick() {
+        let d = fetch::tests::tmp("pick-vs-check");
+        let l = Layout::new(&d);
+        let mut st = State::default();
+        fake_model(&l, &mut st, "whisper-model-large-v3-turbo");
+        fake_model(&l, &mut st, "whisper-model-tiny");
+        let c = ctx(&d);
+        let mut seen = l.load();
+        Updater
+            .command(&c, "use", json!({"id": "whisper-model-tiny"}))
+            .unwrap();
+        seen.last_check_ms = 123;
+        seen.last_sequence = 7;
+        record_check(&l, &seen);
+        let now = l.load();
+        assert!(now.chosen.values().any(|v| v == "whisper-model-tiny"));
+        assert_eq!((now.last_check_ms, now.last_sequence), (123, 7));
+    }
+
+    /// The real core services around a context, as the VAD tests build them.
+    fn core_ctx(d: &std::path::Path) -> ModuleContext {
+        use crate::core::audio::{AudioConfig, Capture};
+        use crate::core::engine::Engine;
+        use crate::core::pipeline::{Deps, Pipeline};
+        use crate::core::settings::MicMode;
+        use crate::core::CoreHandles;
+        let c = ctx(d);
+        let config = AudioConfig {
+            mode: MicMode::PushToTalk,
+            device: None,
+            preroll_ms: 0,
+        };
+        let (capture, _fed) = Capture::spawn_fed(config, vec![0.0; 16_000 * 5], 16_000);
+        let engine = Engine::new(c.bus.clone(), d.join("logs"));
+        let pipeline = Pipeline::spawn(Deps {
+            capture: capture.clone(),
+            engine: engine.clone(),
+            settings: c.settings.clone(),
+            bus: c.bus.clone(),
+            stages: crate::modules::Registry::new(Vec::new()),
+            paste: Arc::new(|_| Ok(None)),
+        });
+        c.bus.attach(CoreHandles {
+            pipeline,
+            engine,
+            capture,
+        });
+        c
+    }
+
+    fn wait_for_state(c: &ModuleContext, idle: bool) {
+        let p = c.pipeline().unwrap();
+        for _ in 0..400 {
+            if (p.state() == PipelineState::Idle) == idle {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("pipeline stays {:?}", p.state());
+    }
+
+    /// A pick in the middle of a dictation would let the live text run with
+    /// one model and the release with another: it is refused, and nothing is
+    /// saved, until the dictation is over.
+    #[test]
+    fn a_pick_waits_until_the_dictation_is_over() {
+        let d = fetch::tests::tmp("pick-during-take");
+        let l = Layout::new(&d);
+        let mut st = State::default();
+        fake_model(&l, &mut st, "whisper-model-large-v3-turbo");
+        fake_model(&l, &mut st, "whisper-model-tiny");
+        let c = core_ctx(&d);
+        let p = c.pipeline().unwrap();
+        p.start_take();
+        wait_for_state(&c, false);
+        let e = Updater
+            .command(&c, "use", json!({"id": "whisper-model-tiny"}))
+            .unwrap_err();
+        assert!(e.contains("Dictation is running"), "{e}");
+        assert!(l.load().chosen.is_empty(), "nothing saved mid dictation");
+        p.cancel_take();
+        wait_for_state(&c, true);
+        Updater
+            .command(&c, "use", json!({"id": "whisper-model-tiny"}))
+            .unwrap();
+        assert!(l.load().chosen.values().any(|v| v == "whisper-model-tiny"));
     }
 
     static ENV: Mutex<()> = Mutex::new(());

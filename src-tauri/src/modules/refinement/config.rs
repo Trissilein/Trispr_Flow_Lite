@@ -78,6 +78,10 @@ impl Config {
     pub fn migrate(&mut self) {
         if !self.legacy_seeded {
             presets::seed(&mut self.presets, None);
+            // A full list takes none of them, but the one in use must not be lost.
+            if presets::find(&self.presets, &self.preset).is_none() {
+                presets::seed(&mut self.presets, Some(&self.preset));
+            }
             self.legacy_seeded = true;
         }
     }
@@ -187,6 +191,31 @@ mod tests {
         let once = c.clone();
         c.migrate();
         assert_eq!(c, once);
+    }
+
+    /// 40 own presets and an old preset in use: the migration must not mark
+    /// itself done and leave the active one on Minimal.
+    #[test]
+    fn a_full_list_still_keeps_the_active_old_preset() {
+        let mut c = Config {
+            presets: (0..presets::MAX_PRESETS)
+                .map(|n| mine(&format!("u{n}"), Kind::Clean))
+                .collect(),
+            preset: "summary".into(),
+            ..Config::default()
+        };
+        c.migrate();
+        assert!(c.legacy_seeded);
+        assert_eq!(c.active().id, "summary");
+        assert_eq!(c.active().kind, Kind::Rewrite);
+        // stored and read back (the settings read sanitizes): still there
+        presets::sanitize(&mut c.presets);
+        assert_eq!(c.active().id, "summary");
+        assert!(c
+            .presets
+            .iter()
+            .all(|p| p.id.starts_with('u') || p.id == "summary"));
+        assert_eq!(c.presets.len(), presets::MAX_PRESETS + 1);
     }
 
     #[test]

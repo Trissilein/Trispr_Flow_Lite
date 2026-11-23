@@ -153,11 +153,13 @@ pub fn factory_text(l: &Legacy) -> &str {
 /// Put the old app's presets (all, or only `only`) at the head of the user's
 /// list as their own, with their old ids, so an active one stays active. One
 /// whose id is there is left alone. The caller keeps a flag: what the user
-/// deletes afterwards must not come back.
+/// deletes afterwards must not come back. A full list takes only the one
+/// asked for with `only` (the active one), over the cap: it must not be lost.
 pub fn seed(stored: &mut Vec<Preset>, only: Option<&str>) {
     let mut at = 0;
     for l in LEGACY.iter().filter(|l| only.is_none_or(|o| o == l.id)) {
-        if stored.iter().any(|p| p.id == l.id) || stored.len() >= MAX_PRESETS {
+        let full = stored.len() >= MAX_PRESETS && only.is_none();
+        if stored.iter().any(|p| p.id == l.id) || full {
             continue;
         }
         let name = free_name(stored, l.name);
@@ -221,7 +223,8 @@ pub fn sanitize(list: &mut Vec<Preset>) {
             && builtin(&p.id).is_none()
             && seen.insert(p.id.clone())
     });
-    list.truncate(MAX_PRESETS);
+    // The cap is for what the user adds; the old app's presets may sit above it.
+    list.truncate(MAX_PRESETS + LEGACY.len());
 }
 
 fn name_taken(stored: &[Preset], name: &str, except: Option<&str>) -> bool {
@@ -511,9 +514,12 @@ mod tests {
             .map(|n| user(&format!("u{n}"), &format!("P{n}"), "x"))
             .collect();
         assert!(add(&mut list, "One more", "x", Kind::Clean).is_err());
-        list.push(user("extra", "Extra", "x"));
+        // what the user adds stops at the cap; the old app's five may sit above it
+        for n in 0..=LEGACY.len() {
+            list.push(user(&format!("extra{n}"), &format!("Extra {n}"), "x"));
+        }
         sanitize(&mut list);
-        assert_eq!(list.len(), MAX_PRESETS);
+        assert_eq!(list.len(), MAX_PRESETS + LEGACY.len());
     }
 
     #[test]

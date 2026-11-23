@@ -46,10 +46,14 @@ impl Recorder {
         self.ring.extend(&mono[mono.len() - keep..]);
     }
 
-    /// Start a take; the ring content becomes its first samples.
-    pub fn start(&mut self) {
+    /// Start a take; the ring content becomes its first samples. Returns how
+    /// many of them sit at full scale: the boost clipped them before they
+    /// were stored, and they belong to this take's clipping count.
+    pub fn start(&mut self) -> u64 {
         let pre: Vec<f32> = self.ring.drain(..).collect();
+        let clipped = pre.iter().filter(|v| v.abs() >= 1.0).count() as u64;
         self.take = Some(pre);
+        clipped
     }
 
     /// What a take started now would hold: the running take, or the ring.
@@ -686,11 +690,14 @@ impl Worker {
             self.close();
         }
         self.shared.reset_level();
-        self.shared.clipped.store(0, Ordering::Relaxed);
         // The take starts before a mode B stream plays, so its first buffer counts.
         {
             let mut r = self.lock();
-            r.start();
+            let pre = r.start();
+            let boosted = self.shared.gain_db.load(Ordering::Relaxed) != 0;
+            self.shared
+                .clipped
+                .store(if boosted { pre } else { 0 }, Ordering::Relaxed);
             r.reserve_take(self.shared.rate.load(Ordering::Relaxed) as usize * TAKE_RESERVE_S);
         }
         if self.stream.is_none() {
@@ -1224,6 +1231,16 @@ mod tests {
         let clipped = apply_gain(&mut loud, 12);
         assert!(clipped > 0 && clipped < loud.len() as u64, "{clipped}");
         assert!(loud.iter().all(|v| v.abs() <= 1.0));
+    }
+
+    #[test]
+    fn clipping_in_the_preroll_belongs_to_the_take() {
+        let mut r = Recorder::default();
+        r.set_ring_capacity(8);
+        r.push(&[0.2, 1.0, -1.0, 0.5]);
+        assert_eq!(r.start(), 2, "two samples at full scale in the pre-roll");
+        assert_eq!(r.finish().len(), 4);
+        assert_eq!(r.start(), 0, "the ring is empty again");
     }
 
     #[test]

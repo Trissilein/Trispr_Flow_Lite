@@ -27,7 +27,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::AtomicBool;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// One writer of `state.json` at a time, whichever folder it is.
+static STATE_LOCK: Mutex<()> = Mutex::new(());
 
 const TESTED: &str = ".tfl-tested";
 const ACTIVE: &str = ".tfl-active";
@@ -182,6 +186,21 @@ impl Layout {
             log::warn!("updater: cannot write the rebuilt state: {e}");
         }
         (st, true)
+    }
+    /// Held by every read-modify-write of the state file, so a picker click
+    /// and a running check never put back what the other one replaced. Not
+    /// reentrant: `edit` takes it itself, `save` and `load` do not.
+    pub fn guard(&self) -> MutexGuard<'static, ()> {
+        use crate::core::Lock;
+        STATE_LOCK.locked()
+    }
+    /// Change the state on disk: read, change and write as one step.
+    pub fn edit<R>(&self, f: impl FnOnce(&mut State) -> R) -> Result<R, String> {
+        let _g = self.guard();
+        let mut st = self.load();
+        let out = f(&mut st);
+        self.save(&st)?;
+        Ok(out)
     }
     pub fn save(&self, s: &State) -> Result<(), String> {
         std::fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
@@ -378,7 +397,7 @@ impl Drop for Kid {
 }
 
 fn spawn(exe: &Path, args: &[&str], model: &Path, log: &Path) -> Result<(Kid, u16), String> {
-    let port = child::free_port(0);
+    let port = child::free_port(0)?;
     let mut cmd = Command::new(exe);
     cmd.arg("-m")
         .arg(model)
@@ -475,6 +494,7 @@ pub fn activate(
     settings: &SettingsStore,
     write: bool,
 ) -> Result<Vec<String>, String> {
+    let _g = l.guard();
     let (mut st, rebuilt) = l.load_checked();
     let prev = st.active.get(&c.id).map(|a| a.version.clone());
     let prev_active = prev.clone();
@@ -623,6 +643,7 @@ pub fn cleanup(l: &Layout, id: &str, st: &State) {
 
 /// Go back to the kept previous version of `id`.
 pub fn rollback(c: &Component, l: &Layout, settings: &SettingsStore) -> Result<String, String> {
+    let _g = l.guard();
     let mut st = l.load();
     let a = st.active.get(&c.id).cloned().ok_or("not installed")?;
     let prev = a.previous.clone().ok_or("no previous version kept")?;
@@ -680,6 +701,27 @@ mod tests {
 
     fn store() -> SettingsStore {
         SettingsStore::in_memory(Settings::default())
+    }
+
+    #[test]
+    fn edits_from_many_threads_lose_nothing() {
+        let d = tmp("edit-threads");
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let d = d.clone();
+                std::thread::spawn(move || {
+                    for i in 0..20 {
+                        let l = Layout::new(&d);
+                        l.edit(|s| s.pending.insert(format!("c{t}-{i}"), "1".into()))
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(Layout::new(&d).load().pending.len(), 160);
     }
 
     #[test]

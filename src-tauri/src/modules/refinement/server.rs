@@ -137,7 +137,7 @@ impl Server {
         }
         config::check_paths(&paths).map_err(|e| self.fail(ctx, e))?;
         let conn = Conn {
-            port: child::free_port(PREFERRED_PORT),
+            port: child::free_port(PREFERRED_PORT).map_err(|e| self.fail(ctx, e))?,
             api_key: random_key(),
         };
         let log_path = ctx.data_dir.join("logs").join("llama-server.log");
@@ -514,7 +514,7 @@ pub mod tests {
     fn keys_differ_and_ports_are_free() {
         assert_ne!(random_key(), random_key());
         assert_eq!(random_key().len(), 32);
-        let p = child::free_port(PREFERRED_PORT);
+        let p = child::free_port(PREFERRED_PORT).unwrap();
         assert!(TcpListener::bind(("127.0.0.1", p)).is_ok());
     }
 

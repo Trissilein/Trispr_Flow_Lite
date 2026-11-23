@@ -9,15 +9,26 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-/// `preferred` when it is free, else (and for 0) any free port.
-pub fn free_port(preferred: u16) -> u16 {
-    if preferred != 0 && TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
-        return preferred;
+/// `preferred` when it is free, else (and for 0) any free port. When the
+/// system gives none the error says so: a child must not start on port 0.
+pub fn free_port(preferred: u16) -> Result<u16, String> {
+    pick_port(preferred, |p| {
+        TcpListener::bind(("127.0.0.1", p))
+            .and_then(|l| l.local_addr())
+            .map(|a| a.port())
+    })
+}
+
+/// `bind(p)`: the port a listener on `p` got (0 asks the system).
+fn pick_port(preferred: u16, bind: impl Fn(u16) -> std::io::Result<u16>) -> Result<u16, String> {
+    if preferred != 0 && bind(preferred).is_ok() {
+        return Ok(preferred);
     }
-    TcpListener::bind(("127.0.0.1", 0))
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .unwrap_or(preferred)
+    match bind(0) {
+        Ok(p) if p != 0 => Ok(p),
+        Ok(_) => Err("No free local port for the server.".into()),
+        Err(e) => Err(errors::io_message("No free local port for the server", &e)),
+    }
 }
 
 /// Start `cmd` without a console, stdin closed, stdout and stderr into the
@@ -49,4 +60,29 @@ pub fn log_tail(path: &Path) -> String {
     }
     let lines: Vec<&str> = s.lines().filter(|l| !l.trim().is_empty()).collect();
     lines[lines.len().saturating_sub(3)..].join(" | ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_free_port_is_an_error_not_port_zero() {
+        let none = |_| Err(std::io::Error::from(std::io::ErrorKind::AddrInUse));
+        assert!(pick_port(0, none).is_err());
+        assert!(
+            pick_port(8190, none).is_err(),
+            "not the busy preferred one either"
+        );
+        assert_eq!(pick_port(8190, Ok), Ok(8190));
+        assert_eq!(
+            pick_port(8190, |p| if p == 0 {
+                Ok(5555)
+            } else {
+                Err(std::io::ErrorKind::AddrInUse.into())
+            }),
+            Ok(5555)
+        );
+        assert!(free_port(0).is_ok_and(|p| p != 0));
+    }
 }
