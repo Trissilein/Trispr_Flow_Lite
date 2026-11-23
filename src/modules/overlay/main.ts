@@ -12,6 +12,7 @@ import "./overlay.css";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getSettings, moduleCall, onAppEvent } from "../../core/ipc";
+import { applyLook } from "../../ui/theme";
 import { capFor, cardUnit, frame, levelUnit, meterSize } from "./meter";
 
 /** Mirror of `view::View` in Rust. */
@@ -39,6 +40,7 @@ const note = byId("note");
 const live = byId("live");
 const capl = byId("capl");
 const capr = byId("capr");
+const rings = [...document.querySelectorAll(".ring")];
 
 let view: View | null = null;
 /** Shown level and the one the last event asked for, 0..1. */
@@ -114,19 +116,64 @@ function render(v: View): void {
     hal.dataset.style = v.style;
     hal.toggleAttribute("data-note", v.lines > 0);
     hal.setAttribute("aria-label", v.text);
-    note.textContent = v.preview;
+    // Live text keeps its end in view: the line is laid out right to left (CSS) and the mark keeps the full stop on the right.
+    note.textContent = v.kind === "recording" ? v.preview + String.fromCharCode(0x200e) : v.preview;
     const cap = capFor(v.style, screen.width, screen.height);
     hal.style.setProperty("--s", `${meterSize(v.kind, 0, v.min, v.max, cap).toFixed(1)}px`);
     hal.style.setProperty("--max", `${v.max}px`);
   }
   draw();
+  pulse(v);
 }
 
-function setAccent(color: string): void {
-  if (/^#[0-9a-f]{6}$/i.test(color)) document.documentElement.style.setProperty("--accent", color);
+// Working states move with the Web Animations API, not CSS: it runs on the compositor (no frame loop in this
+// page) and "reduce motion" does not switch it off, which base.css does to every CSS animation. Under that
+// setting the pulse only fades (no travel). Only while transcribing or refining is on screen.
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+let pulses: Animation[] = [];
+let pulseKey = "";
+
+function pulse(v: View): void {
+  const busy = v.kind === "transcribing" || v.kind === "refining";
+  const key = busy ? `${v.kind}${v.style}${calm.matches}` : "";
+  if (key === pulseKey) return;
+  pulseKey = key;
+  for (const a of pulses) a.cancel();
+  pulses = [];
+  if (!busy) return;
+  const run = (el: Element, keyframes: Keyframe[], duration: number): void => {
+    pulses.push(el.animate(keyframes, { duration, iterations: Infinity, easing: "ease-out" }));
+  };
+  if (v.kind === "transcribing" || v.style === "card") {
+    const dot = v.style === "card" ? pill.querySelector(".dot") : hal.querySelector(".core");
+    if (dot) run(dot, [{ opacity: 1 }, { opacity: 0.3 }, { opacity: 1 }], 1600);
+    return;
+  }
+  rings.forEach((ring, i) => {
+    const from = i ? 0.7 : 0.9;
+    const grow = i ? [0.62, 1.02, 1.14] : [0.78, 1.12, 1.2];
+    run(ring, calm.matches ? [{ opacity: from }, { opacity: 0 }] : [{ transform: `scale(${grow[0]})`, opacity: from }, { transform: `scale(${grow[1]})`, opacity: 0.14, offset: 0.65 }, { transform: `scale(${grow[2]})`, opacity: 0 }], 1150);
+  });
 }
 
-const loadAccent = (): void => void getSettings().then((s) => setAccent(s.accent_color)).catch(() => {});
+/** Theme and accent of the settings, and the overlay's own look: pulse colour, live text size and colour. */
+function loadLook(): void {
+  void getSettings()
+    .then((s) => {
+      applyLook(s);
+      const o = s.modules["overlay"] ?? {};
+      const css = document.documentElement.style;
+      const set = (name: string, value: string | null): void => (value ? css.setProperty(name, value) : void css.removeProperty(name));
+      const hex = (k: string): string | null => (typeof o[k] === "string" && /^#[0-9a-f]{6}$/i.test(o[k]) ? o[k] : null);
+      set("--pulse", hex("pulse_color"));
+      set("--live-color", hex("live_color"));
+      const size = Number(o["live_size"]);
+      const width = Number(o["live_width"]);
+      set("--live-w", width >= 240 && width <= 800 ? `${width}px` : null);
+      set("--live-size", size >= 11 && size <= 16 ? `${size}px` : null);
+    })
+    .catch(() => {});
+}
 
 // Drag while the overlay is interactive (idle card dot, move mode). The buttons keep their clicks.
 for (const el of [pill, hal]) {
@@ -147,9 +194,9 @@ async function main(): Promise<void> {
   });
   await onAppEvent((e) => {
     if (e.type === "level") onLevel(e.rms);
-    else if (e.type === "settings_changed") loadAccent();
+    else if (e.type === "settings_changed") loadLook();
   });
-  loadAccent();
+  loadLook();
   // The window may have been told something before this page loaded.
   const v = await moduleCall<View>("overlay", "get_view").catch(() => null);
   if (v && !pushed) render(v);

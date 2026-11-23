@@ -4,7 +4,7 @@
 //! One anchor, stored as percent of a monitor's work area (taskbar excluded),
 //! so the overlay sits at the same spot on every monitor whatever its size or
 //! scale. The anchor is a point inside the window (`origin`, logical px): the
-//! centre of the meter, or of the status dot on the card. The window follows
+//! centre of the meter, or of the card. The window follows
 //! the mouse cursor to the monitor it is on.
 
 use serde::{Deserialize, Serialize};

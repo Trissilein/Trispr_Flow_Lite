@@ -13,7 +13,6 @@
   --accent-ink: var(--accent);
   --on-accent: #0b0d12;
   --danger: #ff5a4e;
-  --border: var(--line); /* overlay, until R4b moves it to --line */
   --radius: 8px;
   --s1: 4px;
   --s2: 8px;

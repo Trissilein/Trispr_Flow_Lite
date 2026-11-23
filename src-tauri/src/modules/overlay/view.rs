@@ -27,22 +27,24 @@ const ERROR_ONE_LINE: usize = 48;
 const ERROR_DETAIL_CHARS: usize = 104;
 const ERROR_CARD_W: f64 = 360.0;
 const ERROR_MAX_LINES: usize = 2;
-/// The line under a meter: about 300 px of 11 px text.
+/// Short messages under a meter (dropped take, error). Live text is cut by the page, to the width.
 const NOTE_CHARS: usize = 44;
-const NOTE_W: f64 = 320.0;
 /// The grey line is 24 px tall and sits 6 px under the meter's bottom edge, which never moves
 /// with the level (overlay.css): the dot grows upwards, the bar sideways.
 const NOTE_LINE: f64 = 24.0;
 const NOTE_GAP: f64 = 6.0;
 /// In move mode the anchor snaps to the horizontal centre within this many percent.
 pub const SNAP_PCT: f64 = 2.0;
-/// The idle marker shows at this share of the chosen opacity (old app: 0.97 active, 0.1 idle).
-const IDLE_SHARE: f64 = 0.4;
+/// The idle marker is always this faint, whatever the slider says (old app: 0.97 active, 0.1 idle).
+const IDLE_OPACITY: f64 = 0.2;
+/// The card holds text, so it stays readable: active at least this opaque, idle at a fixed share.
+const CARD_MIN_OPACITY: f64 = 0.6;
+const CARD_IDLE_OPACITY: f64 = 0.5;
 pub const OPACITY_DEFAULT: u8 = 90;
 pub const OPACITY_MIN: u8 = 20;
 
 pub const LIVE_MIN: u32 = 240;
-pub const LIVE_MAX: u32 = 640;
+pub const LIVE_MAX: u32 = 800;
 pub const LIVE_DEFAULT: u32 = 360;
 const LIVE_MAX_LINES: usize = 3;
 /// Only the end of a long preview is kept; the page scrolls to the end anyway.
@@ -58,10 +60,9 @@ const CHAR: f64 = 5.6;
 const WRAP_CHAR: f64 = 5.5;
 const FIXED: f64 = 44.0;
 const GRIP: f64 = 14.0;
-/// Centre of the card's status dot: border, padding and half the dot.
+/// Centre of the card's status dot in 0.2.0, where the position was stored: only for that migration.
+/// Since 0.3 the anchor is the middle of the card (a card centred on the anchor grows both ways).
 pub const CARD_DOT: (f64, f64) = (15.0, HEAD / 2.0);
-/// The drag grip (2 px, 6 px margin, 8 px gap) pushes the dot to the right.
-const GRIP_SHIFT: f64 = 16.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -185,7 +186,7 @@ pub struct View {
     /// Move mode: the overlay is in the horizontal snap zone and will land in the centre.
     pub centred: bool,
     /// The point of the window that sits on the anchor, logical px: the centre
-    /// of the meter, or of the card's status dot.
+    /// of the meter, or of the card (it grows to both sides).
     #[serde(skip)]
     pub origin: (f64, f64),
 }
@@ -203,15 +204,18 @@ impl View {
     ) -> Self {
         match style {
             Style::Card => Self::card(kind, text, preview, lines, live_width),
-            Style::Dot => Self::meter(&DOT, style, kind, text, preview),
-            Style::Bar => Self::meter(&BAR, style, kind, text, preview),
+            Style::Dot => Self::meter(&DOT, style, kind, text, preview, live_width),
+            Style::Bar => Self::meter(&BAR, style, kind, text, preview, live_width),
         }
     }
 
-    fn meter(m: &Meter, style: Style, kind: Kind, text: &str, note: &str) -> Self {
+    fn meter(m: &Meter, style: Style, kind: Kind, text: &str, note: &str, live_width: u32) -> Self {
         let has_note = !note.is_empty();
         let (w, h) = if has_note {
-            (m.w.max(NOTE_W), m.h.max(m.bottom + NOTE_GAP + NOTE_LINE))
+            (
+                m.w.max(f64::from(live_width)),
+                m.h.max(m.bottom + NOTE_GAP + NOTE_LINE),
+            )
         } else {
             (m.w, m.h)
         };
@@ -261,7 +265,7 @@ impl View {
             max: 0.0,
             opacity: f64::from(OPACITY_DEFAULT) / 100.0,
             centred: false,
-            origin: (CARD_DOT.0 + if grip { GRIP_SHIFT } else { 0.0 }, CARD_DOT.1),
+            origin: (w / 2.0, HEAD / 2.0),
         }
     }
 
@@ -439,12 +443,13 @@ impl Model {
     pub fn view(&self) -> View {
         let mut v = self.look();
         if v.visible() {
-            let share = if v.kind == Kind::Idle {
-                IDLE_SHARE
-            } else {
-                1.0
+            let chosen = f64::from(self.opts.opacity) / 100.0;
+            v.opacity = match (v.style == Style::Card, v.kind == Kind::Idle) {
+                (true, true) => CARD_IDLE_OPACITY,
+                (true, false) => chosen.max(CARD_MIN_OPACITY),
+                (false, true) => IDLE_OPACITY,
+                (false, false) => chosen,
             };
-            v.opacity = (f64::from(self.opts.opacity) / 100.0 * share).max(0.1);
             v.centred = v.kind == Kind::Move && self.centred;
         }
         v
@@ -471,8 +476,7 @@ impl Model {
                         w,
                     )
                 } else {
-                    let line = tail(&self.partial, NOTE_CHARS);
-                    View::build(style, Kind::Recording, "Recording", &line, 1, w)
+                    View::build(style, Kind::Recording, "Recording", &self.partial, 1, w)
                 };
             }
             PipelineState::Transcribing => return plain(Kind::Transcribing, "Transcribing"),
@@ -493,7 +497,13 @@ impl Model {
             } else if card {
                 plain(Kind::Move, "Drag to move")
             } else {
-                View::build(style, Kind::Move, "Drag to move", "Drag to move", 1, w)
+                // With live text on, the hint is a sample line: width, size and colour show while you set them.
+                let hint = if self.opts.live {
+                    "Drag to move. Live text looks like this."
+                } else {
+                    "Drag to move"
+                };
+                View::build(style, Kind::Move, "Drag to move", hint, 1, w)
             };
         }
         if let Some(f) = &self.flash {
@@ -1041,7 +1051,7 @@ mod tests {
         // overlay.css: --bot = h - bottom, --ny = bottom + 6 (dot 30 / 134, bar 13.5 / 32.5).
         // The meter never reaches below `bottom`, so the line never moves with the level.
         for m in [&DOT, &BAR] {
-            let v = View::meter(m, Style::Dot, Kind::Recording, "", "text");
+            let v = View::meter(m, Style::Dot, Kind::Recording, "", "text", LIVE_MIN);
             assert!(
                 m.bottom + NOTE_GAP + NOTE_LINE <= v.h,
                 "line inside the window"
@@ -1066,8 +1076,22 @@ mod tests {
             partial(&mut m, "hello world", t0);
             let text = m.view();
             assert_eq!((text.preview.as_str(), text.lines), ("hello world", 1));
-            assert_eq!(text.w, plain.w.max(320.0), "at least 320 wide for the line");
+            assert_eq!(
+                text.w,
+                plain.w.max(f64::from(LIVE_DEFAULT)),
+                "as wide as the live width"
+            );
             assert!(text.h >= plain.h);
+            // the width is the setting: a wider line widens the window, the meter stays centred
+            let wide = View::meter(
+                if o.style == Style::Dot { &DOT } else { &BAR },
+                o.style,
+                Kind::Recording,
+                "",
+                "hello",
+                LIVE_MAX,
+            );
+            assert!(wide.w >= f64::from(LIVE_MAX) && wide.origin.0 == wide.w / 2.0);
             // the meter itself does not move when the line appears
             assert_eq!(text.origin.1, plain.origin.1);
             assert_eq!(text.origin.0, text.w / 2.0);
@@ -1082,7 +1106,7 @@ mod tests {
         let words: Vec<String> = (0..80).map(|i| format!("word{i}")).collect();
         partial(&mut m, &words.join(" "), t0);
         let v = m.view();
-        assert!(v.preview.chars().count() <= NOTE_CHARS);
+        assert!(v.preview.chars().count() <= PREVIEW_KEEP_CHARS);
         assert!(v.preview.ends_with("word79"));
         assert_eq!(v.lines, 1, "one line, never a card");
         // without the live transcript module there is no line
@@ -1148,7 +1172,8 @@ mod tests {
             assert!(!m.view().interactive, "idle marker is click-through");
             m.set_move_mode(true);
             let v = m.view();
-            assert_eq!((v.kind, v.preview.as_str()), (Kind::Move, "Drag to move"));
+            assert_eq!(v.kind, Kind::Move);
+            assert!(v.preview.starts_with("Drag to move"));
             assert!(v.interactive);
             assert!(v.w >= 320.0, "room for the hint and the Done button");
         }
@@ -1156,16 +1181,13 @@ mod tests {
 
     #[test]
     fn anchor_point_is_the_same_across_styles_and_kinds() {
-        // The card's status dot, the dot and the bar all sit on the anchor.
+        // The middle of the card, the dot and the bar all sit on the anchor.
         let card = View::simple(Kind::Recording, "Recording");
-        assert_eq!(card.origin, (15.0, 16.0));
+        assert_eq!(card.origin, (card.w / 2.0, 16.0));
         let idle = View::simple(Kind::Idle, "");
-        assert_eq!(idle.origin, (31.0, 16.0), "the grip pushes the dot");
+        assert_eq!(idle.origin, (idle.w / 2.0, 16.0));
         let live = View::card(Kind::Recording, "Recording", "text", 2, 360);
-        assert_eq!(
-            live.origin, card.origin,
-            "the dot stays put when the card grows"
-        );
+        assert_eq!(live.origin.0, 180.0, "the card grows to both sides");
         // the resting dot: its centre, 8 px over the bottom edge the dot grows up from
         assert_eq!(
             View::build(Style::Dot, Kind::Recording, "", "", 0, 360).origin,
@@ -1178,13 +1200,81 @@ mod tests {
     }
 
     #[test]
-    fn one_opacity_for_every_style_and_a_fixed_share_at_idle() {
+    fn the_card_keeps_its_text_readable() {
         let t0 = Instant::now();
-        for style in [Style::Card, Style::Dot, Style::Bar] {
+        let o = Options::new(true, Style::Card, false, LIVE_DEFAULT).with_opacity(OPACITY_MIN);
+        let mut m = Model::new(o);
+        assert!((m.view().opacity - 0.5).abs() < 1e-9, "idle card");
+        state(&mut m, PipelineState::Recording, t0);
+        assert!(
+            (m.view().opacity - 0.6).abs() < 1e-9,
+            "the slider's 20 % lifts to 60 %"
+        );
+        m.set_options(o.with_opacity(80));
+        assert!(
+            (m.view().opacity - 0.8).abs() < 1e-9,
+            "above the floor the slider rules"
+        );
+        let mut dot = Model::new(
+            Options::new(true, Style::Dot, false, LIVE_DEFAULT).with_opacity(OPACITY_MIN),
+        );
+        state(&mut dot, PipelineState::Recording, t0);
+        assert!(
+            (dot.view().opacity - 0.2).abs() < 1e-9,
+            "meters have no floor"
+        );
+    }
+
+    #[test]
+    fn a_dropped_card_snaps_by_its_middle() {
+        use super::super::place::{self, Mon, Rect};
+        let r = Rect {
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1392,
+        };
+        let mon = Mon {
+            name: "A".into(),
+            bounds: Rect { h: 1440, ..r },
+            work: r,
+            scale: 1.0,
+            primary: true,
+        };
+        for v in [
+            View::simple(Kind::Idle, ""),
+            View::card(Kind::Recording, "Recording", "text", 2, 360),
+        ] {
+            // dropped 20 px right of the middle: inside the 2 % zone
+            let x = 1280 - (v.w / 2.0) as i32 + 20;
+            let a = place::to_anchor(x, 1000, v.origin, std::slice::from_ref(&mon)).unwrap();
+            let (a, snapped) = place::snap_centre(a, SNAP_PCT);
+            assert!(snapped);
+            let t = place::target(
+                Some(a),
+                v.origin,
+                v.size(),
+                None,
+                None,
+                std::slice::from_ref(&mon),
+            )
+            .unwrap();
+            assert_eq!(
+                f64::from(t.x) + v.w / 2.0,
+                1280.0,
+                "the middle of the card is the middle of the screen"
+            );
+        }
+    }
+
+    #[test]
+    fn meters_follow_the_slider_and_idle_is_fixed() {
+        let t0 = Instant::now();
+        for style in [Style::Dot, Style::Bar] {
             let o = Options::new(true, style, false, LIVE_DEFAULT);
             let mut m = Model::new(o);
             assert_eq!(m.view().kind, Kind::Idle);
-            assert!((m.view().opacity - 0.36).abs() < 1e-9, "90 % x 0.4");
+            assert!((m.view().opacity - 0.2).abs() < 1e-9, "fixed");
             state(&mut m, PipelineState::Recording, t0);
             assert!(
                 (m.view().opacity - 0.9).abs() < 1e-9,
@@ -1193,12 +1283,14 @@ mod tests {
             m.set_options(o.with_opacity(50));
             assert!((m.view().opacity - 0.5).abs() < 1e-9);
             state(&mut m, PipelineState::Idle, t0);
-            assert!((m.view().opacity - 0.2).abs() < 1e-9);
-            m.set_options(o.with_opacity(0));
             assert!(
-                (m.view().opacity - 0.1).abs() < 1e-9,
-                "20 % at least, idle never below 0.1"
+                (m.view().opacity - 0.2).abs() < 1e-9,
+                "the slider does not reach idle"
             );
+            m.set_options(o.with_opacity(0));
+            assert!((m.view().opacity - 0.2).abs() < 1e-9);
+            state(&mut m, PipelineState::Recording, t0);
+            assert!((m.view().opacity - 0.2).abs() < 1e-9, "20 % at least");
             assert_eq!(o.with_opacity(250).opacity, 100);
         }
         assert_eq!(

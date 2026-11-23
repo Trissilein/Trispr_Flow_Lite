@@ -55,6 +55,9 @@ const SAVE_DELAY: Duration = Duration::from_millis(400);
 const CHECK_EVERY: Duration = Duration::from_secs(1);
 /// After a window move by the user, the overlay does not jump back for this long.
 const DRAG_HOLD: Duration = Duration::from_millis(1500);
+/// While the idle marker is on screen the cursor is looked at this often, so the marker follows it to
+/// another monitor. Nothing else runs at idle; without "show when idle" there is no timer.
+const IDLE_LOOK: Duration = Duration::from_secs(1);
 
 /// `modules.overlay` in settings.json, next to `enabled`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -147,6 +150,7 @@ impl Module for Overlay {
             mons: Vec::new(),
             cur_mon: None,
             changed_at: None,
+            look_at: None,
         };
         spawn("overlay", move || worker.run(rx)).map_err(|e| e.to_string())
     }
@@ -318,6 +322,14 @@ struct Worker {
     cur_mon: Option<String>,
     /// Last move or resize event of the window.
     changed_at: Option<Instant>,
+    /// Next look at the cursor, only while the idle marker is shown.
+    look_at: Option<Instant>,
+}
+
+/// When the idle marker next looks for the cursor: a second after it appeared or was last looked
+/// at; never when something else is shown.
+fn next_look(kind: Kind, due: Option<Instant>, now: Instant) -> Option<Instant> {
+    (kind == Kind::Idle).then(|| due.unwrap_or(now + IDLE_LOOK))
 }
 
 impl Worker {
@@ -327,7 +339,7 @@ impl Worker {
         self.migrate();
         self.refresh();
         loop {
-            let next = [self.model.deadline(), self.save_at]
+            let next = [self.model.deadline(), self.save_at, self.look_at]
                 .into_iter()
                 .flatten()
                 .min();
@@ -354,7 +366,12 @@ impl Worker {
                 self.save_at = None;
                 self.persist_geometry();
             }
+            if self.look_at.is_some_and(|t| t <= now) {
+                self.look_at = None;
+                self.follow_tick(now);
+            }
             self.refresh();
+            self.look_at = next_look(self.shown.kind, self.look_at, now);
         }
     }
 
@@ -712,6 +729,31 @@ fn parse_event(v: &Value) -> Option<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_idle_marker_looks_for_the_cursor() {
+        let now = Instant::now();
+        assert_eq!(next_look(Kind::Idle, None, now), Some(now + IDLE_LOOK));
+        let due = now + Duration::from_millis(300);
+        assert_eq!(
+            next_look(Kind::Idle, Some(due), now),
+            Some(due),
+            "a pending look stays"
+        );
+        for kind in [
+            Kind::Hidden,
+            Kind::Recording,
+            Kind::Refining,
+            Kind::Move,
+            Kind::Error,
+        ] {
+            assert_eq!(
+                next_look(kind, Some(due), now),
+                None,
+                "no timer outside idle: {kind:?}"
+            );
+        }
+    }
 
     #[test]
     fn config_defaults_and_tolerates_junk() {

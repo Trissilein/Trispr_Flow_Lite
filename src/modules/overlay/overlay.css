@@ -17,7 +17,7 @@ body {
   height: 100%;
   padding: 0 12px 0 10px;
   background: var(--surface);
-  border: 1px solid var(--border);
+  border: 1px solid var(--line);
   border-radius: 16px;
   font-size: 12px;
   line-height: 1;
@@ -30,7 +30,7 @@ body {
 .row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--s2);
   flex: none;
   height: 30px;
 }
@@ -40,7 +40,7 @@ body {
 .preview {
   display: none;
   height: calc(var(--lines, 1) * 16px);
-  margin-bottom: 8px;
+  margin-bottom: var(--s2);
   overflow: hidden;
   overflow-wrap: anywhere;
   white-space: normal;
@@ -95,14 +95,8 @@ body {
 .pill[data-kind="error"] .dot {
   background: var(--danger);
 }
-.pill[data-kind="transcribing"] .dot,
 .pill[data-kind="refining"] .dot {
-  animation: breathe 1.6s ease-in-out infinite;
-}
-@keyframes breathe {
-  50% {
-    opacity: 0.3;
-  }
+  background: var(--pulse, var(--accent));
 }
 
 .label {
@@ -128,7 +122,7 @@ body {
   flex: none;
   margin-left: auto;
   border-radius: 2px;
-  background: var(--border);
+  background: var(--line);
   overflow: hidden;
 }
 .pill[data-kind="recording"] .meter {
@@ -148,12 +142,12 @@ body {
 .done {
   display: none;
   margin-left: auto;
-  padding: 3px 8px;
+  padding: var(--s1) var(--s2);
   font: inherit;
   color: var(--text);
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
   cursor: pointer;
 }
 .done:hover {
@@ -251,7 +245,6 @@ body {
 .hal[data-kind="transcribing"] .core {
   background: transparent;
   border: 2px solid var(--accent);
-  animation: breathe 1.6s ease-in-out infinite;
 }
 .hal[data-kind="dropped"] .core {
   background: var(--muted);
@@ -273,10 +266,10 @@ body {
   border-left: 1px solid var(--accent);
 }
 
-/* Refinement: two rings spread from the resting meter and fade (the old app pulse, one fixed setting). */
-.hal[data-kind="refining"] .stage::before,
-.hal[data-kind="refining"] .stage::after {
-  content: "";
+/* Refinement: two rings spread from the resting meter and fade (the old app pulse, one fixed setting). main.ts
+   animates them (Web Animations, also under reduced motion); the colour is the setting --pulse. */
+.ring {
+  display: none;
   position: absolute;
   --rw: 38px;
   --rh: 38px;
@@ -284,32 +277,24 @@ body {
   height: var(--rh);
   left: calc(50% - var(--rw) / 2);
   bottom: calc(var(--cy) - var(--rh) / 2);
-  border: 2px solid var(--accent);
+  border: 2px solid var(--pulse, var(--accent));
   border-radius: 999px;
-  animation: pulse-a 1150ms ease-out infinite;
+  opacity: 0;
 }
-.hal[data-kind="refining"] .stage::after {
+.ring.b {
   --rw: 56px;
   --rh: 56px;
-  animation-name: pulse-b;
 }
-.hal[data-style="bar"][data-kind="refining"] .stage::before {
+.hal[data-style="bar"] .ring {
   --rw: 96px;
   --rh: 22px;
 }
-.hal[data-style="bar"][data-kind="refining"] .stage::after {
+.hal[data-style="bar"] .ring.b {
   --rw: 132px;
   --rh: 30px;
 }
-@keyframes pulse-a {
-  from { transform: scale(0.78); opacity: 0.9; }
-  70% { transform: scale(1.12); opacity: 0.12; }
-  to { transform: scale(1.2); opacity: 0; }
-}
-@keyframes pulse-b {
-  from { transform: scale(0.62); opacity: 0.7; }
-  60% { transform: scale(1.02); opacity: 0.15; }
-  to { transform: scale(1.14); opacity: 0; }
+.hal[data-kind="refining"] .ring {
+  display: block;
 }
 
 /* The grey line: live text, a short message, the move hint. On a small capsule, so it stays
@@ -322,10 +307,10 @@ body {
   top: var(--ny);
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  gap: var(--s2);
   height: 24px;
-  padding: 0 8px;
-  color: var(--muted);
+  padding: 0 var(--s2);
+  color: var(--live-color, var(--muted));
   white-space: nowrap;
 }
 .hal[data-note] .note {
@@ -334,10 +319,16 @@ body {
 .note span {
   overflow: hidden;
   text-overflow: ellipsis;
-  padding: 0 8px;
+  padding: 0 var(--s2);
+  max-width: var(--live-w, 360px);
+  font-size: var(--live-size, 12px);
   line-height: 20px;
   background: var(--surface);
-  border-radius: 8px;
+  border-radius: var(--radius);
+}
+/* Live text: the end stays in view, the ellipsis eats the start (main.ts adds a mark so the full stop stays right). */
+.hal[data-kind="recording"] .note span {
+  direction: rtl;
 }
 .hal[data-kind="error"] .note {
   color: var(--danger);
