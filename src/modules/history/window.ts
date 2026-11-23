@@ -6,13 +6,13 @@ import "../../core/base.css";
 import "../../settings/settings.css";
 import "./history.css";
 import { getSettings, moduleCall, onAppEvent, openPath, pickFolder, updateSettings } from "../../core/ipc";
-import type { AppEvent } from "../../core/types";
+import type { AppEvent, StageTrace } from "../../core/types";
 import { diffTags, wordDiff } from "../../ui/diff";
 import { errText, h } from "../../ui/dom";
 import { mountFooter } from "../../ui/footer";
 import { mountHeader } from "../../ui/header";
 import { applyLook } from "../../ui/theme";
-import { dayLabel, differs, seconds, splitMatches, stageLine, statusFull, whisperLine, type StageTrace } from "./logic";
+import { dayLabel, differs, seconds, splitMatches, stageLine, statusFull, whisperLine } from "./logic";
 
 interface Entry {
   id: number;

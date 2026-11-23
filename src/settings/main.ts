@@ -2,7 +2,7 @@
 // saved at once. Each section shows what is needed day to day; everything else sits in closed folds.
 import "../core/base.css";
 import "./settings.css";
-import { getStatus, onAppEvent, openModuleWindow, resumeHotkeys } from "../core/ipc";
+import { getStatus, onAppEvent, holdHotkeys, openModuleWindow } from "../core/ipc";
 import type { AppEvent, MicMode, ModuleInfo, Status } from "../core/types";
 import { frontendModules, type FrontendModule } from "../modules";
 import { errText, fold, h, titleCase } from "../ui/dom";
@@ -167,7 +167,7 @@ async function main(): Promise<void> {
   await onAppEvent(onEvent);
 
   const [status] = await Promise.all([getStatus(), reload()]);
-  if (status.hotkeys_paused) void resumeHotkeys(); // left over from a window that died while recording a combination
+  if (status.hotkeys_paused) void holdHotkeys(false); // left over from a window that died while recording a combination
   engine = engineGroup();
   about = aboutGroup(status);
 

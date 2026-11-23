@@ -1,5 +1,6 @@
 // Pure parts of the history window (no DOM): search highlighting, day groups and the small text lines
 // of an entry. The word diff lives in src/ui/diff.ts. Tested in logic.test.mjs (Node 24 strips the types itself).
+import type { StageTrace } from "../../core/types";
 
 /** Do the two texts differ in more than spacing? */
 export const differs = (a: string, b: string): boolean => a.replace(/\s+/g, " ").trim() !== b.replace(/\s+/g, " ").trim();
@@ -22,18 +23,6 @@ export function splitMatches(text: string, query: string): Part[] {
   }
   if (last < text.length) parts.push({ text: text.slice(last), hit: false });
   return parts.length ? parts : [{ text, hit: false }];
-}
-
-export interface StageTrace {
-  module: string;
-  outcome: string;
-  reason?: string | null;
-  ms: number;
-  model?: string | null;
-  /** What the stage ran with, e.g. the refinement preset. */
-  detail?: string | null;
-  /** For a rejected stage: the proposal that was discarded. */
-  output?: string | null;
 }
 
 const MODULE_NAMES: Record<string, string> = { refinement: "Refinement", vocab: "Vocabulary" };

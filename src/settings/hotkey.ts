@@ -27,11 +27,6 @@ async function readLayout(): Promise<Layout | null> {
   }
 }
 
-export interface HotkeyField {
-  button: HTMLButtonElement;
-  show(value: string): void;
-}
-
 /** `onPick` gets a combination that passed the client check (the caller probes and saves it, the field then shows the stored value via `show`).
  * `onCapture(true)` fires when recording starts, `onCapture(false)` however it ends (key, Esc, blur). */
 export function hotkeyField(
@@ -39,7 +34,7 @@ export function hotkeyField(
   onPick: (combo: string) => void,
   onReject: (msg: string) => void,
   onCapture: (on: boolean) => void,
-): HotkeyField {
+): { button: HTMLButtonElement; show(value: string): void } {
   let value = "";
   let capturing = false;
   let layout: Layout | null = null;

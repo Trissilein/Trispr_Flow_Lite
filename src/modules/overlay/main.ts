@@ -199,9 +199,8 @@ for (const el of [pill, hal]) {
   });
   el.addEventListener("lostpointercapture", () => drag(false));
 }
-for (const b of document.querySelectorAll(".done")) {
-  b.addEventListener("click", () => void moduleCall("overlay", "move_mode", { on: false }).catch(() => {}));
-}
+const endMove = (): void => void moduleCall("overlay", "move_mode", { on: false }).catch(() => {});
+for (const b of document.querySelectorAll(".done")) b.addEventListener("click", endMove);
 
 async function main(): Promise<void> {
   let pushed = false;
@@ -222,5 +221,5 @@ async function main(): Promise<void> {
 // The same page is the move grid (window `module-overlay-grid`, mod.rs): CSS only; a click on it ends move mode.
 if (getCurrentWindow().label === "module-overlay-grid") {
   document.documentElement.toggleAttribute("data-grid", true);
-  addEventListener("pointerdown", () => void moduleCall("overlay", "move_mode", { on: false }).catch(() => {}));
+  addEventListener("pointerdown", endMove);
 } else void main();

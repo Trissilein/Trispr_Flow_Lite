@@ -25,16 +25,12 @@ export const listInputDevicesDetailed = () =>
 /** True when the combination is free (or already ours). Takes nothing over. */
 export const probeHotkey = (combo: string) => invoke<boolean>("probe_hotkey", { combo });
 
-/** Unregister the hotkeys while a new combination is recorded. Closing the
- * settings window resumes them automatically. */
-export const pauseHotkeys = () => invoke<void>("pause_hotkeys");
-export const resumeHotkeys = () => invoke<void>("resume_hotkeys");
-
 let hotkeyCalls: Promise<unknown> = Promise.resolve();
-/** `pauseHotkeys` (true) or `resumeHotkeys` (false), one call after the other: the host may run
+/** Unregister the hotkeys (true) while a new combination is recorded, or register them again (false). Closing the
+ * settings window resumes them automatically. One call after the other: the host may run
  * commands in any order, and a resume that overtakes its pause leaves the hotkeys off. */
 export const holdHotkeys = (on: boolean): Promise<void> => {
-  const p = hotkeyCalls.then(() => (on ? pauseHotkeys() : resumeHotkeys()));
+  const p = hotkeyCalls.then(() => invoke<void>(on ? "pause_hotkeys" : "resume_hotkeys"));
   hotkeyCalls = p.catch(() => undefined);
   return p;
 };
@@ -43,8 +39,6 @@ export const holdHotkeys = (on: boolean): Promise<void> => {
  * itself when the settings window closes. In mic mode B it opens the stream. */
 export const micTestStart = () => invoke<void>("mic_test_start");
 export const micTestStop = () => invoke<void>("mic_test_stop");
-
-export const openSettings = () => invoke<void>("open_settings");
 
 /** Open (or focus) the window of an enabled module (`Module::window` in Rust). */
 export const openModuleWindow = (module: string) => invoke<void>("open_module_window", { module });

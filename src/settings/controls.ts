@@ -63,20 +63,20 @@ export function select<K extends keyof Settings>(
 
 /** Slider bound to a number setting; the value shows with its unit, joined by a no-break space. */
 export function slider(key: "preroll_ms" | "grace_ms" | "mic_gain_db", min: number, max: number, step: number, unit = "ms"): HTMLElement {
-  const input = h("input", { type: "range", class: "range", min: String(min), max: String(max), step: String(step) });
-  const out = h("output", { class: "val" });
+  const el = rangeInput(min, max, step, 0, unit, (v) => void save({ [key]: v }, key));
+  const input = el.querySelector("input")!;
+  const out = el.querySelector("output")!;
   const show = (): void => {
     out.textContent = `${Number(input.value) > 0 && unit === "dB" ? "+" : ""}${input.value} ${unit}`;
   };
   input.addEventListener("input", show);
-  input.addEventListener("change", () => void save({ [key]: Number(input.value) }, key));
   bind((s) => {
     input.value = String(s[key] ?? 0);
     show();
   });
   input.id = uid("range");
   out.setAttribute("for", input.id);
-  return h("div", { class: "slider" }, input, out);
+  return el;
 }
 
 /** On/off switch. `read` gets the state from the settings, `patch` builds the merge patch. */
