@@ -28,8 +28,8 @@ export function averages(s: DictationStats | null): { text: string; title: strin
   };
 }
 
-/** The footer figures: video memory (all programs, then this app) and the memory of this app; the GPU as tooltip. */
-export function memoryText(s: SystemStats): { video: string; app: string; title: string } {
-  const used = s.vram_used_mb == null || s.vram_total_mb == null ? DASH : `${(s.vram_used_mb / 1024).toFixed(1)} / ${fmtMb(s.vram_total_mb)} (this app ${fmtMb(s.vram_app_mb)})`;
-  return { video: `Video memory ${used}`, app: `App memory ${fmtMb(s.ram_app_mb)}`, title: `${s.gpu ?? "GPU"}: video memory used by all programs, then by this app. App memory: this app, its engines and windows.` };
+/** The footer values (labels sit in the footer): video memory used of total, this app's share of it, the memory of this app; the GPU as tooltip. */
+export function memoryText(s: SystemStats): { video: string; share: string; app: string; title: string } {
+  const used = s.vram_used_mb == null || s.vram_total_mb == null ? DASH : `${(s.vram_used_mb / 1024).toFixed(1)} / ${fmtMb(s.vram_total_mb)}`;
+  return { video: used, share: fmtMb(s.vram_app_mb), app: fmtMb(s.ram_app_mb), title: `${s.gpu ?? "GPU"}: video memory used by all programs, then by this app. App memory: this app, its engines and windows.` };
 }

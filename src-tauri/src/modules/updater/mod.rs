@@ -983,6 +983,19 @@ impl Module for Updater {
                 spawn(ctx, Job::Fetch(id.to_string()));
             }
             "use" => pick_model(ctx, id()?)?,
+            // Only an installed model that is not the one in use; its folder inside components goes.
+            "delete" => {
+                let id = id()?;
+                let c = model(id).ok_or("unknown model")?;
+                let st = l.load();
+                if chosen(&m, &st, c)
+                    || rt().busy.load(Ordering::Relaxed)
+                    || l.active_dir(&st, id).is_none()
+                {
+                    return Err("This model cannot be deleted now.".into());
+                }
+                install::remove(&l, id)?;
+            }
             "source" => {
                 let c = model(id()?).ok_or("unknown model")?;
                 crate::core::platform::open_url(&source_page(&c.files[0].url))?;
@@ -1572,6 +1585,24 @@ one"
         assert!(!rt().busy.load(Ordering::Relaxed));
         assert!(l.load().chosen.is_empty() && !l.root.join("whisper-model-tiny").exists());
         assert_eq!(model_entry(&c, "whisper-model-tiny")["used"], false);
+    }
+
+    /// "Delete" removes an installed model, never the one in use or one we do not hold.
+    #[test]
+    fn delete_refuses_the_model_in_use() {
+        let d = fetch::tests::tmp("pick-del");
+        let l = Layout::new(&d);
+        let mut st = State::default();
+        let big = fake_model(&l, &mut st, "whisper-model-large-v3-turbo");
+        let tiny = fake_model(&l, &mut st, "whisper-model-tiny");
+        let c = ctx(&d);
+        let del = |id: &str| Updater.command(&c, "delete", json!({ "id": id }));
+        assert!(del("whisper-model-large-v3-turbo").is_err() && big.exists());
+        assert!(del("whisper-model-small").is_err(), "not installed");
+        assert!(del("../state").is_err());
+        del("whisper-model-tiny").unwrap();
+        assert!(!tiny.exists() && big.exists());
+        assert!(!l.load().active.contains_key("whisper-model-tiny"));
     }
 
     /// "Use" on an installed model: the engine's next start gets it; back to

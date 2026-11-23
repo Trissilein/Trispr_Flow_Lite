@@ -13,6 +13,7 @@
   --accent-ink: var(--accent);
   --on-accent: #0b0d12;
   --danger: #ff5a4e;
+  --ext: #f2b53a; /* entries that open a window (History) */
   --radius: 8px;
   --s1: 4px;
   --s2: 8px;
@@ -35,6 +36,7 @@
   --text: #1a1d24;
   --muted: #5b6270;
   --danger: #c62f24;
+  --ext: #8a5700;
 }
 
 *, *::before, *::after { box-sizing: border-box; }

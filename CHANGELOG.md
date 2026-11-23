@@ -6,11 +6,15 @@ All user-visible changes. Newest first.
 
 ### Added
 
+- Model picker: "Delete" for a downloaded model that is not in use (asks for a second click; only files the app downloaded; command `delete`).
 - "Free memory" (command `free_memory`): stops the speech engine and the refinement runtime between dictations so their graphics memory is free; the next dictation starts them again. Refused while a dictation runs. Returns the same figures as `system_stats`.
 - Footer strip in the settings and history windows: video memory, app memory and a "Free memory" button. Read when the window gets focus, after each dictation and after the button; no timer.
 
 ### Changed
 
+- Model picker (speech and refinement): the list is a table with fixed columns (name and note, size, state, one action, Source and Delete). Download for models not on the PC, Use for installed ones, nothing for the one in use.
+- Footer: an instrument strip with three separated readings (video memory, this app's video memory, app memory), muted labels and monospace values.
+- "History" in the navigation is an amber outlined button with an arrow, so it reads as the entry that opens a window.
 - Folds with a switch in their title (Hands-free, Live transcript, Updates) always show their options; switched off they are greyed out and disabled instead of empty.
 - Overlay section: the live text options (width, size, colour) sit in the Live transcript fold; "Colours" holds the accent and the refinement pulse colour.
 - Refinement, "Runtime and model files": shows what runs now (runtime build, model file and where it comes from: default, picked in Engine, own path).

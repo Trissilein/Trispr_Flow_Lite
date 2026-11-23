@@ -16,7 +16,8 @@ h3 { font-size: 16px; font-weight: 500; }
 .side button:hover, .side [aria-selected="true"] { color: var(--text); }
 .side [aria-selected="true"] { background: var(--raised); }
 .tabs { display: contents; }
-.side .ext { margin-top: auto; border-top: 1px solid var(--line); border-radius: 0; }
+.side .ext { display: flex; justify-content: space-between; margin-top: auto; border: 1px solid var(--ext); color: var(--ext); font-weight: 500; }
+.side .ext:hover { background: color-mix(in srgb, var(--ext) 14%, transparent); color: var(--ext); }
 .pane { flex: 1; min-width: 0; padding: var(--s5) var(--s6) var(--s6); overflow-y: auto; scrollbar-gutter: stable; }
 .group { display: flex; flex-direction: column; gap: var(--s3); max-width: 640px; }
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
@@ -116,5 +117,5 @@ fieldset.module-body:disabled :disabled { opacity: 1; }
 @media (max-width: 560px) {
   .shell { flex-direction: column; }
   .side { flex-direction: row; width: auto; padding: var(--s2) var(--s4); border-right: 0; border-bottom: 1px solid var(--line); overflow: auto hidden; }
-  .side .ext { margin: 0 0 0 auto; border: 0; }
+  .side .ext { margin: 0 0 0 auto; }
 }

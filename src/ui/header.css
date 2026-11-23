@@ -19,7 +19,10 @@
 .flow[data-tight="2"] .step:is([data-s="ok"], [data-s="unchanged"], [data-s="idle"]) { display: none; }
 .avg { flex: none; margin: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 @media (max-width: 560px) { .hdr { padding: 0 var(--s4); } }
-/* Footer strip (src/ui/footer.ts): memory figures left, "Free memory" right. */
-.ftr { display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--s4); height: 40px; padding: 0 var(--s5); border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.ftr p { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); min-width: 0; margin: 0; overflow: hidden; }
+/* Footer strip (src/ui/footer.ts): three readings (muted label, strong monospace value) left, "Free memory" right. */
+.ftr { display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--s4); height: 40px; padding: 0 var(--s5); border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; white-space: nowrap; }
+.ftr p { display: flex; align-items: center; min-width: 0; margin: 0; overflow: hidden; }
+.ftr-i { display: flex; align-items: baseline; gap: var(--s2); }
+.ftr-i + .ftr-i { margin-left: var(--s4); padding-left: var(--s4); border-left: 1px solid var(--line-strong); }
+.ftr-i b { color: var(--text); font: 600 13px var(--mono); font-variant-numeric: tabular-nums; }
 @media (max-width: 560px) { .ftr { padding: 0 var(--s4); } }

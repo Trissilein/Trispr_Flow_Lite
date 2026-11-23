@@ -1,7 +1,8 @@
 // Model picker at the top of the Engine section: one dropdown per kind of model (speech, refinement). The row
-// carries the file name of the model in use (for an own file: where to change it). Each entry shows name,
-// size, state, its action and a link to the page it is downloaded from. Opening the list
-// or moving through it does nothing; only "Use" and "Download" act, and a pick takes effect with the next
+// carries the file name of the model in use (for an own file: where to change it). The list is a table, columns
+// name and note, size, state, one action (Download, or Use) and Source / Delete. The model in use has no Use and
+// no Delete; Delete asks a second click and only removes what the app downloaded. Opening the list
+// or moving through it does nothing; only the buttons act, and a pick takes effect with the next
 // dictation. The list is `components/manifest.json` (entries with `choice`). Repaints on `tfl:updater`.
 import { engineInfo, getStatus, moduleCall } from "../../core/ipc";
 import { row } from "../../settings/controls";
@@ -42,12 +43,14 @@ function picker(key: string, first: UpdaterStatus, paintAll: (s: UpdaterStatus) 
   const toggle = h("button", { type: "button", class: "select md-btn", "aria-expanded": "false" });
   const open = (on: boolean): void => {
     list.hidden = !on;
+    if (!on && ask) ((ask = ""), paintAll(cur));
     toggle.setAttribute("aria-expanded", String(on));
   };
   toggle.addEventListener("click", () => open(!!list.hidden));
   const box = h("div", { class: "md" }, toggle, list);
   box.addEventListener("keydown", (e) => void (e.key === "Escape" && (open(false), toggle.focus())));
   document.addEventListener("click", (e) => void (box.contains(e.target as Node) || open(false)));
+  let cur = first;
   const r = row(first.models.find((m) => m.group === key)!.title, "", box);
   const hint = r.el.querySelector(".hint")!;
   // The file the engine loads, from engine_info; read again when the pick changes.
@@ -64,26 +67,34 @@ function picker(key: string, first: UpdaterStatus, paintAll: (s: UpdaterStatus) 
     );
   const act = (method: string, id: string) => call(method, id).then((s) => (r.error(null), paintAll(s)), (e) => r.error(errText(e)));
 
+  // The model whose Delete waits for a second click; cleared when the list closes.
+  let ask = "";
   function entry(m: Model, s: UpdaterStatus): HTMLElement {
     const [text, tone] = state(m, s);
     const use = !m.used && (m.here || m.default) && button("Use", () => act("use", m.id), "btn sm");
     const get = !m.here && m.available && button("Download", () => act("download", m.id), "btn sub sm");
-    for (const b of [use, get]) if (b) b.disabled = s.busy;
+    const sure = ask === m.id;
+    const del = m.installed && !m.used && (sure ? button("Confirm", () => ((ask = ""), act("delete", m.id)), "btn danger sm") : button("Delete", () => ((ask = m.id), paintAll(s)), "link md-del"));
+    for (const b of [use, get, del]) if (b) b.disabled = s.busy;
+    if (del) del.title = sure ? `Deletes ${m.name} from this PC. Download it again to get it back.` : `Delete ${m.name} from this PC`;
     const source = h("a", { class: "link", href: m.page, title: m.page }, "Source");
     source.addEventListener("click", (e) => (e.preventDefault(), void call("source", m.id).catch((x) => r.error(errText(x)))));
     return h(
       "li",
       { class: "md-item" },
       h("div", {}, h("span", { class: "label" }, m.name), h("p", { class: "hint" }, m.note ?? "")),
-      h("span", { class: "hint val" }, gb(m.size)),
+      h("span", { class: "md-size" }, gb(m.size)),
       h("span", { class: "tag", "data-tone": tone }, text),
-      h("span", { class: "row-control" }, use, get, source),
+      h("span", { class: "md-act" }, use, get),
+      h("span", { class: "md-more" }, source, del),
     );
   }
+  const head = h("li", { class: "md-item md-head", "aria-hidden": "true" }, ...["Model", "Size", "State", "", ""].map((t) => h("span", {}, t)));
 
   return {
     el: r.el,
     paint(s) {
+      cur = s;
       const all = s.models.filter((m) => m.group === key);
       const used = all.find((m) => m.used) ?? all[0];
       const own = all.find((m) => m.own)?.own;
@@ -93,7 +104,7 @@ function picker(key: string, first: UpdaterStatus, paintAll: (s: UpdaterStatus) 
       last();
       if (read !== used.id + own) ((read = used.id + own), readFile());
       toggle.textContent = `${used.name} · ${gb(used.size)}`;
-      list.replaceChildren(...all.map((m) => entry(m, s)));
+      list.replaceChildren(head, ...all.map((m) => entry(m, s)));
     },
   };
 }

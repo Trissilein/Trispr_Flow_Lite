@@ -32,9 +32,10 @@ test("averages: both figures, refinement only when it ran, nothing before the fi
 
 test("memory: video memory used of total and this app's share, app memory; dashes where Windows said nothing", () => {
   const m = memoryText(sys);
-  assert.equal(m.video, `Video memory 5.1 / ${nb("15.9 GB")} (this app ${nb("3.0 GB")})`);
-  assert.equal(m.app, `App memory ${nb("1.3 GB")}`);
+  assert.equal(m.video, `5.1 / ${nb("15.9 GB")}`);
+  assert.equal(m.share, nb("3.0 GB"));
+  assert.equal(m.app, nb("1.3 GB"));
   assert.match(m.title, /^RTX 5070 Ti:/);
   const none = memoryText({ ...sys, vram_total_mb: null, ram_app_mb: null, gpu: null });
-  assert.deepEqual([none.video, none.app], ["Video memory –", "App memory –"]);
+  assert.deepEqual([none.video, none.app], ["–", "–"]);
 });

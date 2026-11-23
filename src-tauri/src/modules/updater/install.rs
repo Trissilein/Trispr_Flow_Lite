@@ -642,6 +642,19 @@ pub fn cleanup(l: &Layout, id: &str, st: &State) {
 }
 
 /// Go back to the kept previous version of `id`.
+/// Forget a component and delete its folder (all versions) inside components.
+pub fn remove(l: &Layout, id: &str) -> Result<(), String> {
+    if !super::manifest::safe_name(id) {
+        return Err("bad id".into());
+    }
+    l.edit(|st| {
+        st.active.remove(id);
+        st.pending.remove(id);
+        st.failed.remove(id);
+    })?;
+    std::fs::remove_dir_all(l.root.join(id)).map_err(|e| e.to_string())
+}
+
 pub fn rollback(c: &Component, l: &Layout, settings: &SettingsStore) -> Result<String, String> {
     let _g = l.guard();
     let mut st = l.load();

@@ -56,7 +56,7 @@ export function buildShell(sections: Section[], first: string, links: Link[] = [
   }
   // Outside the tab list for screen readers too: a link-like button that opens a window.
   const extras = links.map((l) => {
-    const b = h("button", { type: "button", class: "ext", "aria-label": `${l.title}, opens a window` }, `${l.title} ↗`);
+    const b = h("button", { type: "button", class: "ext", "aria-label": `${l.title}, opens a window` }, h("span", {}, l.title), h("span", { "aria-hidden": "true" }, "↗"));
     b.addEventListener("click", () => l.open());
     return b;
   });
