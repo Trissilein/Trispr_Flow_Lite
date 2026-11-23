@@ -136,6 +136,31 @@ body {
 .pill[data-centred] .dot {
   background: var(--accent);
 }
+/* Move mode: the card's middle (it sits on the anchor) as a tick on its top and bottom edge, like the line
+   through a meter below; accent and longer while the card sits on the centre line. */
+.pill[data-kind="move"] {
+  position: relative;
+}
+.pill[data-kind="move"]::before,
+.pill[data-kind="move"]::after {
+  content: "";
+  position: absolute;
+  left: calc(50% - 1px);
+  width: 2px;
+  height: 6px;
+  background: var(--muted);
+}
+.pill[data-kind="move"]::before {
+  top: 0;
+}
+.pill[data-kind="move"]::after {
+  bottom: 0;
+}
+.pill[data-centred]::before,
+.pill[data-centred]::after {
+  height: 9px;
+  background: var(--accent);
+}
 
 /* The call to action of move mode: accent, and the window is fully opaque there (main.ts). */
 .done {
@@ -275,7 +300,8 @@ body {
   border-left: 1px dashed var(--muted);
 }
 .hal[data-centred] .stage::before {
-  border-left: 1px solid var(--accent);
+  margin-left: -1px;
+  border-left: 3px solid var(--accent);
 }
 
 /* Refinement: two rings spread from the resting meter and fade (the old app pulse, one fixed setting). main.ts

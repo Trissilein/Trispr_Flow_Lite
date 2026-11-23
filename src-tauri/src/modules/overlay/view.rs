@@ -252,7 +252,7 @@ impl View {
             Kind::Recording => (FIXED + chars(text) + 56.0, HEAD),
             // + gap and the Done button
             Kind::Move if lines > 0 => (f64::from(live_width), card_h),
-            Kind::Move => (FIXED + GRIP + chars(text) + 60.0, HEAD),
+            Kind::Move => (FIXED + GRIP + chars(text) + 76.0, HEAD),
             Kind::Error if lines > 0 => (ERROR_CARD_W, card_h),
             _ => ((FIXED + chars(text)).clamp(96.0, 440.0), HEAD),
         };

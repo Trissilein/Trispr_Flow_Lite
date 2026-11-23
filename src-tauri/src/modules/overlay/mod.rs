@@ -105,6 +105,9 @@ static VIEW: Mutex<Option<View>> = Mutex::new(None);
 static LAST_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
 /// Test hook (`TFL_OVERLAY_TEST`): where the worker believes the cursor is.
 static TEST_CURSOR: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+/// While the overlay can be dragged: its origin and the monitors, for the snap during the drag (`moving`).
+type Snap = ((f64, f64), Vec<Mon>);
+static SNAP: Mutex<Option<Snap>> = Mutex::new(None);
 
 fn send(msg: Msg) -> bool {
     WORKER
@@ -277,6 +280,14 @@ fn ensure_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
             send(Msg::Changed);
         }
     });
+    #[cfg(windows)]
+    if let Ok(h) = window.hwnd() {
+        let h = h.0 as isize;
+        // SAFETY: our own window, subclassed on its own thread (the only one allowed to); `moving` lives as long as the program.
+        window.run_on_main_thread(move || unsafe {
+            windows_sys::Win32::UI::Shell::SetWindowSubclass(h as _, Some(moving), 1, 0);
+        })?;
+    }
     Ok(window)
 }
 
@@ -482,6 +493,7 @@ impl Worker {
             let _ = self.app.emit_to(NAME, VIEW_EVENT, &v);
         }
         *VIEW.locked() = Some(v.clone());
+        *SNAP.locked() = v.interactive.then(|| (v.origin, self.mons.clone()));
         self.shown = v;
     }
 
@@ -638,8 +650,9 @@ impl Worker {
         if !moved_by_user((pos.x, pos.y), self.applied) {
             return;
         }
+        // Move mode stays until "Done": a drop ending it hid the overlay in the moment it snapped (R6).
         if let Some(a) = place::to_anchor(pos.x, pos.y, self.shown.origin, &self.mons) {
-            // Near the middle: exactly the middle, and the window jumps there.
+            // Near the middle: exactly the middle (the drag already held the window there, `moving`).
             let (a, snapped) = place::snap_centre(a, SNAP_PCT);
             self.applied = Some((pos.x, pos.y));
             self.store(json!({ "anchor": a }));
@@ -647,11 +660,6 @@ impl Worker {
             if snapped {
                 let v = self.shown.clone();
                 self.place(&v);
-            }
-            // The card is dropped where wanted: move mode is over.
-            // The live card stays until "Done", because it may still need its width.
-            if !live_card {
-                self.model.set_move_mode(false);
             }
         }
     }
@@ -722,6 +730,32 @@ fn pin_hwnd(hwnd: isize) {
 
 #[cfg(not(windows))]
 fn pin(_: &WebviewWindow) {}
+
+/// Windows' move loop asks before every step of a mouse drag (`WM_MOVING`, the rectangle it will use).
+/// Near a snap line the window goes onto it, so the snap is felt while dragging, not after the drop.
+#[cfg(windows)]
+unsafe extern "system" fn moving(
+    h: *mut std::ffi::c_void,
+    msg: u32,
+    wp: usize,
+    lp: isize,
+    _: usize,
+    _: usize,
+) -> isize {
+    if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_MOVING {
+        // SAFETY: for WM_MOVING the system passes a valid RECT that we may change.
+        let r = unsafe { &mut *(lp as *mut windows_sys::Win32::Foundation::RECT) };
+        let snap = SNAP
+            .locked()
+            .as_ref()
+            .and_then(|(o, mons)| place::snap_x(r.left, r.top, *o, mons, SNAP_PCT));
+        if let Some(x) = snap {
+            (r.left, r.right) = (x, x + r.right - r.left);
+        }
+    }
+    // SAFETY: the arguments as received, passed on to the next procedure.
+    unsafe { windows_sys::Win32::UI::Shell::DefSubclassProc(h, msg, wp, lp) }
+}
 
 /// True at most once per `every`: the first call, then again once `every` has passed.
 fn throttle(last: &mut Option<Instant>, now: Instant, every: Duration) -> bool {

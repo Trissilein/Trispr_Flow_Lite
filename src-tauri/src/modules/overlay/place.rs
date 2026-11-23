@@ -202,6 +202,21 @@ pub fn snap_centre(a: Anchor, zone: f64) -> (Anchor, bool) {
     }
 }
 
+/// While dragged: the left edge that puts a window at `(x, y)` (physical) with its `origin` on the
+/// centre line of its monitor's work area, when it is within `zone` percent of it.
+pub fn snap_x(x: i32, y: i32, origin: (f64, f64), mons: &[Mon], zone: f64) -> Option<i32> {
+    mons.iter().find_map(|m| {
+        let (ox, oy) = phys(origin, m.scale);
+        let (px, py) = (x + ox, y + oy);
+        if !m.bounds.contains(f64::from(px), f64::from(py)) {
+            return None;
+        }
+        let a = area(m);
+        let mid = a.x + a.w / 2;
+        (f64::from((px - mid).abs()) <= f64::from(a.w) * zone / 100.0).then_some(mid - ox)
+    })
+}
+
 /// A 0.2.0 position as an anchor. `origin` is where the anchor sits in the
 /// window (the status dot of the card). `None` when its monitor is gone.
 pub fn migrate(old: &Saved, origin: (f64, f64), mons: &[Mon]) -> Option<Anchor> {
@@ -521,5 +536,42 @@ mod tests {
         assert_eq!(snap_centre(at(48.0), 2.0), (at(50.0), true));
         assert_eq!(snap_centre(at(47.9), 2.0), (at(47.9), false));
         assert_eq!(snap_centre(at(10.0), 2.0).0.y, 80.0, "only x snaps");
+    }
+
+    #[test]
+    fn a_dragged_window_is_held_on_the_centre_line_of_its_monitor() {
+        let mons = home();
+        // D2: centre line at 3440 + 1280 = 4720, zone 2 % of 2560 = 51.2 px either side.
+        let left = |centre: i32| centre - 36;
+        assert_eq!(
+            snap_x(left(4720 + 51), 900, ORIGIN, &mons, 2.0),
+            Some(left(4720))
+        );
+        assert_eq!(
+            snap_x(left(4720 - 51), 900, ORIGIN, &mons, 2.0),
+            Some(left(4720))
+        );
+        assert_eq!(
+            snap_x(left(4720 + 52), 900, ORIGIN, &mons, 2.0),
+            None,
+            "outside the zone"
+        );
+        // D1 has its own line (1720) and zone (68.8 px).
+        assert_eq!(
+            snap_x(left(1720 - 68), 900, ORIGIN, &mons, 2.0),
+            Some(left(1720))
+        );
+        assert_eq!(
+            snap_x(left(1720), 5000, ORIGIN, &mons, 2.0),
+            None,
+            "on no monitor"
+        );
+        // At 150 % the origin is 54 physical px from the left edge.
+        let hi = [mon("D", 0, 0, 3840, 2160, 1.5, true)];
+        assert_eq!(snap_x(1900, 900, ORIGIN, &hi, 2.0), Some(1920 - 54));
+        // The snapped window becomes the centre anchor.
+        let x = snap_x(left(4700), 900, ORIGIN, &mons, 2.0).unwrap();
+        let a = to_anchor(x, 900, ORIGIN, &mons).unwrap();
+        assert!(snap_centre(a, 0.05).1, "{a:?}");
     }
 }
