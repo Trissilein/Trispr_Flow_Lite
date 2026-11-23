@@ -1,13 +1,16 @@
-//! History: every finished dictation, kept on this PC in `history.jsonl`
-//! under the data folder (see `store`). Default ON. Disk work runs on the
-//! module's own event thread, never on the pipeline.
+//! History: every dictation that has text, kept on this PC in `history.jsonl`
+//! under the data folder (see `store`), also one that was not pasted
+//! (cancelled, dropped, failed): its status says so. Default ON. Disk work
+//! runs on the module's own event thread, never on the pipeline. The module
+//! has its own window (page `window.html`, opened from the tray).
 //!
-//! `module_call` methods: `list`, `search`, `delete`, `clear`, `export`, `copy`.
+//! `module_call` methods: `list` (alias `search`), `delete`, `clear`, `export`.
 
 mod export;
 mod store;
 
-use super::{Module, ModuleContext};
+use super::{Module, ModuleContext, WindowSpec};
+use crate::core::dictation::Dictation;
 use crate::core::events::Event;
 use export::Format;
 use serde::{Deserialize, Serialize};
@@ -25,7 +28,7 @@ const PAGE_MAX: usize = 200;
 #[serde(default)]
 struct Config {
     enabled: bool,
-    /// `txt`, `md` or `json`.
+    /// `txt`, `md` or `json`: what the window offers first.
     export_format: String,
     /// Oldest entries fall out beyond this. Not in the UI.
     max_entries: usize,
@@ -73,14 +76,24 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Write the export. `path` may be a directory or a file; none = Documents.
-fn export_to(
-    ctx: &ModuleContext,
-    entries: &[store::Entry],
+/// What the window asks for.
+struct Export {
+    entries: Vec<store::Entry>,
+    format: Format,
+    with_original: bool,
     path: Option<PathBuf>,
     off_min: i32,
-) -> Result<Value, String> {
-    let format = Format::parse(&config(ctx).export_format);
+}
+
+/// Write the export. `path` may be a directory or a file; none = Documents.
+fn export_to(ctx: &ModuleContext, x: Export) -> Result<Value, String> {
+    let Export {
+        entries,
+        format,
+        with_original,
+        path,
+        off_min,
+    } = x;
     let target = match path {
         Some(p) if !p.is_dir() && p.extension().is_some() => p,
         other => other.unwrap_or_else(|| ctx.documents_dir()).join(format!(
@@ -93,8 +106,11 @@ fn export_to(
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
-    std::fs::write(&target, export::render(entries, format, off_min))
-        .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
+    std::fs::write(
+        &target,
+        export::render(&entries, format, off_min, with_original),
+    )
+    .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
     Ok(json!({ "path": target.to_string_lossy(), "count": entries.len(), "format": format.ext() }))
 }
 
@@ -102,7 +118,53 @@ fn list(s: &Store, args: &Value) -> Value {
     let limit = (num(args, "limit").unwrap_or(PAGE as u64) as usize).clamp(1, PAGE_MAX);
     let offset = num(args, "offset").unwrap_or(0) as usize;
     let (total, entries) = s.page(text(args, "query"), offset, limit);
+    // The status is derived, never stored: the list adds it for the window.
+    let entries: Vec<Value> = entries
+        .iter()
+        .filter_map(|e| {
+            let mut v = serde_json::to_value(e).ok()?;
+            let (tone, label) = e.status();
+            v["status"] = json!({ "tone": tone, "label": label });
+            Some(v)
+        })
+        .collect();
     json!({ "total": total, "entries": entries, "unsaved": s.unsaved() })
+}
+
+/// The protocol of one take as a history entry; `None` for a take without text
+/// (too short, silence, a failed microphone). The final text is what was
+/// pasted, else what the rules left, else Whisper's own.
+fn entry_from(d: &Dictation) -> Option<store::Entry> {
+    let text = [&d.text, &d.cleaned, &d.raw]
+        .into_iter()
+        .flatten()
+        .find(|t| !t.trim().is_empty())?
+        .clone();
+    Some(store::Entry {
+        at_ms: d.at_ms,
+        duration_ms: d.take_ms,
+        language: d.language.clone(),
+        raw: d.raw.clone().unwrap_or_default(),
+        cleaned: d.cleaned.clone(),
+        text,
+        stages: d
+            .stages
+            .iter()
+            .map(|t| store::Stage {
+                module: t.module.into(),
+                outcome: t.outcome.into(),
+                reason: t.reason.clone(),
+                ms: t.ms.round() as u64,
+                model: t.model.clone(),
+            })
+            .collect(),
+        transcribe_ms: d.transcribe_ms,
+        refine_ms: d.refine_ms,
+        whisper_model: d.whisper_model.clone(),
+        outcome: d.outcome.into(),
+        reason: d.reason.clone(),
+        ..store::Entry::default()
+    })
 }
 
 impl Module for History {
@@ -120,28 +182,25 @@ impl Module for History {
         Ok(())
     }
 
+    fn window(&self) -> Option<WindowSpec> {
+        Some(WindowSpec {
+            title: "History",
+            width: 1060.0,
+            height: 720.0,
+        })
+    }
+
     fn on_event(&self, ctx: &ModuleContext, event: &Event) {
         let mut guard = store();
         let Some(s) = guard.as_mut() else { return };
-        let writes = matches!(event, Event::TextReady { .. } | Event::Pasted { .. });
-        let result = match event {
-            Event::TextReady {
-                raw,
-                text,
-                id,
-                duration_ms,
-                language,
-                at_ms,
-            } if !text.trim().is_empty() => s.add(
-                *id,
-                *at_ms,
-                *duration_ms,
-                language.clone(),
-                raw.clone(),
-                text.clone(),
-            ),
-            Event::Pasted { .. } => s.mark_pasted(),
-            Event::SettingsChanged => {
+        let entry = match event {
+            Event::DictationDone(d) => entry_from(d),
+            _ => None,
+        };
+        let writes = entry.is_some();
+        let result = match (event, entry) {
+            (_, Some(entry)) => s.add(entry),
+            (Event::SettingsChanged, _) => {
                 s.set_cap(config(ctx).max_entries);
                 Ok(())
             }
@@ -178,16 +237,6 @@ impl Module for History {
                 Ok(json!({ "deleted": deleted, "total": s.len() }))
             }
             "clear" => Ok(json!({ "deleted": s.clear()? })),
-            "copy" => {
-                let id = num(&args, "id").ok_or("copy: id missing")?;
-                let e = s.get(id).ok_or("entry not found")?;
-                let t = if text(&args, "field") == "raw" {
-                    &e.raw
-                } else {
-                    &e.text
-                };
-                Ok(json!({ "text": t }))
-            }
             "export" => {
                 let path = Some(text(&args, "path").trim())
                     .filter(|p| !p.is_empty())
@@ -196,9 +245,37 @@ impl Module for History {
                     .get("tz_offset_min")
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
-                let entries = s.all().to_vec();
+                let off_min = off.clamp(-14 * 60, 14 * 60) as i32;
+                let range = Some(text(&args, "range")).filter(|r| !r.is_empty());
+                let (from, to) = export::bounds(range.unwrap_or("all"), now_ms(), off_min)?;
+                let entries: Vec<_> = s
+                    .all()
+                    .iter()
+                    .filter(|e| e.at_ms >= from && e.at_ms < to)
+                    .cloned()
+                    .collect();
                 drop(guard); // the file write needs no lock
-                export_to(ctx, &entries, path, off.clamp(-14 * 60, 14 * 60) as i32)
+                if entries.is_empty() {
+                    return Err("No dictations in that range.".into());
+                }
+                let format = match text(&args, "format") {
+                    "" => Format::parse(&config(ctx).export_format),
+                    f => Format::parse(f),
+                };
+                let with_original = args
+                    .get("with_original")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                export_to(
+                    ctx,
+                    Export {
+                        entries,
+                        format,
+                        with_original,
+                        path,
+                        off_min,
+                    },
+                )
             }
             _ => Err(format!("{NAME}: unknown method '{method}'")),
         }
@@ -218,6 +295,7 @@ impl Module for History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::dictation::StageTrace;
     use crate::core::events::EventBus;
     use crate::core::settings::{Settings, SettingsStore};
     use std::sync::Arc;
@@ -244,52 +322,131 @@ mod tests {
         }
     }
 
-    fn ready(id: u64, raw: &str, text: &str) -> Event {
-        Event::TextReady {
-            raw: raw.into(),
-            text: text.into(),
-            id,
-            duration_ms: 1200,
-            language: None,
-            at_ms: 1_795_264_215_000 + id,
+    const T: u64 = 1_795_264_215_000;
+
+    /// A pasted dictation: Whisper said `raw`, the final text is `text`.
+    fn done(n: u64, raw: &str, text: &str) -> Dictation {
+        Dictation {
+            id: Some(n),
+            at_ms: T + n * 1000,
+            take_ms: 1200,
+            language: Some("de".into()),
+            raw: Some(raw.into()),
+            cleaned: Some(raw.into()),
+            text: Some(text.into()),
+            transcribe_ms: Some(300),
+            whisper_model: Some("ggml-test.bin".into()),
+            outcome: "pasted",
+            ..Dictation::default()
         }
+    }
+
+    fn feed(c: &ModuleContext, d: Dictation) {
+        History.on_event(c, &Event::DictationDone(Box::new(d)));
     }
 
     fn call(ctx: &ModuleContext, m: &str, a: Value) -> Value {
         History.command(ctx, m, a).unwrap()
     }
 
+    fn refinement(outcome: &'static str, reason: Option<&str>) -> StageTrace {
+        StageTrace {
+            module: "refinement",
+            outcome,
+            reason: reason.map(Into::into),
+            ms: 412.4,
+            model: Some("qwen.gguf".into()),
+            silent: false,
+        }
+    }
+
     #[test]
-    fn dictations_are_stored_listed_and_marked_pasted() {
+    fn each_end_of_a_take_is_stored_or_not() {
+        let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let c = ctx("ends", json!({}));
+        History.init(&c).unwrap();
+        // pasted, refined
+        let mut d = done(1, "ähm hallo welt", "Hallo Welt.");
+        d.stages = vec![refinement("changed", None)];
+        d.refine_ms = Some(412);
+        feed(&c, d);
+        // pasted, raw only
+        feed(&c, done(2, "zwei", "Zwei."));
+        // dropped with text: kept, marked
+        let mut d = done(3, "Thank you.", "");
+        d.text = None;
+        d.outcome = "dropped";
+        d.reason = Some("hallucination".into());
+        feed(&c, d);
+        // failed paste: text is there
+        let mut d = done(4, "vier", "Vier.");
+        d.outcome = "failed";
+        d.reason = Some("paste: no target".into());
+        feed(&c, d);
+        // cancelled while it still had text
+        let mut d = done(5, "fuenf", "Fuenf.");
+        d.outcome = "cancelled";
+        feed(&c, d);
+        // no text at all: not kept (too short, silence, microphone failure)
+        let mut d = Dictation {
+            outcome: "dropped",
+            reason: Some("too_short".into()),
+            ..Dictation::default()
+        };
+        feed(&c, d.clone());
+        d.raw = Some("  ".into());
+        d.cleaned = Some(String::new());
+        d.reason = Some("silence".into());
+        feed(&c, d);
+
+        let v = call(&c, "list", json!({}));
+        assert_eq!(v["total"], 5);
+        let e = &v["entries"];
+        let status = |i: usize| e[i]["status"]["label"].as_str().unwrap().to_string();
+        assert_eq!(status(4), "Refined");
+        assert_eq!(status(3), "Raw only");
+        assert_eq!(status(2), "Not pasted: hallucination");
+        assert_eq!(status(1), "Not pasted: no target");
+        assert_eq!(status(0), "Not pasted: cancelled");
+        assert_eq!(e[4]["status"]["tone"], "ok");
+        assert_eq!(e[1]["status"]["tone"], "alert");
+        // the whole protocol is in the entry
+        let first = &e[4];
+        assert_eq!(first["raw"], "ähm hallo welt");
+        assert_eq!(first["text"], "Hallo Welt.");
+        assert_eq!(first["transcribe_ms"], 300);
+        assert_eq!(first["refine_ms"], 412);
+        assert_eq!(first["whisper_model"], "ggml-test.bin");
+        assert_eq!(first["duration_ms"], 1200);
+        assert_eq!(first["stages"][0]["outcome"], "changed");
+        assert_eq!(first["stages"][0]["ms"], 412);
+        assert_eq!(first["stages"][0]["model"], "qwen.gguf");
+        // a dropped take shows what Whisper said as its text
+        assert_eq!(e[2]["text"], "Thank you.");
+        assert_eq!(e[2]["pasted"], false);
+        // survives a restart
+        History.shutdown(&c);
+        History.init(&c).unwrap();
+        let v = call(&c, "list", json!({"limit": 2}));
+        assert_eq!(v["total"], 5);
+        assert_eq!(v["entries"][1]["status"]["label"], "Not pasted: no target");
+        History.shutdown(&c);
+    }
+
+    #[test]
+    fn list_search_delete_clear() {
         let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
         let c = ctx("flow", json!({}));
         History.init(&c).unwrap();
-        History.on_event(&c, &ready(1, "ähm hallo", "Hallo."));
-        History.on_event(
-            &c,
-            &Event::Pasted {
-                chars: 6,
-                id: 1,
-                target: None,
-            },
-        );
-        History.on_event(&c, &ready(2, "zwei", "Zwei."));
-        History.on_event(&c, &ready(3, "  ", "  ")); // empty text: not kept
+        feed(&c, done(1, "ähm hallo", "Hallo."));
+        feed(&c, done(2, "zwei", "Zwei."));
         let v = call(&c, "list", json!({"limit": 1}));
         assert_eq!(v["total"], 2);
         assert_eq!(v["entries"][0]["text"], "Zwei.");
-        assert_eq!(v["entries"][0]["pasted"], false);
         let v = call(&c, "search", json!({"query": "HALLO"}));
         assert_eq!(v["total"], 1);
-        assert_eq!(v["entries"][0]["pasted"], true);
         let id = v["entries"][0]["id"].clone();
-        assert_eq!(call(&c, "copy", json!({"id": id}))["text"], "Hallo.");
-        assert_eq!(
-            call(&c, "copy", json!({"id": id, "field": "raw"}))["text"],
-            "ähm hallo"
-        );
         assert_eq!(call(&c, "delete", json!({"id": id}))["total"], 1);
-        assert!(History.command(&c, "copy", json!({"id": id})).is_err());
         assert_eq!(call(&c, "clear", Value::Null)["deleted"], 1);
         assert_eq!(call(&c, "list", Value::Null)["total"], 0);
         History.shutdown(&c);
@@ -297,42 +454,80 @@ mod tests {
     }
 
     #[test]
-    fn export_uses_the_setting_and_a_given_path() {
+    fn export_by_range_format_and_original() {
         let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
-        for (fmt, marker) in [
-            ("txt", "[2026-11-21 14:30 +02:00] Text"),
-            ("md", "## 2026-11-21 14:30 +02:00"),
-            ("json", "\"time\""),
-        ] {
-            let c = ctx(&format!("export-{fmt}"), json!({"export_format": fmt}));
-            History.init(&c).unwrap();
-            History.on_event(&c, &ready(0, "roh", "Text"));
-            let dir = c.data_dir.join("out");
-            let v = call(
+        let c = ctx("export", json!({"export_format": "txt"}));
+        History.init(&c).unwrap();
+        let now = now_ms();
+        let day = 86_400_000;
+        for (n, age) in [(5, 90 * day), (4, 20 * day), (3, 3 * day), (2, day), (1, 0)] {
+            let mut d = done(n, &format!("roh {n}"), &format!("Text {n}"));
+            d.at_ms = now - age - 60_000;
+            feed(&c, d);
+        }
+        let dir = c.data_dir.join("out");
+        let go = |range: &str, format: &str, orig: bool| {
+            let r = History.command(
                 &c,
                 "export",
-                json!({"path": dir.to_string_lossy(), "tz_offset_min": 120}),
+                json!({"path": dir.to_string_lossy(), "range": range, "format": format,
+                       "with_original": orig, "tz_offset_min": 0}),
             );
-            let p = PathBuf::from(v["path"].as_str().unwrap());
-            assert!(
-                p.starts_with(&dir) && p.extension().unwrap() == fmt,
-                "{p:?}"
-            );
-            assert!(
-                std::fs::read_to_string(&p).unwrap().contains(marker),
-                "{fmt}"
-            );
-            assert_eq!(v["count"], 1);
-            History.shutdown(&c);
+            r.map(|v| {
+                let p = PathBuf::from(v["path"].as_str().unwrap());
+                assert!(
+                    p.starts_with(&dir) && p.extension().unwrap() == format,
+                    "{p:?}"
+                );
+                (
+                    v["count"].as_u64().unwrap(),
+                    std::fs::read_to_string(p).unwrap(),
+                )
+            })
+        };
+        // 'today' is a local day: at most the newest entry, never more than the last 24 hours
+        let (n, _) = go("today", "md", true).unwrap_or((0, String::new()));
+        assert!(n <= 1);
+        assert_eq!(go("7d", "md", true).unwrap().0, 3);
+        assert_eq!(go("30d", "md", true).unwrap().0, 4);
+        assert_eq!(go("all", "md", true).unwrap().0, 5);
+        assert!(go("yesterday", "md", true).map_or(true, |(n, _)| n <= 1));
+        assert!(go("nope", "md", true).is_err());
+        // formats and the original checkbox
+        let (_, md) = go("all", "md", true).unwrap();
+        assert!(md.contains("> Original: roh 5") && md.contains("## "));
+        let (_, md) = go("all", "md", false).unwrap();
+        assert!(!md.contains("Original"));
+        let (_, txt) = go("all", "txt", true).unwrap();
+        assert!(txt.contains("    Original: roh 1"));
+        let (_, txt) = go("all", "txt", false).unwrap();
+        assert!(txt.contains("Text 1") && !txt.contains("roh"));
+        let (_, json) = go("all", "json", false).unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            (v.as_array().unwrap().len(), v[0]["raw"].as_str()),
+            (5, Some("roh 5"))
+        );
+        // an empty range says so and writes nothing
+        let empty = c.data_dir.join("empty");
+        let r = History.command(
+            &c,
+            "export",
+            json!({"path": empty.to_string_lossy(), "range": "yesterday"}),
+        );
+        if let Err(e) = r {
+            assert_eq!(e, "No dictations in that range.");
+            assert!(!empty.exists());
         }
-        // a full file name is used as given
-        let c = ctx("export-file", json!({}));
+        History.shutdown(&c);
+        // without a format the setting decides, a full file name is used as given
+        let c = ctx("export-file", json!({"export_format": "json"}));
         History.init(&c).unwrap();
-        History.on_event(&c, &ready(1, "a", "b"));
+        feed(&c, done(1, "a", "b"));
         let f = c.data_dir.join("sub").join("mine.md");
         let v = call(&c, "export", json!({"path": f.to_string_lossy()}));
         assert_eq!(PathBuf::from(v["path"].as_str().unwrap()), f);
-        assert!(f.is_file());
+        assert!(std::fs::read_to_string(&f).unwrap().starts_with('[')); // the setting decides the format, not the extension
         History.shutdown(&c);
     }
 
@@ -342,7 +537,7 @@ mod tests {
         let c = ctx("cap", json!({"max_entries": 10}));
         History.init(&c).unwrap();
         for i in 1..=14 {
-            History.on_event(&c, &ready(i, "r", &format!("t{i}")));
+            feed(&c, done(i, "r", &format!("t{i}")));
         }
         let v = call(&c, "list", json!({"limit": 500}));
         assert_eq!(v["total"], 10);
@@ -362,14 +557,14 @@ mod tests {
             }
         });
         History.init(&c).unwrap();
-        History.on_event(&c, &ready(1, "eins", "Eins."));
+        feed(&c, done(1, "eins", "Eins."));
         // The file is not writable: a directory in its place.
         let file = c.data_dir.join(FILE);
         let kept = c.data_dir.join("kept.jsonl");
         std::fs::rename(&file, &kept).unwrap();
         std::fs::create_dir(&file).unwrap();
-        History.on_event(&c, &ready(2, "zwei", "Zwei."));
-        History.on_event(&c, &ready(3, "drei", "Drei."));
+        feed(&c, done(2, "zwei", "Zwei."));
+        feed(&c, done(3, "drei", "Drei."));
         {
             let seen = errors.lock().unwrap();
             assert_eq!(seen.len(), 1, "once per streak: {seen:?}");
@@ -381,7 +576,7 @@ mod tests {
         // The disk is back: the next dictation writes the waiting ones first.
         std::fs::remove_dir(&file).unwrap();
         std::fs::rename(&kept, &file).unwrap();
-        History.on_event(&c, &ready(4, "vier", "Vier."));
+        feed(&c, done(4, "vier", "Vier."));
         assert_eq!(call(&c, "list", Value::Null)["unsaved"], 0);
         History.shutdown(&c);
         History.init(&c).unwrap();
@@ -396,7 +591,7 @@ mod tests {
         // A new streak is reported again.
         std::fs::rename(&file, &kept).unwrap();
         std::fs::create_dir(&file).unwrap();
-        History.on_event(&c, &ready(5, "fünf", "Fünf."));
+        feed(&c, done(5, "fünf", "Fünf."));
         assert_eq!(errors.lock().unwrap().len(), 2);
         std::fs::remove_dir(&file).unwrap();
         std::fs::rename(&kept, &file).unwrap();
@@ -404,5 +599,10 @@ mod tests {
         History.init(&c).unwrap();
         assert_eq!(call(&c, "list", Value::Null)["total"], 5);
         History.shutdown(&c);
+    }
+
+    #[test]
+    fn the_module_names_its_window() {
+        assert_eq!(History.window().unwrap().title, "History");
     }
 }

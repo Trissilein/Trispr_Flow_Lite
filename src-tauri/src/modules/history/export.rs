@@ -1,6 +1,7 @@
-//! Export: all entries, oldest first, in one of three formats. Times carry an
-//! explicit UTC offset because std has no local time; the settings window
-//! passes the offset of the PC (`tz_offset_min`, minutes east of UTC).
+//! Export: the entries of a range, oldest first, in one of three formats.
+//! Times carry an explicit UTC offset because std has no local time; the
+//! window passes the offset of the PC (`tz_offset_min`, minutes east of UTC),
+//! which is also what "today" and "yesterday" are counted in.
 
 use super::store::Entry;
 use serde_json::json;
@@ -79,15 +80,41 @@ pub fn file_stamp(at_ms: u64, off_min: i32) -> String {
     format!("{}-{}", d.replace('-', ""), t.replace(':', ""))
 }
 
+/// `[from, to)` in Unix ms for `today`, `yesterday`, `7d` (today and the six
+/// days before), `30d` (today and the 29 before) or `all`, in local days.
+pub fn bounds(range: &str, now_ms: u64, off_min: i32) -> Result<(u64, u64), String> {
+    let off = i64::from(off_min) * 60;
+    let midnight = ((now_ms / 1000) as i64 + off).div_euclid(86_400) * 86_400 - off;
+    let day = |back: i64| (midnight - back * 86_400).max(0) as u64 * 1000;
+    match range {
+        "today" => Ok((day(0), u64::MAX)),
+        "yesterday" => Ok((day(1), day(0))),
+        "7d" => Ok((day(6), u64::MAX)),
+        "30d" => Ok((day(29), u64::MAX)),
+        "all" => Ok((0, u64::MAX)),
+        other => Err(format!("export: unknown range '{other}'")),
+    }
+}
+
 fn secs(ms: u64) -> String {
     format!("{:.1} s", ms as f64 / 1000.0)
 }
 
-pub fn render(entries: &[Entry], format: Format, off_min: i32) -> String {
+/// `with_original`: add Whisper's text under entries where it differs (md,
+/// txt); json always carries every field.
+pub fn render(entries: &[Entry], format: Format, off_min: i32, with_original: bool) -> String {
+    let differs = |e: &Entry| e.raw.trim() != e.text.trim() && !e.raw.trim().is_empty();
     match format {
         Format::Txt => entries
             .iter()
-            .map(|e| format!("[{}] {}\n", stamp(e.at_ms, off_min), e.text))
+            .map(|e| {
+                let mut s = format!("[{}] {}\n", stamp(e.at_ms, off_min), e.text);
+                if with_original && differs(e) {
+                    let raw = e.raw.trim().replace('\n', " ");
+                    s.push_str(&format!("    Original: {raw}\n"));
+                }
+                s
+            })
             .collect::<Vec<_>>()
             .join("\n"),
         Format::Md => {
@@ -99,13 +126,11 @@ pub fn render(entries: &[Entry], format: Format, off_min: i32) -> String {
                 s.push_str(&format!("\n## {}\n\n", stamp(e.at_ms, off_min)));
                 let mut meta = vec![secs(e.duration_ms)];
                 meta.extend(e.language.clone());
-                if !e.pasted {
-                    meta.push("not pasted".into());
-                }
+                meta.push(e.status().1);
                 s.push_str(&format!("_{}_\n\n{}\n", meta.join(", "), e.text));
-                if e.raw.trim() != e.text.trim() && !e.raw.trim().is_empty() {
+                if with_original && differs(e) {
                     let raw = e.raw.trim().replace('\n', "\n> ");
-                    s.push_str(&format!("\n> Raw: {raw}\n"));
+                    s.push_str(&format!("\n> Original: {raw}\n"));
                 }
             }
             s
@@ -122,8 +147,16 @@ pub fn render(entries: &[Entry], format: Format, off_min: i32) -> String {
                         "duration_ms": e.duration_ms,
                         "language": e.language,
                         "raw": e.raw,
+                        "cleaned": e.cleaned,
                         "text": e.text,
+                        "status": e.status().1,
+                        "outcome": e.outcome,
+                        "reason": e.reason,
                         "pasted": e.pasted,
+                        "stages": e.stages,
+                        "transcribe_ms": e.transcribe_ms,
+                        "refine_ms": e.refine_ms,
+                        "whisper_model": e.whisper_model,
                     })
                 })
                 .collect();
@@ -135,6 +168,7 @@ pub fn render(entries: &[Entry], format: Format, off_min: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::history::store::Stage;
 
     fn entry(id: u64, at_ms: u64, raw: &str, text: &str, pasted: bool) -> Entry {
         Entry {
@@ -144,7 +178,10 @@ mod tests {
             language: Some("de".into()),
             raw: raw.into(),
             text: text.into(),
+            outcome: if pasted { "pasted" } else { "dropped" }.into(),
+            reason: (!pasted).then(|| "silence".into()),
             pasted,
+            ..Entry::default()
         }
     }
 
@@ -177,43 +214,108 @@ mod tests {
     }
 
     #[test]
-    fn txt_has_one_block_per_entry_oldest_first() {
-        let e = [
-            entry(1, T, "r1", "Erster Text", true),
-            entry(2, T + 60_000, "r2", "Zweiter\nText", true),
-        ];
-        let s = render(&e, Format::Txt, 120);
+    fn ranges_count_local_days() {
+        const DAY: u64 = 86_400_000;
+        // 2026-11-21 12:30:15 UTC is 14:30 at +02:00; local midnight is 22:00 UTC the day before
+        let midnight = T - (12 * 3600 + 30 * 60 + 15) * 1000 - 2 * 3600 * 1000;
+        assert_eq!(bounds("today", T, 120), Ok((midnight, u64::MAX)));
+        assert_eq!(bounds("yesterday", T, 120), Ok((midnight - DAY, midnight)));
+        assert_eq!(bounds("7d", T, 120).unwrap().0, midnight - 6 * DAY);
+        assert_eq!(bounds("30d", T, 120).unwrap().0, midnight - 29 * DAY);
+        assert_eq!(bounds("all", T, 120), Ok((0, u64::MAX)));
+        assert!(bounds("century", T, 0).is_err());
+        // 23:30 UTC is already the next day at +01:00: that day starts at 23:00 UTC
+        let utc_day = T - (12 * 3600 + 30 * 60 + 15) * 1000;
+        let late = utc_day + (23 * 3600 + 30 * 60) * 1000;
+        assert_eq!(bounds("today", late, 0).unwrap().0, utc_day);
         assert_eq!(
-            s,
-            "[2026-11-21 14:30 +02:00] Erster Text\n\n[2026-11-21 14:31 +02:00] Zweiter\nText\n"
+            bounds("today", late, 60).unwrap().0,
+            utc_day + 23 * 3600 * 1000
         );
     }
 
     #[test]
-    fn md_shows_raw_only_when_it_differs() {
+    fn txt_has_one_block_per_entry_oldest_first() {
+        let e = [
+            entry(1, T, "r1", "Erster Text", true),
+            entry(
+                2,
+                T + 60_000,
+                "r2",
+                "Zweiter
+Text",
+                true,
+            ),
+        ];
+        let s = render(&e, Format::Txt, 120, false);
+        assert_eq!(
+            s,
+            "[2026-11-21 14:30 +02:00] Erster Text
+
+[2026-11-21 14:31 +02:00] Zweiter
+Text
+"
+        );
+        let s = render(&e[..1], Format::Txt, 120, true);
+        assert_eq!(
+            s,
+            "[2026-11-21 14:30 +02:00] Erster Text
+    Original: r1
+"
+        );
+    }
+
+    #[test]
+    fn md_shows_the_original_only_on_request_and_only_when_it_differs() {
         let e = [
             entry(1, T, "ähm hallo welt", "Hallo Welt.", true),
             entry(2, T + 1000, "gleich", "gleich", false),
         ];
-        let s = render(&e, Format::Md, 0);
-        assert!(s.starts_with("# Trispr Flow Lite history\n\n2 dictations"));
-        assert!(s.contains(
-            "## 2026-11-21 12:30 Z\n\n_2.5 s, de_\n\nHallo Welt.\n\n> Raw: ähm hallo welt\n"
+        let s = render(&e, Format::Md, 0, true);
+        assert!(s.starts_with(
+            "# Trispr Flow Lite history
+
+2 dictations"
         ));
-        assert!(s.contains("_2.5 s, de, not pasted_\n\ngleich\n"));
-        assert_eq!(s.matches("> Raw").count(), 1);
+        assert!(s.contains(
+            "## 2026-11-21 12:30 Z
+
+_2.5 s, de, Raw only_
+
+Hallo Welt.
+
+> Original: ähm hallo welt
+"
+        ));
+        assert!(s.contains(
+            "_2.5 s, de, Not pasted: silence_
+
+gleich
+"
+        ));
+        assert_eq!(s.matches("> Original").count(), 1);
+        assert!(!render(&e, Format::Md, 0, false).contains("Original"));
     }
 
     #[test]
     fn json_is_a_valid_array_with_all_fields() {
-        let e = [entry(7, T, "roh \"x\"", "Text ü", true)];
-        let s = render(&e, Format::Json, 60);
+        let mut e = entry(7, T, "roh \"x\"", "Text ü", true);
+        e.stages = vec![Stage {
+            module: "refinement".into(),
+            outcome: "changed".into(),
+            reason: None,
+            ms: 400,
+            model: Some("q.gguf".into()),
+        }];
+        let s = render(&[e], Format::Json, 60, false);
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v[0]["id"], 7);
         assert_eq!(v[0]["time"], "2026-11-21T13:30:15+01:00");
         assert_eq!(v[0]["raw"], "roh \"x\"");
         assert_eq!(v[0]["text"], "Text ü");
         assert_eq!(v[0]["pasted"], true);
-        assert_eq!(render(&[], Format::Json, 0).trim(), "[]");
+        assert_eq!(v[0]["status"], "Refined");
+        assert_eq!(v[0]["stages"][0]["model"], "q.gguf");
+        assert_eq!(render(&[], Format::Json, 0, false).trim(), "[]");
     }
 }

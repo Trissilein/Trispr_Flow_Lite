@@ -1,8 +1,11 @@
 //! The history file: append-only JSONL, one dictation per line.
 //!
-//! Two kinds of line: an entry (has `text`) and a marker `{"id":N,"pasted":true}`
-//! written when the paste of the newest entry succeeded. Loading skips any line
-//! that does not parse (a crash can tear the last one). The file is rewritten
+//! Two kinds of line: an entry (has `text`) and, in files of the first format,
+//! a marker `{"id":N,"pasted":true}` (read and folded in, never written any
+//! more). An entry is the protocol of one dictation (`dictation_done`), also
+//! of one that was not pasted; entries of the first format lack the newer
+//! fields and read as empty ones. Loading skips any line that does not parse
+//! (a crash can tear the last one). The file is rewritten
 //! (temp file, then rename) only when it is opened and dirty, and on delete or
 //! clear: never on a timer, never per dictation.
 //!
@@ -20,21 +23,87 @@ use std::path::{Path, PathBuf};
 pub const FILE: &str = "history.jsonl";
 pub const DEFAULT_CAP: usize = 2000;
 
+/// What one text stage did (a `StageTrace` of the protocol).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Stage {
+    pub module: String,
+    /// `changed`, `unchanged`, `rejected`, `failed`, `timeout`, `skipped`.
+    pub outcome: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub ms: u64,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     /// Unique and growing across runs (the pipeline's own id restarts at 1).
     pub id: u64,
     #[serde(default)]
     pub at_ms: u64,
+    /// Key held (or toggle on): the length of the take.
     #[serde(default)]
     pub duration_ms: u64,
     #[serde(default)]
     pub language: Option<String>,
+    /// Whisper's text.
     #[serde(default)]
     pub raw: String,
+    /// After the rule-based cleanup.
+    #[serde(default)]
+    pub cleaned: Option<String>,
+    /// The final text: what was pasted, or would have been.
     pub text: String,
     #[serde(default)]
+    pub stages: Vec<Stage>,
+    #[serde(default)]
+    pub transcribe_ms: Option<u64>,
+    #[serde(default)]
+    pub refine_ms: Option<u64>,
+    #[serde(default)]
+    pub whisper_model: Option<String>,
+    /// `pasted`, `cancelled`, `dropped`, `failed`; empty in the first format.
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
     pub pasted: bool,
+}
+
+/// How an entry looks as a chip: the tone (`ok`, `plain`, `alert`) and the words.
+pub type Status = (&'static str, String);
+
+impl Entry {
+    /// One status for the list and the export. Refinement decides for a pasted
+    /// dictation; for one that was not pasted, the reason does.
+    pub fn status(&self) -> Status {
+        let why = |s: &str| s.split_once(": ").map_or(s, |(_, m)| m).replace('_', " ");
+        let reason = self.reason.as_deref().map(why).unwrap_or_default();
+        match self.outcome.as_str() {
+            "" if self.pasted => ("plain", "Pasted".into()),
+            "" => ("plain", "Not pasted".into()),
+            "cancelled" => ("plain", "Not pasted: cancelled".into()),
+            "dropped" => ("plain", format!("Not pasted: {reason}")),
+            "failed" => ("alert", format!("Not pasted: {reason}")),
+            _ => {
+                let Some(st) = self.stages.iter().find(|s| s.module == "refinement") else {
+                    return ("plain", "Raw only".into());
+                };
+                let st_reason = st.reason.as_deref().unwrap_or("");
+                match st.outcome.as_str() {
+                    "changed" => ("ok", "Refined".into()),
+                    "unchanged" => ("plain", "Refined, no change".into()),
+                    "rejected" => ("alert", format!("Refine rejected: {st_reason}")),
+                    "failed" => ("alert", "Refine failed".into()),
+                    "timeout" => ("alert", "Timeout".into()),
+                    _ => ("plain", "Raw only".into()),
+                }
+            }
+        }
+    }
 }
 
 pub struct Store {
@@ -45,8 +114,6 @@ pub struct Store {
     next_id: u64,
     /// The file lacks a final newline and could not be repaired yet.
     needs_newline: bool,
-    /// (pipeline id of the last `text_ready`, our id for it).
-    last_run: Option<(u64, u64)>,
     /// Lines the disk has not taken yet: (is an entry, the line), oldest first.
     pending: Vec<(bool, String)>,
 }
@@ -150,7 +217,6 @@ impl Store {
             cap,
             next_id,
             needs_newline: !loaded.ends_clean,
-            last_run: None,
             pending: Vec::new(),
         };
         if loaded.dirty || over > 0 || !loaded.ends_clean {
@@ -220,44 +286,16 @@ impl Store {
         self.pending.iter().filter(|(entry, _)| *entry).count()
     }
 
-    /// Add one dictation. It stays in memory even when the disk write fails
-    /// (see the top of the file).
-    pub fn add(
-        &mut self,
-        run_id: u64,
-        at_ms: u64,
-        duration_ms: u64,
-        language: Option<String>,
-        raw: String,
-        text: String,
-    ) -> Result<(), String> {
-        let entry = Entry {
-            id: self.next_id,
-            at_ms,
-            duration_ms,
-            language,
-            raw,
-            text,
-            pasted: false,
-        };
+    /// Add one dictation (its `id` is set here). It stays in memory even when
+    /// the disk write fails (see the top of the file).
+    pub fn add(&mut self, mut entry: Entry) -> Result<(), String> {
+        entry.id = self.next_id;
+        entry.pasted = entry.outcome == "pasted";
         self.next_id += 1;
-        self.last_run = Some((run_id, entry.id));
         let line = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
         self.entries.push(entry);
         self.trim();
         self.append_line(true, line)
-    }
-
-    /// The paste of the newest dictation went through.
-    pub fn mark_pasted(&mut self) -> Result<(), String> {
-        let Some((_, id)) = self.last_run.take() else {
-            return Ok(());
-        };
-        let Some(e) = self.entries.iter_mut().rev().find(|e| e.id == id) else {
-            return Ok(());
-        };
-        e.pasted = true;
-        self.append_line(false, format!("{{\"id\":{id},\"pasted\":true}}"))
     }
 
     /// Newest first. `query` is a case-insensitive substring of text or raw
@@ -278,10 +316,6 @@ impl Store {
             .cloned()
             .collect();
         (total, page)
-    }
-
-    pub fn get(&self, id: u64) -> Option<&Entry> {
-        self.entries.iter().find(|e| e.id == id)
     }
 
     /// Oldest first, for export.
@@ -308,7 +342,6 @@ impl Store {
         rewrite(&self.path, &[])?;
         self.needs_newline = false;
         self.pending.clear();
-        self.last_run = None;
         Ok(std::mem::take(&mut self.entries).len())
     }
 }
@@ -324,16 +357,30 @@ mod tests {
         d
     }
 
+    fn entry(run: u64, text: &str, outcome: &str) -> Entry {
+        Entry {
+            at_ms: run * 1000,
+            duration_ms: 900,
+            language: Some("de".into()),
+            raw: format!("raw {text}"),
+            text: text.into(),
+            outcome: outcome.into(),
+            ..Entry::default()
+        }
+    }
+
     fn add(s: &mut Store, run: u64, text: &str) {
-        s.add(
-            run,
-            run * 1000,
-            900,
-            Some("de".into()),
-            format!("raw {text}"),
-            text.into(),
-        )
-        .unwrap();
+        s.add(entry(run, text, "pasted")).unwrap();
+    }
+
+    fn stage(module: &str, outcome: &str, reason: Option<&str>) -> Stage {
+        Stage {
+            module: module.into(),
+            outcome: outcome.into(),
+            reason: reason.map(Into::into),
+            ms: 400,
+            model: None,
+        }
     }
 
     #[test]
@@ -343,15 +390,15 @@ mod tests {
         let mut s = Store::open(p.clone(), 10).unwrap();
         assert_eq!(s.len(), 0);
         add(&mut s, 1, "eins");
-        add(&mut s, 2, "zwei");
-        s.mark_pasted().unwrap();
+        s.add(entry(2, "zwei", "cancelled")).unwrap();
         drop(s);
         let s = Store::open(p, 10).unwrap();
         let (total, page) = s.page("", 0, 10);
         assert_eq!(total, 2);
         assert_eq!(page[0].text, "zwei"); // newest first
-        assert!(page[0].pasted);
-        assert!(!page[1].pasted);
+        assert!(!page[0].pasted);
+        assert_eq!(page[0].outcome, "cancelled");
+        assert!(page[1].pasted);
         assert_eq!(page[1].language.as_deref(), Some("de"));
     }
 
@@ -474,7 +521,6 @@ mod tests {
         assert_eq!(s.clear().unwrap(), 2);
         assert_eq!(s.len(), 0);
         assert_eq!(std::fs::read(&p).unwrap().len(), 0);
-        s.mark_pasted().unwrap(); // nothing to mark, no error
         add(&mut s, 3, "c");
         assert_eq!(Store::open(p, 10).unwrap().len(), 1);
     }
@@ -496,12 +542,8 @@ mod tests {
         let kept = d.join("kept.jsonl");
         std::fs::rename(&p, &kept).unwrap();
         std::fs::create_dir(&p).unwrap(); // not writable now
-        let fails = s.add(2, 2000, 900, None, "raw".into(), "zwei".into());
-        assert!(fails.is_err());
-        assert!(s
-            .add(3, 3000, 900, None, "raw".into(), "drei".into())
-            .is_err());
-        assert!(s.mark_pasted().is_err());
+        assert!(s.add(entry(2, "zwei", "pasted")).is_err());
+        assert!(s.add(entry(3, "drei", "dropped")).is_err());
         assert_eq!(
             (s.len(), s.unsaved()),
             (3, 2),
@@ -515,7 +557,7 @@ mod tests {
         let s = Store::open(p, 10).unwrap();
         let t: Vec<_> = s.all().iter().map(|e| e.text.as_str()).collect();
         assert_eq!(t, ["eins", "zwei", "drei", "vier"]);
-        assert!(s.all()[2].pasted, "the marker waited too");
+        assert_eq!(s.all()[2].outcome, "dropped");
     }
 
     #[test]
@@ -538,12 +580,122 @@ mod tests {
         let kept = d.join("kept.jsonl");
         std::fs::rename(&p, &kept).unwrap();
         std::fs::create_dir(&p).unwrap();
-        assert!(s.add(3, 3, 1, None, "r".into(), "drei".into()).is_err());
+        assert!(s.add(entry(3, "drei", "pasted")).is_err());
         std::fs::remove_dir(&p).unwrap();
         std::fs::rename(&kept, &p).unwrap();
         let id = s.page("t1", 0, 1).1[0].id;
         assert!(s.delete(id).unwrap());
         assert_eq!(s.unsaved(), 0, "the rewrite wrote the entry that waited");
         assert_eq!(std::fs::read_to_string(&p).unwrap().lines().count(), 2);
+    }
+
+    #[test]
+    fn the_first_format_still_reads_and_a_marker_folds_in() {
+        let d = dir("legacy");
+        let p = d.join(FILE);
+        let old = |id: u64, t: &str| {
+            format!("{{\"id\":{id},\"at_ms\":5,\"duration_ms\":2,\"language\":\"de\",\"raw\":\"roh\",\"text\":\"{t}\",\"pasted\":false}}
+")
+        };
+        let content = format!(
+            "{}{}{{\"id\":1,\"pasted\":true}}
+",
+            old(1, "eins"),
+            old(2, "zwei")
+        );
+        std::fs::write(&p, content).unwrap();
+        let mut s = Store::open(p.clone(), 10).unwrap();
+        let all = s.all().to_vec();
+        assert_eq!((all.len(), all[0].pasted, all[1].pasted), (2, true, false));
+        assert_eq!(all[0].outcome, "");
+        assert!(all[0].stages.is_empty() && all[0].cleaned.is_none());
+        assert_eq!(all[0].status(), ("plain", "Pasted".to_string()));
+        assert_eq!(all[1].status(), ("plain", "Not pasted".to_string()));
+        // new entries follow the old ones
+        add(&mut s, 3, "drei");
+        drop(s);
+        let s = Store::open(p, 10).unwrap();
+        assert_eq!(s.all().iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_new_entry_keeps_every_field_through_the_file() {
+        let d = dir("fields");
+        let p = d.join(FILE);
+        let mut s = Store::open(p.clone(), 10).unwrap();
+        let mut e = entry(1, "Hallo Welt.", "pasted");
+        e.cleaned = Some("Hallo äh Welt.".into());
+        e.stages = vec![Stage {
+            model: Some("qwen.gguf".into()),
+            ..stage("refinement", "changed", None)
+        }];
+        e.transcribe_ms = Some(310);
+        e.refine_ms = Some(400);
+        e.whisper_model = Some("ggml-large-v3-turbo.bin".into());
+        s.add(e.clone()).unwrap();
+        drop(s);
+        let got = Store::open(p, 10).unwrap().all()[0].clone();
+        e.id = got.id;
+        e.pasted = true;
+        assert_eq!(got, e);
+    }
+
+    #[test]
+    fn the_status_names_what_happened() {
+        let with = |outcome: &str, reason: Option<&str>, stages: Vec<Stage>| Entry {
+            outcome: outcome.into(),
+            reason: reason.map(Into::into),
+            stages,
+            ..Entry::default()
+        };
+        let st = |e: Entry| (e.status().0, e.status().1);
+        let s = |t: &'static str, l: &str| (t, l.to_string());
+        assert_eq!(st(with("pasted", None, vec![])), s("plain", "Raw only"));
+        let r = |o: &str, why: Option<&str>| {
+            vec![stage("vocab", "changed", None), stage("refinement", o, why)]
+        };
+        assert_eq!(
+            st(with("pasted", None, r("changed", None))),
+            s("ok", "Refined")
+        );
+        assert_eq!(
+            st(with("pasted", None, r("unchanged", None))),
+            s("plain", "Refined, no change")
+        );
+        assert_eq!(
+            st(with("pasted", None, r("rejected", Some("translation")))),
+            s("alert", "Refine rejected: translation")
+        );
+        assert_eq!(
+            st(with("pasted", None, r("failed", Some("x")))),
+            s("alert", "Refine failed")
+        );
+        assert_eq!(
+            st(with("pasted", None, r("timeout", None))),
+            s("alert", "Timeout")
+        );
+        assert_eq!(
+            st(with("pasted", None, r("skipped", Some("too short")))),
+            s("plain", "Raw only")
+        );
+        // only a vocabulary stage ran: still raw
+        let only_vocab = vec![stage("vocab", "changed", None)];
+        assert_eq!(st(with("pasted", None, only_vocab)), s("plain", "Raw only"));
+        assert_eq!(
+            st(with("cancelled", None, vec![])),
+            s("plain", "Not pasted: cancelled")
+        );
+        assert_eq!(
+            st(with("dropped", Some("hallucination"), vec![])),
+            s("plain", "Not pasted: hallucination")
+        );
+        assert_eq!(
+            st(with("dropped", Some("too_short"), vec![])),
+            s("plain", "Not pasted: too short")
+        );
+        assert_eq!(
+            st(with("failed", Some("paste: no target window"), vec![])),
+            s("alert", "Not pasted: no target window")
+        );
     }
 }
