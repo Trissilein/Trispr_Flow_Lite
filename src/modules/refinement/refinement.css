@@ -1,108 +1,18 @@
-/* Refinement settings group. Tokens come from core/base.css. */
-.rf {
-  display: grid;
-  gap: calc(var(--space) * 2);
-  max-width: 640px;
-}
-.rf h2 {
-  margin: 0;
-  font-size: 1.1rem;
-  font-weight: 600;
-}
-.rf p {
-  margin: 0;
-}
-.rf-hint {
-  display: block;
-  color: var(--muted);
-  font-size: 0.9rem;
-}
-.rf-switch,
-.rf-preset {
-  display: flex;
-  gap: var(--space);
-  align-items: flex-start;
-  cursor: pointer;
-}
-.rf-preset-text {
-  display: grid;
-  gap: 2px;
-}
-.rf-presets {
-  display: grid;
-  gap: var(--space);
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
-.rf-presets legend,
-.rf-label {
-  padding: 0;
-  font-weight: 600;
-}
-.rf-field {
-  display: grid;
-  gap: 4px;
-}
-.rf input[type="checkbox"],
-.rf input[type="radio"] {
-  accent-color: var(--accent);
-  margin-top: 3px;
-}
-.rf textarea,
-.rf input[type="number"] {
-  width: 100%;
-  padding: var(--space);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
-  color: var(--text);
-  font: inherit;
-}
-.rf input[type="number"] {
-  max-width: 10ch;
-}
-.rf textarea {
-  resize: vertical;
-}
-.rf textarea:focus-visible,
-.rf input:focus-visible,
-.rf-button:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-.rf-status[data-state="running"],
-.rf-status[data-state="starting"] {
-  color: var(--accent);
-}
-.rf-status[data-state="error"],
-.rf-error {
-  color: var(--danger);
-}
-.rf-button {
-  padding: var(--space) calc(var(--space) * 2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
-  color: var(--text);
-  font: inherit;
-  cursor: pointer;
-}
-.rf-button:hover:not(:disabled) {
-  border-color: var(--accent);
-}
-.rf-button:disabled {
-  color: var(--muted);
-  cursor: default;
-}
-.rf-result {
-  display: grid;
-  gap: var(--space);
-  padding: var(--space) calc(var(--space) * 1.5);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
-}
-.rf-result[hidden] {
-  display: none;
-}
+/* Refinement section. Rows, modes, hints, inputs and buttons come from the settings page. */
+.rf .label { margin-bottom: 0; }
+.rf > .row-text + * { margin-top: 12px; }
+.modes.rf-list { grid-template-columns: 1fr; gap: 8px; }
+.rf-list .mode { gap: 2px 8px; padding: 8px 16px; }
+.rf-list .hint { max-width: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rf-tag { margin-left: 8px; padding: 0 6px; border: 1px solid var(--border); border-radius: 4px; color: var(--muted); font-size: 12px; font-weight: 400; }
+.rf-tag[data-kind="rewrite"] { border-color: var(--accent); color: var(--accent); }
+.rf-edit { display: grid; gap: 12px; }
+.rf-edit .text, .rf-edit .select { width: 100%; }
+.rf-edit textarea.text { height: auto; padding: 8px 12px; resize: vertical; }
+.rf-edit .hint { max-width: none; }
+.rf-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.rf-bar .text { flex: 1 1 200px; width: auto; }
+.rf-bar .select { flex: 0 1 260px; width: auto; }
+.btn:disabled:not([data-flash]) { opacity: 0.45; cursor: default; }
+.rf-out { display: grid; gap: 4px; margin-top: 12px; padding: 12px 16px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); white-space: pre-wrap; overflow-wrap: anywhere; }
+.rf-ok { color: var(--accent); }

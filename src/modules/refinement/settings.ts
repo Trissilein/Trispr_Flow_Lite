@@ -1,21 +1,32 @@
+// Settings section of the refinement module. The host draws the title and the
+// on/off switch; this adds the preset list, the editor, the import from the
+// old app, the status and the test. Markup uses the settings page's classes
+// (row, mode, text, select, btn, pathfield); refinement.css adds a few lines.
 import type { FrontendModule } from "../index";
-import { getSettings, moduleCall, onAppEvent, updateSettings } from "../../core/ipc";
+import { moduleCall, onAppEvent, pickFile } from "../../core/ipc";
 import "./refinement.css";
 
-type PresetId = "minimal" | "copy_words";
+type Kind = "clean" | "rewrite";
 
-interface RefinementSettings {
-  enabled: boolean;
-  preset?: PresetId;
-  custom_prompt?: string;
-  deadline_ms?: number;
+interface Preset {
+  id: string;
+  name: string;
+  prompt: string;
+  kind: Kind;
+  origin: "built_in" | "imported" | "user";
+  hint: string | null;
 }
 
 interface Status {
   state: "idle" | "starting" | "running" | "error";
   error: string | null;
-  model: string | null;
-  deadline_ms: number;
+}
+
+interface State {
+  presets: Preset[];
+  active: string;
+  old_path: string | null;
+  status: Status;
 }
 
 interface TestResult {
@@ -24,20 +35,16 @@ interface TestResult {
   accepted: boolean;
   note: string;
   ms: number;
+  preset: string;
+  kind: Kind;
 }
 
-const PRESETS: { id: PresetId; label: string; hint: string }[] = [
-  {
-    id: "minimal",
-    label: "Minimal",
-    hint: "Removes fillers and self-corrections, changes nothing else. The safest choice: it never translated in our tests.",
-  },
-  {
-    id: "copy_words",
-    label: "Copy words",
-    hint: "Also adds punctuation and paragraphs. Cleaner text, but it can occasionally reword a phrase; those results are discarded.",
-  },
-];
+interface ImportResult {
+  added: number;
+  present: number;
+  skipped: number;
+  active: string | null;
+}
 
 const STATUS_TEXT: Record<Status["state"], string> = {
   idle: "Ready. The model loads when you start dictating and unloads when idle.",
@@ -46,144 +53,287 @@ const STATUS_TEXT: Record<Status["state"], string> = {
   error: "Error",
 };
 
+const KIND_LABEL: Record<Kind, string> = { clean: "Clean", rewrite: "Rewrite" };
+
+const EXPLAIN =
+  "Clean presets keep what you said and are checked for it; rewrite presets (a summary, a task list) may change everything and are only checked for nonsense.";
+
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
-  props: Partial<HTMLElementTagNameMap[K]> & { className?: string } = {},
-  ...children: (Node | string)[]
+  props: Partial<HTMLElementTagNameMap[K]> & { class?: string } = {},
+  ...kids: (Node | string)[]
 ): HTMLElementTagNameMap[K] {
-  const node = Object.assign(document.createElement(tag), props);
-  node.append(...children);
+  const node = document.createElement(tag);
+  const { class: cls, ...rest } = props;
+  if (cls) node.className = cls;
+  Object.assign(node, rest);
+  node.append(...kids);
   return node;
 }
 
-function field(label: string, hint: string, control: HTMLElement): HTMLElement {
-  return el(
-    "label",
-    { className: "rf-field" },
-    el("span", { className: "rf-label" }, label),
-    control,
-    el("span", { className: "rf-hint" }, hint),
-  );
+const message = (e: unknown): string =>
+  typeof e === "string" ? e : ((e as { message?: string } | null)?.message ?? "Something went wrong.");
+
+const label = (name: string, hint: string): HTMLElement =>
+  el("div", { class: "row-text" }, el("p", { class: "label" }, name), el("p", { class: "hint" }, hint));
+
+/** Row of the settings page: text on the left, control on the right (below the text when `wide`). */
+function row(name: string, hint: string, control: HTMLElement, kind: "" | "wide" = "", ...more: HTMLElement[]): HTMLElement {
+  return el("div", { class: `row ${kind}` }, label(name, hint), el("div", { class: "row-control" }, control), ...more);
+}
+
+/** Row whose content takes the full width under its text. */
+const block = (name: string, hint: string, ...kids: HTMLElement[]): HTMLElement => el("div", { class: "row stack rf" }, label(name, hint), ...kids);
+
+const button = (text: string, extra = "btn sub"): HTMLButtonElement => el("button", { type: "button", class: extra }, text);
+
+/** Button label that says "Saved" for a moment after the action worked. */
+function flash(b: HTMLButtonElement, done: string): void {
+  const was = b.dataset.label ?? b.textContent ?? "";
+  b.dataset.label = was;
+  b.textContent = done;
+  b.dataset.flash = "";
+  setTimeout(() => {
+    b.textContent = was;
+    delete b.dataset.flash;
+  }, 1500);
 }
 
 async function mountSettings(host: HTMLElement): Promise<void> {
-  const settings = await getSettings();
-  const cfg = (settings.modules.refinement ?? { enabled: false }) as RefinementSettings;
-  const save = (patch: Partial<RefinementSettings>) =>
-    updateSettings({ modules: { refinement: patch } }).then(() => refresh());
+  const call = <T,>(method: string, args: unknown = null) => moduleCall<T>("refinement", method, args);
 
-  const enabled = el("input", { type: "checkbox", checked: cfg.enabled, id: "rf-enabled" });
-  enabled.addEventListener("change", () => void save({ enabled: enabled.checked }));
+  // ---- status ----
+  const status = el("span", { class: "val" });
+  const paintStatus = (s: Status): void => {
+    status.textContent = s.state === "error" ? `Error: ${s.error ?? "unknown"}` : STATUS_TEXT[s.state];
+    status.classList.toggle("bad", s.state === "error");
+  };
 
-  const presetGroup = el("fieldset", { className: "rf-presets" }, el("legend", {}, "Prompt preset"));
-  for (const p of PRESETS) {
-    const radio = el("input", {
-      type: "radio",
-      name: "rf-preset",
-      value: p.id,
-      checked: (cfg.preset ?? "minimal") === p.id,
-    });
-    radio.addEventListener("change", () => void save({ preset: p.id }));
-    presetGroup.append(
-      el(
-        "label",
-        { className: "rf-preset" },
-        radio,
-        el("span", { className: "rf-preset-text" }, el("strong", {}, p.label), el("span", { className: "rf-hint" }, p.hint)),
-      ),
-    );
+  // ---- list ----
+  const list = el("div", { class: "modes rf-list", role: "radiogroup", ariaLabel: "Preset" });
+  let listKey = "";
+  const paintList = (s: State): void => {
+    const key = JSON.stringify(s.presets.map((p) => [p.id, p.name, p.kind, p.origin, p.hint, p.hint ? "" : p.prompt.slice(0, 120)]));
+    if (key !== listKey) {
+      const hadFocus = list.contains(document.activeElement);
+      listKey = key;
+      list.replaceChildren(
+        ...s.presets.map((p) => {
+          const radio = el("input", { type: "radio", name: "rf-preset", value: p.id });
+          radio.addEventListener("change", () => void act(() => call("select", { id: p.id })));
+          const tags = [el("span", { class: "rf-tag", title: p.kind === "clean" ? "Result is checked against what you said" : "Result may differ from what you said" }, KIND_LABEL[p.kind])];
+          tags[0].dataset.kind = p.kind;
+          if (p.origin === "imported") tags.push(el("span", { class: "rf-tag" }, "Imported"));
+          return el(
+            "label",
+            { class: "mode" },
+            radio,
+            el("span", { class: "mode-title" }, p.name, ...tags),
+            el("span", { class: "hint", title: p.prompt }, p.hint ?? p.prompt.replace(/\s+/g, " ")),
+          );
+        }),
+      );
+      if (hadFocus) list.querySelector<HTMLInputElement>("input:checked")?.focus();
+    }
+    list.querySelectorAll<HTMLInputElement>("input").forEach((r) => (r.checked = r.value === s.active));
+  };
+
+  // ---- editor ----
+  const name = el("input", { type: "text", class: "text", ariaLabel: "Preset name", spellcheck: false, maxLength: 48 });
+  const kind = el("select", { class: "select", ariaLabel: "Kind of preset" });
+  kind.append(el("option", { value: "clean" }, "Clean: keeps what you said"), el("option", { value: "rewrite" }, "Rewrite: may change anything"));
+  const prompt = el("textarea", { class: "text", ariaLabel: "Prompt", spellcheck: false, rows: 7 });
+  const save = button("Save", "btn");
+  const copy = button("Make a copy");
+  const del = button("Delete");
+  const editErr = el("p", { class: "err", role: "alert", hidden: true });
+  const builtinNote = el("p", { class: "hint" }, "Built-in presets cannot be changed. Make a copy to edit the prompt.");
+  let loaded: Preset | undefined;
+  const differs = (p: Preset): boolean => name.value.trim() !== p.name || prompt.value.trim() !== p.prompt || kind.value !== p.kind;
+  const dirty = (): boolean => !!loaded && loaded.origin !== "built_in" && differs(loaded);
+  const paintSave = (): void => {
+    save.disabled = !dirty();
+  };
+  const load = (p: Preset): void => {
+    loaded = p;
+    const own = p.origin !== "built_in";
+    [name, kind, prompt].forEach((c) => ((c as HTMLInputElement).disabled = !own));
+    name.value = p.name;
+    kind.value = p.kind;
+    prompt.value = p.prompt;
+    save.hidden = del.hidden = !own;
+    copy.textContent = own ? "Make a copy" : "Make an editable copy";
+    builtinNote.hidden = own;
+    editErr.hidden = true;
+    resetDelete();
+    paintSave();
+  };
+  [name, kind, prompt].forEach((c) => c.addEventListener("input", paintSave));
+  save.addEventListener("click", () =>
+    void act(async () => {
+      if (!loaded) return;
+      await call("update", { id: loaded.id, name: name.value, prompt: prompt.value, kind: kind.value });
+      flash(save, "Saved");
+    }, editErr),
+  );
+  copy.addEventListener("click", () => void act(() => call("duplicate", { id: loaded?.id }), editErr));
+  // Deleting cannot be undone: the first click asks, the second deletes.
+  let armed: ReturnType<typeof setTimeout> | undefined;
+  function resetDelete(): void {
+    clearTimeout(armed);
+    armed = undefined;
+    del.textContent = "Delete";
   }
-
-  const custom = el("textarea", { rows: 4, value: cfg.custom_prompt ?? "", spellcheck: false });
-  custom.addEventListener("change", () => void save({ custom_prompt: custom.value }));
-
-  const deadline = el("input", {
-    type: "number",
-    min: "500",
-    max: "15000",
-    step: "100",
-    value: String(cfg.deadline_ms ?? 2500),
-  });
-  deadline.addEventListener("change", () => {
-    const ms = Math.round(Number(deadline.value));
-    if (Number.isFinite(ms)) void save({ deadline_ms: Math.min(15000, Math.max(500, ms)) });
-  });
-
-  const status = el("p", { className: "rf-status" });
-  const result = el("div", { className: "rf-result", hidden: true });
-  const test = el("button", { type: "button", className: "rf-button" }, "Try with sample text");
-  test.addEventListener("click", () => void runTest());
-
-  async function refresh(): Promise<void> {
-    const on = (await getSettings()).modules.refinement?.enabled ?? false;
-    enabled.checked = on;
-    test.disabled = !on;
-    status.dataset.state = on ? "" : "off";
-    if (!on) {
-      status.textContent = "Off. Dictated text is pasted as spoken.";
+  del.addEventListener("click", () => {
+    if (!armed) {
+      del.textContent = "Click again to delete";
+      armed = setTimeout(resetDelete, 3000);
       return;
     }
-    try {
-      const s = await moduleCall<Status>("refinement", "status");
-      status.dataset.state = s.state;
-      status.textContent = s.state === "error" ? `Error: ${s.error ?? "unknown"}` : STATUS_TEXT[s.state];
-    } catch (e) {
-      status.dataset.state = "error";
-      status.textContent = `Error: ${String(e)}`;
-    }
-  }
+    resetDelete();
+    void act(() => call("delete", { id: loaded?.id }), editErr);
+  });
 
-  async function runTest(): Promise<void> {
-    test.disabled = true;
-    result.hidden = false;
-    result.replaceChildren(el("p", { className: "rf-hint" }, "Working. The first run loads the model and can take several seconds."));
+  // ---- import ----
+  const importPath = el("input", { type: "text", class: "text", placeholder: "Path to the Trispr Flow settings.json", ariaLabel: "Trispr Flow settings file", spellcheck: false, autocomplete: "off" });
+  const importOk = el("button", { type: "button", class: "path-ok" }, "Import");
+  const importBrowse = button("Browse…");
+  const importMsg = el("p", { class: "hint", hidden: true });
+  const importErr = el("p", { class: "err", role: "alert", hidden: true });
+  const paintImport = (done = false): void => {
+    importOk.dataset.state = done ? "saved" : importPath.value.trim() ? "dirty" : "idle";
+    importOk.textContent = done ? "Imported" : "Import";
+    importOk.disabled = !done && !importPath.value.trim();
+  };
+  const runImport = async (): Promise<void> => {
+    importErr.hidden = importMsg.hidden = true;
     try {
-      const r = await moduleCall<TestResult>("refinement", "test", {});
-      result.replaceChildren(
-        el("p", { className: "rf-hint" }, `Before: ${r.input}`),
-        el("p", {}, r.output),
-        el("p", { className: "rf-hint" }, `${r.ms} ms${r.note ? `. ${r.note}` : ""}`),
-      );
+      const r = await call<ImportResult>("import", { path: importPath.value.trim() || null });
+      const already = r.present ? ` ${r.present} already here.` : "";
+      const skipped = r.skipped ? ` ${r.skipped} skipped: prompt too long.` : "";
+      const active = r.active ? ` Active preset: ${r.active}.` : "";
+      importMsg.textContent = `Imported ${r.added} ${r.added === 1 ? "preset" : "presets"}.${already}${skipped}${active}`;
+      importMsg.hidden = false;
+      paintImport(true);
+      setTimeout(() => paintImport(), 1500);
     } catch (e) {
-      result.replaceChildren(el("p", { className: "rf-error" }, String(e)));
+      importErr.textContent = message(e);
+      importErr.hidden = false;
     }
-    test.disabled = false;
-    await refresh();
-  }
+  };
+  importPath.addEventListener("input", () => paintImport());
+  importPath.addEventListener("keydown", (e) => e.key === "Enter" && void runImport());
+  importOk.addEventListener("click", () => void runImport());
+  importBrowse.addEventListener("click", () => {
+    pickFile([{ name: "Settings", extensions: ["json"] }], "Trispr Flow settings").then(
+      (p) => p && ((importPath.value = p), paintImport(), void runImport()),
+      (e) => ((importErr.textContent = message(e)), (importErr.hidden = false)),
+    );
+  });
 
-  host.append(
-    el(
-      "div",
-      { className: "rf" },
-      el("h2", {}, "Refinement"),
-      el(
-        "p",
-        { className: "rf-hint" },
-        "Cleans up the dictated text with a small local language model before it is pasted. Off by default. The model uses graphics memory only while you dictate. If it is slow or fails, the text is pasted as spoken.",
-      ),
-      el("label", { className: "rf-switch" }, enabled, el("span", {}, "Refine dictated text")),
-      status,
-      presetGroup,
-      field("Custom prompt", "Optional. When filled, it replaces the preset. Leave empty to use the preset.", custom),
-      field("Deadline (ms)", "How long to wait for the model. After that the text is pasted as spoken.", deadline),
-      el("div", { className: "rf-actions" }, test),
-      result,
-    ),
+  // ---- test ----
+  const test = button("Try with sample text");
+  const out = el("div", { class: "rf-out", hidden: true });
+  const part = (label: string, body: string): Node[] => [el("p", { class: "hint" }, label), el("p", {}, body)];
+  test.addEventListener("click", () =>
+    void (async () => {
+      test.disabled = true;
+      out.hidden = false;
+      out.replaceChildren(el("p", { class: "hint" }, "Working. The first run loads the model and can take several seconds."));
+      try {
+        const r = await call<TestResult>("test", {});
+        const verdict = !r.accepted
+          ? `${r.note} Your text would be pasted as spoken.`
+          : r.kind === "clean"
+            ? "Protection: the result keeps what you said and would be pasted."
+            : "Protection: passed the basic checks. A rewrite is not compared with your wording.";
+        out.replaceChildren(
+          ...part("Input", r.input),
+          ...part(`Output (${r.preset})`, r.output),
+          el("p", { class: r.accepted ? "rf-ok" : "bad" }, verdict),
+          el("p", { class: "hint" }, `${r.ms} ms`),
+        );
+      } catch (e) {
+        out.replaceChildren(el("p", { class: "bad" }, message(e)));
+      }
+      test.disabled = false;
+      void refreshStatus();
+    })(),
   );
 
-  await refresh();
-  // Status changes only when something happens: no timer. The listener lives as long as the window.
-  void onAppEvent((e) => {
-    if (e.type === "settings_changed" || e.type === "state_changed" || (e.type === "error" && e.stage === "refinement")) {
-      void refresh();
+  // ---- wiring ----
+  async function act(f: () => Promise<unknown>, err?: HTMLElement): Promise<void> {
+    try {
+      await f();
+      if (err) err.hidden = true;
+      await refresh();
+    } catch (e) {
+      if (err) ((err.textContent = message(e)), (err.hidden = false));
+      else void refresh(); // a radio that failed goes back to the stored choice
     }
+  }
+
+  async function refresh(): Promise<void> {
+    let state: State;
+    try {
+      state = await call<State>("state");
+    } catch {
+      return; // switched off: the host hides the section
+    }
+    paintList(state);
+    paintStatus(state.status);
+    if (!importPath.value && state.old_path) importPath.value = state.old_path;
+    paintImport();
+    const active = state.presets.find((p) => p.id === state.active);
+    // Show the stored preset unless the user is in the middle of an edit (what was just saved counts as stored).
+    const changed = !loaded || loaded.id !== active?.id || JSON.stringify(loaded) !== JSON.stringify(active);
+    if (active && changed && (!loaded || loaded.id !== active.id || !dirty() || !differs(active))) load(active);
+    test.disabled = false;
+  }
+
+  async function refreshStatus(): Promise<void> {
+    try {
+      paintStatus(await call<Status>("status"));
+    } catch {
+      /* switched off */
+    }
+  }
+
+  host.replaceChildren(
+    el("div", { class: "row info" }, el("p", { class: "label" }, "Status"), status),
+    block("Preset", EXPLAIN, list),
+    block(
+      "Prompt",
+      "What the model is told to do with your text.",
+      el("div", { class: "rf-edit" }, el("div", { class: "rf-bar" }, name, kind), prompt, builtinNote, editErr, el("div", { class: "rf-bar" }, save, copy, del)),
+    ),
+    row(
+      "Import from Trispr Flow",
+      "Takes over your own presets and edited built-in presets from the old app. Imported presets are rewrite until you change them.",
+      el("div", { class: "pathfield", role: "group" }, el("div", { class: "path-in" }, importPath, importOk), importBrowse),
+      "wide",
+      importMsg,
+      importErr,
+    ),
+    block("Try it", "Runs the selected preset on a short sample with fillers and a self-correction, and shows whether the protection would keep the result.", test, out),
+  );
+  paintImport();
+  await refresh();
+  // Lists change only through calls; status only when a take starts or ends. No timer.
+  void onAppEvent((e) => {
+    if (e.type === "settings_changed") void refresh();
+    else if (e.type === "state_changed" || (e.type === "error" && e.stage === "refinement")) void refreshStatus();
   });
+  refreshSection = refresh;
 }
+
+let refreshSection: (() => Promise<void>) | undefined;
 
 export const refinement: FrontendModule = {
   name: "refinement",
   order: 110,
   title: "Refinement",
-  description: "Tidies the text with a local language model before it is pasted. Results that translate or rewrite are discarded.",
+  description: "Tidies or rewrites the text with a local language model before it is pasted. If the model is slow or fails, the text is pasted as spoken.",
   mountSettings,
+  onEnabledChange: (on) => on && void refreshSection?.(),
 };
