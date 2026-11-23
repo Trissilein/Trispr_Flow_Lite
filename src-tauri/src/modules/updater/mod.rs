@@ -165,6 +165,12 @@ struct Item {
     reason: Option<String>,
     size: u64,
     when: String,
+    /// `external` only: the file or folder that serves the component (an
+    /// engine is shown by its folder), where "Open folder" goes, and the
+    /// setting that holds it when the user set it (null: env, default).
+    path: Option<String>,
+    folder: Option<String>,
+    set_by: Option<String>,
 }
 
 fn needed(c: &Component, st: &State, s: &crate::core::settings::Settings) -> bool {
@@ -177,10 +183,21 @@ fn needed(c: &Component, st: &State, s: &crate::core::settings::Settings) -> boo
     }
 }
 
+/// Where an outside path serves a component.
+struct External {
+    shown: std::path::PathBuf,
+    set_by: Option<String>,
+}
+
 /// A path outside our folder already serves this component (manual
 /// setting, env variable, the development default, or what the module that
 /// uses it answers for its settings key).
-fn external(c: &Component, l: &Layout, s: &crate::core::settings::Settings, ask: Ask) -> bool {
+fn external_path(
+    c: &Component,
+    l: &Layout,
+    s: &crate::core::settings::Settings,
+    ask: Ask,
+) -> Option<External> {
     let mut core = crate::core::engine::resolve_paths(s);
     if dev_env("TFL_UPDATER_AUTO").is_some() {
         // Dev hook "behave like a fresh machine": the build PC's default
@@ -197,19 +214,36 @@ fn external(c: &Component, l: &Layout, s: &crate::core::settings::Settings, ask:
         core.model = own("TFL_MODEL", &s.model_path).unwrap_or_default();
     }
     let v = serde_json::to_value(s).unwrap_or(Value::Null);
-    !c.provides.is_empty()
-        && c.provides.iter().all(|p| {
-            let path = match p.setting.as_str() {
-                "engine_dir" => Some(core.exe.clone()),
-                "model_path" => Some(core.model.clone()),
-                other => install::get_path(&v, other)
-                    .and_then(Value::as_str)
-                    .map(std::path::PathBuf::from)
-                    .filter(|p| p.exists())
-                    .or_else(|| ask(other)),
-            };
-            path.is_some_and(|p| p.exists() && !l.owns(&p))
-        })
+    let mut first = None;
+    for p in &c.provides {
+        let path = match p.setting.as_str() {
+            "engine_dir" => Some(core.exe.clone()),
+            "model_path" => Some(core.model.clone()),
+            other => install::get_path(&v, other)
+                .and_then(Value::as_str)
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.exists())
+                .or_else(|| ask(other)),
+        }
+        .filter(|p| p.exists() && !l.owns(p))?;
+        // An engine is shown by its folder, not by its exe.
+        let shown = if p.setting == "engine_dir" {
+            path.parent().map(std::path::Path::to_path_buf)?
+        } else {
+            path
+        };
+        if first.is_none() {
+            // Set by the user: the setting itself names this path (not an env variable, not a default).
+            let set = install::get_path(&v, &p.setting)
+                .and_then(Value::as_str)
+                .is_some_and(|t| std::path::Path::new(t.trim()) == shown);
+            first = Some(External {
+                shown,
+                set_by: set.then(|| p.setting.clone()),
+            });
+        }
+    }
+    first
 }
 
 /// Requirements with the compute capability read only when it can matter.
@@ -247,6 +281,7 @@ fn plan(
                 .map(|_| st.active[&c.id].version.clone());
             let need = needed(c, st, s);
             let mut reason = None;
+            let mut own = None;
             let state = if !need {
                 "off"
             } else if st.pending.get(&c.id) == Some(&c.version) {
@@ -267,9 +302,14 @@ fn plan(
                     }
                     Some(_) if c.available => "update",
                     Some(_) => "current",
-                    None if external(c, l, s, ask) => "external",
-                    None if !c.available => "unavailable",
-                    None => "missing",
+                    None => match external_path(c, l, s, ask) {
+                        Some(e) => {
+                            own = Some(e);
+                            "external"
+                        }
+                        None if !c.available => "unavailable",
+                        None => "missing",
+                    },
                 }
             };
             Item {
@@ -281,6 +321,16 @@ fn plan(
                 reason,
                 size: c.files.iter().map(|f| f.size).sum(),
                 when: c.when.clone(),
+                path: own.as_ref().map(|e| e.shown.display().to_string()),
+                folder: own.as_ref().map(|e| {
+                    let dir = if e.shown.is_dir() {
+                        Some(e.shown.as_path())
+                    } else {
+                        e.shown.parent()
+                    };
+                    dir.unwrap_or(&e.shown).display().to_string()
+                }),
+                set_by: own.and_then(|e| e.set_by),
             }
         })
         .collect()
@@ -612,8 +662,24 @@ fn status(ctx: &ModuleContext) -> Value {
         "manifest": { "source": format!("{src:?}").to_lowercase(), "sequence": m.sequence, "signed": manifest::PUBLIC_KEY.is_some() && src == Source::Remote },
         "trust": if manifest::PUBLIC_KEY.is_some() { "Downloads are checked by signature and checksum." } else { "Downloads are checked by checksum over HTTPS. The component list is not signed yet." },
         "last_check_ms": st.last_check_ms,
+        "check_note": check_note(&m, src),
         "gpu": g,
     })
+}
+
+/// Why "Check now" cannot find anything new yet: one sentence, not an error.
+fn check_note(m: &Manifest, src: Source) -> Option<String> {
+    let list = src == Source::Embedded && MANIFEST_URL.is_none();
+    let unpublished = m
+        .components
+        .iter()
+        .any(|c| c.when == "always" && !c.available);
+    match (list, unpublished) {
+        (true, true) => Some("Check now compares with the component list built into this app, and the speech engine pack is not published yet, so there is nothing new to find.".into()),
+        (true, false) => Some("Check now compares with the component list built into this app; newer components come with a new version of the app.".into()),
+        (false, true) => Some("The speech engine pack is not published yet, so there is nothing new to find.".into()),
+        (false, false) => None,
+    }
 }
 
 fn status_line(live: &Live, setup_needed: bool, setup: &[&Item], items: &[Item]) -> String {
@@ -671,6 +737,44 @@ fn status_line(live: &Live, setup_needed: bool, setup: &[&Item], items: &[Item])
 fn installed(comps: &[Component], st: &State, l: &Layout, key: &str) -> Option<std::path::PathBuf> {
     let all: Vec<&Component> = comps.iter().collect();
     install::provided(&all, st, l, key)
+}
+
+/// Which whisper.cpp the speech engine in use is. `None` when there is no engine exe.
+fn whisper_version(ctx: &ModuleContext) -> Option<String> {
+    let exe = crate::core::engine::resolve_paths_with(&ctx.settings.get(), ctx.bus.stages()).exe;
+    if !exe.is_file() {
+        return None;
+    }
+    let l = Layout::new(&ctx.data_dir);
+    let st = l.load();
+    let (m, _) = current_manifest();
+    let engines: Vec<&Component> = m
+        .components
+        .iter()
+        .filter(|c| c.provides.iter().any(|p| p.setting == "engine_dir"))
+        .collect();
+    // 1. A pack this updater installed: its version is the whisper.cpp version.
+    for c in &engines {
+        if let (Some(dir), Some(a)) = (l.active_dir(&st, &c.id), st.active.get(&c.id)) {
+            if exe.parent() == Some(dir.as_path()) {
+                return Some(a.version.clone());
+            }
+        }
+    }
+    // 2. The user's own folder: the version only when the exe is byte for byte one we know.
+    let name = exe.file_name()?.to_str()?;
+    let sum = fetch::sha256_file(&exe, &AtomicBool::new(false)).ok()?;
+    if let Some(c) = engines
+        .iter()
+        .find(|c| c.contents.iter().any(|x| x.name == name && x.sha256 == sum))
+    {
+        return Some(format!("{} (tested build)", c.version));
+    }
+    // 3. Anything else may be any build: say what we tested with, not what it is.
+    Some(match engines.first() {
+        Some(c) => format!("unknown (tested with {})", c.version),
+        None => "unknown".into(),
+    })
 }
 
 pub struct Updater;
@@ -798,6 +902,15 @@ impl Module for Updater {
         install::provided(&comps, &st, &l, key)
     }
 
+    /// The whisper.cpp version, which the core cannot read from the exe:
+    /// the installed pack's version, or the version whose pack has exactly
+    /// this exe (checksum), or honestly "unknown" with the tested one.
+    fn info(&self, ctx: &ModuleContext) -> Vec<(String, String)> {
+        whisper_version(ctx)
+            .map(|v| vec![("whisper.cpp".to_string(), v)])
+            .unwrap_or_default()
+    }
+
     fn tray_items(&self, _ctx: &ModuleContext) -> Vec<super::TrayItem> {
         vec![super::TrayItem {
             label: "Check for updates".into(),
@@ -834,6 +947,9 @@ mod tests {
             reason: None,
             size: 1,
             when: when.into(),
+            path: None,
+            folder: None,
+            set_by: None,
         }
     }
 
@@ -999,6 +1115,143 @@ mod tests {
                 &|_| None,
             );
             assert_eq!(items[0].state, want, "installed {v}");
+        }
+    }
+
+    #[test]
+    fn check_note_says_why_nothing_new_comes() {
+        let m = embedded();
+        let note = check_note(&m, Source::Embedded).unwrap();
+        assert!(note.contains("built into this app"));
+        assert_eq!(
+            note.contains("not published"),
+            m.components
+                .iter()
+                .any(|c| c.when == "always" && !c.available)
+        );
+        let mut m2 = m.clone();
+        for c in &mut m2.components {
+            c.available = true;
+        }
+        let note = check_note(&m2, Source::Embedded).unwrap();
+        assert!(!note.contains("not published"));
+        assert_eq!(check_note(&m2, Source::Dev), None);
+    }
+
+    /// An outside folder is reported with its path, its folder to open and
+    /// whether the user's setting holds it.
+    #[test]
+    fn external_items_carry_their_path() {
+        let d = fetch::tests::tmp("extpath");
+        let l = Layout::new(&d);
+        let m = embedded();
+        let eng = d.join("eng");
+        std::fs::create_dir_all(&eng).unwrap();
+        std::fs::write(eng.join("whisper-server.exe"), b"x").unwrap();
+        let model = d.join("m.bin");
+        std::fs::write(&model, b"x").unwrap();
+        let mut s = Settings {
+            engine_dir: Some(eng.display().to_string()),
+            model_path: Some(model.display().to_string()),
+            ..Settings::default()
+        };
+        let g = gpu::Gpu {
+            vulkan: true,
+            ..gpu::Gpu::default()
+        };
+        // Env variables would win over the settings; leave them out of the test.
+        if std::env::var("TFL_ENGINE_DIR").is_ok() || std::env::var("TFL_MODEL").is_ok() {
+            return;
+        }
+        let items = plan(&m, &State::default(), &l, &s, &g, &|_| None);
+        let e = items.iter().find(|i| i.id == "whisper-vulkan").unwrap();
+        assert_eq!(e.state, "external");
+        assert_eq!(e.path.as_deref(), Some(eng.display().to_string().as_str()));
+        assert_eq!(e.folder, e.path);
+        assert_eq!(e.set_by.as_deref(), Some("engine_dir"));
+        let mo = items
+            .iter()
+            .find(|i| i.id == "whisper-model-large-v3-turbo")
+            .unwrap();
+        assert_eq!(
+            mo.path.as_deref(),
+            Some(model.display().to_string().as_str())
+        );
+        assert_eq!(mo.folder.as_deref(), Some(d.display().to_string().as_str()));
+        assert_eq!(mo.set_by.as_deref(), Some("model_path"));
+        // Not external: no path.
+        s.engine_dir = Some(
+            r"Z:
+one"
+            .into(),
+        );
+        let items = plan(&m, &State::default(), &l, &s, &g, &|_| None);
+        let e = items.iter().find(|i| i.id == "whisper-vulkan").unwrap();
+        if e.state != "external" {
+            assert_eq!((e.path.clone(), e.set_by.clone()), (None, None));
+        }
+    }
+
+    /// The version of an outside engine: honest, and the checksum only
+    /// vouches for the exact file we tested.
+    #[test]
+    fn whisper_version_of_an_outside_engine() {
+        if std::env::var("TFL_ENGINE_DIR").is_ok() {
+            return;
+        }
+        let d = fetch::tests::tmp("wver");
+        let eng = d.join("eng");
+        std::fs::create_dir_all(&eng).unwrap();
+        std::fs::write(eng.join("whisper-server.exe"), b"some other build").unwrap();
+        let settings = Settings {
+            engine_dir: Some(eng.display().to_string()),
+            ..Settings::default()
+        };
+        let c = ModuleContext {
+            settings: Arc::new(SettingsStore::in_memory(settings)),
+            ..ctx(&d)
+        };
+        let v = Updater.info(&c);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].0, "whisper.cpp");
+        assert_eq!(v[0].1, "unknown (tested with 1.9.5)");
+    }
+
+    /// Our own pack names its version; the tested exe in a foreign folder is
+    /// recognised by its checksum (skipped where the build PC's pack is absent).
+    #[test]
+    fn whisper_version_from_the_pack_or_the_checksum() {
+        if std::env::var("TFL_ENGINE_DIR").is_ok() {
+            return;
+        }
+        let d = fetch::tests::tmp("wver2");
+        let l = Layout::new(&d);
+        let dir = l.version_dir("whisper-vulkan", "1.9.5");
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in [".tfl-tested", ".tfl-active", "whisper-server.exe"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let mut st = State::default();
+        st.active.insert(
+            "whisper-vulkan".into(),
+            install::Active {
+                version: "1.9.5".into(),
+                previous: None,
+            },
+        );
+        l.save(&st).unwrap();
+        let with = |engine_dir: &std::path::Path| ModuleContext {
+            settings: Arc::new(SettingsStore::in_memory(Settings {
+                engine_dir: Some(engine_dir.display().to_string()),
+                ..Settings::default()
+            })),
+            ..ctx(&d)
+        };
+        assert_eq!(Updater.info(&with(&dir))[0].1, "1.9.5", "installed pack");
+        let tested =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../spikes/rt195/vulkan");
+        if tested.join("whisper-server.exe").is_file() {
+            assert_eq!(Updater.info(&with(&tested))[0].1, "1.9.5 (tested build)");
         }
     }
 

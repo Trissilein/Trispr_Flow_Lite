@@ -5,7 +5,8 @@
 // window. No timer: the section listens to `tfl:updater`, which the module
 // sends on every change and at most four times a second while downloading.
 import { listen } from "@tauri-apps/api/event";
-import { moduleCall } from "../../core/ipc";
+import { moduleCall, openPath } from "../../core/ipc";
+import { shortPath } from "../../ui/metrics";
 import type { FrontendModule } from "../index";
 import "./updater.css";
 
@@ -22,6 +23,10 @@ interface Item {
   reason: string | null;
   size: number;
   when: string;
+  /** Only for "external": what serves the component, the folder to open, and the setting that holds it (null: env or default). */
+  path: string | null;
+  folder: string | null;
+  set_by: string | null;
 }
 
 export interface UpdaterStatus {
@@ -37,6 +42,8 @@ export interface UpdaterStatus {
   cuda_offer: { id: string; title: string; text: string; size: number; selected: boolean } | null;
   trust: string;
   last_check_ms: number;
+  /** Why "Check now" cannot find anything new yet; null when it can. */
+  check_note: string | null;
 }
 
 const STATE_TEXT: Record<ItemState, string> = {
@@ -46,7 +53,7 @@ const STATE_TEXT: Record<ItemState, string> = {
   missing: "Not installed",
   pending: "Ready, switched in when idle",
   failed: "Self-test failed, previous kept",
-  external: "Uses your own folder",
+  external: "Your own folder",
   unavailable: "Not published yet",
   blocked: "Not possible here",
   off: "Not needed",
@@ -83,6 +90,23 @@ function button(text: string, onClick: () => Promise<unknown>): HTMLButtonElemen
 
 const gb = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`);
 
+/** The path of a component that lives outside our folder: shortened, in full as tooltip, with Open folder and, where a setting holds it, Change. */
+function pathRow(c: Item): HTMLElement {
+  const err = el("span", { class: "err" });
+  const open = button("Open folder", () => openPath(c.folder ?? c.path ?? "").then(() => (err.textContent = ""), (e) => void (err.textContent = String(e))));
+  const row = el("div", { class: "up-path" }, el("span", { class: "mono", title: c.path ?? "" }, shortPath(c.path ?? "")), open);
+  if (c.set_by) {
+    // Where the setting lives: the Engine section for the core paths, else the section of that module.
+    const core = c.set_by === "engine_dir" || c.set_by === "model_path";
+    const section = core ? "engine" : (c.set_by.split(".")[1] ?? "engine");
+    const change = el("button", { type: "button", class: "up-btn" }, "Change…");
+    change.addEventListener("click", () => window.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section, field: core ? c.set_by : undefined } })));
+    row.append(change);
+  }
+  row.append(err);
+  return row;
+}
+
 /** Progress bar plus text; hidden unless a download or test runs. */
 function progress(): { node: HTMLElement; show(s: UpdaterStatus): void } {
   const bar = el("progress", { class: "up-progress", max: 1, value: 0 });
@@ -110,6 +134,7 @@ function progress(): { node: HTMLElement; show(s: UpdaterStatus): void } {
 async function mountSettings(host: HTMLElement): Promise<void> {
   const line = el("p", { class: "up-line", role: "status" });
   const trust = el("p", { class: "hint" });
+  const note = el("p", { class: "hint" });
   const bar = progress();
   const list = el("ul", { class: "up-list" });
   const check = button("Check now", () => call("check").then(render));
@@ -120,6 +145,8 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     line.textContent = s.line;
     line.dataset.kind = s.live.error ? "error" : s.setup_needed ? "setup" : "";
     trust.textContent = [s.live.note, s.trust].filter(Boolean).join(" ");
+    note.textContent = s.check_note ?? "";
+    note.hidden = !s.check_note;
     bar.show(s);
     check.disabled = s.busy;
     fetchBig.hidden = !(s.consent_size > 0) || s.busy;
@@ -132,8 +159,9 @@ async function mountSettings(host: HTMLElement): Promise<void> {
             "li",
             { class: "up-item" },
             el("span", {}, c.title),
-            el("span", { class: "val mono" }, c.installed ?? c.version),
+            el("span", { class: "val mono" }, c.state === "external" ? "" : (c.installed ?? c.version)),
             el("span", { class: "hint", title: c.reason ?? "" }, c.reason ?? STATE_TEXT[c.state]),
+            ...(c.state === "external" && c.path ? [pathRow(c)] : []),
           ),
         ),
     );
@@ -155,7 +183,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   }
 
   host.append(
-    el("div", { class: "up" }, line, trust, bar.node, list, el("div", { class: "up-actions" }, check, fetchBig)),
+    el("div", { class: "up" }, line, trust, bar.node, list, el("div", { class: "up-actions" }, check, fetchBig), note),
     cuda,
   );
   render(await call("status"));
