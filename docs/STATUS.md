@@ -67,7 +67,7 @@ Write the result in one line next to each item when it is answered.
 - [ ] T8 Hooks for vocabulary learning
 - [x] T9 App update mechanism: Tauri updater, public releases-only repository
 - [x] T10 Interface reference (Wispr Flow and others): done, input for the feature interview
-- [x] T11 Component updates through the manifest: signed manifest, small own updater
+- [x] T11 Component updates through the manifest: manifest built into the exe (every file pinned by sha256), small own updater
 - [x] T12 Outdated and vulnerable components: Dependabot plus one own weekly CI job
 - [x] T13 Model swap: works in llama-server without own code; Whisper side not tried
 - [x] T14 Installer on a bare system, CUDA reinstall: causes found, new layout proposed; VM tests open (M8)
@@ -89,7 +89,7 @@ Not started. Open topics collected so far:
 - [x] 0 Repository, name, icons, CI, dependency alerts, component manifest
 - [x] 1 Skeleton: tray, single instance, settings file, logging, release profile; idle 0 CPU cycles over 15 s in mic mode B (measured)
 - [ ] 2 Core loop: built; `--selftest` and `--selftest --live` (fed WAV through capture, hands-free, pipeline, engine) pass; real hotkey, paste and microphone need a manual check by the owner
-- [ ] 3 Engine and model download: built (updater, GPU detection, checksum, self-test, rollback; tested against a local server); the engine pack is not published, so no real download was run
+- [ ] 3 Engine and model download: built (updater, GPU detection, checksum, self-test; tested against a local server); the engine pack is not published, so no real download was run
 - [ ] 4 Overlay: built, needs a manual check by the owner (live transcript layout, drag)
 - [ ] 5 Refinement: built; stage order and guard tested, self-test runs it in order; quality on real dictations open (M10)
 - [ ] 6 VAD mode: built; `--selftest --live` gives exactly one take with the first words; real microphone needs a manual check

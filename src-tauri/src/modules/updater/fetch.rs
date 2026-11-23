@@ -65,7 +65,7 @@ pub fn file_url_path(url: &str) -> Option<PathBuf> {
         .map(|p| PathBuf::from(p.replace("%20", " ").replace('/', "\\")))
 }
 
-/// Small text (the manifest, its signature): https; in dev builds also
+/// Small text (a developer manifest): https; in dev builds also
 /// local http, `file://` or a plain file path.
 pub fn fetch_text(url: &str) -> Result<String, String> {
     let path = !url.contains("://");

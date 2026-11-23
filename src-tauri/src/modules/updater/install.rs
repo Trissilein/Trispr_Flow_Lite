@@ -1,4 +1,4 @@
-//! Folders, the state file, unpacking, self-tests, activation and rollback.
+//! Folders, the state file, unpacking, self-tests and activation.
 //!
 //! ```text
 //! <data>\components\state.json              which version of each component is active
@@ -14,7 +14,7 @@
 //! becomes active only after its self-test passed: activation writes the
 //! settings it provides, then `state.json` (tmp + rename) as the commit; until
 //! then it stays pending. A failed self-test deletes the new folder and leaves
-//! the active one: that is the rollback. One previous version is kept.
+//! the active one. Only the active version is kept.
 
 use super::fetch;
 use super::manifest::{Component, SelfTest};
@@ -42,7 +42,6 @@ const MAX_UNPACKED: u64 = 4 * 1024 * 1024 * 1024;
 #[serde(default)]
 pub struct Active {
     pub version: String,
-    pub previous: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -54,8 +53,6 @@ pub struct State {
     /// Opt-in components the user picked (CUDA).
     pub opt_in: Vec<String>,
     pub last_check_ms: u64,
-    /// Newest manifest sequence accepted on this machine (replay protection).
-    pub last_sequence: u64,
     /// Versions whose self-test failed (id -> version): not fetched again
     /// automatically, only when the user asks or the manifest moves on.
     pub failed: BTreeMap<String, String>,
@@ -70,16 +67,15 @@ impl State {
         let names = self
             .active
             .iter()
-            .flat_map(|(k, a)| [Some(k), Some(&a.version), a.previous.as_ref()])
+            .flat_map(|(k, a)| [k, &a.version])
             .chain(
                 self.pending
                     .iter()
                     .chain(&self.failed)
                     .chain(&self.chosen)
-                    .flat_map(|(k, v)| [Some(k), Some(v)]),
+                    .flat_map(|(k, v)| [k, v]),
             )
-            .chain(self.opt_in.iter().map(Some))
-            .flatten();
+            .chain(self.opt_in.iter());
         for n in names {
             if !super::manifest::safe_name(n) {
                 return Err(format!("unsafe name {n:?}"));
@@ -171,15 +167,8 @@ impl Layout {
                 b.0.cmp(&a.0)
                     .then_with(|| super::manifest::compare_versions(&b.1, &a.1))
             });
-            let mut it = tested.into_iter().map(|(_, v)| v);
-            if let Some(version) = it.next() {
-                st.active.insert(
-                    id,
-                    Active {
-                        version,
-                        previous: it.next(),
-                    },
-                );
+            if let Some((_, version)) = tested.into_iter().next() {
+                st.active.insert(id, Active { version });
             }
         }
         if let Err(e) = self.save(&st) {
@@ -499,16 +488,12 @@ pub fn activate(
 ) -> Result<Vec<String>, String> {
     let _g = l.guard();
     let (mut st, rebuilt) = l.load_checked();
-    let prev = st.active.get(&c.id).map(|a| a.version.clone());
-    if prev.as_deref() != Some(c.version.as_str()) {
-        st.active.insert(
-            c.id.clone(),
-            Active {
-                version: c.version.clone(),
-                previous: prev.or_else(|| st.active.get(&c.id).and_then(|a| a.previous.clone())),
-            },
-        );
-    }
+    st.active.insert(
+        c.id.clone(),
+        Active {
+            version: c.version.clone(),
+        },
+    );
     st.pending.remove(&c.id);
     st.failed.remove(&c.id);
     // A leftover of an older version fails first: the new one stays pending.
@@ -582,8 +567,7 @@ fn inside(root: &Path, p: &Path) -> bool {
     matches!((p.canonicalize(), root.canonicalize()), (Ok(p), Ok(r)) if p.starts_with(&r))
 }
 
-/// Delete versions other than the active and the previous one, and
-/// leftovers of interrupted runs. A folder in use stays until next time.
+/// Delete versions other than the active one and leftovers of interrupted runs. A folder in use stays until next time.
 /// A link (junction) that leads out of the components folder is left alone.
 pub fn cleanup(l: &Layout, id: &str, st: &State) {
     if !inside(&l.root, &l.root.join(id)) {
@@ -595,7 +579,6 @@ pub fn cleanup(l: &Layout, id: &str, st: &State) {
     let a = st.active.get(id);
     let keep: Vec<&str> = [
         a.map(|a| a.version.as_str()),
-        a.and_then(|a| a.previous.as_deref()),
         st.pending.get(id).map(String::as_str),
     ]
     .into_iter()
@@ -653,26 +636,6 @@ pub fn remove(
     st.pending.remove(id);
     st.failed.remove(id);
     l.save(&st)
-}
-
-pub fn rollback(c: &Component, l: &Layout, settings: &SettingsStore) -> Result<String, String> {
-    let _g = l.guard();
-    let mut st = l.load();
-    let a = st.active.get(&c.id).cloned().ok_or("not installed")?;
-    let prev = a.previous.clone().ok_or("no previous version kept")?;
-    l.checked_dir(&c.id, &prev)
-        .ok_or_else(|| format!("previous version {prev} is gone"))?;
-    st.active.insert(
-        c.id.clone(),
-        Active {
-            version: prev.clone(),
-            previous: Some(a.version),
-        },
-    );
-    l.save(&st)?;
-    apply_settings(c, l, settings)?;
-    mark_active(l, &c.id, &prev);
-    Ok(prev)
 }
 
 #[cfg(test)]
@@ -736,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn install_activate_update_and_keep_one_previous() {
+    fn install_activate_update_and_keep_only_the_active_one() {
         let data = tmp("flow");
         let l = Layout::new(&data);
         let s = store();
@@ -773,24 +736,40 @@ mod tests {
         assert_eq!(
             st.active["eng"],
             Active {
-                version: "1.2".into(),
-                previous: Some("1.1".into())
+                version: "1.2".into()
             }
         );
         assert!(
-            !l.version_dir("eng", "1.0").exists(),
-            "only one previous version kept"
+            !l.version_dir("eng", "1.0").exists() && !l.version_dir("eng", "1.1").exists(),
+            "only the active version is kept"
         );
         assert!(
             !l.root.join("downloads").read_dir().unwrap().any(|_| true),
             "parts removed"
         );
-        // rollback to the kept one
-        let c = zip_component("eng", "1.2", "https://x", b"x");
-        assert_eq!(rollback(&c, &l, &s).unwrap(), "1.1");
-        assert!(provided(&[&c], &l.load(), &l, "engine_dir")
-            .unwrap()
-            .ends_with("1.1"));
+    }
+
+    /// A state.json of an older version (`previous`, `last_sequence`, an
+    /// opt-in) loads as it is, and what it names stays active.
+    #[test]
+    fn an_old_state_file_still_loads() {
+        let data = tmp("oldstate");
+        let l = Layout::new(&data);
+        let dir = l.version_dir("eng", "1.2");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(TESTED), b"ok").unwrap();
+        let old = r#"{"active": {"eng": {"version": "1.2", "previous": "1.1"}},
+            "pending": {}, "opt_in": ["whisper-cuda"], "last_check_ms": 7,
+            "last_sequence": 3, "failed": {}, "chosen": {"model_path": "m"}}"#;
+        std::fs::write(l.root.join("state.json"), old).unwrap();
+        let (st, rebuilt) = l.load_checked();
+        assert!(!rebuilt, "not treated as broken");
+        assert_eq!(st.active["eng"].version, "1.2");
+        assert_eq!(
+            (st.last_check_ms, st.chosen["model_path"].as_str()),
+            (7, "m")
+        );
+        assert!(!l.root.join("state.json.bad").exists());
     }
 
     #[test]
@@ -928,7 +907,6 @@ mod tests {
                 "eng".to_string(),
                 Active {
                     version: "1.0".into(),
-                    previous: None,
                 },
             )]
             .into(),

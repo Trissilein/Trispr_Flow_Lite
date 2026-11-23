@@ -15,14 +15,14 @@
 //! `module_call` methods: `status`, `check`, `setup` (the setup card's
 //! Download: the missing speech engine and model), `install` (the Updates
 //! Download: what is over 200 MB and not setup), `cancel`, `opt_in {id, on}`,
-//! `rollback {id}`; the model picker (docs/ARCHITECTURE.md):
+//! the model picker (docs/ARCHITECTURE.md):
 //! `download {id}`, `use {id}`, `reveal {id}`, `source {id}`.
 //!
 //! Developer hooks (only with the `dev-paths` feature, never in the installer
 //! build): `TFL_MANIFEST` (path or URL of a dev manifest, may use `file://` and
 //! http to 127.0.0.1), `TFL_UPDATER_AUTO=1` (installs what setup needs, as if
 //! Download was clicked). A release build follows only the manifest inside the
-//! exe, or a remote one over HTTPS with a valid minisign signature.
+//! exe; every download is pinned by size and sha256 in it.
 
 mod fetch;
 mod gpu;
@@ -46,9 +46,6 @@ const NAME: &str = "updater";
 const DAY_MS: u64 = 24 * 3600 * 1000;
 /// Frontend channel for status and progress.
 const EVENT: &str = "tfl:updater";
-/// Manifest in the public releases repository (T9). `None` until it exists:
-/// then the manifest built into the exe is the only source.
-const MANIFEST_URL: Option<&str> = None;
 /// A component bigger than this is never downloaded without the user's
 /// click on Download, also not when a module that needs it is switched on.
 const LARGE: u64 = 200 * 1024 * 1024;
@@ -91,32 +88,16 @@ fn embedded() -> Manifest {
     manifest::parse(manifest::EMBEDDED, Source::Embedded).expect("tested in manifest::tests")
 }
 
-/// The manifest to follow. `network`: also ask the releases repository.
-/// Any failure falls back to the embedded one and says why.
-fn load_manifest(st: &mut State, network: bool) -> (Manifest, Source, Option<String>) {
+/// The manifest to follow: the one built into the exe, or a developer's
+/// (`TFL_MANIFEST`, `dev-paths` builds). Any failure falls back to the
+/// embedded one and says why.
+fn load_manifest() -> (Manifest, Source, Option<String>) {
     let base = embedded();
-    let (url, source) = match dev_env("TFL_MANIFEST") {
-        Some(u) => (u, Source::Dev),
-        // Remote only signed: without a public key there is no remote source.
-        None => match (MANIFEST_URL, manifest::PUBLIC_KEY) {
-            (Some(u), Some(_)) if network => (u.to_string(), Source::Remote),
-            _ => return (base, Source::Embedded, None),
-        },
+    let Some(url) = dev_env("TFL_MANIFEST") else {
+        return (base, Source::Embedded, None);
     };
-    let got = fetch::fetch_text(&url).and_then(|text| {
-        if let (Some(key), Source::Remote) = (manifest::PUBLIC_KEY, source) {
-            let sig = fetch::fetch_text(&format!("{url}.minisig"))?;
-            manifest::verify_signature(key, text.as_bytes(), &sig)?;
-        }
-        let m = manifest::parse(&text, source)?;
-        manifest::check_sequence(m.sequence, base.sequence, st.last_sequence)?;
-        Ok(m)
-    });
-    match got {
-        Ok(m) => {
-            st.last_sequence = st.last_sequence.max(m.sequence);
-            (m, source, None)
-        }
+    match fetch::fetch_text(&url).and_then(|text| manifest::parse(&text, Source::Dev)) {
+        Ok(m) => (m, Source::Dev, None),
         Err(e) => {
             log::warn!("updater: {e}; using the built-in manifest");
             (
@@ -138,13 +119,14 @@ fn dev_env(name: &str) -> Option<String> {
 
 fn current_manifest() -> (Manifest, Source) {
     rt().manifest.locked().clone().unwrap_or_else(|| {
-        let (m, s, _) = load_manifest(&mut State::default(), false);
+        let (m, s, _) = load_manifest();
         (m, s)
     })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 struct Item {
+    #[serde(skip)]
     id: String,
     title: String,
     version: String,
@@ -153,14 +135,14 @@ struct Item {
     /// `unavailable`, `blocked`, `off`.
     state: &'static str,
     reason: Option<String>,
+    #[serde(skip)]
     size: u64,
+    #[serde(skip)]
     when: String,
     /// `external` only: the file or folder that serves the component (an
-    /// engine is shown by its folder), where "Open folder" goes, and the
-    /// setting that holds it when the user set it (null: env, default).
+    /// engine is shown by its folder) and where "Open folder" goes.
     path: Option<String>,
     folder: Option<String>,
-    set_by: Option<String>,
 }
 
 /// For a model choice: is `c` the one in use for its setting? The user's pick
@@ -191,12 +173,6 @@ fn needed(m: &Manifest, c: &Component, st: &State, s: &crate::core::settings::Se
     }
 }
 
-/// Where an outside path serves a component.
-struct External {
-    shown: std::path::PathBuf,
-    set_by: Option<String>,
-}
-
 /// A path outside our folder already serves this component (manual
 /// setting, env variable, the development default, or what the module that
 /// uses it answers for its settings key).
@@ -205,7 +181,7 @@ fn external_path(
     l: &Layout,
     s: &crate::core::settings::Settings,
     ask: Ask,
-) -> Option<External> {
+) -> Option<std::path::PathBuf> {
     let mut core = crate::core::engine::resolve_paths(s);
     if dev_env("TFL_UPDATER_AUTO").is_some() {
         // Dev hook "behave like a fresh machine": the build PC's default
@@ -240,16 +216,7 @@ fn external_path(
         } else {
             path
         });
-        if first.is_none() {
-            // Set by the user: the setting itself names this path (not an env variable, not a default).
-            let set = install::get_path(&v, &p.setting)
-                .and_then(Value::as_str)
-                .is_some_and(|t| normalize(std::path::Path::new(t.trim())) == shown);
-            first = Some(External {
-                shown,
-                set_by: set.then(|| p.setting.clone()),
-            });
-        }
+        first.get_or_insert(shown);
     }
     first
 }
@@ -264,9 +231,13 @@ fn own_folder(
     ask: Ask,
 ) -> Option<std::path::PathBuf> {
     l.active_dir(st, &c.id).is_none().then_some(())?;
-    let p = external_path(c, l, s, ask)?.shown;
+    folder_of(&external_path(c, l, s, ask)?)
+}
+
+/// The folder a path is in, or the path itself when it is a folder.
+fn folder_of(p: &std::path::Path) -> Option<std::path::PathBuf> {
     if p.is_dir() {
-        Some(p)
+        Some(p.to_path_buf())
     } else {
         p.parent().map(std::path::Path::to_path_buf)
     }
@@ -347,16 +318,13 @@ fn plan(
                 reason,
                 size: c.files.iter().map(|f| f.size).sum(),
                 when: c.when.clone(),
-                path: own.as_ref().map(|e| e.shown.display().to_string()),
-                folder: own.as_ref().map(|e| {
-                    let dir = if e.shown.is_dir() {
-                        Some(e.shown.as_path())
-                    } else {
-                        e.shown.parent()
-                    };
-                    dir.unwrap_or(&e.shown).display().to_string()
+                path: own.as_ref().map(|p| p.display().to_string()),
+                folder: own.as_ref().map(|p| {
+                    folder_of(p)
+                        .unwrap_or_else(|| p.clone())
+                        .display()
+                        .to_string()
                 }),
-                set_by: own.and_then(|e| e.set_by),
             }
         })
         .collect()
@@ -498,12 +466,11 @@ fn run(ctx: &ModuleContext, job: Job) {
             },
             true,
         );
-        let (m, src, note) = load_manifest(&mut st, true);
+        let (m, src, note) = load_manifest();
         *rt().manifest.locked() = Some((m, src));
-        st.last_check_ms = now_ms();
-        rt().last_check_ms
-            .store(st.last_check_ms, Ordering::Relaxed);
-        record_check(&l, &st);
+        let now = now_ms();
+        rt().last_check_ms.store(now, Ordering::Relaxed);
+        record_check(&l, now);
         st = l.load();
         set_live(ctx, |x| x.note = note, false);
     }
@@ -557,14 +524,11 @@ fn run(ctx: &ModuleContext, job: Job) {
     }
 }
 
-/// What a check found (when, the newest manifest sequence) goes into the state
-/// as a change of those two fields, not as the snapshot taken before the
-/// network call: a model picked meanwhile stays picked.
-fn record_check(l: &Layout, seen: &State) {
-    let _ = l.edit(|s| {
-        s.last_check_ms = seen.last_check_ms;
-        s.last_sequence = s.last_sequence.max(seen.last_sequence);
-    });
+/// When the check ran goes into the state as a change of that one field,
+/// not as the snapshot taken before the network call: a model picked
+/// meanwhile stays picked.
+fn record_check(l: &Layout, at_ms: u64) {
+    let _ = l.edit(|s| s.last_check_ms = at_ms);
 }
 
 /// Test and switch in every pending version, in manifest order, each one
@@ -762,11 +726,7 @@ fn status(ctx: &ModuleContext) -> Value {
             "id": c.id, "title": c.title, "text": c.offer, "size": c.files.iter().map(|f| f.size).sum::<u64>(),
             "selected": st.opt_in.contains(&c.id),
         })),
-        "manifest": { "source": format!("{src:?}").to_lowercase(), "sequence": m.sequence, "signed": manifest::PUBLIC_KEY.is_some() && src == Source::Remote },
-        "trust": if manifest::PUBLIC_KEY.is_some() { "Downloads are checked by signature and checksum." } else { "Downloads are checked by checksum over HTTPS. The component list is not signed yet." },
-        "last_check_ms": st.last_check_ms,
         "check_note": check_note(&m, src),
-        "gpu": g,
     })
 }
 
@@ -795,7 +755,7 @@ fn models(
             let installed = l.active_dir(st, &c.id).is_some();
             Some(json!({
                 "id": c.id, "group": key, "name": pick.name, "note": pick.note, "title": c.title,
-                "size": c.files.iter().map(|f| f.size).sum::<u64>(), "url": c.files[0].url,
+                "size": c.files.iter().map(|f| f.size).sum::<u64>(),
                 "page": source_page(&c.files[0].url), "when": c.when, "available": c.available, "default": first,
                 "installed": installed, "here": installed || (first && external_path(c, l, s, ask).is_some()),
                 "used": chosen(m, st, c), "own": own,
@@ -874,7 +834,7 @@ fn pick_model(ctx: &ModuleContext, id: &str) -> Result<(), String> {
 
 /// Why "Check now" cannot find anything new yet: one sentence, not an error.
 fn check_note(m: &Manifest, src: Source) -> Option<String> {
-    let list = src == Source::Embedded && MANIFEST_URL.is_none();
+    let list = src == Source::Embedded;
     let unpublished = m
         .components
         .iter()
@@ -1127,18 +1087,6 @@ impl Module for Updater {
                     reconcile(ctx);
                 }
             }
-            "rollback" => {
-                let id = id()?;
-                let c = m
-                    .components
-                    .iter()
-                    .find(|c| c.id == id)
-                    .ok_or("unknown component")?;
-                if !swap_allowed(ctx, true) {
-                    return Err("Dictation is running; try again when it is done.".into());
-                }
-                install::rollback(c, &l, &ctx.settings)?;
-            }
             _ => return Err(format!("{NAME}: unknown method '{method}'")),
         }
         Ok(status(ctx))
@@ -1211,7 +1159,6 @@ mod tests {
             when: when.into(),
             path: None,
             folder: None,
-            set_by: None,
         }
     }
 
@@ -1394,13 +1341,8 @@ mod tests {
         for (v, want) in [("1", "unsafe"), ("2", "update"), ("3", "current")] {
             std::fs::create_dir_all(l.version_dir(&id, v)).unwrap();
             std::fs::write(l.version_dir(&id, v).join(".tfl-tested"), b"ok").unwrap();
-            st.active.insert(
-                id.clone(),
-                install::Active {
-                    version: v.into(),
-                    previous: None,
-                },
-            );
+            st.active
+                .insert(id.clone(), install::Active { version: v.into() });
             let items = plan(
                 &m,
                 &st,
@@ -1463,7 +1405,6 @@ mod tests {
         assert_eq!(e.state, "external");
         assert_eq!(e.path.as_deref(), Some(eng.display().to_string().as_str()));
         assert_eq!(e.folder, e.path);
-        assert_eq!(e.set_by.as_deref(), Some("engine_dir"));
         let mo = items
             .iter()
             .find(|i| i.id == "whisper-model-large-v3-turbo")
@@ -1473,7 +1414,6 @@ mod tests {
             Some(model.display().to_string().as_str())
         );
         assert_eq!(mo.folder.as_deref(), Some(d.display().to_string().as_str()));
-        assert_eq!(mo.set_by.as_deref(), Some("model_path"));
         // Not external: no path.
         s.engine_dir = Some(
             r"Z:
@@ -1483,7 +1423,7 @@ one"
         let items = plan(&m, &State::default(), &l, &s, &g, &|_| None);
         let e = items.iter().find(|i| i.id == "whisper-vulkan").unwrap();
         if e.state != "external" {
-            assert_eq!((e.path.clone(), e.set_by.clone()), (None, None));
+            assert_eq!(e.path, None);
         }
     }
 
@@ -1531,7 +1471,6 @@ one"
             "whisper-vulkan".into(),
             install::Active {
                 version: "1.9.5".into(),
-                previous: None,
             },
         );
         l.save(&st).unwrap();
@@ -1587,29 +1526,28 @@ one"
         );
     }
 
-    /// Replay through `load_manifest`: an older dev manifest falls back to
-    /// the built-in one; a newer one is taken and remembered.
+    /// A dev manifest (`dev-paths` builds) is taken; a broken one falls back
+    /// to the built-in one and says why.
     #[test]
     #[cfg(feature = "dev-paths")]
-    fn dev_manifest_and_replay() {
+    fn dev_manifest_is_taken_and_a_broken_one_falls_back() {
         let _g = ENV.locked();
-        let d = fetch::tests::tmp("replay");
+        let d = fetch::tests::tmp("devmanifest");
         let mut m = embedded();
-        m.sequence = 0;
-        let old = d.join("old.json");
-        std::fs::write(&old, serde_json::to_string(&m).unwrap()).unwrap();
-        m.sequence = 999;
+        m.components[0].title = "From a dev manifest".into();
         let new = d.join("new.json");
         std::fs::write(&new, serde_json::to_string(&m).unwrap()).unwrap();
-        let mut st = State::default();
         std::env::set_var("TFL_MANIFEST", &new);
-        let (got, src, note) = load_manifest(&mut st, true);
-        assert_eq!((got.sequence, src, note), (999, Source::Dev, None));
-        assert_eq!(st.last_sequence, 999);
-        std::env::set_var("TFL_MANIFEST", &old);
-        let (got, src, note) = load_manifest(&mut st, true);
-        assert_eq!((got.sequence, src), (embedded().sequence, Source::Embedded));
-        assert!(note.unwrap().contains("replay"));
+        let (got, src, note) = load_manifest();
+        assert_eq!(
+            (got.components[0].title.as_str(), src, note),
+            ("From a dev manifest", Source::Dev, None)
+        );
+        std::fs::write(&new, b"{ nope").unwrap();
+        let (got, src, note) = load_manifest();
+        assert_eq!(got, embedded());
+        assert_eq!(src, Source::Embedded);
+        assert!(note.unwrap().contains("Manifest not loaded"));
         std::env::remove_var("TFL_MANIFEST");
     }
 
@@ -1619,12 +1557,12 @@ one"
         let _g = ENV.locked();
         let d = fetch::tests::tmp("overrides");
         let mut m = embedded();
-        m.sequence = 999;
+        m.components[0].title = "From a dev manifest".into();
         let p = d.join("m.json");
         std::fs::write(&p, serde_json::to_string(&m).unwrap()).unwrap();
         std::env::set_var("TFL_MANIFEST", &p);
         std::env::set_var("TFL_UPDATER_AUTO", "1");
-        let (_, src, note) = load_manifest(&mut State::default(), true);
+        let (_, src, note) = load_manifest();
         let auto = dev_env("TFL_UPDATER_AUTO").is_some();
         std::env::remove_var("TFL_MANIFEST");
         std::env::remove_var("TFL_UPDATER_AUTO");
@@ -1674,7 +1612,6 @@ one"
         std::fs::write(&file, b"model").unwrap();
         let a = install::Active {
             version: "1".into(),
-            previous: None,
         };
         st.active.insert(id.into(), a);
         l.save(st).unwrap();
@@ -1842,7 +1779,7 @@ one"
             (json!(true), json!(own.display().to_string()))
         );
         assert_eq!(
-            source_page(e["url"].as_str().unwrap()),
+            e["page"],
             "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/blob/main/Qwen3.5-2B-Q4_K_M.gguf"
         );
     }
@@ -1857,16 +1794,13 @@ one"
         fake_model(&l, &mut st, "whisper-model-large-v3-turbo");
         fake_model(&l, &mut st, "whisper-model-tiny");
         let c = ctx(&d);
-        let mut seen = l.load();
         Updater
             .command(&c, "use", json!({"id": "whisper-model-tiny"}))
             .unwrap();
-        seen.last_check_ms = 123;
-        seen.last_sequence = 7;
-        record_check(&l, &seen);
+        record_check(&l, 123);
         let now = l.load();
         assert!(now.chosen.values().any(|v| v == "whisper-model-tiny"));
-        assert_eq!((now.last_check_ms, now.last_sequence), (123, 7));
+        assert_eq!(now.last_check_ms, 123);
     }
 
     /// The real core services around a context, as the VAD tests build them.

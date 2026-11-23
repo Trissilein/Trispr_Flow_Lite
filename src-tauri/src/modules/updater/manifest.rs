@@ -1,6 +1,5 @@
 //! The component manifest (`components/manifest.json`, docs/TECH-CHECK.md
-//! T11): format, validation, replay protection and the optional minisign
-//! signature. Pure, no I/O.
+//! T11): format and validation. Pure, no I/O.
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -9,16 +8,9 @@ pub const SCHEMA: u32 = 1;
 /// The manifest this build ships with. It is trusted: it is inside the exe.
 pub const EMBEDDED: &str = include_str!("../../../../components/manifest.json");
 
-/// minisign public key for remote manifests. `None` until the owner creates the
-/// key pair (docs/ARCHITECTURE.md, updater). Without it a remote manifest is
-/// accepted over HTTPS only and every file is still pinned by sha256.
-pub const PUBLIC_KEY: Option<&str> = None;
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub schema: u32,
-    /// Raised with every published change. An older one is a replay.
-    pub sequence: u64,
     pub components: Vec<Component>,
 }
 
@@ -135,7 +127,6 @@ pub enum SelfTest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Embedded,
-    Remote,
     Dev,
 }
 
@@ -225,29 +216,6 @@ pub fn validate(m: &Manifest, source: Source) -> Result<(), String> {
     Ok(())
 }
 
-/// Replay protection: a remote manifest must not be older than the one in
-/// the exe or the newest one this machine has already accepted.
-pub fn check_sequence(candidate: u64, embedded: u64, last_seen: u64) -> Result<(), String> {
-    let floor = embedded.max(last_seen);
-    if candidate < floor {
-        return Err(format!(
-            "manifest sequence {candidate} is older than {floor}; ignored (possible replay)"
-        ));
-    }
-    Ok(())
-}
-
-/// Verify a minisign signature over the manifest bytes.
-pub fn verify_signature(key_b64: &str, manifest: &[u8], signature: &str) -> Result<(), String> {
-    let key = minisign_verify::PublicKey::from_base64(key_b64)
-        .map_err(|e| format!("manifest key: {e}"))?;
-    let sig = minisign_verify::Signature::decode(signature)
-        .map_err(|e| format!("manifest signature: {e}"))?;
-    // Legacy (not prehashed) Ed25519 is still Ed25519; minisign 0.10+ prehashes.
-    key.verify(manifest, &sig, true)
-        .map_err(|e| format!("manifest signature does not match: {e}"))
-}
-
 /// Natural order: digit runs compare as numbers (1.9.5 < 1.10.0, b9 < b12569).
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
     fn parts(s: &str) -> Vec<(bool, String)> {
@@ -316,7 +284,6 @@ pub(crate) mod tests {
     #[test]
     fn embedded_manifest_is_valid() {
         let m = parse(EMBEDDED, Source::Embedded).expect("components/manifest.json");
-        assert!(m.sequence >= 1);
         let ids: Vec<_> = m.components.iter().map(|c| c.id.as_str()).collect();
         for id in [
             "whisper-model-large-v3-turbo",
@@ -341,7 +308,7 @@ pub(crate) mod tests {
     }
 
     fn manifest_json(c: serde_json::Value) -> String {
-        json!({"schema": 1, "sequence": 3, "components": [c]}).to_string()
+        json!({"schema": 1, "components": [c]}).to_string()
     }
 
     fn good() -> serde_json::Value {
@@ -357,7 +324,7 @@ pub(crate) mod tests {
 
     #[test]
     fn validation_rejects_bad_entries() {
-        assert!(parse(&manifest_json(good()), Source::Remote).is_ok());
+        assert!(parse(&manifest_json(good()), Source::Embedded).is_ok());
         let cases: Vec<(&str, serde_json::Value)> = vec![
             ("id", json!("../x")),
             ("version", json!("1/2")),
@@ -367,29 +334,32 @@ pub(crate) mod tests {
         for (field, value) in cases {
             let mut c = good();
             c[field] = value;
-            assert!(parse(&manifest_json(c), Source::Remote).is_err(), "{field}");
+            assert!(
+                parse(&manifest_json(c), Source::Embedded).is_err(),
+                "{field}"
+            );
         }
         let mut c = good();
         c["files"][0]["sha256"] = json!("ABC");
-        assert!(parse(&manifest_json(c), Source::Remote).is_err());
+        assert!(parse(&manifest_json(c), Source::Embedded).is_err());
         let mut c = good();
         c["files"][0]["name"] = json!("..\\evil.dll");
-        assert!(parse(&manifest_json(c), Source::Remote).is_err());
+        assert!(parse(&manifest_json(c), Source::Embedded).is_err());
         let mut c = good();
         c["selftest"] = json!({"kind": "whisper_server", "exe": "../../evil.exe", "model_setting": "model_path"});
         assert!(
-            parse(&manifest_json(c), Source::Remote).is_err(),
+            parse(&manifest_json(c), Source::Embedded).is_err(),
             "exe outside"
         );
         let mut c = good();
         c["files"][0]["url"] = json!("http://example.org/m.bin");
         assert!(
-            parse(&manifest_json(c), Source::Remote).is_err(),
+            parse(&manifest_json(c), Source::Embedded).is_err(),
             "plain http"
         );
         let mut c = good();
         c["files"][0]["url"] = json!("file:///C:/x/m.bin");
-        assert!(parse(&manifest_json(c.clone()), Source::Remote).is_err());
+        assert!(parse(&manifest_json(c.clone()), Source::Embedded).is_err());
         // A dev manifest may use file:// only in a dev build.
         assert_eq!(
             parse(&manifest_json(c.clone()), Source::Dev).is_ok(),
@@ -397,14 +367,14 @@ pub(crate) mod tests {
         );
         // An unavailable entry may carry a placeholder URL.
         c["available"] = json!(false);
-        assert!(parse(&manifest_json(c), Source::Remote).is_ok());
-        let two = json!({"schema": 1, "sequence": 1, "components": [good(), good()]});
+        assert!(parse(&manifest_json(c), Source::Embedded).is_ok());
+        let two = json!({"schema": 1, "components": [good(), good()]});
         assert!(
-            parse(&two.to_string(), Source::Remote).is_err(),
+            parse(&two.to_string(), Source::Embedded).is_err(),
             "duplicate id"
         );
-        let schema = json!({"schema": 2, "sequence": 1, "components": []});
-        assert!(parse(&schema.to_string(), Source::Remote).is_err());
+        let schema = json!({"schema": 2, "components": []});
+        assert!(parse(&schema.to_string(), Source::Embedded).is_err());
     }
 
     /// The model catalog is the manifest: every entry is pinned by size and
@@ -445,17 +415,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn replay_is_rejected() {
-        assert!(check_sequence(5, 3, 4).is_ok());
-        assert!(
-            check_sequence(4, 3, 4).is_ok(),
-            "same sequence again is fine"
-        );
-        assert!(check_sequence(3, 3, 4).unwrap_err().contains("replay"));
-        assert!(check_sequence(2, 3, 0).is_err(), "older than the exe");
-    }
-
-    #[test]
     fn natural_version_order() {
         use Ordering::*;
         assert_eq!(compare_versions("1.9.5", "1.10.0"), Less);
@@ -474,15 +433,5 @@ pub(crate) mod tests {
             Greater,
             "prefix counts"
         );
-    }
-
-    #[test]
-    fn signature_check_uses_minisign() {
-        // Test vector of the minisign-verify crate (no key pair of ours exists).
-        let key = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
-        let sig = "untrusted comment: signature from minisign secret key\nRWQf6LRCGA9i59SLOFxz6NxvASXDJeRtuZykwQepbDEGt87ig1BNpWaVWuNrm73YiIiJbq71Wi+dP9eKL8OC351vwIasSSbXxwA=\ntrusted comment: timestamp:1555779966\tfile:test\nQtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfNQUaOAA==";
-        assert!(verify_signature(key, b"test", sig).is_ok());
-        assert!(verify_signature(key, b"Test", sig).is_err());
-        assert!(verify_signature(key, b"test", "garbage").is_err());
     }
 }

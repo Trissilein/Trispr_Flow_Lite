@@ -1,6 +1,5 @@
 {
   "schema": 1,
-  "sequence": 2,
   "components": [
     {
       "id": "whisper-model-large-v3-turbo",

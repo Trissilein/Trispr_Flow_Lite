@@ -371,7 +371,7 @@ Against T6 ("webview kept alive", about 67 MB private working set, see M6):
 
 ## T11 and T12: Updates and warnings
 
-- Manifest in the repository, signed with minisign, with a sequence number so an old manifest cannot be replayed. Per component: version, URL, size, checksum per file, and a minimum safe version. The CUDA pack adds fields of its own (see "CUDA pack in the installer").
+- Manifest in the repository, signed with minisign, with a sequence number so an old manifest cannot be replayed. (Decision 2026-11-23: not built. The code for it was never switched on and is removed; the manifest built into the exe is the only source, every file is pinned by size and sha256 in it.) Per component: version, URL, size, checksum per file, and a minimum safe version. The CUDA pack adds fields of its own (see "CUDA pack in the installer").
 - The app verifies the manifest, downloads to a staging folder, swaps only while idle, runs a self-test and restores the previous folder on failure.
 - Dependabot covers Rust crates, npm packages and GitHub Actions.
 - No tool covers llama.cpp, whisper.cpp, CUDA libraries or models as shipped binaries. One own scheduled CI job checks upstream releases and advisory lists and opens a pull request or an issue.

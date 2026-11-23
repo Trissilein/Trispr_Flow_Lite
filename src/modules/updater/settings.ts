@@ -16,18 +16,14 @@ type ItemState =
   | "external" | "unavailable" | "blocked" | "off";
 
 interface Item {
-  id: string;
   title: string;
   version: string;
   installed: string | null;
   state: ItemState;
   reason: string | null;
-  size: number;
-  when: string;
   /** Only for "external": what serves the component and the folder to open. */
   path: string | null;
   folder: string | null;
-  set_by: string | null;
 }
 
 export interface UpdaterStatus {
@@ -37,14 +33,12 @@ export interface UpdaterStatus {
   setup_needed: boolean;
   setup_ready: boolean;
   setup_size: number;
-  /** Bytes of module components that wait for a Download click (over 200 MB each). */
+  /** Bytes the "Download" of the Updates section takes: everything over 200 MB that is not setup. */
   consent_size: number;
   components: Item[];
   /** The model picker's entries (manifest components with `choice`). */
   models: Model[];
   cuda_offer: { id: string; title: string; text: string; size: number; selected: boolean } | null;
-  trust: string;
-  last_check_ms: number;
   /** Why "Check now" cannot find anything new yet; null when it can. */
   check_note: string | null;
 }
@@ -122,7 +116,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   function render(s: UpdaterStatus): void {
     line.textContent = s.line;
     line.classList.toggle("bad", !!s.live.error);
-    trust.textContent = [s.live.note, s.trust].filter(Boolean).join(" ");
+    trust.textContent = [s.live.note, "Downloads are checked by checksum over HTTPS."].filter(Boolean).join(" ");
     note.textContent = s.check_note ?? "";
     note.hidden = !s.check_note;
     bar.show(s);
