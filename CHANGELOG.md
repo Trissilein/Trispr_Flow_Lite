@@ -7,13 +7,26 @@ All user-visible changes. Newest first.
 ### Added
 
 - Microphone boost (`mic_gain_db`, -12 to +24 dB, default 0): raises or lowers the input before everything else, so the level meter, the microphone test and what Whisper hears all follow it. Samples that would go past full scale are clipped and counted in the log.
+- Theme: follow Windows, light or dark (Settings, Appearance).
+- Overlay: one opacity setting for card, dot and bar (20 to 100 %, default 90 %).
+- Overlay move mode: a centre line; near the middle it turns solid and the overlay snaps to the centre.
+- Refinement: "New preset" creates an own preset.
 
 ### Changed
+
+- Overlay meter moves smoothly: 40 level updates a second while recording, animated per frame, faster rise and fall; the level shows the loudest moment since the last update instead of a random 10 ms slice.
+- Overlay dot grows upwards from a fixed bottom edge, so the live text line under it stays put; the text line sits on a small capsule that reads on light backgrounds.
+- Refinement: only Minimal and Copy words are built in. Wording, Summary, Action items, Technical specs and LLM prompt become your own presets: editable, deletable, kind changeable. The preset list shows the active preset on top and Edit, Delete or Copy per row.
+- Header strip: one row with state, the flow of the last dictation with a short reason and the average times. The Customize menu and the memory figures are gone; video memory and RAM show in the Engine section with Refresh.
+- Settings: Hands-free sits under Microphone and Live transcript under Overlay; History is the last navigation entry and opens its window. Less-used options sit in closed folds; hints are one line with a "?" for more.
+- Settings: one button style, one tag style, clearer control borders.
+- History: entries grouped by day; a refinement that was rejected, failed or timed out but still pasted the raw text reads "Raw pasted" instead of an alarm; one word diff in the detail.
+- Error texts of the refinement runtime start, the history and vocabulary imports and the updater name the cause in English instead of the system's (German) text.
 
 - History has its own window (tray: History, or "Open history" in Settings): list with status, the refined text next to Whisper's original, the words that changed, and the steps with times and models. Search, copy, delete, clear all.
 - History export: today, yesterday, last 7 days, last 30 days or everything, as Markdown, text or JSON, with or without the original.
 - History also keeps dictations that were not pasted (cancelled, dropped, failed), marked as such. Older entries still show.
-- Refinement: seven built-in presets to choose from (Minimal, Copy words, Wording, Summary, Action items, Technical specs, LLM prompt). Clean presets keep what you said and are checked for it; rewrite presets may change everything and are only checked for empty, chat-like or runaway answers.
+- Refinement: presets to choose from. Clean presets keep what you said and are checked for it; rewrite presets may change everything and are only checked for empty, chat-like or runaway answers.
 - Refinement: your own presets: make a copy of any preset, then rename, edit, change its kind or delete it. A custom prompt from an earlier version becomes one of them.
 - Refinement: "Import from Trispr Flow" takes over your presets, edited built-in presets and custom prompt (as rewrite presets, nothing twice) and sets the active preset when it is clear which one it was.
 - Refinement: rewrite presets wait up to 6 s for the model (clean ones 2.5 s).

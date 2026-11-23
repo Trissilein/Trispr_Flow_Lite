@@ -2,7 +2,7 @@
 
 This file is the handover between sessions and machines. Read it first. Update it and push before you stop.
 
-Last update: 2026-11-21, home PC (build 0.2.0).
+Last update: 2026-11-23, home PC (build 0.2.0, rework R4a).
 
 ## Next step
 
@@ -10,7 +10,7 @@ Version 0.2.0 is built on branch `build/mvp-1` (PLAN steps 1 to 10 in a first fo
 
 1. Manual checks by the owner on the home PC (the agents have no interactive desktop): hold `Ctrl+Alt+D`, speak, release into Notepad, a browser field and a terminal; toggle `Ctrl+Alt+Shift+D`; Esc during a take; overlay position and drag; settings window, first-run card, microphone bars without a key; refinement and hands-free on; tray menu; autostart on and off (check `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Trispr Flow Lite`; the uninstaller must remove it); install `out\Trispr Flow Lite_0.2.0_x64-setup.exe` once and uninstall it, in both modes (all users, only me; check the install folder, `uninstall.exe`, the start menu entry, autostart and that the uninstall removes them again).
 2. Publish the engine pack (`whisper-vulkan` in `components/manifest.json` is `available: false`) in the public releases repository, then take `dev-paths` out of the Cargo `default` features. Until then only `npm run app` (with `dev-paths`) reaches a dictation on this PC; the installer build reports "Setup needed".
-3. Line budget: decided 2026-11-23, 15,000 Rust lines until the reduction pass (see "Budget" below).
+3. Line budget: 15,000 Rust lines until the reduction pass; after R4a 15,383 with the corrected count (see "Budget" below).
 4. Open measurements: M2 (Vulkan on an AMD GPU), M3 (preview model on mixed German and English), M7 (hooks only after a paste), M8 (installer on clean virtual machines), M10 (refinement prompt and model on real dictations).
 5. Then step 11: one week of daily use by the group.
 
@@ -82,21 +82,21 @@ Not started. Open topics collected so far:
 
 ## Budget
 
-`npm run budget`, 2026-11-21, Rust production code (blank lines and comments included; "dense" without them), tests excluded:
+`npm run budget`, Rust production code (blank lines and comments included; "dense" without them), tests excluded. Before R4a the script cut a file at its first top-level `#[cfg(test)]`, also a single test item or a `#[cfg(test)] mod x;` line above production code, and counted a `pub(crate) mod tests {` as production: it reported 14,866 where 16,001 were. Both counts below use the corrected script (2026-11-23).
 
-| Area | Code | Dense |
-|---|---|---|
-| core | 5007 | 4186 |
-| history | 666 | 552 |
-| live_transcript | 387 | 266 |
-| overlay | 1015 | 845 |
-| refinement | 1042 | 849 |
-| updater | 1955 | 1665 |
-| vad | 411 | 289 |
-| vocab | 1307 | 1063 |
-| total | 11790 | 9715 |
+| Area | Before R4a (1c95ea9) | After R4a | Dense after |
+|---|---|---|---|
+| core | 6559 | 6029 | 5025 |
+| history | 890 | 840 | 688 |
+| live_transcript | 641 | 625 | 466 |
+| overlay | 1421 | 1531 (R4 overlay fix +110) | 1221 |
+| refinement | 2031 | 2035 | 1660 |
+| updater | 2370 | 2267 | 1917 |
+| vad | 782 | 776 | 598 |
+| vocab | 1307 | 1280 | 1039 |
+| total | 16001 | 15383 | 12614 |
 
-The PLAN budget of 8,000 Rust lines was exceeded with the full scope. Decided 2026-11-23 (the owner): raised to 15,000 for now; a review and reduction pass follows the rework. TypeScript 2294 of 4000, CSS 635 of 800 lines.
+The PLAN budget of 8,000 Rust lines was exceeded with the full scope. Decided 2026-11-23 (the owner): raised to 15,000 for now; the R4a target of 13,500 is not reached (15,383, still over 15,000). The core lost 530 lines while it took in theme, microphone boost, a meter fix and five shared helpers for the modules (`core::child`, `spawn`, `Lock`, `unix_ms`, `gpu_adapters`, `edit_module`). TypeScript 3382 of 4000 (before 3957), CSS 609 of 800 (before 693).
 
 ## Decisions
 
