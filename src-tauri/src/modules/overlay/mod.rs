@@ -3,13 +3,18 @@
 //!
 //! One webview, label `overlay`, created hidden when the module starts and
 //! kept alive (M12: 300 ms to create, 7 ms to show). It never takes focus and
-//! is click-through, except while it is the idle dot or in move mode, when it
-//! can be dragged. Position and monitor are stored in `modules.overlay`.
+//! is click-through, except while it is the idle card dot or in move mode,
+//! when it can be dragged. Three styles (`card`, `dot`, `bar`, see `view.rs`).
 //!
-//! All state lives on one worker thread that blocks on a channel. Its only
-//! timeouts exist while a message is showing or a drag is being saved, so an
-//! idle overlay has no timer. `view.rs` (what to show) and `place.rs` (where)
-//! are pure and tested; this file is the window glue.
+//! The overlay follows the mouse cursor to the monitor it is on. The position
+//! is one anchor, percent of that monitor's work area (`place.rs`), so it sits
+//! at the same spot on every monitor.
+//!
+//! All state lives on one worker thread that blocks on a channel; every window
+//! call is made there. Its only timeouts: a message showing, a drag being
+//! saved, and the cursor check every `FOLLOW_EVERY` while the overlay is on
+//! screen. A hidden overlay has no timer at all. `view.rs` (what to show) and
+//! `place.rs` (where) are pure and tested; this file is the window glue.
 
 mod place;
 mod view;
@@ -18,51 +23,54 @@ use super::{Module, ModuleContext};
 use crate::core::events::Event;
 use crate::core::pipeline::PipelineState;
 use crate::core::settings::SettingsStore;
-use place::{Mon, Rect, Saved};
+use place::{Anchor, Follow, Mon, Rect, Saved};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tauri::{
-    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
-use view::{Model, Options, Preset, View, LIVE_DEFAULT, LIVE_MAX, LIVE_MIN};
+use view::{Kind, Model, Options, Style, View, LIVE_DEFAULT, LIVE_MAX, LIVE_MIN};
 
 const NAME: &str = "overlay";
 /// Rust to the overlay webview: the current `View`.
 const VIEW_EVENT: &str = "overlay:view";
 /// A drag is saved once the window has been still for this long.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
+/// How often the overlay looks for the cursor on another monitor while it is
+/// on screen. Crossing to another monitor and starting a dictation takes a
+/// moment, so a quarter of a second is not noticed; each check is one cursor
+/// read (a message to the main thread) and a comparison with the cached
+/// monitor rectangles. The old app used the same 250 ms.
+const FOLLOW_EVERY: Duration = Duration::from_millis(250);
+/// After a window move by the user, the overlay does not jump back for this long.
+const DRAG_HOLD: Duration = Duration::from_millis(1500);
 
 /// `modules.overlay` in settings.json, next to `enabled`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Config {
-    /// Show a small dot while idle. Off: nothing on screen outside a dictation.
+    style: Style,
+    /// Keep the overlay on screen between dictations: the card's dot, or the
+    /// meter at its minimum size. Off: nothing on screen outside a dictation.
     show_idle: bool,
-    /// `compact` (one pill) or `live` (card with the running text).
-    preset: Preset,
     /// Width of the live card in logical px, set by dragging its edge in move mode.
     live_width: u32,
-    position: Option<Saved>,
+    /// Percent of a monitor's work area; `None` = bottom centre.
+    anchor: Option<Anchor>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
+            style: Style::Card,
             show_idle: false,
-            preset: Preset::Compact,
             live_width: LIVE_DEFAULT,
-            position: None,
+            anchor: None,
         }
-    }
-}
-
-impl Config {
-    fn options(&self) -> Options {
-        Options::new(self.show_idle, self.preset, self.live_width)
     }
 }
 
@@ -70,7 +78,6 @@ enum Msg {
     Event(Event),
     /// Position or size of the window changed (by us or by the user).
     Changed,
-    ResetPosition,
     MoveMode(bool),
     Stop,
 }
@@ -79,6 +86,8 @@ enum Msg {
 // running worker is reachable through these.
 static WORKER: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
+/// Test hook (`TFL_OVERLAY_TEST`): where the worker believes the cursor is.
+static TEST_CURSOR: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -107,19 +116,25 @@ impl Module for Overlay {
             return Ok(());
         };
         let window = ensure_window(&app).map_err(|e| format!("cannot create the window: {e}"))?;
-        let cfg: Config = ctx.settings.get().module_config(NAME);
+        let settings = ctx.settings.clone();
+        let (cfg, live) = read_config(&settings);
         let (tx, rx) = channel();
         *lock(&WORKER) = Some(tx);
         let worker = Worker {
             app,
             window,
-            settings: ctx.settings.clone(),
-            model: Model::new(cfg.options()),
+            settings,
+            model: Model::new(Options::new(cfg.show_idle, cfg.style, live, cfg.live_width)),
             cfg,
+            live,
             shown: View::hidden(),
             applied: None,
             resizable: false,
             save_at: None,
+            mons: Vec::new(),
+            cur_mon: None,
+            follow_at: None,
+            changed_at: None,
         };
         std::thread::Builder::new()
             .name("overlay".into())
@@ -149,20 +164,22 @@ impl Module for Overlay {
                 lock(&VIEW).clone().unwrap_or_else(View::hidden),
             )
             .unwrap_or(Value::Null)),
-            "reset_position" => {
-                send(Msg::ResetPosition);
-                Ok(Value::Null)
-            }
             "move_mode" => {
                 let on = args.get("on").and_then(Value::as_bool).unwrap_or(true);
                 send(Msg::MoveMode(on));
                 Ok(Value::Null)
             }
-            // Test hook: publish an event as if the core had, to see every state
-            // without pressing keys. Off unless TFL_OVERLAY_TEST is set.
-            "inject" if std::env::var_os("TFL_OVERLAY_TEST").is_some() => {
+            // Test hooks, off unless TFL_OVERLAY_TEST is set. `inject`: publish an
+            // event as if the core had, to see every state without pressing keys.
+            // `cursor`: pretend the mouse is at {x, y} (physical px); null = the real one.
+            "inject" if test_hooks() => {
                 let event = parse_event(&args).ok_or("unknown event")?;
                 ctx.bus.publish(event);
+                Ok(Value::Null)
+            }
+            "cursor" if test_hooks() => {
+                let at = |k: &str| args.get(k).and_then(Value::as_f64);
+                *lock(&TEST_CURSOR) = at("x").zip(at("y"));
                 Ok(Value::Null)
             }
             _ => Err(format!("overlay: unknown method '{method}'")),
@@ -174,7 +191,21 @@ impl Module for Overlay {
             let _ = tx.send(Msg::Stop);
         }
         *lock(&VIEW) = None;
+        *lock(&TEST_CURSOR) = None;
     }
+}
+
+fn test_hooks() -> bool {
+    std::env::var_os("TFL_OVERLAY_TEST").is_some()
+}
+
+/// The module's settings and whether the live transcript module is on.
+fn read_config(settings: &SettingsStore) -> (Config, bool) {
+    let s = settings.get();
+    (
+        s.module_config(NAME),
+        s.module_enabled("live_transcript", false),
+    )
 }
 
 /// A fresh overlay window, created hidden. One that is still around (switched
@@ -215,25 +246,60 @@ fn ensure_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     Ok(window)
 }
 
+/// The settings patch that moves a 0.2.0 config to the anchor format: the old
+/// `position` (monitor name plus top-left offset) becomes an anchor, and it and
+/// `preset` (compact or live, now chosen by the live transcript module) are
+/// removed. `None` when nothing old is there. A position on a monitor that is
+/// gone is dropped: the overlay starts at the default.
+fn migration(raw: &Value, mons: &[Mon]) -> Option<Value> {
+    let (old_pos, old_preset) = (raw.get("position"), raw.get("preset"));
+    if old_pos.is_none() && old_preset.is_none() {
+        return None;
+    }
+    let mut patch = json!({"position": null, "preset": null});
+    let has_anchor = raw.get("anchor").is_some_and(|a| !a.is_null());
+    if let Some(saved) = old_pos
+        .filter(|_| !has_anchor)
+        .and_then(|p| serde_json::from_value::<Saved>(p.clone()).ok())
+    {
+        if let Some(a) = place::migrate(&saved, view::CARD_DOT, mons) {
+            patch["anchor"] = json!(a);
+        }
+    }
+    Some(patch)
+}
+
 struct Worker {
     app: AppHandle,
     window: WebviewWindow,
     settings: Arc<SettingsStore>,
     cfg: Config,
+    /// The live transcript module is on.
+    live: bool,
     model: Model,
     shown: View,
     /// Where this worker last put the window; a move to anywhere else was the user.
     applied: Option<(i32, i32)>,
-    /// The window has a sizing border: only in move mode of the live preset.
+    /// The window has a sizing border: only in move mode of the live card.
     resizable: bool,
     save_at: Option<Instant>,
+    /// Monitors as last read; read again when the overlay appears or the cursor is on none of them.
+    mons: Vec<Mon>,
+    /// Name of the monitor the window is on.
+    cur_mon: Option<String>,
+    /// Next cursor check; `Some` only while the overlay is on screen.
+    follow_at: Option<Instant>,
+    /// Last move or resize event of the window.
+    changed_at: Option<Instant>,
 }
 
 impl Worker {
     fn run(mut self, rx: Receiver<Msg>) {
+        self.refresh_monitors();
+        self.migrate();
         self.refresh();
         loop {
-            let next = [self.model.deadline(), self.save_at]
+            let next = [self.model.deadline(), self.save_at, self.follow_at]
                 .into_iter()
                 .flatten()
                 .min();
@@ -260,6 +326,10 @@ impl Worker {
                 self.save_at = None;
                 self.persist_geometry();
             }
+            if self.follow_at.is_some_and(|t| t <= now) {
+                self.follow_tick(now);
+                self.follow_at = follow_due(self.shown.visible(), now);
+            }
             self.refresh();
         }
     }
@@ -268,24 +338,45 @@ impl Worker {
     fn handle(&mut self, msg: Msg, now: Instant) -> bool {
         match msg {
             Msg::Event(Event::SettingsChanged) => {
-                self.cfg = self.settings.get().module_config(NAME);
-                self.model.set_options(self.cfg.options());
+                (self.cfg, self.live) = read_config(&self.settings);
+                self.model.set_options(self.options());
             }
             Msg::Event(e) => self.model.on_event(&e, now),
             Msg::Changed => {
+                self.changed_at = Some(now);
                 if self.shown.visible() {
                     self.save_at = Some(now + SAVE_DELAY);
                 }
-            }
-            Msg::ResetPosition => {
-                self.store_position(None);
-                // Re-place at once when visible.
-                self.shown = View::hidden();
             }
             Msg::MoveMode(on) => self.model.set_move_mode(on),
             Msg::Stop => return false,
         }
         true
+    }
+
+    fn options(&self) -> Options {
+        Options::new(
+            self.cfg.show_idle,
+            self.cfg.style,
+            self.live,
+            self.cfg.live_width,
+        )
+    }
+
+    /// A 0.2.0 position and preset become the anchor and the live transcript switch.
+    fn migrate(&mut self) {
+        let raw = self
+            .settings
+            .get()
+            .modules
+            .get(NAME)
+            .cloned()
+            .unwrap_or(Value::Null);
+        if let Some(patch) = migration(&raw, &self.mons) {
+            self.store(patch);
+            (self.cfg, self.live) = read_config(&self.settings);
+            self.model.set_options(self.options());
+        }
     }
 
     /// Show what the model says, if that changed.
@@ -296,6 +387,11 @@ impl Worker {
         }
         let was_visible = self.shown.visible();
         if v.visible() {
+            if !was_visible {
+                // Screens may have changed while nothing was on show.
+                self.refresh_monitors();
+                self.follow_at = follow_due(true, Instant::now());
+            }
             if v.interactive != self.shown.interactive || !was_visible {
                 let _ = self.window.set_ignore_cursor_events(!v.interactive);
             }
@@ -312,6 +408,7 @@ impl Worker {
                 let _ = self.window.show();
             }
         } else {
+            self.follow_at = None;
             let _ = self.window.hide();
             self.set_resizable(false);
             let _ = self.app.emit_to(NAME, VIEW_EVENT, &v);
@@ -320,26 +417,74 @@ impl Worker {
         self.shown = v;
     }
 
-    /// Size and position for `v`: the saved spot (or the safe one) checked against today's monitors.
+    /// Where the mouse cursor is, physical px.
+    fn cursor(&self) -> Option<(f64, f64)> {
+        if let Some(c) = *lock(&TEST_CURSOR) {
+            return Some(c);
+        }
+        self.app.cursor_position().ok().map(|p| (p.x, p.y))
+    }
+
+    /// The cursor is on another monitor: move there. Not while the user drags
+    /// the window or in move mode, and not when the cursor cannot be read.
+    fn follow_tick(&mut self, now: Instant) {
+        let dragged = self.shown.interactive
+            && self
+                .changed_at
+                .is_some_and(|t| now.saturating_duration_since(t) < DRAG_HOLD);
+        if !self.shown.visible() || self.shown.kind == Kind::Move || dragged {
+            return;
+        }
+        let Some(c) = self.cursor() else { return };
+        let mut step = place::follow(c, self.cur_mon.as_deref(), &self.mons);
+        if step == Follow::Refresh {
+            self.refresh_monitors();
+            step = place::follow(c, self.cur_mon.as_deref(), &self.mons);
+        }
+        if step == Follow::Move {
+            let v = self.shown.clone();
+            self.place(&v);
+        }
+    }
+
+    /// Size and position for `v`: the anchor on the monitor under the cursor.
     fn place(&mut self, v: &View) {
-        let mons = self.monitors();
-        let size = v.size();
-        if let Some((x, y)) = place::resolve(self.cfg.position.as_ref(), size, &mons) {
-            let _ = self.window.set_position(PhysicalPosition::new(x, y));
-            self.applied = Some((x, y));
-        }
+        let cursor = self.cursor();
+        let Some(t) = place::target(
+            self.cfg.anchor,
+            v.origin,
+            v.size(),
+            cursor,
+            self.cur_mon.as_deref(),
+            &self.mons,
+        ) else {
+            return;
+        };
+        // Position first: the size is in pixels of the monitor the window is on by then.
+        let _ = self.window.set_position(PhysicalPosition::new(t.x, t.y));
         // Move mode of the live card: the user may drag the right edge, but only the width changes.
-        let resizable = v.kind == view::Kind::Move && v.lines > 0;
+        let resizable = v.kind == Kind::Move && v.style == Style::Card && v.lines > 0;
         self.set_resizable(resizable);
-        let _ = self.window.set_size(LogicalSize::new(size.0, size.1));
+        let _ = self
+            .window
+            .set_size(PhysicalSize::new(t.w as u32, t.h as u32));
         if resizable {
+            let h = v.h;
             let _ = self
                 .window
-                .set_min_size(Some(LogicalSize::new(f64::from(LIVE_MIN), size.1)));
+                .set_min_size(Some(LogicalSize::new(f64::from(LIVE_MIN), h)));
             let _ = self
                 .window
-                .set_max_size(Some(LogicalSize::new(f64::from(LIVE_MAX), size.1)));
+                .set_max_size(Some(LogicalSize::new(f64::from(LIVE_MAX), h)));
         }
+        // What the system made of the request is the reference for "did the user move it".
+        self.applied = self
+            .window
+            .outer_position()
+            .ok()
+            .map(|p| (p.x, p.y))
+            .or(Some((t.x, t.y)));
+        self.cur_mon = Some(t.monitor);
     }
 
     /// The sizing border exists only while it is needed.
@@ -355,7 +500,11 @@ impl Worker {
         self.resizable = on;
     }
 
-    fn monitors(&self) -> Vec<Mon> {
+    fn refresh_monitors(&mut self) {
+        self.mons = self.query_monitors();
+    }
+
+    fn query_monitors(&self) -> Vec<Mon> {
         let primary = self
             .window
             .primary_monitor()
@@ -391,7 +540,8 @@ impl Worker {
 
     /// The window stopped moving or resizing: store what the user changed.
     fn persist_geometry(&mut self) {
-        if !self.shown.visible() {
+        // Only a window the user can drag is theirs to move.
+        if !self.shown.visible() || !self.shown.interactive {
             return;
         }
         let (Ok(pos), Ok(size)) = (self.window.outer_position(), self.window.outer_size()) else {
@@ -405,7 +555,7 @@ impl Worker {
                 let width = width.clamp(f64::from(LIVE_MIN), f64::from(LIVE_MAX)) as u32;
                 self.store(json!({ "live_width": width }));
                 self.cfg.live_width = width;
-                self.model.set_options(self.cfg.options());
+                self.model.set_options(self.options());
             }
         }
         if self
@@ -414,17 +564,11 @@ impl Worker {
         {
             return;
         }
-        let saved = place::to_saved(
-            pos.x,
-            pos.y,
-            size.width as i32,
-            size.height as i32,
-            &self.monitors(),
-        );
-        if saved.is_some() {
+        if let Some(a) = place::to_anchor(pos.x, pos.y, self.shown.origin, &self.mons) {
             self.applied = Some((pos.x, pos.y));
-            self.store_position(saved);
-            // The compact pill is dropped where wanted: move mode is over.
+            self.store(json!({ "anchor": a }));
+            self.cfg.anchor = Some(a);
+            // The card is dropped where wanted: move mode is over.
             // The live card stays until "Done", because it may still need its width.
             if !live_card {
                 self.model.set_move_mode(false);
@@ -438,11 +582,11 @@ impl Worker {
             log::warn!("overlay: cannot save: {e}");
         }
     }
+}
 
-    fn store_position(&mut self, saved: Option<Saved>) {
-        self.store(json!({ "position": saved }));
-        self.cfg.position = saved;
-    }
+/// When the cursor check runs next: only while the overlay is on screen.
+fn follow_due(visible: bool, now: Instant) -> Option<Instant> {
+    visible.then(|| now + FOLLOW_EVERY)
 }
 
 /// Test hook input: `{"type": "...", ...}` in the shape of `Event`'s JSON.
@@ -484,61 +628,192 @@ mod tests {
     fn config_defaults_and_tolerates_junk() {
         let c: Config = crate::core::settings::tolerant_from_value(
             Config::default(),
-            &json!({"enabled": true, "show_idle": "yes", "position": {"monitor": "D2", "x": 5, "y": 6}}),
+            &json!({"enabled": true, "show_idle": "yes", "style": "hal", "anchor": {"x": 12.5, "y": 80.0}}),
         );
         assert!(!c.show_idle, "wrong type keeps the default");
-        assert_eq!(
-            c.position,
-            Some(Saved {
-                monitor: "D2".into(),
-                x: 5,
-                y: 6
-            })
-        );
-        assert_eq!(Config::default().position, None);
-        assert_eq!(c.preset, Preset::Compact);
+        assert_eq!(c.style, Style::Card, "unknown style keeps the default");
+        assert_eq!(c.anchor, Some(Anchor { x: 12.5, y: 80.0 }));
+        assert_eq!(Config::default().anchor, None);
         assert_eq!(c.live_width, LIVE_DEFAULT);
-    }
-
-    #[test]
-    fn preset_and_width_come_from_settings() {
-        let c: Config = crate::core::settings::tolerant_from_value(
+        let bar: Config = crate::core::settings::tolerant_from_value(
             Config::default(),
-            &json!({"preset": "live", "live_width": 9000}),
+            &json!({"style": "bar", "live_width": 9000}),
         );
-        assert_eq!(c.preset, Preset::Live);
-        let o = c.options();
-        assert_eq!(o.live_width, LIVE_MAX, "an absurd stored width is clamped");
-        let bad: Config = crate::core::settings::tolerant_from_value(
-            Config::default(),
-            &json!({"preset": "huge"}),
-        );
+        assert_eq!(bar.style, Style::Bar);
         assert_eq!(
-            bad.preset,
-            Preset::Compact,
-            "unknown preset keeps the default"
+            Options::new(false, bar.style, true, bar.live_width).live_width,
+            LIVE_MAX,
+            "an absurd stored width is clamped"
         );
     }
 
     #[test]
-    fn position_patch_sets_and_clears() {
+    fn anchor_patch_sets_and_clears() {
         use crate::core::settings::{Settings, SettingsStore};
         let s = SettingsStore::in_memory(Settings::default());
         s.ensure_module(NAME, true);
-        let saved = Saved {
-            monitor: "D2".into(),
-            x: 1,
-            y: 2,
-        };
-        s.update(&json!({"modules": {NAME: {"position": saved}}}), |_| Ok(()))
+        let a = Anchor { x: 40.25, y: 90.0 };
+        s.update(&json!({"modules": {NAME: {"anchor": a}}}), |_| Ok(()))
             .unwrap();
-        let c: Config = s.get().module_config(NAME);
-        assert_eq!(c.position, Some(saved));
+        let (c, live) = read_config(&s);
+        assert_eq!(c.anchor, Some(a));
+        assert!(!live, "the live transcript module is off by default");
         assert!(s.get().module_enabled(NAME, false), "enabled survives");
-        s.update(&json!({"modules": {NAME: {"position": null}}}), |_| Ok(()))
+        s.update(&json!({"modules": {NAME: {"anchor": null}}}), |_| Ok(()))
             .unwrap();
-        let c: Config = s.get().module_config(NAME);
-        assert_eq!(c.position, None);
+        assert_eq!(read_config(&s).0.anchor, None);
+        s.ensure_module("live_transcript", true);
+        assert!(read_config(&s).1);
+    }
+
+    fn home() -> Vec<Mon> {
+        let mon = |name: &str, x: i32, w: i32, primary: bool| Mon {
+            name: name.into(),
+            bounds: Rect {
+                x,
+                y: 0,
+                w,
+                h: 1440,
+            },
+            work: Rect {
+                x,
+                y: 0,
+                w,
+                h: 1392,
+            },
+            scale: 1.0,
+            primary,
+        };
+        vec![mon("D1", 0, 3440, true), mon("D2", 3440, 2560, false)]
+    }
+
+    #[test]
+    fn old_config_is_migrated_once() {
+        let raw = json!({"enabled": true, "preset": "live", "show_idle": true,
+            "position": {"monitor": "D2", "x": 100, "y": 200}});
+        let patch = migration(&raw, &home()).unwrap();
+        assert_eq!(patch["position"], Value::Null, "removes the old key");
+        assert_eq!(patch["preset"], Value::Null);
+        let a: Anchor = serde_json::from_value(patch["anchor"].clone()).unwrap();
+        assert_eq!((a.x, a.y), (4.49, 15.52));
+
+        // applied to a store: the old keys are gone, the rest stays, a second run does nothing
+        use crate::core::settings::{merge_patch, Settings};
+        let mut value = serde_json::to_value(Settings::default()).unwrap();
+        value["modules"][NAME] = raw;
+        merge_patch(&mut value["modules"][NAME], &patch);
+        let after = &value["modules"][NAME];
+        assert!(after.get("position").is_none() && after.get("preset").is_none());
+        assert_eq!(after["show_idle"], true);
+        assert_eq!(after["enabled"], true);
+        assert_eq!(migration(after, &home()), None);
+    }
+
+    #[test]
+    fn migration_handles_missing_monitor_and_nothing_old() {
+        let gone = json!({"position": {"monitor": "GONE", "x": 1, "y": 2}});
+        let patch = migration(&gone, &home()).unwrap();
+        assert_eq!(patch["position"], Value::Null);
+        assert!(patch.get("anchor").is_none(), "start at the default");
+        assert_eq!(migration(&json!({"enabled": true}), &home()), None);
+        assert_eq!(migration(&Value::Null, &home()), None);
+        // an anchor already there wins over a leftover position
+        let both = json!({"anchor": {"x": 1.0, "y": 2.0},
+            "position": {"monitor": "D1", "x": 5, "y": 5}});
+        assert!(migration(&both, &home()).unwrap().get("anchor").is_none());
+        // junk in the old key does not panic
+        assert!(migration(&json!({"position": 7}), &home()).is_some());
+    }
+
+    #[test]
+    fn the_cursor_check_runs_only_while_visible() {
+        let now = Instant::now();
+        assert_eq!(follow_due(false, now), None, "hidden: no timer at all");
+        assert_eq!(follow_due(true, now), Some(now + FOLLOW_EVERY));
+    }
+
+    /// Cost of the cursor check, measured in a real Tauri event loop (no window,
+    /// no webview): process CPU cycles over 15 s with the overlay hidden (no
+    /// timer, nothing runs) and visible (one check every FOLLOW_EVERY, exactly
+    /// what `follow_tick` does). Run: cargo test follow_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "measurement: 30 s, needs a desktop session"]
+    fn follow_cost() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn QueryProcessCycleTime(process: isize, cycles: *mut u64) -> i32;
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetCursorPos(point: *mut [i32; 2]) -> i32;
+        }
+        let cycles = || {
+            let mut c = 0u64;
+            unsafe { QueryProcessCycleTime(-1, &mut c) };
+            c
+        };
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let app = tauri::Builder::default()
+                .any_thread()
+                .build(tauri::generate_context!())
+                .expect("app");
+            tx.send(app.handle().clone()).unwrap();
+            app.run(|_, _| {});
+        });
+        let app = rx.recv().unwrap();
+        std::thread::sleep(Duration::from_secs(3)); // loop settled
+        let mons: Vec<Mon> = app
+            .available_monitors()
+            .unwrap()
+            .iter()
+            .map(|m| Mon {
+                name: m.name().cloned().unwrap_or_default(),
+                bounds: Rect {
+                    x: m.position().x,
+                    y: m.position().y,
+                    w: m.size().width as i32,
+                    h: m.size().height as i32,
+                },
+                work: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 0,
+                    h: 0,
+                },
+                scale: m.scale_factor(),
+                primary: false,
+            })
+            .collect();
+        let span = Duration::from_secs(15);
+        let hidden_from = cycles();
+        std::thread::sleep(span); // hidden: the worker blocks, there is nothing to run
+        let hidden = cycles() - hidden_from;
+        let (visible_from, start) = (cycles(), Instant::now());
+        let (mut checks, mut current) = (0u32, None::<String>);
+        while start.elapsed() < span {
+            std::thread::sleep(FOLLOW_EVERY);
+            let c = app.cursor_position().unwrap();
+            let _ = place::follow((c.x, c.y), current.as_deref(), &mons);
+            current = place::monitor_at((c.x, c.y), &mons).map(|m| m.name.clone());
+            checks += 1;
+        }
+        let visible = cycles() - visible_from;
+        // For comparison: the same check with a direct GetCursorPos, no main thread involved.
+        let direct_from = cycles();
+        for _ in 0..checks {
+            std::thread::sleep(FOLLOW_EVERY);
+            let mut p = [0; 2];
+            unsafe { GetCursorPos(&mut p) };
+            let _ = place::follow((f64::from(p[0]), f64::from(p[1])), None, &mons);
+        }
+        let direct = cycles() - direct_from;
+        println!("direct  15 s: {direct} cycles (GetCursorPos on the worker thread)");
+        println!("hidden  15 s: {hidden} cycles");
+        println!(
+            "visible 15 s: {visible} cycles, {checks} checks, {} per check",
+            visible.saturating_sub(hidden) / u64::from(checks)
+        );
     }
 
     #[test]

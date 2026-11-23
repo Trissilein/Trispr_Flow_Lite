@@ -6,10 +6,13 @@
 //! nothing. Flashes wait for the pipeline to be idle: the pipeline publishes
 //! `Dropped` and `Error` while still in the old state.
 //!
-//! Two presets: `compact` (one pill) and `live` (while recording, a card with
-//! the running text from `partial` events). Without text the live preset
-//! looks like the compact one: no empty box. The card grows in whole lines
-//! and never shrinks during a take, so the window does not jump.
+//! Three styles. `card`: one pill; with the live transcript on, a card with
+//! the running text from `partial` events while recording (without text no
+//! empty box; it grows in whole lines and never shrinks during a take).
+//! `dot` and `bar`: only a meter (the old app's HAL and KITT), no capsule; the
+//! window is a fixed box so the meter can follow the level inside it without
+//! resizing the window. A grey line under the meter carries live text, a short
+//! message (dropped take, error) or the move hint.
 
 use crate::core::events::Event;
 use crate::core::pipeline::PipelineState;
@@ -24,6 +27,10 @@ const ERROR_ONE_LINE: usize = 48;
 const ERROR_DETAIL_CHARS: usize = 104;
 const ERROR_CARD_W: f64 = 360.0;
 const ERROR_MAX_LINES: usize = 2;
+/// The line under a meter: about 300 px of 11 px text.
+const NOTE_CHARS: usize = 44;
+const NOTE_W: f64 = 320.0;
+const NOTE_H: f64 = 24.0;
 
 pub const LIVE_MIN: u32 = 240;
 pub const LIVE_MAX: u32 = 640;
@@ -42,28 +49,60 @@ const CHAR: f64 = 5.6;
 const WRAP_CHAR: f64 = 5.5;
 const FIXED: f64 = 44.0;
 const GRIP: f64 = 14.0;
+/// Centre of the card's status dot: border, padding and half the dot.
+pub const CARD_DOT: (f64, f64) = (15.0, HEAD / 2.0);
+/// The drag grip (2 px, 6 px margin, 8 px gap) pushes the dot to the right.
+const GRIP_SHIFT: f64 = 16.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Preset {
+pub enum Style {
     #[default]
-    Compact,
-    Live,
+    Card,
+    Dot,
+    Bar,
 }
+
+/// The fixed box of a meter style and the range its meter moves in, logical px.
+/// The idle minimum sits in the 10 to 20 px the style asks for; the refinement
+/// pulse (rings up to 1.2 times their size, see overlay.css) fits in the box.
+struct Meter {
+    w: f64,
+    h: f64,
+    min: f64,
+    max: f64,
+}
+
+const DOT: Meter = Meter {
+    w: 72.0,
+    h: 72.0,
+    min: 14.0,
+    max: 40.0,
+};
+/// The bar is 10 px tall (CSS); `min` and `max` are its width.
+const BAR: Meter = Meter {
+    w: 176.0,
+    h: 40.0,
+    min: 20.0,
+    max: 160.0,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub show_idle: bool,
-    pub preset: Preset,
+    pub style: Style,
+    /// The live transcript module is on: the card shows its text, the meters a line of it.
+    pub live: bool,
     /// Logical px, always inside `LIVE_MIN..=LIVE_MAX`.
     pub live_width: u32,
 }
 
 impl Options {
-    pub fn new(show_idle: bool, preset: Preset, live_width: u32) -> Self {
+    pub fn new(show_idle: bool, style: Style, live: bool, live_width: u32) -> Self {
         Self {
             show_idle,
-            preset,
+            style,
+            live,
             live_width: live_width.clamp(LIVE_MIN, LIVE_MAX),
         }
     }
@@ -86,21 +125,70 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct View {
     pub kind: Kind,
+    pub style: Style,
     pub text: String,
     /// Second block under the header (live text, error detail); empty = none.
+    /// Meters: the grey line under the meter.
     pub preview: String,
     /// Lines reserved for `preview`, 0 when there is none.
     pub lines: u8,
     /// Takes mouse input (drag). Everything else is click-through.
     pub interactive: bool,
-    /// Window size in logical pixels. The pill fills the window, so there is
-    /// no transparent margin that would swallow clicks.
+    /// Window size in logical pixels. The card fills the window, so there is
+    /// no transparent margin that would swallow clicks. A meter's window is a
+    /// fixed box with transparent margin: click-through in every state but move.
     pub w: f64,
     pub h: f64,
+    /// Meters: width (bar) or diameter (dot) range in px; 0 for the card.
+    pub min: f64,
+    pub max: f64,
+    /// The point of the window that sits on the anchor, logical px: the centre
+    /// of the meter, or of the card's status dot.
+    #[serde(skip)]
+    pub origin: (f64, f64),
 }
 
 impl View {
-    fn make(kind: Kind, text: &str, preview: &str, lines: usize, live_width: u32) -> Self {
+    /// One view in any style. The card takes `preview`/`lines` as given; a
+    /// meter takes `preview` as its one grey line.
+    fn build(
+        style: Style,
+        kind: Kind,
+        text: &str,
+        preview: &str,
+        lines: usize,
+        live_width: u32,
+    ) -> Self {
+        match style {
+            Style::Card => Self::card(kind, text, preview, lines, live_width),
+            Style::Dot => Self::meter(&DOT, style, kind, text, preview),
+            Style::Bar => Self::meter(&BAR, style, kind, text, preview),
+        }
+    }
+
+    fn meter(m: &Meter, style: Style, kind: Kind, text: &str, note: &str) -> Self {
+        let has_note = !note.is_empty();
+        let (w, h) = if has_note {
+            (m.w.max(NOTE_W), m.h + NOTE_H)
+        } else {
+            (m.w, m.h)
+        };
+        Self {
+            kind,
+            style,
+            text: text.into(),
+            preview: note.into(),
+            lines: u8::from(has_note),
+            interactive: kind == Kind::Move,
+            w,
+            h,
+            min: m.min,
+            max: m.max,
+            origin: (w / 2.0, m.h / 2.0),
+        }
+    }
+
+    fn card(kind: Kind, text: &str, preview: &str, lines: usize, live_width: u32) -> Self {
         let chars = |s: &str| (s.chars().count() as f64 * CHAR).ceil();
         let card_h = HEAD + lines as f64 * LINE + CARD_PAD_BOTTOM;
         let (w, h) = match kind {
@@ -114,19 +202,25 @@ impl View {
             Kind::Error if lines > 0 => (ERROR_CARD_W, card_h),
             _ => ((FIXED + chars(text)).clamp(96.0, 440.0), HEAD),
         };
+        // The grip (drag handle) shows where the card can be dragged and moves the dot.
+        let grip = matches!(kind, Kind::Idle | Kind::Move);
         Self {
             kind,
+            style: Style::Card,
             text: text.into(),
             preview: preview.into(),
             lines: lines as u8,
-            interactive: matches!(kind, Kind::Idle | Kind::Move),
+            interactive: grip,
             w,
             h,
+            min: 0.0,
+            max: 0.0,
+            origin: (CARD_DOT.0 + if grip { GRIP_SHIFT } else { 0.0 }, CARD_DOT.1),
         }
     }
 
     fn simple(kind: Kind, text: &str) -> Self {
-        Self::make(kind, text, "", 0, LIVE_DEFAULT)
+        Self::card(kind, text, "", 0, LIVE_DEFAULT)
     }
 
     pub fn hidden() -> Self {
@@ -176,6 +270,8 @@ struct Flash {
     text: String,
     preview: String,
     lines: usize,
+    /// The whole message in one short line, for the meter styles.
+    short: String,
     duration: Duration,
     /// Set when the flash first becomes visible.
     until: Option<Instant>,
@@ -247,6 +343,7 @@ impl Model {
                     text: dropped_text(reason).into(),
                     preview: String::new(),
                     lines: 0,
+                    short: dropped_text(reason).into(),
                     duration: DROPPED_FLASH,
                     until: None,
                 });
@@ -286,12 +383,19 @@ impl Model {
     }
 
     pub fn view(&self) -> View {
-        let w = self.opts.live_width;
+        let (style, w) = (self.opts.style, self.opts.live_width);
+        let card = style == Style::Card;
+        let plain = |kind: Kind, text: &str| View::build(style, kind, text, "", 0, w);
         match self.state {
             PipelineState::Recording => {
-                let live = self.opts.preset == Preset::Live && !self.partial.trim().is_empty();
-                return if live {
-                    View::make(
+                // The text is kept even while the live transcript is off: it may still be
+                // switched off mid-take, and its "clear" event must not be lost.
+                if !self.opts.live || self.partial.trim().is_empty() {
+                    return plain(Kind::Recording, "Recording");
+                }
+                return if card {
+                    View::build(
+                        style,
                         Kind::Recording,
                         "Recording",
                         &self.partial,
@@ -299,46 +403,51 @@ impl Model {
                         w,
                     )
                 } else {
-                    View::simple(Kind::Recording, "Recording")
+                    let line = tail(&self.partial, NOTE_CHARS);
+                    View::build(style, Kind::Recording, "Recording", &line, 1, w)
                 };
             }
-            PipelineState::Transcribing => return busy_view(Kind::Transcribing),
-            PipelineState::Refining => return busy_view(Kind::Refining),
-            PipelineState::Pasting => return busy_view(self.busy),
+            PipelineState::Transcribing => return plain(Kind::Transcribing, "Transcribing"),
+            PipelineState::Refining => return plain(Kind::Refining, "Refining"),
+            PipelineState::Pasting => return plain(self.busy, busy_text(self.busy)),
             PipelineState::Idle => {}
         }
         if self.move_mode {
-            return if self.opts.preset == Preset::Live {
-                View::make(
+            return if card && self.opts.live {
+                View::build(
+                    style,
                     Kind::Move,
                     "Drag to move",
                     "Drag the right edge to change the width.",
                     2,
                     w,
                 )
+            } else if card {
+                plain(Kind::Move, "Drag to move")
             } else {
-                View::simple(Kind::Move, "Drag to move")
+                View::build(style, Kind::Move, "Drag to move", "Drag to move", 1, w)
             };
         }
         if let Some(f) = &self.flash {
-            return View::make(f.kind, &f.text, &f.preview, f.lines, w);
+            return if card {
+                View::build(style, f.kind, &f.text, &f.preview, f.lines, w)
+            } else {
+                View::build(style, f.kind, &f.text, &f.short, 1, w)
+            };
         }
         if self.opts.show_idle {
-            return View::simple(Kind::Idle, "");
+            return plain(Kind::Idle, "");
         }
         View::hidden()
     }
 }
 
-fn busy_view(kind: Kind) -> View {
-    View::simple(
-        kind,
-        if kind == Kind::Refining {
-            "Refining"
-        } else {
-            "Transcribing"
-        },
-    )
+fn busy_text(kind: Kind) -> &'static str {
+    if kind == Kind::Refining {
+        "Refining"
+    } else {
+        "Transcribing"
+    }
 }
 
 fn dropped_text(reason: &str) -> &'static str {
@@ -396,9 +505,10 @@ fn error_flash(stage: &str, message: &str) -> Flash {
     if one.chars().count() <= ERROR_ONE_LINE {
         return Flash {
             kind: Kind::Error,
-            text: one,
+            text: one.clone(),
             preview: String::new(),
             lines: 0,
+            short: one,
             duration: ERROR_FLASH,
             until: None,
         };
@@ -414,6 +524,7 @@ fn error_flash(stage: &str, message: &str) -> Flash {
         },
         preview: detail,
         lines,
+        short: cut_at(&one, NOTE_CHARS),
         duration: ERROR_FLASH,
         until: None,
     }
@@ -423,16 +534,18 @@ fn error_flash(stage: &str, message: &str) -> Flash {
 mod tests {
     use super::*;
 
-    const COMPACT: Options = Options {
-        show_idle: false,
-        preset: Preset::Compact,
-        live_width: LIVE_DEFAULT,
-    };
-    const LIVE: Options = Options {
-        show_idle: false,
-        preset: Preset::Live,
-        live_width: LIVE_DEFAULT,
-    };
+    const fn opts(style: Style, live: bool) -> Options {
+        Options {
+            show_idle: false,
+            style,
+            live,
+            live_width: LIVE_DEFAULT,
+        }
+    }
+    const COMPACT: Options = opts(Style::Card, false);
+    const LIVE: Options = opts(Style::Card, true);
+    const DOTS: Options = opts(Style::Dot, true);
+    const BARS: Options = opts(Style::Bar, true);
 
     fn state(m: &mut Model, s: PipelineState, now: Instant) {
         m.on_event(&Event::StateChanged { state: s }, now);
@@ -447,7 +560,7 @@ mod tests {
         let mut m = Model::new(COMPACT);
         assert_eq!(m.view(), View::hidden());
         assert!(!m.view().visible());
-        m.set_options(Options::new(true, Preset::Compact, LIVE_DEFAULT));
+        m.set_options(Options::new(true, Style::Card, false, LIVE_DEFAULT));
         assert_eq!(m.view().kind, Kind::Idle);
         assert!(m.view().interactive);
         assert_eq!(m.deadline(), None, "idle needs no timer");
@@ -530,7 +643,7 @@ mod tests {
     #[test]
     fn flash_falls_back_to_idle_dot() {
         let t0 = Instant::now();
-        let mut m = Model::new(Options::new(true, Preset::Compact, LIVE_DEFAULT));
+        let mut m = Model::new(Options::new(true, Style::Card, false, LIVE_DEFAULT));
         m.on_event(
             &Event::Dropped {
                 reason: "silence".into(),
@@ -565,6 +678,7 @@ mod tests {
         let f = error_flash("microphone", "no input\n device  found");
         assert_eq!(f.text, "Microphone: no input device found");
         assert_eq!((f.lines, f.preview.as_str()), (0, ""));
+        assert_eq!(f.short, f.text);
         assert_eq!(error_flash("", "plain").text, "plain");
     }
 
@@ -595,6 +709,10 @@ mod tests {
         assert_eq!(f.preview.chars().count(), ERROR_DETAIL_CHARS);
         assert!(f.preview.ends_with('…'));
         assert_eq!(f.lines, 2, "never more than two lines");
+        assert!(
+            f.short.chars().count() <= NOTE_CHARS && f.short.ends_with('…'),
+            "one line for the meters"
+        );
         let g = error_flash("", &"x".repeat(300));
         assert_eq!(g.text, "Error");
         assert_eq!(g.preview.chars().count(), ERROR_DETAIL_CHARS);
@@ -631,7 +749,7 @@ mod tests {
 
     #[test]
     fn live_move_mode_is_a_card_with_the_saved_width() {
-        let mut m = Model::new(Options::new(false, Preset::Live, 500));
+        let mut m = Model::new(Options::new(false, Style::Card, true, 500));
         m.set_move_mode(true);
         let v = m.view();
         assert_eq!(v.kind, Kind::Move);
@@ -642,7 +760,7 @@ mod tests {
     #[test]
     fn sizes_fit_the_text_and_stay_in_bounds() {
         let t0 = Instant::now();
-        let mut m = Model::new(Options::new(true, Preset::Compact, LIVE_DEFAULT));
+        let mut m = Model::new(Options::new(true, Style::Card, false, LIVE_DEFAULT));
         assert_eq!(m.view().size(), (52.0, 32.0));
         state(&mut m, PipelineState::Recording, t0);
         let rec = m.view().size().0;
@@ -654,10 +772,10 @@ mod tests {
         assert_eq!(short, 96.0, "never narrower than 96");
     }
 
-    // ---- live preset
+    // ---- card with the live transcript
 
     #[test]
-    fn compact_preset_ignores_partial_text() {
+    fn card_ignores_partial_text_while_the_live_transcript_is_off() {
         let t0 = Instant::now();
         let mut m = Model::new(COMPACT);
         state(&mut m, PipelineState::Recording, t0);
@@ -668,7 +786,25 @@ mod tests {
     }
 
     #[test]
-    fn live_preset_without_text_is_the_compact_pill() {
+    fn live_text_goes_away_with_the_module_and_with_an_empty_partial() {
+        let t0 = Instant::now();
+        for style in [Style::Card, Style::Dot] {
+            let mut m = Model::new(opts(style, true));
+            state(&mut m, PipelineState::Recording, t0);
+            partial(&mut m, "some words", t0);
+            assert_eq!(m.view().lines, 1);
+            partial(&mut m, "", t0);
+            assert_eq!(m.view().lines, 0, "the module's clear event");
+            partial(&mut m, "more words", t0);
+            m.set_options(opts(style, false));
+            assert_eq!(m.view().lines, 0, "switched off mid-take");
+            m.set_options(opts(style, true));
+            assert_eq!(m.view().preview, "more words");
+        }
+    }
+
+    #[test]
+    fn live_card_without_text_is_the_plain_pill() {
         let t0 = Instant::now();
         let mut m = Model::new(LIVE);
         state(&mut m, PipelineState::Recording, t0);
@@ -683,7 +819,7 @@ mod tests {
     }
 
     #[test]
-    fn live_preset_grows_in_lines_and_never_shrinks() {
+    fn live_card_grows_in_lines_and_never_shrinks() {
         let t0 = Instant::now();
         let mut m = Model::new(LIVE);
         state(&mut m, PipelineState::Recording, t0);
@@ -706,7 +842,7 @@ mod tests {
     }
 
     #[test]
-    fn live_preset_stops_at_three_lines_and_keeps_the_end() {
+    fn live_card_stops_at_three_lines_and_keeps_the_end() {
         let t0 = Instant::now();
         let mut m = Model::new(LIVE);
         state(&mut m, PipelineState::Recording, t0);
@@ -741,19 +877,221 @@ mod tests {
     #[test]
     fn live_width_is_clamped_and_sets_the_window() {
         let t0 = Instant::now();
-        assert_eq!(Options::new(false, Preset::Live, 10).live_width, LIVE_MIN);
-        assert_eq!(Options::new(false, Preset::Live, 5000).live_width, LIVE_MAX);
-        let mut m = Model::new(Options::new(false, Preset::Live, 480));
+        assert_eq!(
+            Options::new(false, Style::Card, true, 10).live_width,
+            LIVE_MIN
+        );
+        assert_eq!(
+            Options::new(false, Style::Card, true, 5000).live_width,
+            LIVE_MAX
+        );
+        let mut m = Model::new(Options::new(false, Style::Card, true, 480));
         state(&mut m, PipelineState::Recording, t0);
         partial(&mut m, "hi", t0);
         assert_eq!(m.view().size().0, 480.0);
         // narrower window wraps earlier
-        let mut n = Model::new(Options::new(false, Preset::Live, LIVE_MIN));
+        let mut n = Model::new(Options::new(false, Style::Card, true, LIVE_MIN));
         state(&mut n, PipelineState::Recording, t0);
         let text = "one two three four five six seven eight nine ten eleven twelve";
         partial(&mut m, text, t0);
         partial(&mut n, text, t0);
         assert!(n.view().lines > m.view().lines);
+    }
+
+    // ---- dot and bar
+
+    /// Both meter styles with the same expectations.
+    fn meters() -> [(Style, Options); 2] {
+        [(Style::Dot, DOTS), (Style::Bar, BARS)]
+    }
+
+    #[test]
+    fn meter_idle_minimum_is_ten_to_twenty_pixels() {
+        for (style, o) in meters() {
+            let mut m = Model::new(Options {
+                show_idle: true,
+                ..o
+            });
+            let v = m.view();
+            assert_eq!((v.kind, v.style), (Kind::Idle, style));
+            assert!((10.0..=20.0).contains(&v.min), "{style:?} min {}", v.min);
+            assert!(v.max > v.min * 2.0, "{style:?} has room to grow");
+            assert!(!v.interactive, "the transparent box never swallows clicks");
+            assert_eq!(m.deadline(), None);
+            m.set_options(Options {
+                show_idle: false,
+                ..o
+            });
+            assert_eq!(m.view(), View::hidden(), "off: nothing on screen");
+        }
+    }
+
+    #[test]
+    fn meter_box_holds_the_largest_meter_and_the_pulse() {
+        // rings reach 1.2 times their size: dot 54 px, bar 100 x 24 px (overlay.css)
+        let d = View::build(Style::Dot, Kind::Refining, "", "", 0, LIVE_DEFAULT);
+        assert_eq!(d.size(), (72.0, 72.0));
+        assert!(d.max <= d.w && 54.0 * 1.2 <= d.w);
+        let b = View::build(Style::Bar, Kind::Refining, "", "", 0, LIVE_DEFAULT);
+        assert_eq!(b.size(), (176.0, 40.0));
+        assert!(b.max <= b.w && 100.0 * 1.2 <= b.w && 24.0 * 1.2 <= b.h);
+    }
+
+    #[test]
+    fn meter_follows_the_pipeline_with_one_fixed_window() {
+        let t0 = Instant::now();
+        for (style, o) in meters() {
+            let mut m = Model::new(o);
+            state(&mut m, PipelineState::Recording, t0);
+            let rec = m.view();
+            assert_eq!((rec.kind, rec.style), (Kind::Recording, style));
+            assert!(!rec.interactive);
+            state(&mut m, PipelineState::Transcribing, t0);
+            assert_eq!(m.view().kind, Kind::Transcribing);
+            state(&mut m, PipelineState::Refining, t0);
+            let pulse = m.view();
+            assert_eq!(pulse.kind, Kind::Refining, "the pulse is on");
+            assert_eq!(pulse.size(), rec.size(), "no window change between states");
+            assert_eq!(pulse.lines, 0, "the pulse has no text");
+            state(&mut m, PipelineState::Pasting, t0);
+            assert_eq!(m.view().kind, Kind::Refining, "pasting keeps the look");
+            state(&mut m, PipelineState::Idle, t0);
+            assert_eq!(m.view(), View::hidden(), "the pulse is off");
+        }
+    }
+
+    #[test]
+    fn meter_is_centred_on_its_anchor_with_and_without_text() {
+        let t0 = Instant::now();
+        for (_, o) in meters() {
+            let mut m = Model::new(o);
+            state(&mut m, PipelineState::Recording, t0);
+            let plain = m.view();
+            assert_eq!(plain.origin, (plain.w / 2.0, plain.h / 2.0));
+            partial(&mut m, "hello world", t0);
+            let text = m.view();
+            assert_eq!((text.preview.as_str(), text.lines), ("hello world", 1));
+            assert_eq!(text.w, 320.0);
+            assert_eq!(text.h, plain.h + 24.0);
+            // the meter itself does not move when the line appears
+            assert_eq!(text.origin.1, plain.origin.1);
+            assert_eq!(text.origin.0, text.w / 2.0);
+        }
+    }
+
+    #[test]
+    fn meter_shows_only_the_end_of_a_long_live_text() {
+        let t0 = Instant::now();
+        let mut m = Model::new(DOTS);
+        state(&mut m, PipelineState::Recording, t0);
+        let words: Vec<String> = (0..80).map(|i| format!("word{i}")).collect();
+        partial(&mut m, &words.join(" "), t0);
+        let v = m.view();
+        assert!(v.preview.chars().count() <= NOTE_CHARS);
+        assert!(v.preview.ends_with("word79"));
+        assert_eq!(v.lines, 1, "one line, never a card");
+        // without the live transcript module there is no line
+        let mut off = Model::new(opts(Style::Dot, false));
+        state(&mut off, PipelineState::Recording, t0);
+        partial(&mut off, "hello", t0);
+        assert_eq!(off.view().lines, 0);
+        // the line belongs to the take
+        state(&mut m, PipelineState::Transcribing, t0);
+        assert_eq!(m.view().lines, 0);
+    }
+
+    #[test]
+    fn meter_shows_dropped_and_error_as_a_short_grey_line() {
+        let t0 = Instant::now();
+        for (_, o) in meters() {
+            let mut m = Model::new(o);
+            m.on_event(
+                &Event::Dropped {
+                    reason: "cancelled".into(),
+                },
+                t0,
+            );
+            let v = m.view();
+            assert_eq!(
+                (v.kind, v.preview.as_str(), v.lines),
+                (Kind::Dropped, "Cancelled", 1)
+            );
+            assert!(!v.interactive);
+            assert_eq!(m.deadline(), Some(t0 + DROPPED_FLASH), "short");
+            m.tick(t0 + DROPPED_FLASH);
+            assert_eq!(m.view(), View::hidden());
+
+            m.on_event(
+                &Event::Error {
+                    stage: "transcription".into(),
+                    message: "The speech engine is missing. Set the engine folder in the settings."
+                        .into(),
+                },
+                t0,
+            );
+            let e = m.view();
+            assert_eq!(e.kind, Kind::Error);
+            assert_eq!(e.lines, 1);
+            assert!(e.preview.starts_with("Transcription: The speech engine"));
+            assert!(e.preview.chars().count() <= NOTE_CHARS);
+            assert!(e.preview.ends_with('…'));
+            assert_eq!(m.deadline(), Some(t0 + ERROR_FLASH));
+            // and a take wipes it
+            state(&mut m, PipelineState::Recording, t0);
+            state(&mut m, PipelineState::Idle, t0);
+            assert_eq!(m.view(), View::hidden());
+        }
+    }
+
+    #[test]
+    fn meter_move_mode_is_the_only_draggable_state() {
+        for (_, o) in meters() {
+            let mut m = Model::new(Options {
+                show_idle: true,
+                ..o
+            });
+            assert!(!m.view().interactive, "idle marker is click-through");
+            m.set_move_mode(true);
+            let v = m.view();
+            assert_eq!((v.kind, v.preview.as_str()), (Kind::Move, "Drag to move"));
+            assert!(v.interactive);
+            assert_eq!(v.w, 320.0, "room for the hint and the Done button");
+        }
+    }
+
+    #[test]
+    fn anchor_point_is_the_same_across_styles_and_kinds() {
+        // The card's status dot, the dot and the bar all sit on the anchor.
+        let card = View::simple(Kind::Recording, "Recording");
+        assert_eq!(card.origin, (15.0, 16.0));
+        let idle = View::simple(Kind::Idle, "");
+        assert_eq!(idle.origin, (31.0, 16.0), "the grip pushes the dot");
+        let live = View::card(Kind::Recording, "Recording", "text", 2, 360);
+        assert_eq!(
+            live.origin, card.origin,
+            "the dot stays put when the card grows"
+        );
+        assert_eq!(
+            View::build(Style::Dot, Kind::Recording, "", "", 0, 360).origin,
+            (36.0, 36.0)
+        );
+        assert_eq!(
+            View::build(Style::Bar, Kind::Idle, "", "", 0, 360).origin,
+            (88.0, 20.0)
+        );
+    }
+
+    #[test]
+    fn style_names_in_settings() {
+        for (s, name) in [
+            (Style::Card, "card"),
+            (Style::Dot, "dot"),
+            (Style::Bar, "bar"),
+        ] {
+            assert_eq!(serde_json::to_value(s).unwrap(), name);
+            assert_eq!(serde_json::from_value::<Style>(name.into()).unwrap(), s);
+        }
+        assert!(serde_json::from_value::<Style>("hal".into()).is_err());
     }
 
     #[test]
@@ -779,9 +1117,16 @@ mod tests {
     fn serializes_for_the_frontend() {
         let v = serde_json::to_value(View::simple(Kind::Recording, "Recording")).unwrap();
         assert_eq!(v["kind"], "recording");
+        assert_eq!(v["style"], "card");
         assert_eq!(v["text"], "Recording");
         assert_eq!(v["interactive"], false);
         assert_eq!(v["lines"], 0);
         assert_eq!(v["preview"], "");
+        let d = serde_json::to_value(View::build(Style::Dot, Kind::Idle, "", "", 0, 360)).unwrap();
+        assert_eq!(
+            (d["min"].as_f64(), d["max"].as_f64()),
+            (Some(14.0), Some(40.0))
+        );
+        assert!(d.get("origin").is_none());
     }
 }
