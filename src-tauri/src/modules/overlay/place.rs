@@ -49,8 +49,8 @@ pub struct Anchor {
     pub y: f64,
 }
 
-/// Bottom centre, a little above the taskbar.
-pub const DEFAULT_ANCHOR: Anchor = Anchor { x: 50.0, y: 96.0 };
+/// Bottom centre, 90 % down: the old app's default (overlay_pos 50 / 90).
+pub const DEFAULT_ANCHOR: Anchor = Anchor { x: 50.0, y: 90.0 };
 
 impl Anchor {
     /// Inside 0..=100 and rounded to two decimals, so the settings file stays readable.
@@ -310,8 +310,8 @@ mod tests {
         let t = target(None, ORIGIN, SIZE, Some((4000.0, 5.0)), None, &mons).unwrap();
         assert_eq!(t.monitor, "D2");
         assert_eq!(point(&t, 1.0).0, 3440 + 1280);
-        // 96 % of 1392, window clamped above the bottom
-        assert_eq!(point(&t, 1.0).1, 1336);
+        // 90 % of 1392 (the old app's default)
+        assert_eq!(point(&t, 1.0).1, 1253);
     }
 
     #[test]

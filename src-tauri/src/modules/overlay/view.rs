@@ -64,8 +64,12 @@ pub enum Style {
 }
 
 /// The fixed box of a meter style and the range its meter moves in, logical px.
-/// The idle minimum sits in the 10 to 20 px the style asks for; the refinement
-/// pulse (rings up to 1.2 times their size, see overlay.css) fits in the box.
+/// Taken from the old app's defaults (state.rs: dot radius 16 to 64 = 32 to 128 px
+/// wide, KITT width 20 to 700, height 13), except the idle dot: the brief wants
+/// 10 to 20 px at rest, so it is 16 (the old page's own fallback, radius 8). The
+/// box holds the largest meter and the refinement pulse (rings up to 1.2 times
+/// their size, see overlay.css). It is click-through: the whole window ignores
+/// the mouse, however wide it is.
 struct Meter {
     w: f64,
     h: f64,
@@ -74,17 +78,17 @@ struct Meter {
 }
 
 const DOT: Meter = Meter {
-    w: 72.0,
-    h: 72.0,
-    min: 14.0,
-    max: 40.0,
+    w: 136.0,
+    h: 136.0,
+    min: 16.0,
+    max: 128.0,
 };
-/// The bar is 10 px tall (CSS); `min` and `max` are its width.
+/// The bar is 13 px tall (CSS); `min` and `max` are its width.
 const BAR: Meter = Meter {
-    w: 176.0,
+    w: 708.0,
     h: 40.0,
     min: 20.0,
-    max: 160.0,
+    max: 700.0,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -928,13 +932,17 @@ mod tests {
 
     #[test]
     fn meter_box_holds_the_largest_meter_and_the_pulse() {
-        // rings reach 1.2 times their size: dot 54 px, bar 100 x 24 px (overlay.css)
+        // rings reach 1.2 times their size: dot 56 px, bar 132 x 30 px (overlay.css)
         let d = View::build(Style::Dot, Kind::Refining, "", "", 0, LIVE_DEFAULT);
-        assert_eq!(d.size(), (72.0, 72.0));
-        assert!(d.max <= d.w && 54.0 * 1.2 <= d.w);
+        assert_eq!(d.size(), (136.0, 136.0));
+        assert!(d.max <= d.w && 56.0 * 1.2 <= d.w);
         let b = View::build(Style::Bar, Kind::Refining, "", "", 0, LIVE_DEFAULT);
-        assert_eq!(b.size(), (176.0, 40.0));
-        assert!(b.max <= b.w && 100.0 * 1.2 <= b.w && 24.0 * 1.2 <= b.h);
+        assert_eq!(b.size(), (708.0, 40.0));
+        assert!(b.max <= b.w && 132.0 * 1.2 <= b.w && 30.0 * 1.2 <= b.h);
+        assert!(
+            !b.interactive,
+            "the wide transparent box never takes a click"
+        );
     }
 
     #[test]
@@ -971,7 +979,7 @@ mod tests {
             partial(&mut m, "hello world", t0);
             let text = m.view();
             assert_eq!((text.preview.as_str(), text.lines), ("hello world", 1));
-            assert_eq!(text.w, 320.0);
+            assert_eq!(text.w, plain.w.max(320.0), "at least 320 wide for the line");
             assert_eq!(text.h, plain.h + 24.0);
             // the meter itself does not move when the line appears
             assert_eq!(text.origin.1, plain.origin.1);
@@ -1055,7 +1063,7 @@ mod tests {
             let v = m.view();
             assert_eq!((v.kind, v.preview.as_str()), (Kind::Move, "Drag to move"));
             assert!(v.interactive);
-            assert_eq!(v.w, 320.0, "room for the hint and the Done button");
+            assert!(v.w >= 320.0, "room for the hint and the Done button");
         }
     }
 
@@ -1073,11 +1081,11 @@ mod tests {
         );
         assert_eq!(
             View::build(Style::Dot, Kind::Recording, "", "", 0, 360).origin,
-            (36.0, 36.0)
+            (68.0, 68.0)
         );
         assert_eq!(
             View::build(Style::Bar, Kind::Idle, "", "", 0, 360).origin,
-            (88.0, 20.0)
+            (354.0, 20.0)
         );
     }
 
@@ -1125,7 +1133,7 @@ mod tests {
         let d = serde_json::to_value(View::build(Style::Dot, Kind::Idle, "", "", 0, 360)).unwrap();
         assert_eq!(
             (d["min"].as_f64(), d["max"].as_f64()),
-            (Some(14.0), Some(40.0))
+            (Some(16.0), Some(128.0))
         );
         assert!(d.get("origin").is_none());
     }

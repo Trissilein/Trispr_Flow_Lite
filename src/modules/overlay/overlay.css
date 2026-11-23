@@ -162,7 +162,7 @@ body {
   display: block;
 }
 
-/* Dot and bar: no capsule, no background, 50 % opaque. Rust sizes the window; the meter is
+/* Dot and bar: no capsule, no background, 50 % opaque. Sizes and rings are the old app's HAL and KITT. Rust sizes the window; the meter is
    --s px (set from the level) in the middle of .stage, the grey line sits under it. */
 .hal {
   display: flex;
@@ -191,15 +191,15 @@ body {
   cursor: grab;
 }
 .core {
-  width: var(--s, 14px);
-  height: var(--s, 14px);
+  width: var(--s, 16px);
+  height: var(--s, 16px);
   border-radius: 50%;
   background: var(--accent);
-  transition: width 80ms linear, height 80ms linear;
+  transition: width 40ms linear, height 40ms linear;
 }
 .hal[data-style="bar"] .core {
-  height: 10px;
-  border-radius: 5px;
+  height: 13px;
+  border-radius: 4px;
 }
 .hal[data-kind="transcribing"] .core {
   background: transparent;
@@ -219,24 +219,24 @@ body {
 .hal[data-kind="refining"] .stage::after {
   content: "";
   position: absolute;
-  width: 36px;
-  height: 36px;
+  width: 38px;
+  height: 38px;
   border: 2px solid var(--accent);
   border-radius: 999px;
   animation: pulse-a 1150ms ease-out infinite;
 }
 .hal[data-kind="refining"] .stage::after {
-  width: 54px;
-  height: 54px;
+  width: 56px;
+  height: 56px;
   animation-name: pulse-b;
 }
 .hal[data-style="bar"][data-kind="refining"] .stage::before {
-  width: 70px;
-  height: 16px;
+  width: 96px;
+  height: 22px;
 }
 .hal[data-style="bar"][data-kind="refining"] .stage::after {
-  width: 100px;
-  height: 24px;
+  width: 132px;
+  height: 30px;
 }
 @keyframes pulse-a {
   from { transform: scale(0.78); opacity: 0.9; }

@@ -7,7 +7,7 @@ import "./overlay.css";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getSettings, moduleCall, onAppEvent } from "../../core/ipc";
-import { levelUnit, meterSize, smooth } from "./meter";
+import { cardUnit, levelUnit, meterSize, smooth } from "./meter";
 
 /** Mirror of `view::View` in Rust. */
 interface View {
@@ -33,6 +33,8 @@ const note = byId("note");
 
 let view: View | null = null;
 let level = 0;
+/** Time of the last level event of this take; 0 = none yet. */
+let lastLevelAt = 0;
 
 /** The meter at the current level: the card's bar, or the size of the dot or bar. */
 function draw(): void {
@@ -43,13 +45,16 @@ function draw(): void {
 
 function onLevel(rms: number): void {
   if (view?.kind !== "recording") return;
-  level = smooth(level, levelUnit(rms));
+  const now = performance.now();
+  const target = view.style === "card" ? cardUnit(rms) : levelUnit(rms);
+  level = lastLevelAt ? smooth(level, target, Math.min(250, now - lastLevelAt)) : target;
+  lastLevelAt = now;
   draw();
 }
 
 function render(v: View): void {
   // The level survives a new view of the same take (text appeared), or the meter would twitch.
-  if (v.kind !== "recording" || view?.kind !== "recording") level = 0;
+  if (v.kind !== "recording" || view?.kind !== "recording") level = lastLevelAt = 0;
   view = v;
   const card = v.style === "card";
   pill.hidden = !card || v.kind === "hidden";

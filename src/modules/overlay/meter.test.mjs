@@ -1,53 +1,71 @@
 // Run: node --test src/modules/overlay/meter.test.mjs (Node 24 runs the .ts file as it is).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { levelUnit, meterSize, smooth } from "./meter.ts";
+import { cardUnit, levelUnit, meterSize, smooth } from "./meter.ts";
 
 const db = (x) => 10 ** (x / 20);
 
-test("level maps -54 dB to empty and -12 dB to full, in between rising", () => {
+test("dot and bar: the old app's curve, 2.5 x rms to the power 0.62", () => {
   assert.equal(levelUnit(0), 0, "silence");
-  assert.equal(levelUnit(db(-60)), 0, "below the floor");
-  assert.equal(levelUnit(db(-12)), 1);
+  assert.equal(levelUnit(-1), 0);
+  assert.equal(levelUnit(Number.NaN), 0, "junk is silence");
+  assert.equal(levelUnit(0.4), 1, "full at rms 0.4");
   assert.equal(levelUnit(1), 1, "clipping stays full");
-  assert.ok(Math.abs(levelUnit(db(-33)) - 0.5) < 1e-9);
+  assert.ok(Math.abs(levelUnit(0.1) - 0.25 ** 0.62) < 1e-12);
   let last = -1;
-  for (let d = -60; d <= 0; d += 3) {
-    const u = levelUnit(db(d));
-    assert.ok(u >= last, `monotonic at ${d} dB`);
+  for (let r = 0; r <= 0.5; r += 0.01) {
+    const u = levelUnit(r);
+    assert.ok(u >= last, `monotonic at ${r}`);
     last = u;
   }
-  assert.equal(levelUnit(Number.NaN), 0, "junk is silence");
 });
 
-test("speech at -25 dB lands in the upper half", () => {
-  const u = levelUnit(db(-25));
-  assert.ok(u > 0.6 && u < 0.8, String(u));
+test("normal speech moves the meter without pinning it", () => {
+  for (const rms of [0.03, 0.05, 0.1]) {
+    const u = levelUnit(rms);
+    assert.ok(u > 0.15 && u < 0.5, `rms ${rms} -> ${u}`);
+  }
+  // a bar of 20..700 px: speech gives 120 to 330 px, a loud word 450 px
+  const px = (rms) => meterSize("recording", levelUnit(rms), 20, 700);
+  assert.ok(px(0.05) > 100 && px(0.1) < 350);
+  assert.ok(px(0.2) < 600 && px(0.4) === 700);
+  assert.ok(levelUnit(0.002) < 0.1, "room noise stays small");
 });
 
-test("smoothing: attack at once, release by 0.7 per event, never below the input", () => {
-  assert.equal(smooth(0.2, 0.9), 0.9);
-  assert.ok(Math.abs(smooth(1, 0) - 0.7) < 1e-9);
-  assert.ok(Math.abs(smooth(smooth(1, 0), 0) - 0.49) < 1e-9);
-  assert.equal(smooth(0.5, 0.5), 0.5);
+test("the card's bar keeps its dB scale", () => {
+  assert.equal(cardUnit(0), 0);
+  assert.equal(cardUnit(db(-60)), 0);
+  assert.equal(cardUnit(1), 1);
+  assert.ok(Math.abs(cardUnit(db(-27)) - 0.5) < 1e-9);
+});
+
+test("smoothing: rise 69 ms, fall 147 ms, one step over dt", () => {
+  const rise = smooth(0, 1, 50);
+  const fall = 1 - smooth(1, 0, 50);
+  assert.ok(Math.abs(rise - (1 - Math.exp(-50 / 69))) < 1e-12);
+  assert.ok(Math.abs(fall - (1 - Math.exp(-50 / 147))) < 1e-12);
+  assert.ok(rise > fall, "up is faster than down");
+  assert.equal(smooth(0.3, 0.3, 50), 0.3);
+  assert.equal(smooth(0.2, 0.9, 0), 0.2, "no time, no change");
+  // two steps of 25 ms equal one of 50 ms (a different event rate does not change the feel)
+  assert.ok(Math.abs(smooth(smooth(0, 1, 25), 1, 25) - rise) < 1e-12);
   let v = 1;
-  for (let i = 0; i < 30; i++) v = smooth(v, 0);
+  for (let i = 0; i < 40; i++) v = smooth(v, 0, 50);
   assert.ok(v < 0.001, "silence ends at the minimum");
 });
 
 test("size follows the level while recording, between minimum and maximum", () => {
-  assert.equal(meterSize("recording", 0, 14, 40), 14);
-  assert.equal(meterSize("recording", 1, 14, 40), 40);
-  assert.equal(meterSize("recording", 0.5, 20, 160), 90);
-  assert.equal(meterSize("recording", 7, 14, 40), 40, "never above the maximum");
-  assert.equal(meterSize("recording", -1, 14, 40), 14, "never below the minimum");
+  assert.equal(meterSize("recording", 0, 16, 128), 16);
+  assert.equal(meterSize("recording", 1, 16, 128), 128);
+  assert.equal(meterSize("recording", 0.5, 20, 700), 360);
+  assert.equal(meterSize("recording", 7, 16, 128), 128, "never above the maximum");
+  assert.equal(meterSize("recording", -1, 16, 128), 16, "never below the minimum");
 });
 
-test("every other state sits at the minimum, except the calm transcribing ring", () => {
+test("every other state sits at the minimum, except the transcribing ring at twice that", () => {
   for (const kind of ["idle", "refining", "dropped", "error", "move", "hidden"]) {
-    assert.equal(meterSize(kind, 1, 14, 40), 14, kind + " ignores the level");
+    assert.equal(meterSize(kind, 1, 16, 128), 16, kind + " ignores the level");
   }
-  const t = meterSize("transcribing", 1, 14, 40);
-  assert.ok(t > 14 && t < 40, "between: " + t);
-  assert.equal(meterSize("transcribing", 0, 14, 40), t, "and still");
+  assert.equal(meterSize("transcribing", 1, 16, 128), 32);
+  assert.equal(meterSize("transcribing", 0, 20, 700), 40, "and still");
 });
