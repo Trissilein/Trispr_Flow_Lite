@@ -4,6 +4,7 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- Security: the graphics library `dxgi.dll` (video memory in the footer) is loaded from the Windows System32 folder only, not by bare name, so a copy placed next to the program cannot take its place.
 - Security: without a refinement runtime set or installed (and in builds without `dev-paths`) the app no longer falls back to a relative `llama-server.exe`, which the folder it was started from could have answered; it reports "Refinement runtime not found" instead. The dev defaults are optional now, as in the speech engine.
 - Security: the overlay's test hooks (`TFL_OVERLAY_TEST`) now work only in debug builds and builds with `dev-paths`, like the other developer variables; in a release for others they are off whatever the environment says.
 - Security: while the speech engine or the refinement runtime loads its model, another program could take the engine's port and answer first; the app now trusts a server only when its own child process is the one listening on that port (Windows' TCP table), and sends nothing to anything else. The updater's self-test checks the same.

@@ -11,7 +11,9 @@ use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, GetLastError};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows_sys::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
     PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE, PDH_MORE_DATA,
@@ -114,13 +116,23 @@ unsafe fn release(obj: *mut c_void) {
     f(obj);
 }
 
+/// A Windows library from System32 only: a bare name would look in the
+/// program's own folder first, where a copy planted by someone else wins.
+unsafe fn system_library(name: &str) -> *mut c_void {
+    LoadLibraryExW(
+        wide(name).as_ptr(),
+        std::ptr::null_mut(),
+        LOAD_LIBRARY_SEARCH_SYSTEM32,
+    )
+}
+
 /// Hardware graphics adapters (DXGI, software adapters left out).
 pub fn gpu_adapters() -> Vec<GpuAdapter> {
     let mut out = Vec::new();
     // SAFETY: documented DXGI entry point and vtable layout; every object
     // is released and the library freed afterwards.
     unsafe {
-        let lib = LoadLibraryW(wide("dxgi.dll").as_ptr());
+        let lib = system_library("dxgi.dll");
         if lib.is_null() {
             return out;
         }
@@ -276,5 +288,55 @@ pub fn system_stats() -> SystemStats {
         ram_app_mb: (!ram.is_empty()).then(|| (ram.iter().sum::<f64>() * 10.0).round() / 10.0),
         processes,
         ms: t.elapsed().as_millis() as u64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, LoadLibraryW};
+
+    fn path_of(lib: *mut c_void) -> String {
+        let mut buf = [0u16; 520];
+        let n = unsafe { GetModuleFileNameW(lib, buf.as_mut_ptr(), buf.len() as u32) };
+        String::from_utf16_lossy(&buf[..n as usize]).to_lowercase()
+    }
+
+    /// A decoy named like a system library sits next to the test program: a
+    /// bare-name load takes it (control), `system_library` does not.
+    #[test]
+    fn a_library_comes_from_system32_not_from_the_program_folder() {
+        let sys = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32");
+        let here = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let decoys = [here.join("sensapi.dll"), here.join("mscms.dll")];
+        for d in &decoys {
+            std::fs::copy(sys.join("version.dll"), d).unwrap();
+        }
+        let (bare, safe) = unsafe {
+            (
+                LoadLibraryW(wide("sensapi.dll").as_ptr()),
+                system_library("mscms.dll"),
+            )
+        };
+        let (bare_path, safe_path) = (path_of(bare), path_of(safe));
+        unsafe {
+            FreeLibrary(bare);
+            FreeLibrary(safe);
+        }
+        for d in &decoys {
+            let _ = std::fs::remove_file(d);
+        }
+        assert!(
+            bare_path.starts_with(&here.display().to_string().to_lowercase()),
+            "control: a bare name loads the planted copy ({bare_path})"
+        );
+        assert!(
+            safe_path.starts_with(&sys.display().to_string().to_lowercase()),
+            "{safe_path}"
+        );
     }
 }
