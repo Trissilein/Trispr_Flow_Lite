@@ -1,31 +1,46 @@
-/* History section. Rows, .text, .select, .hint, .empty come from the settings page. */
-.hs-export { gap: 8px; }
-.hs-note:empty, .hs-warn:empty { display: none; }
-.hs-warn { color: var(--danger); }
-.hs .text { width: 100%; }
-.hs .empty { padding: 16px 0 0; }
-.hs-list { margin-top: 12px; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
-.hs-item + .hs-item { border-top: 1px solid var(--border); }
-.hs-item summary { display: grid; grid-template-columns: 88px 1fr auto; align-items: center; gap: 12px; padding: 8px 12px; list-style: none; cursor: pointer; }
-.hs-item summary::-webkit-details-marker { display: none; }
-.hs-item summary:hover { background: var(--raised); }
-.hs-time { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.hs-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hs-item[open] summary { align-items: start; }
-.hs-item[open] .hs-time, .hs-item[open] .hs-text { padding-top: 4px; }
-.hs-item[open] .hs-text { overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
-.hs-acts { display: flex; gap: 4px; }
-.hs-full { padding: 0 12px 12px 112px; overflow-wrap: anywhere; user-select: text; }
-.hs-foot { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
-.hs-foot .hint { margin: 0 auto 0 0; }
-.hs-btn { padding: 4px 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text); font: inherit; cursor: pointer; }
-.hs-btn:hover:not(:disabled) { border-color: var(--hover); }
-.hs-btn:disabled { opacity: 0.6; cursor: default; }
-.hs-acts .hs-btn { border-color: transparent; background: transparent; color: var(--muted); }
-.hs-item summary:hover .hs-btn, .hs-item summary:focus-within .hs-btn { border-color: var(--border); color: var(--text); }
-.hs-item .hs-del:hover:not(:disabled), .hs-foot .hs-del:hover:not(:disabled) { border-color: var(--danger); color: var(--danger); }
-@media (max-width: 560px) {
-  .hs-item summary { grid-template-columns: 1fr auto; }
-  .hs-time { grid-column: 1 / -1; }
-  .hs-full { padding-left: 12px; }
+/* History window. Tokens and the shared classes (.card, .text, .select, .btn, .hint, .empty) come from
+   the settings stylesheet. A list on the left, the selected dictation on the right; one column when narrow. */
+body { display: flex; flex-direction: column; }
+#app.hist { flex: 1 1 0; min-height: 0; gap: 12px; padding: 12px 20px 16px; }
+.h-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.h-bar .text { flex: 1 1 240px; max-width: 420px; }
+.h-bar .hint { margin: 0 auto 0 0; }
+.h-confirm { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.h-del:hover { border-color: var(--danger); color: var(--danger); }
+.h-empty { margin: 18vh 0 0; color: var(--muted); text-align: center; }
+.h-warn { max-width: none; color: var(--danger); }
+.h-export { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 12px 16px; }
+.h-list, .h-detail, .h-export { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+.h-field { display: flex; align-items: center; gap: 8px; }
+.h-result { display: flex; flex-basis: 100%; align-items: center; gap: 12px; }
+.h-result .hint { max-width: none; margin: 0; overflow-wrap: anywhere; user-select: text; }
+.h-body { display: grid; flex: 1; grid-template-columns: minmax(300px, 2fr) 3fr; gap: 12px; min-height: 0; }
+.h-list, .h-detail { min-height: 0; overflow-y: auto; }
+.h-list { padding: 4px; }
+.h-row { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; width: 100%; padding: 8px 12px; border: 0; border-radius: 6px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.h-row:hover, .h-row[aria-selected="true"] { background: var(--raised); }
+.h-row[aria-selected="true"] { box-shadow: inset 2px 0 var(--accent); }
+.h-meta { color: var(--muted); font-variant-numeric: tabular-nums; }
+.h-snip { grid-column: 1 / -1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.h-chip { max-width: 28ch; padding: 0 8px; overflow: hidden; border: 1px solid var(--border); border-radius: 10px; color: var(--muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.h-chip[data-tone="ok"] { border-color: var(--accent); color: var(--accent); }
+.h-chip[data-tone="alert"] { border-color: var(--danger); color: var(--danger); }
+.h-more { display: block; margin: 8px auto; }
+.h-detail { display: flex; flex-direction: column; gap: 16px; padding: 16px 20px; }
+.h-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.h-acts { display: flex; gap: 8px; margin-left: auto; }
+.h-label { margin-bottom: 4px; color: var(--muted); font-size: 12px; }
+.h-text { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.h-diff { display: flex; flex-wrap: wrap; gap: 6px; }
+.h-diff span { padding: 0 8px; border-radius: 4px; background: var(--raised); font: 12px/20px var(--mono); }
+.h-diff .add { color: var(--accent); }
+.h-diff .del { color: var(--danger); }
+.h-diff .none { background: none; padding: 0; color: var(--muted); font: inherit; }
+.h-step { margin: 0; max-width: none; user-select: text; }
+mark { border-radius: 2px; background: color-mix(in srgb, var(--accent) 35%, transparent); color: inherit; }
+@media (max-width: 760px) {
+  #app.hist { padding: 12px 16px; }
+  .h-body { display: block; overflow-y: auto; }
+  .h-list { overflow: visible; }
+  .h-detail { margin: 4px 0 8px; overflow: visible; border: 0; border-top: 1px solid var(--border); border-radius: 0; background: none; }
 }
