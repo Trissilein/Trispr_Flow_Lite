@@ -6,20 +6,20 @@ use super::presets::{self, Kind, Preset};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Dev defaults of the build PC, only with the `dev-paths` feature (see
-/// Cargo.toml) and never in tests, which see what an installer build sees;
-/// without them the updater's installed paths or the user's own.
+/// Dev defaults of the build PC (runtime folder, model), only with the
+/// `dev-paths` feature (see Cargo.toml) and never in tests, which see what an
+/// installer build sees; without them the updater's installed paths or the
+/// user's own. `None`, as in the engine: nothing relative is ever started.
 #[cfg(all(feature = "dev-paths", not(test)))]
-const DEV_SERVER_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../spikes/llama/server");
-#[cfg(all(feature = "dev-paths", not(test)))]
-const DEV_MODEL: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../spikes/llama/models/Qwen3.5-4B-Q4_K_M.gguf"
-);
+const DEV: Option<(&str, &str)> = Some((
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../spikes/llama/server"),
+    concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../spikes/llama/models/Qwen3.5-4B-Q4_K_M.gguf"
+    ),
+));
 #[cfg(not(all(feature = "dev-paths", not(test))))]
-const DEV_SERVER_DIR: &str = "";
-#[cfg(not(all(feature = "dev-paths", not(test))))]
-const DEV_MODEL: &str = "";
+const DEV: Option<(&str, &str)> = None;
 
 pub const MIN_DEADLINE_MS: u64 = 500;
 pub const MAX_DEADLINE_MS: u64 = 15_000;
@@ -92,31 +92,44 @@ pub struct Paths {
 }
 
 /// Env (`TFL_REFINE_DIR`, `TFL_REFINE_MODEL`; dev builds only, `core::dev_env`) beats settings beats the dev default.
+/// Nothing set: empty paths, never the relative `llama-server.exe` (which the
+/// folder the app was started from could answer).
 pub fn resolve_paths(c: &Config) -> Paths {
-    let pick = |env: &str, setting: &Option<String>, dev: &str| -> PathBuf {
+    let pick = |env: &str, setting: &Option<String>, dev: Option<&str>| -> PathBuf {
         crate::core::dev_env(env)
             .or_else(|| setting.clone().filter(|v| !v.trim().is_empty()))
+            .or_else(|| dev.map(str::to_string))
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(dev))
+            .unwrap_or_default()
     };
+    let dir = pick("TFL_REFINE_DIR", &c.server_dir, DEV.map(|d| d.0));
     Paths {
-        exe: pick("TFL_REFINE_DIR", &c.server_dir, DEV_SERVER_DIR).join("llama-server.exe"),
-        model: pick("TFL_REFINE_MODEL", &c.model_path, DEV_MODEL),
+        exe: if dir.as_os_str().is_empty() {
+            dir
+        } else {
+            dir.join("llama-server.exe")
+        },
+        model: pick("TFL_REFINE_MODEL", &c.model_path, DEV.map(|d| d.1)),
     }
 }
 
 /// One clear sentence when something is missing.
 pub fn check_paths(p: &Paths) -> Result<(), String> {
+    // An empty path (nothing set or installed) names no place.
+    let at = |p: &PathBuf| match p.as_os_str().is_empty() {
+        true => String::new(),
+        false => format!(" at {}", p.display()),
+    };
     if !p.exe.is_file() {
         return Err(format!(
-            "Refinement runtime not found at {}. Set server_dir in the refinement settings.",
-            p.exe.display()
+            "Refinement runtime not found{}. Set server_dir in the refinement settings.",
+            at(&p.exe)
         ));
     }
     if !p.model.is_file() {
         return Err(format!(
-            "Refinement model not found at {}. Set model_path in the refinement settings.",
-            p.model.display()
+            "Refinement model not found{}. Set model_path in the refinement settings.",
+            at(&p.model)
         ));
     }
     Ok(())
@@ -214,6 +227,25 @@ mod tests {
         );
         let c: Config = bad.module_config("refinement");
         assert_eq!((c.preset.as_str(), c.presets.len()), ("summary", 0));
+    }
+
+    /// Without a setting, an installed runtime or `dev-paths` (tests see the
+    /// installer build) nothing is relative: no `llama-server.exe` that the
+    /// current folder could answer, and `check_paths` says nothing is there.
+    #[test]
+    fn nothing_set_means_empty_paths_not_a_relative_exe() {
+        if std::env::var_os("TFL_REFINE_DIR").is_some()
+            || std::env::var_os("TFL_REFINE_MODEL").is_some()
+        {
+            return;
+        }
+        let p = resolve_paths(&Config::default());
+        assert_eq!(p.exe, PathBuf::new(), "no relative llama-server.exe");
+        assert_eq!(p.model, PathBuf::new());
+        assert_eq!(
+            check_paths(&p).unwrap_err(),
+            "Refinement runtime not found. Set server_dir in the refinement settings."
+        );
     }
 
     #[test]
