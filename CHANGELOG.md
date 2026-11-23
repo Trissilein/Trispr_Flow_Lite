@@ -4,6 +4,7 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- Security: every window may now call only the commands it uses (an app permission manifest and one capability per window; `core:default` is gone). Before, the overlay, its click grid and History could call all 16 commands, for example change settings or open folders, if a page ever ran foreign script. The overlay may read settings and call its module; the grid only its module; History its list, export, remembered settings and figures; the settings window everything, as before.
 - Dependency: `cookie` 0.18.2 to 0.18.3 (RUSTSEC-2026-0594, not reachable in this app: no fork on Windows, no private cookie jar). `npm run audit` passes again, which CI's audit step needs.
 - Security: network and device paths (`\\host\share`, `\\?\`, `\\.\`, also with `//`) are refused for the engine and runtime folders, model files, "Open folder" and the History export target (a typed or remembered folder). Opening such a path made Windows connect to another machine with your credentials, and an export could have gone there. The export otherwise works as before.
 - Security: the graphics library `dxgi.dll` (video memory in the footer) is loaded from the Windows System32 folder only, not by bare name, so a copy placed next to the program cannot take its place.
