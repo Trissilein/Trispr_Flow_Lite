@@ -44,6 +44,38 @@ fn refresh_deadline(cfg: &Config) {
 
 pub struct Refinement;
 
+/// "build 12569" from `llama-server --version` (about 70 ms), cached per exe;
+/// "unknown" when it does not say.
+fn llama_build(exe: &std::path::Path) -> String {
+    static CACHE: std::sync::Mutex<Option<(std::path::PathBuf, String)>> =
+        std::sync::Mutex::new(None);
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, b)) = c.as_ref().filter(|(p, _)| p == exe) {
+        return b.clone();
+    }
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--version");
+    crate::core::platform::hide_console(&mut cmd);
+    let out = cmd.output().map(|o| {
+        let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
+        s.push_str(&String::from_utf8_lossy(&o.stderr));
+        s
+    });
+    let build = out
+        .ok()
+        .and_then(|s| {
+            let i = s.find("build ")?;
+            let n: String = s[i + 6..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            (!n.is_empty()).then(|| format!("build {n}"))
+        })
+        .unwrap_or_else(|| "unknown".into());
+    *c = Some((exe.to_path_buf(), build.clone()));
+    build
+}
+
 /// What came back from the model and what the rules made of it.
 #[derive(Debug, PartialEq)]
 enum Outcome {
@@ -145,10 +177,31 @@ impl Module for Refinement {
         let cfg = config(ctx);
         let until = Instant::now() + Duration::from_millis(cfg.deadline_ms());
         match run(ctx, &cfg, text, until)? {
-            Outcome::Skipped => Ok(text.to_string()),
+            Outcome::Skipped => Err(super::skipped("text too short or too long")),
             Outcome::Accepted(out) => Ok(out),
-            Outcome::Rejected { reason, .. } => Err(format!("result discarded: {reason}")),
+            Outcome::Rejected { reason, .. } => Err(super::rejected(reason)),
         }
+    }
+
+    /// llama.cpp build (from `llama-server --version`, once per exe) and model.
+    fn info(&self, ctx: &ModuleContext) -> Vec<(String, String)> {
+        let p = config::resolve_paths(&config(ctx));
+        let build = p.exe.is_file().then(|| llama_build(&p.exe));
+        vec![
+            (
+                "Runtime".into(),
+                build.map_or("not installed".into(), |b| format!("llama.cpp {b}")),
+            ),
+            (
+                "Model".into(),
+                self.model(ctx).unwrap_or_else(|| "none".into()),
+            ),
+        ]
+    }
+
+    fn model(&self, ctx: &ModuleContext) -> Option<String> {
+        let p = config::resolve_paths(&config(ctx)).model;
+        p.file_name().map(|n| n.to_string_lossy().into_owned())
     }
 
     fn command(&self, ctx: &ModuleContext, method: &str, args: Value) -> Result<Value, String> {

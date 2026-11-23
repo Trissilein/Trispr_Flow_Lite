@@ -330,6 +330,17 @@ pub fn foreground_window() -> Option<isize> {
     (pid != 0 && pid != std::process::id()).then_some(hwnd as isize)
 }
 
+/// Mouse cursor position in physical pixels (virtual screen). One Win32
+/// call on the calling thread; Tauri's `cursor_position` goes through the
+/// main thread and cost 13 times the CPU cycles (overlay measurement).
+#[allow(dead_code)] // module API (overlay)
+pub fn cursor_position() -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut p = POINT { x: 0, y: 0 };
+    (unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y))
+}
+
 /// The user's Documents folder (Known Folder, follows OneDrive redirection).
 pub fn documents_dir() -> Option<std::path::PathBuf> {
     use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -354,13 +365,38 @@ pub fn documents_dir() -> Option<std::path::PathBuf> {
     path
 }
 
+/// Show an existing folder in Explorer. Only folders: nothing is executed.
+pub fn open_folder(path: &std::path::Path) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    if !path.is_absolute() || !path.is_dir() {
+        return Err(format!("Folder not found: {}", path.display()));
+    }
+    let (verb, file) = (wide("open"), wide(&path.display().to_string()));
+    // SW_SHOWNORMAL; a result above 32 means success.
+    let r = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if r as usize > 32 {
+        Ok(())
+    } else {
+        Err(format!("Explorer could not open {}", path.display()))
+    }
+}
+
 // ------------------------------------------------------------------- autostart
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// The product name: the uninstaller Tauri generates deletes exactly this value.
 const RUN_VALUE: &str = "Trispr Flow Lite";
 
-fn wide(s: &str) -> Vec<u16> {
+pub(super) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 

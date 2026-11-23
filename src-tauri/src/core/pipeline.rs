@@ -9,6 +9,7 @@
 
 use crate::core::audio::{Capture, Captured};
 use crate::core::cleanup::{self, AudioInfo};
+use crate::core::dictation::{Dictation, RunningStats, StageTrace, Stats};
 use crate::core::engine::{Engine, Transcript};
 use crate::core::events::{Event, EventBus};
 use crate::core::settings::SettingsStore;
@@ -67,7 +68,8 @@ pub enum Input {
     CaptureFailed(String),
     Captured(Captured),
     Transcribed(Result<Transcript, String>),
-    Refined(String),
+    /// The text after all stages, and what each stage did.
+    Refined(String, Vec<StageTrace>),
     /// `Ok(target)`: the window the text went to, if known.
     Pasted(Result<Option<isize>, String>),
 }
@@ -110,7 +112,7 @@ impl Input {
             Input::CaptureFailed(_) => "CaptureFailed",
             Input::Captured(_) => "Captured",
             Input::Transcribed(_) => "Transcribed",
-            Input::Refined(_) => "Refined",
+            Input::Refined(..) => "Refined",
             Input::Pasted(_) => "Pasted",
         }
     }
@@ -138,6 +140,10 @@ pub trait TextStages: Send + Sync {
     }
     /// Run all stages; returns the input text when a stage fails or misses its deadline.
     fn run(&self, text: &str) -> String;
+    /// Like `run`, and says what each stage did (the dictation protocol).
+    fn run_traced(&self, text: &str) -> (String, Vec<StageTrace>) {
+        (self.run(text), Vec::new())
+    }
     /// Prompt for Whisper (vocabulary), joined from enabled modules.
     fn engine_prompt(&self) -> Option<String> {
         None
@@ -162,15 +168,14 @@ pub struct Machine {
     pub state: PipelineState,
     trigger: Trigger,
     pressed_at: u64,
-    held_ms: u64,
     peak_rms: f32,
     voiced_ms: u64,
-    raw: String,
-    language: Option<String>,
-    started_unix_ms: u64,
     id: u64,
     pasted_chars: usize,
     stage: StageKind,
+    /// The protocol of the running take, sent as `dictation_done` at its end.
+    take: Dictation,
+    stats: RunningStats,
 }
 
 impl Default for Machine {
@@ -179,15 +184,13 @@ impl Default for Machine {
             state: PipelineState::Idle,
             trigger: Trigger::Ptt,
             pressed_at: 0,
-            held_ms: 0,
             peak_rms: 0.0,
             voiced_ms: 0,
-            raw: String::new(),
-            language: None,
-            started_unix_ms: 0,
             id: 0,
             pasted_chars: 0,
             stage: StageKind::None,
+            take: Dictation::default(),
+            stats: RunningStats::default(),
         }
     }
 }
@@ -198,12 +201,30 @@ impl Machine {
         out.push(Action::Publish(Event::StateChanged { state }));
     }
 
+    /// End of every take: the protocol, then idle.
+    fn finish(&mut self, outcome: &'static str, reason: Option<String>, out: &mut Vec<Action>) {
+        let mut d = std::mem::take(&mut self.take);
+        d.outcome = outcome;
+        d.reason = reason;
+        d.stats = self.stats.add(&d);
+        out.push(Action::Publish(Event::DictationDone(Box::new(d))));
+        self.go(PipelineState::Idle, out);
+    }
+
+    fn drop_take(&mut self, reason: &str, out: &mut Vec<Action>) {
+        out.push(Action::Publish(Event::Dropped {
+            reason: reason.into(),
+        }));
+        self.finish("dropped", Some(reason.into()), out);
+    }
+
     fn fail(&mut self, stage: &str, message: String, out: &mut Vec<Action>) {
+        let reason = format!("{stage}: {message}");
         out.push(Action::Publish(Event::Error {
             stage: stage.into(),
             message,
         }));
-        self.go(PipelineState::Idle, out);
+        self.finish("failed", Some(reason), out);
     }
 
     /// `stages` is read when a take starts and holds for that dictation.
@@ -239,7 +260,7 @@ impl Machine {
                 out.push(Action::Publish(Event::Dropped {
                     reason: "cancelled".into(),
                 }));
-                self.go(S::Idle, &mut out);
+                self.finish("cancelled", None, &mut out);
             }
             (S::Recording | S::Transcribing, Input::CaptureFailed(msg)) => {
                 self.fail("microphone", msg, &mut out)
@@ -258,33 +279,43 @@ impl Machine {
                 // detector's, so short-take rules use the voiced time.
                 let held_ms = match self.trigger {
                     T::External => self.voiced_ms,
-                    _ => self.held_ms,
+                    _ => self.take.take_ms,
                 };
                 let info = AudioInfo {
                     held_ms,
                     peak_rms: self.peak_rms,
                 };
-                self.language = t.language;
+                self.take.language = t.language;
+                self.take.transcribe_ms = Some(t.ms);
+                self.take.whisper_model = t.model;
+                self.take.raw = Some(t.text);
+                self.take.cleaned = Some(text.clone());
                 if let Some(reason) = cleanup::drop_reason(&text, info) {
-                    out.push(Action::Publish(Event::Dropped {
-                        reason: reason.into(),
-                    }));
-                    self.go(S::Idle, &mut out);
+                    self.drop_take(reason, &mut out);
                 } else if self.stage != StageKind::None {
-                    self.raw = t.text;
                     if self.stage == StageKind::Visible {
                         self.go(S::Refining, &mut out);
                     }
                     out.push(Action::Refine(text));
                 } else {
-                    self.deliver(t.text, text, &mut out);
+                    self.deliver(text, &mut out);
                 }
             }
-            (S::Refining, Input::Refined(text)) | (S::Transcribing, Input::Refined(text))
+            (S::Refining, Input::Refined(text, traces))
+            | (S::Transcribing, Input::Refined(text, traces))
                 if self.stage != StageKind::None =>
             {
-                let raw = std::mem::take(&mut self.raw);
-                self.deliver(raw, text, &mut out);
+                // Refinement time: stages that ran and take noticeable time.
+                let ran: Vec<f64> = traces
+                    .iter()
+                    .filter(|t| !t.silent && t.outcome != "skipped")
+                    .map(|t| t.ms)
+                    .collect();
+                if !ran.is_empty() {
+                    self.take.refine_ms = Some(ran.iter().sum::<f64>().round() as u64);
+                }
+                self.take.stages = traces;
+                self.deliver(text, &mut out);
             }
             (S::Pasting, Input::Pasted(Ok(target))) => {
                 out.push(Action::Publish(Event::Pasted {
@@ -292,7 +323,7 @@ impl Machine {
                     id: self.id,
                     target,
                 }));
-                self.go(S::Idle, &mut out)
+                self.finish("pasted", None, &mut out)
             }
             (S::Pasting, Input::Pasted(Err(msg))) => self.fail("paste", msg, &mut out),
             // Only the variant name: inputs carry dictated text and audio.
@@ -305,37 +336,38 @@ impl Machine {
         self.trigger = trigger;
         self.pressed_at = at_ms;
         self.stage = stage;
-        self.started_unix_ms = unix_ms();
-        self.language = None;
+        self.take = Dictation {
+            at_ms: unix_ms(),
+            ..Dictation::default()
+        };
         // State first: the level meter started by StartCapture runs while Recording.
         self.go(PipelineState::Recording, out);
         out.push(Action::StartCapture);
     }
 
     fn end(&mut self, at_ms: u64, out: &mut Vec<Action>) {
-        self.held_ms = at_ms.saturating_sub(self.pressed_at);
-        if self.held_ms < MIN_HOLD_MS {
+        self.take.take_ms = at_ms.saturating_sub(self.pressed_at);
+        if self.take.take_ms < MIN_HOLD_MS {
             out.push(Action::CancelCapture);
-            out.push(Action::Publish(Event::Dropped {
-                reason: "too_short".into(),
-            }));
-            self.go(PipelineState::Idle, out);
+            self.drop_take("too_short", out);
         } else {
             out.push(Action::FinishCapture);
             self.go(PipelineState::Transcribing, out);
         }
     }
 
-    fn deliver(&mut self, raw: String, text: String, out: &mut Vec<Action>) {
+    fn deliver(&mut self, text: String, out: &mut Vec<Action>) {
         self.pasted_chars = text.chars().count();
         self.id += 1;
+        self.take.id = Some(self.id);
+        self.take.text = Some(text.clone());
         out.push(Action::Publish(Event::TextReady {
-            raw,
+            raw: self.take.raw.clone().unwrap_or_default(),
             text: text.clone(),
             id: self.id,
-            duration_ms: self.held_ms,
-            language: self.language.clone(),
-            at_ms: self.started_unix_ms,
+            duration_ms: self.take.take_ms,
+            language: self.take.language.clone(),
+            at_ms: self.take.at_ms,
         }));
         self.go(PipelineState::Pasting, out);
         out.push(Action::Paste(text));
@@ -346,6 +378,8 @@ impl Machine {
 pub struct Pipeline {
     tx: Mutex<Sender<Input>>,
     state: Arc<Mutex<PipelineState>>,
+    /// Figures of the last `dictation_done`, for `get_status`.
+    stats: Arc<Mutex<Stats>>,
     epoch: Instant,
 }
 
@@ -362,9 +396,11 @@ impl Pipeline {
     pub fn spawn(deps: Deps) -> Arc<Self> {
         let (tx, rx) = channel::<Input>();
         let state = Arc::new(Mutex::new(PipelineState::Idle));
+        let stats = Arc::new(Mutex::new(Stats::default()));
         let pipeline = Arc::new(Self {
             tx: Mutex::new(tx.clone()),
             state: state.clone(),
+            stats: stats.clone(),
             epoch: Instant::now(),
         });
         let epoch = pipeline.epoch;
@@ -379,6 +415,9 @@ impl Pipeline {
                         _ => StageKind::None,
                     };
                     for action in machine.on(input, with_stage) {
+                        if let Action::Publish(Event::DictationDone(d)) = &action {
+                            *stats.lock().unwrap_or_else(|e| e.into_inner()) = d.stats.clone();
+                        }
                         execute(action, &deps, &tx, &state, epoch);
                     }
                 }
@@ -403,6 +442,11 @@ impl Pipeline {
 
     pub fn state(&self) -> PipelineState {
         *self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Counters and running averages of this app run.
+    pub fn stats(&self) -> Stats {
+        self.stats.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// For modules (VAD): start a take as if the toggle key was pressed.
@@ -529,10 +573,11 @@ fn execute(
         Action::Refine(text) => {
             let (stages, tx2, raw) = (d.stages.clone(), tx.clone(), text.clone());
             let f = move || {
-                let _ = tx2.send(Input::Refined(stages.run(&text)));
+                let (text, traces) = stages.run_traced(&text);
+                let _ = tx2.send(Input::Refined(text, traces));
             };
             // Without a thread the text goes out unrefined.
-            worker("refine", tx, f, Input::Refined(raw));
+            worker("refine", tx, f, Input::Refined(raw, Vec::new()));
         }
         Action::Paste(text) => {
             let (tx2, paste) = (tx.clone(), d.paste.clone());
@@ -574,6 +619,8 @@ mod tests {
         Transcript {
             text: text.into(),
             language: Some("english".into()),
+            ms: 120,
+            model: Some("ggml-test.bin".into()),
         }
     }
 
@@ -656,7 +703,7 @@ mod tests {
         let mut a = ptt_run(&mut m, true, JFK);
         assert_eq!(m.state, S::Refining);
         assert!(a.contains(&Action::Refine(JFK.trim().into())));
-        a.extend(m.on(Input::Refined("Refined.".into()), true));
+        a.extend(m.on(Input::Refined("Refined.".into(), vec![]), true));
         assert!(a.contains(&Action::Paste("Refined.".into())));
         let (raw, text, ..) = ready(&a).unwrap();
         assert_eq!((raw.as_str(), text.as_str()), (JFK, "Refined."));
@@ -890,7 +937,7 @@ mod tests {
         a.extend(m.on(Input::Transcribed(Ok(tr(JFK))), StageKind::None));
         assert!(a.contains(&Action::Refine(JFK.trim().into())));
         assert_eq!(m.state, S::Transcribing);
-        a.extend(m.on(Input::Refined("Fixed.".into()), StageKind::None));
+        a.extend(m.on(Input::Refined("Fixed.".into(), vec![]), StageKind::None));
         assert!(a.contains(&Action::Paste("Fixed.".into())));
         a.extend(m.on(Input::Pasted(Ok(Some(42))), StageKind::None));
         assert_eq!(
@@ -910,7 +957,7 @@ mod tests {
         let mut m = Machine::default();
         m.on(Input::PttDown { at_ms: 0 }, false);
         m.on(Input::PttUp { at_ms: 2000 }, false);
-        assert!(m.on(Input::Refined("x".into()), false).is_empty());
+        assert!(m.on(Input::Refined("x".into(), vec![]), false).is_empty());
         assert_eq!(m.state, S::Transcribing);
     }
 
@@ -969,13 +1016,198 @@ mod tests {
         )));
     }
 
+    /// The `dictation_done` of a list of actions; it must be the last
+    /// event before `state_changed(idle)`.
+    fn done(actions: &[Action]) -> Dictation {
+        let events: Vec<&Event> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Publish(e) => Some(e),
+                _ => None,
+            })
+            .collect();
+        let n = events.len();
+        assert!(n >= 2);
+        assert_eq!(
+            events[n - 1],
+            &Event::StateChanged { state: S::Idle },
+            "idle comes last"
+        );
+        match events[n - 2] {
+            Event::DictationDone(d) => (**d).clone(),
+            e => panic!("no dictation_done before idle: {e:?}"),
+        }
+    }
+
+    fn trace(
+        module: &'static str,
+        outcome: &'static str,
+        reason: Option<&str>,
+        ms: f64,
+    ) -> StageTrace {
+        StageTrace {
+            module,
+            outcome,
+            reason: reason.map(str::to_string),
+            ms,
+            model: (module == "refinement").then(|| "Qwen.gguf".into()),
+            silent: module == "vocab",
+        }
+    }
+
+    /// A refined dictation with the given stage results, to its paste.
+    fn refined_run(final_text: &str, traces: Vec<StageTrace>) -> Dictation {
+        let mut m = Machine::default();
+        let mut a = ptt_run(&mut m, true, " hallo welt das ist ein test");
+        a.extend(m.on(Input::Refined(final_text.into(), traces), true));
+        a.extend(m.on(Input::Pasted(Ok(None)), true));
+        done(&a)
+    }
+
+    #[test]
+    fn protocol_unchanged_text() {
+        let d = refined_run(
+            "Hallo welt das ist ein test",
+            vec![trace("refinement", "unchanged", None, 310.4)],
+        );
+        assert_eq!(d.outcome, "pasted");
+        assert_eq!(d.id, Some(1));
+        assert_eq!(d.raw.as_deref(), Some(" hallo welt das ist ein test"));
+        assert_eq!(d.cleaned.as_deref(), Some("Hallo welt das ist ein test"));
+        assert_eq!(d.text, d.cleaned);
+        assert_eq!(d.take_ms, 2000);
+        assert_eq!(d.transcribe_ms, Some(120));
+        assert_eq!(d.refine_ms, Some(310));
+        assert_eq!(d.whisper_model.as_deref(), Some("ggml-test.bin"));
+        assert_eq!(d.language.as_deref(), Some("english"));
+        assert_eq!(d.stages[0].model.as_deref(), Some("Qwen.gguf"));
+        assert!(d.at_ms > 0);
+        assert_eq!((d.stats.dictations, d.stats.pasted), (1, 1));
+        assert_eq!(d.stats.avg_refine_ms, Some(310));
+    }
+
+    #[test]
+    fn protocol_changed_text() {
+        let d = refined_run(
+            "Hallo Welt, das ist ein Test.",
+            vec![
+                trace("vocab", "unchanged", None, 0.2),
+                trace("refinement", "changed", None, 480.0),
+            ],
+        );
+        assert_eq!(d.text.as_deref(), Some("Hallo Welt, das ist ein Test."));
+        assert_ne!(d.text, d.cleaned);
+        assert_eq!(
+            d.stages.iter().map(|t| t.outcome).collect::<Vec<_>>(),
+            vec!["unchanged", "changed"]
+        );
+        assert_eq!(
+            d.refine_ms,
+            Some(480),
+            "the quick vocabulary stage does not count"
+        );
+    }
+
+    #[test]
+    fn protocol_guard_rejected_and_timeout_keep_the_cleaned_text() {
+        let d = refined_run(
+            "Hallo welt das ist ein test",
+            vec![trace("refinement", "rejected", Some("translated"), 520.0)],
+        );
+        assert_eq!(d.outcome, "pasted");
+        assert_eq!(d.text, d.cleaned);
+        assert_eq!(d.stages[0].reason.as_deref(), Some("translated"));
+        let d = refined_run(
+            "Hallo welt das ist ein test",
+            vec![trace("refinement", "timeout", None, 2500.0)],
+        );
+        assert_eq!(d.stages[0].outcome, "timeout");
+        assert_eq!(d.refine_ms, Some(2500), "the wait counts");
+        let d = refined_run(
+            "Hallo welt das ist ein test",
+            vec![trace("refinement", "skipped", Some("text too short"), 0.0)],
+        );
+        assert_eq!(d.refine_ms, None, "nothing ran");
+    }
+
+    #[test]
+    fn protocol_cancel_by_esc() {
+        let mut m = Machine::default();
+        let mut a = m.on(Input::PttDown { at_ms: 0 }, true);
+        a.extend(m.on(Input::Cancel, true));
+        let d = done(&a);
+        assert_eq!((d.outcome, d.reason.as_deref()), ("cancelled", None));
+        assert_eq!(
+            (d.id, d.raw.as_deref(), d.transcribe_ms),
+            (None, None, None)
+        );
+        assert_eq!(d.stats.cancelled, 1);
+    }
+
+    #[test]
+    fn protocol_dropped_as_silence_keeps_what_whisper_said() {
+        let mut m = Machine::default();
+        let mut a = m.on(Input::PttDown { at_ms: 0 }, false);
+        a.extend(m.on(Input::PttUp { at_ms: 3000 }, false));
+        a.extend(m.on(
+            Input::Captured(Captured {
+                samples: vec![0.0; 10],
+                peak_rms: 0.0,
+                voiced_ms: 0,
+            }),
+            false,
+        ));
+        a.extend(m.on(Input::Transcribed(Ok(tr(" Ja."))), false));
+        let d = done(&a);
+        assert_eq!(
+            (d.outcome, d.reason.as_deref()),
+            ("dropped", Some("silence"))
+        );
+        assert_eq!(d.raw.as_deref(), Some(" Ja."));
+        assert_eq!((d.id, d.text.as_deref()), (None, None));
+        assert_eq!(d.transcribe_ms, Some(120));
+        // Too short: nothing transcribed.
+        let mut m = Machine::default();
+        let mut a = m.on(Input::PttDown { at_ms: 0 }, false);
+        a.extend(m.on(Input::PttUp { at_ms: 100 }, false));
+        let d = done(&a);
+        assert_eq!(
+            (d.outcome, d.reason.as_deref()),
+            ("dropped", Some("too_short"))
+        );
+    }
+
+    #[test]
+    fn protocol_failure_names_the_stage_and_counts() {
+        let mut m = Machine::default();
+        m.on(Input::PttDown { at_ms: 0 }, false);
+        m.on(Input::PttUp { at_ms: 1000 }, false);
+        m.on(Input::Captured(loud(1)), false);
+        let d = done(&m.on(Input::Transcribed(Err("no engine".into())), false));
+        assert_eq!(d.outcome, "failed");
+        assert_eq!(d.reason.as_deref(), Some("transcription: no engine"));
+        // Next take: counters go on, the take fields start empty.
+        let mut a = ptt_run(&mut m, false, JFK);
+        a.extend(m.on(Input::Pasted(Ok(None)), false));
+        let d = done(&a);
+        assert_eq!(
+            (d.stats.dictations, d.stats.failed, d.stats.pasted),
+            (2, 1, 1)
+        );
+        assert_eq!(d.reason, None);
+        let v = serde_json::to_value(Event::DictationDone(Box::new(d))).unwrap();
+        assert_eq!(v["type"], "dictation_done");
+        assert_eq!(v["outcome"], "pasted");
+        assert_eq!(v["stats"]["avg_transcribe_ms"], 120);
+    }
+
     #[test]
     fn many_dictations_in_a_row() {
         let mut m = Machine::default();
         for i in 0..50 {
             ptt_run(&mut m, i % 2 == 0, JFK);
             if i % 2 == 0 {
-                m.on(Input::Refined("x y z".into()), true);
+                m.on(Input::Refined("x y z".into(), vec![]), true);
             }
             m.on(Input::Pasted(Ok(None)), false);
             assert_eq!(m.state, S::Idle, "round {i}");

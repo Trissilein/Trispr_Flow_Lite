@@ -2,13 +2,14 @@
 //! tray with no window. Commands are listed in docs/ARCHITECTURE.md.
 
 use crate::core::audio::{self, AudioConfig, Capture, MicInfo};
-use crate::core::engine::Engine;
+use crate::core::dictation::Stats;
+use crate::core::engine::{Engine, EngineInfo};
 use crate::core::events::{Event, EventBus, FRONTEND_EVENT};
 use crate::core::hotkey::{self, FieldError, HotkeyEvent, PluginHost};
 use crate::core::pipeline::{Deps, Input, Pipeline, PipelineState};
 use crate::core::settings::{Settings, SettingsStore};
-use crate::core::{data_dir, logging, paste, CoreHandles};
-use crate::modules::{self, ModuleContext, ModuleInfo, Registry, TrayItem};
+use crate::core::{data_dir, logging, paste, platform, window, CoreHandles};
+use crate::modules::{self, ModuleContext, ModuleInfo, ModuleTech, Registry, TrayItem};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -17,10 +18,7 @@ use std::sync::{Arc, Mutex};
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, State, WebviewUrl,
-    WebviewWindowBuilder, WindowEvent,
-};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 
 pub struct Core {
     settings: Arc<SettingsStore>,
@@ -56,6 +54,8 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        // Folder and file pickers; capability `dialog.json` allows only `open`.
+        .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             setup(app.handle(), data_dir.clone())?;
             Ok(())
@@ -72,7 +72,11 @@ pub fn run() {
             pause_hotkeys,
             resume_hotkeys,
             mic_test_start,
-            mic_test_stop
+            mic_test_stop,
+            system_stats,
+            engine_info,
+            open_path,
+            open_module_window
         ])
         .build(tauri::generate_context!())
         .expect("cannot build the app");
@@ -245,8 +249,8 @@ fn tray_image(state: PipelineState) -> Image<'static> {
 /// Module tray entries with the module each belongs to.
 type TrayEntries = Vec<(&'static str, TrayItem)>;
 
-/// Core entries, then the entries enabled modules add, then Settings and Quit.
-/// Module entry ids are `module:<index>`; `items` keeps what they call.
+/// Status, Settings, module windows (`window:<module>`), the entries enabled
+/// modules add (`module:<index>`; `items` keeps what they call), Quit.
 fn build_menu(
     app: &AppHandle,
     status: &MenuItem<tauri::Wry>,
@@ -255,6 +259,17 @@ fn build_menu(
     let menu = Menu::new(app)?;
     menu.append(status)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        "settings",
+        "Settings",
+        true,
+        None::<&str>,
+    )?)?;
+    for (module, spec) in registry.windows() {
+        let id = format!("window:{module}");
+        menu.append(&MenuItem::with_id(app, id, spec.title, true, None::<&str>)?)?;
+    }
     let items = registry.tray_items();
     for (i, (_, item)) in items.iter().enumerate() {
         let id = format!("module:{i}");
@@ -276,16 +291,7 @@ fn build_menu(
             )?)?,
         }
     }
-    if !items.is_empty() {
-        menu.append(&PredefinedMenuItem::separator(app)?)?;
-    }
-    menu.append(&MenuItem::with_id(
-        app,
-        "settings",
-        "Settings",
-        true,
-        None::<&str>,
-    )?)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
     menu.append(&MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?)?;
     Ok((menu, items))
 }
@@ -311,6 +317,13 @@ fn setup_tray(
         .on_menu_event(move |app, e| match e.id().as_ref() {
             "settings" => open_settings_window(app),
             "quit" => app.exit(0),
+            id if id.starts_with("window:") => {
+                let (app, module) = (app.clone(), id["window:".len()..].to_string());
+                // Not on the main thread: window creation waits for it.
+                let _ = std::thread::Builder::new()
+                    .name("tray-window".into())
+                    .spawn(move || open_module(&app, &module));
+            }
             id => {
                 let picked = id
                     .strip_prefix("module:")
@@ -393,70 +406,17 @@ fn setup_tray(
     Ok(())
 }
 
-/// `TFL_WINDOW_POS=x,y`: place the window there, unfocused (agent tests).
-fn test_position() -> Option<(i32, i32)> {
-    let v = std::env::var("TFL_WINDOW_POS").ok()?;
-    let (x, y) = v.split_once(',')?;
-    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
-}
-
-/// Centre of the monitor under the mouse pointer, for a window of `size`.
-fn centered_on_pointer(
-    app: &AppHandle,
-    size: tauri::PhysicalSize<u32>,
-) -> Option<PhysicalPosition<i32>> {
-    let cursor = app.cursor_position().ok()?;
-    let monitor = app
-        .monitor_from_point(cursor.x, cursor.y)
-        .ok()
-        .flatten()
-        .or_else(|| app.primary_monitor().ok().flatten())?;
-    let (pos, area) = (monitor.position(), monitor.size());
-    Some(PhysicalPosition::new(
-        pos.x + (area.width as i32 - size.width as i32) / 2,
-        pos.y + (area.height as i32 - size.height as i32) / 2,
-    ))
-}
-
 pub fn open_settings_window(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("settings") {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
-        return;
-    }
-    let test = test_position();
-    // Destroyed on close (default), so its memory returns (M6).
-    let mut builder = WebviewWindowBuilder::new(
+    let Some(w) = window::open(
         app,
         "settings",
-        WebviewUrl::App("settings/index.html".into()),
-    )
-    .title("Trispr Flow Lite")
-    .inner_size(720.0, 680.0)
-    .min_inner_size(480.0, 400.0);
-    builder = match test {
-        Some((x, y)) => builder.position(x as f64, y as f64).focused(false),
-        None => builder.visible(false),
+        "settings/index.html",
+        "Trispr Flow Lite",
+        (880.0, 640.0),
+        (720.0, 480.0),
+    ) else {
+        return;
     };
-    let w = match builder.build() {
-        Ok(w) => w,
-        Err(e) => {
-            log::error!("settings window: {e}");
-            return;
-        }
-    };
-    if test.is_none() {
-        if let Some(p) = w
-            .outer_size()
-            .ok()
-            .and_then(|size| centered_on_pointer(app, size))
-        {
-            let _ = w.set_position(p);
-        }
-        let _ = w.show();
-        let _ = w.set_focus();
-    }
     // Hotkeys paused for recording a new combination come back on close.
     let handle = app.clone();
     w.on_window_event(move |e| {
@@ -467,6 +427,25 @@ pub fn open_settings_window(app: &AppHandle) {
             }
         }
     });
+}
+
+/// The window of an enabled module (`Module::window`).
+fn open_module(app: &AppHandle, module: &str) -> bool {
+    let Some(core) = app.try_state::<Arc<Core>>() else {
+        return false;
+    };
+    let Some((_, spec)) = core
+        .registry
+        .windows()
+        .into_iter()
+        .find(|(name, _)| *name == module)
+    else {
+        return false;
+    };
+    let (label, url) = window::module_window(module);
+    let size = (spec.width, spec.height);
+    window::open(app, &label, &url, spec.title, size, (480.0, 400.0));
+    true
 }
 
 fn resume(app: &AppHandle, core: &Arc<Core>) {
@@ -493,6 +472,15 @@ struct Status {
     modules: Vec<ModuleInfo>,
     microphone: MicInfo,
     hotkeys_paused: bool,
+    /// Counters and running averages of this run (also in `dictation_done`).
+    stats: Stats,
+}
+
+#[derive(Serialize)]
+struct EngineReport {
+    whisper: EngineInfo,
+    /// Technical facts of enabled modules (`Module::info`).
+    modules: Vec<ModuleTech>,
 }
 
 #[derive(Serialize)]
@@ -569,6 +557,40 @@ fn get_status(core: State<'_, Arc<Core>>) -> Status {
         modules: core.registry.infos(),
         microphone: core.capture.mic_info(),
         hotkeys_paused: core.hotkeys_paused.load(Ordering::Acquire),
+        stats: core.pipeline.stats(),
+    }
+}
+
+/// Video memory and RAM, read now. Only on request: nothing here repeats.
+#[tauri::command]
+async fn system_stats() -> platform::SystemStats {
+    platform::system_stats()
+}
+
+/// Speech engine and module technology (versions, backend, models).
+#[tauri::command]
+async fn engine_info(core: State<'_, Arc<Core>>) -> Result<EngineReport, String> {
+    Ok(EngineReport {
+        whisper: core.engine.info(&core.settings.get()),
+        modules: core.registry.tech_info(),
+    })
+}
+
+/// Show an existing folder in Explorer; files are never opened or run.
+#[tauri::command]
+async fn open_path(path: String) -> Result<(), String> {
+    platform::open_folder(std::path::Path::new(&path))
+}
+
+/// Open (or focus) the window of an enabled module.
+#[tauri::command]
+async fn open_module_window(app: AppHandle, module: String) -> Result<(), String> {
+    if open_module(&app, &module) {
+        Ok(())
+    } else {
+        Err(format!(
+            "module '{module}' has no window or is switched off"
+        ))
     }
 }
 

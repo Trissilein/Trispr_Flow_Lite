@@ -6,6 +6,76 @@
 mod windows;
 #[cfg(windows)]
 pub use self::windows::*;
+#[cfg(windows)]
+mod stats;
+#[cfg(windows)]
+pub use self::stats::system_stats;
+
+use serde::Serialize;
+
+/// `system_stats`: video memory of the main GPU, this app's share of it,
+/// and the private working set of this app and every process it started.
+/// `None` where the system did not say.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct SystemStats {
+    /// The hardware adapter with the most dedicated memory.
+    pub gpu: Option<String>,
+    pub vram_total_mb: Option<u64>,
+    /// Used on that GPU by all programs.
+    pub vram_used_mb: Option<u64>,
+    /// Used on that GPU by this app and its child processes.
+    pub vram_app_mb: u64,
+    /// Private working set of this app and its child processes.
+    pub ram_app_mb: Option<f64>,
+    pub processes: Vec<ProcessStats>,
+    /// How long the reading took.
+    pub ms: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ProcessStats {
+    pub pid: u32,
+    pub name: String,
+    pub ram_mb: Option<f64>,
+    pub vram_mb: u64,
+}
+
+/// `root` and every process below it, from (pid, parent) pairs. A reused
+/// parent pid cannot loop.
+pub fn descendants(root: u32, pairs: &[(u32, u32)]) -> Vec<u32> {
+    let mut out = vec![root];
+    let mut i = 0;
+    while i < out.len() {
+        let parent = out[i];
+        for &(pid, pp) in pairs {
+            if pp == parent && pid != parent && !out.contains(&pid) {
+                out.push(pid);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The adapter part of a GPU counter instance name, lower case.
+pub fn gpu_luid(high: u32, low: u32) -> String {
+    format!("luid_0x{high:08x}_0x{low:08x}")
+}
+
+/// The pid in a "GPU Process Memory" instance (`pid_1234_luid_..._phys_0`).
+pub fn pdh_pid(instance: &str) -> Option<u32> {
+    instance
+        .strip_prefix("pid_")?
+        .split('_')
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Bytes of working-set entries without the shared bit (bit 8), 4 KB pages.
+pub fn private_bytes(entries: &[usize]) -> u64 {
+    entries.iter().filter(|e| *e & (1 << 8) == 0).count() as u64 * 4096
+}
 
 /// Copy of the clipboard. `complete` is false when a format could not be
 /// copied; such a snapshot must never be restored (restore empties first).
@@ -100,6 +170,37 @@ mod tests {
         );
         assert_eq!(autostart_plan(false, Some(&cmd), exe), Autostart::Delete);
         assert_eq!(autostart_plan(false, None, exe), Autostart::Keep);
+    }
+
+    #[test]
+    fn process_tree_and_counter_names() {
+        // 1 -> 2 -> 4, 1 -> 3; 5 is foreign; 6 claims to be its own parent.
+        let pairs = [(2, 1), (3, 1), (4, 2), (5, 9), (6, 6), (1, 6)];
+        assert_eq!(descendants(1, &pairs), vec![1, 2, 3, 4]);
+        assert_eq!(descendants(6, &pairs), vec![6, 1, 2, 3, 4]);
+        assert_eq!(
+            pdh_pid("pid_1234_luid_0x00000000_0x0000D1A2_phys_0"),
+            Some(1234)
+        );
+        assert_eq!(pdh_pid("luid_0x00000000_0x0000D1A2_phys_0"), None);
+        assert_eq!(gpu_luid(0, 0xD1A2), "luid_0x00000000_0x0000d1a2");
+        assert_eq!(
+            private_bytes(&[0x1000, 0x2000 | (1 << 8), 0x3000 | 5]),
+            8192
+        );
+    }
+
+    /// Real machine: the reading must name a GPU, its memory and this test's RAM.
+    #[cfg(windows)]
+    #[test]
+    fn system_stats_reads_this_machine() {
+        let s = system_stats();
+        println!("{s:?}");
+        assert_eq!(s.processes[0].pid, std::process::id());
+        assert!(s.ram_app_mb.is_some_and(|mb| mb > 0.0), "{s:?}");
+        if s.gpu.is_some() {
+            assert!(s.vram_total_mb.is_some_and(|mb| mb > 0));
+        }
     }
 
     #[test]

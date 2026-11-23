@@ -1,6 +1,7 @@
 //! Typed event bus. Core publishes, modules and the frontend listen.
 //! The frontend receives every event on one channel, `FRONTEND_EVENT`.
 
+use crate::core::dictation::Dictation;
 use crate::core::pipeline::PipelineState;
 use crate::core::pipeline::TextStages;
 use crate::core::CoreHandles;
@@ -58,6 +59,10 @@ pub enum Event {
     Engine {
         running: bool,
     },
+    /// The whole protocol of one take, at its end (pasted, cancelled,
+    /// dropped or failed), before `state_changed(idle)`. Fields flat next to
+    /// `type`.
+    DictationDone(Box<Dictation>),
 }
 
 type Listener = Arc<dyn Fn(&Event) + Send + Sync>;

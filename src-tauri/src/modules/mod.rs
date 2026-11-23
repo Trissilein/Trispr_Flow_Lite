@@ -109,13 +109,48 @@ pub struct TrayItem {
     pub args: Value,
 }
 
-/// What one text stage did in one dictation (self-test output, logs).
+pub use crate::core::dictation::StageTrace;
+
+/// Prefix of a `transform_text` error that means "the module discarded its
+/// own result" (refinement guard): the stage shows as `rejected(reason)`.
+const REJECTED: &str = "rejected: ";
+/// Prefix of a `transform_text` error that means "nothing to do for this
+/// text": the stage shows as `skipped(reason)`.
+const SKIPPED: &str = "skipped: ";
+
+/// `transform_text` error for a result the module itself refused.
+#[allow(dead_code)] // used by text stage modules
+pub fn rejected(reason: &str) -> String {
+    format!("{REJECTED}{reason}")
+}
+
+/// `transform_text` error for a text the module leaves alone on purpose.
+#[allow(dead_code)] // used by text stage modules
+pub fn skipped(reason: &str) -> String {
+    format!("{SKIPPED}{reason}")
+}
+
+/// A window a module owns: label `module-<name>`, page
+/// `modules/<name>/window.html`, opened from the tray or `open_module_window`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowSpec {
+    /// Window title and tray entry.
+    pub title: &'static str,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Technical facts of one module for `engine_info`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct StageTrace {
+pub struct ModuleTech {
     pub module: &'static str,
-    pub ms: f64,
-    /// `changed`, `unchanged`, `error`, `missed`, `skipped`.
-    pub outcome: &'static str,
+    pub items: Vec<TechItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TechItem {
+    pub label: String,
+    pub value: String,
 }
 
 pub trait Module: Send + Sync {
@@ -169,6 +204,21 @@ pub trait Module: Send + Sync {
     /// settings change, `TrayChanged`, after a click).
     fn tray_items(&self, _ctx: &ModuleContext) -> Vec<TrayItem> {
         Vec::new()
+    }
+    /// Technical facts for the "Engine" section, as (label, value), read on
+    /// demand (may take some ms). Default: none.
+    fn info(&self, _ctx: &ModuleContext) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// The model a text stage uses (file name), for the dictation protocol.
+    /// Asked after every run of the stage: must be cheap. Default: none.
+    fn model(&self, _ctx: &ModuleContext) -> Option<String> {
+        None
+    }
+    /// A window of its own (History). Core adds a tray entry after
+    /// Settings and opens `modules/<name>/window.html`. Default: none.
+    fn window(&self) -> Option<WindowSpec> {
+        None
     }
 }
 
@@ -405,6 +455,35 @@ impl Registry {
             .collect()
     }
 
+    /// `engine_info`: the technical facts of every enabled module that has any.
+    pub fn tech_info(&self) -> Vec<ModuleTech> {
+        let Some(ctx) = self.ctx.get() else {
+            return Vec::new();
+        };
+        self.modules
+            .iter()
+            .filter(|m| self.is_active(m.name()))
+            .map(|m| ModuleTech {
+                module: m.name(),
+                items: m
+                    .info(ctx)
+                    .into_iter()
+                    .map(|(label, value)| TechItem { label, value })
+                    .collect(),
+            })
+            .filter(|t| !t.items.is_empty())
+            .collect()
+    }
+
+    /// Windows of enabled modules, in `all()` order.
+    pub fn windows(&self) -> Vec<(&'static str, WindowSpec)> {
+        self.modules
+            .iter()
+            .filter(|m| self.is_active(m.name()))
+            .filter_map(|m| m.window().map(|w| (m.name(), w)))
+            .collect()
+    }
+
     /// Enabled text stages in run order: `stage_order`, then `all()` order.
     fn stages_in_order(&self) -> Vec<(Arc<dyn Module>, Duration)> {
         let mut v: Vec<_> = self
@@ -417,75 +496,8 @@ impl Registry {
         v
     }
 
-    /// Run the stages and say what each did.
-    pub fn run_traced(&self, text: &str) -> (String, Vec<StageTrace>) {
-        let mut traces = Vec::new();
-        let Some(ctx) = self.ctx.get() else {
-            return (text.to_string(), traces);
-        };
-        let mut current = text.to_string();
-        for (m, deadline) in self.stages_in_order() {
-            let t = std::time::Instant::now();
-            let trace = |outcome| StageTrace {
-                module: m.name(),
-                ms: (t.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
-                outcome,
-            };
-            let Some(running) = self.stage_begin(m.name()) else {
-                traces.push(trace("skipped"));
-                continue;
-            };
-            let (tx, rx) = channel();
-            let (m2, ctx2, input) = (m.clone(), ctx.clone(), current.clone());
-            let flag = running.clone();
-            let spawned = std::thread::Builder::new()
-                .name(format!("stage-{}", m.name()))
-                .spawn(move || {
-                    let _ = tx.send(m2.transform_text(&ctx2, &input));
-                    flag.store(false, Ordering::Release);
-                });
-            if let Err(e) = spawned {
-                running.store(false, Ordering::Release);
-                log::error!("module {}: cannot spawn the stage ({e})", m.name());
-                traces.push(trace("error"));
-                continue;
-            }
-            let result = rx.recv_timeout(deadline);
-            self.stage_end(m.name(), result.is_err());
-            let outcome = match result {
-                Ok(Ok(out)) if !out.trim().is_empty() => {
-                    let changed = out != current;
-                    current = out;
-                    if changed {
-                        "changed"
-                    } else {
-                        "unchanged"
-                    }
-                }
-                Ok(Ok(_)) => {
-                    log::warn!("module {}: empty result, keeping text", m.name());
-                    "error"
-                }
-                Ok(Err(e)) => {
-                    log::warn!("module {}: {e}, keeping text", m.name());
-                    "error"
-                }
-                Err(_) => {
-                    log::warn!(
-                        "module {}: missed its {} ms deadline, keeping text",
-                        m.name(),
-                        deadline.as_millis()
-                    );
-                    "missed"
-                }
-            };
-            traces.push(trace(outcome));
-        }
-        (current, traces)
-    }
-
-    /// Decide whether a stage runs now; returns its "running" flag if so.
-    fn stage_begin(&self, name: &'static str) -> Option<Arc<AtomicBool>> {
+    /// Decide whether a stage runs now; its "running" flag if so, else why not.
+    fn stage_begin(&self, name: &'static str) -> Result<Arc<AtomicBool>, &'static str> {
         let mut stages = self.stages.lock().unwrap_or_else(|e| e.into_inner());
         let st = stages.entry(name).or_default();
         if st.skip_left > 0 {
@@ -494,13 +506,13 @@ impl Registry {
                 "module {name}: skipped after repeated misses ({} more)",
                 st.skip_left
             );
-            return None;
+            return Err("paused after repeated timeouts");
         }
         if st.running.swap(true, Ordering::AcqRel) {
             log::warn!("module {name}: previous run still busy, skipped");
-            return None;
+            return Err("previous run still busy");
         }
-        Some(st.running.clone())
+        Ok(st.running.clone())
     }
 
     fn stage_end(&self, name: &'static str, missed: bool) {
@@ -532,6 +544,85 @@ impl TextStages for Registry {
 
     fn run(&self, text: &str) -> String {
         self.run_traced(text).0
+    }
+
+    /// Run the stages and say what each did.
+    fn run_traced(&self, text: &str) -> (String, Vec<StageTrace>) {
+        let mut traces = Vec::new();
+        let Some(ctx) = self.ctx.get() else {
+            return (text.to_string(), traces);
+        };
+        let mut current = text.to_string();
+        for (m, deadline) in self.stages_in_order() {
+            let t = std::time::Instant::now();
+            let trace = |outcome, reason: Option<String>| StageTrace {
+                module: m.name(),
+                outcome,
+                reason,
+                ms: (t.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
+                model: None,
+                silent: m.silent_stage(),
+            };
+            let running = match self.stage_begin(m.name()) {
+                Ok(r) => r,
+                Err(why) => {
+                    traces.push(trace("skipped", Some(why.into())));
+                    continue;
+                }
+            };
+            let (tx, rx) = channel();
+            let (m2, ctx2, input) = (m.clone(), ctx.clone(), current.clone());
+            let flag = running.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("stage-{}", m.name()))
+                .spawn(move || {
+                    let _ = tx.send(m2.transform_text(&ctx2, &input));
+                    flag.store(false, Ordering::Release);
+                });
+            if let Err(e) = spawned {
+                running.store(false, Ordering::Release);
+                log::error!("module {}: cannot spawn the stage ({e})", m.name());
+                traces.push(trace("failed", Some("no thread".into())));
+                continue;
+            }
+            let result = rx.recv_timeout(deadline);
+            self.stage_end(m.name(), result.is_err());
+            let mut tr = match result {
+                Ok(Ok(out)) if !out.trim().is_empty() => {
+                    let changed = out != current;
+                    current = out;
+                    trace(if changed { "changed" } else { "unchanged" }, None)
+                }
+                Ok(Ok(_)) => {
+                    log::warn!("module {}: empty result, keeping text", m.name());
+                    trace("failed", Some("empty result".into()))
+                }
+                Ok(Err(e)) => {
+                    if let Some(why) = e.strip_prefix(SKIPPED) {
+                        trace("skipped", Some(why.into()))
+                    } else if let Some(why) = e.strip_prefix(REJECTED) {
+                        log::info!("module {}: result rejected ({why}), keeping text", m.name());
+                        trace("rejected", Some(why.into()))
+                    } else {
+                        log::warn!("module {}: {e}, keeping text", m.name());
+                        trace("failed", Some(e))
+                    }
+                }
+                Err(_) => {
+                    log::warn!(
+                        "module {}: missed its {} ms deadline, keeping text",
+                        m.name(),
+                        deadline.as_millis()
+                    );
+                    trace("timeout", None)
+                }
+            };
+            if tr.outcome != "skipped" {
+                tr.model = m.model(ctx);
+            }
+            traces.push(tr);
+        }
+        (current, traces)
     }
 
     fn resolve_path(&self, key: &str) -> Option<PathBuf> {
@@ -888,6 +979,108 @@ mod tests {
         bus.publish(Event::SettingsChanged);
         r.shutdown_all();
         assert_eq!(m.events.load(Ordering::SeqCst), 3);
+    }
+
+    /// A stage that answers what it is told; `info` names a model.
+    struct Says(&'static str, Result<&'static str, String>, u64);
+    impl Module for Says {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn default_enabled(&self) -> bool {
+            true
+        }
+        fn text_stage(&self) -> Option<Duration> {
+            Some(Duration::from_millis(200))
+        }
+        fn transform_text(&self, _: &ModuleContext, t: &str) -> Result<String, String> {
+            std::thread::sleep(Duration::from_millis(self.2));
+            match &self.1 {
+                Ok("same") => Ok(t.to_string()),
+                Ok(s) => Ok(s.to_string()),
+                Err(e) => Err(e.clone()),
+            }
+        }
+        fn info(&self, _: &ModuleContext) -> Vec<(String, String)> {
+            vec![("Runtime".into(), "llama.cpp build 1".into())]
+        }
+        fn model(&self, _: &ModuleContext) -> Option<String> {
+            Some("m.gguf".into())
+        }
+        fn window(&self) -> Option<WindowSpec> {
+            (self.0 == "a").then_some(WindowSpec {
+                title: "A",
+                width: 600.0,
+                height: 400.0,
+            })
+        }
+    }
+
+    fn outcome(answer: Result<&'static str, String>, work: u64) -> StageTrace {
+        let r = tagged(vec![Arc::new(Says("a", answer, work))]);
+        let (_, mut t) = r.run_traced("text");
+        assert_eq!(t.len(), 1);
+        t.remove(0)
+    }
+
+    #[test]
+    fn stage_outcomes_for_the_protocol() {
+        let t = outcome(Ok("other"), 0);
+        assert_eq!((t.outcome, t.reason.as_deref()), ("changed", None));
+        assert_eq!(t.model.as_deref(), Some("m.gguf"));
+        assert_eq!(outcome(Ok("same"), 0).outcome, "unchanged");
+        let t = outcome(Err(rejected("translated")), 0);
+        assert_eq!(
+            (t.outcome, t.reason.as_deref()),
+            ("rejected", Some("translated"))
+        );
+        let t = outcome(Err(skipped("text too short")), 0);
+        assert_eq!(
+            (t.outcome, t.reason.as_deref()),
+            ("skipped", Some("text too short"))
+        );
+        assert_eq!(t.model, None, "a skipped stage names no model");
+        let t = outcome(Err("server gone".into()), 0);
+        assert_eq!(
+            (t.outcome, t.reason.as_deref()),
+            ("failed", Some("server gone"))
+        );
+        let t = outcome(Ok(" "), 0);
+        assert_eq!(
+            (t.outcome, t.reason.as_deref()),
+            ("failed", Some("empty result"))
+        );
+        let t = outcome(Ok("late"), 400);
+        assert_eq!((t.outcome, t.reason.as_deref()), ("timeout", None));
+        assert!(t.ms >= 190.0, "{}", t.ms);
+    }
+
+    #[test]
+    fn busy_and_paused_stages_are_skipped_with_a_reason() {
+        let (r, _, _) = counted(20, 300, false);
+        assert_eq!(r.run_traced("abc").1[0].outcome, "timeout");
+        let t = &r.run_traced("abc").1[0];
+        assert_eq!(
+            (t.outcome, t.reason.as_deref()),
+            ("skipped", Some("previous run still busy"))
+        );
+    }
+
+    #[test]
+    fn tech_info_and_windows_of_enabled_modules() {
+        let r = tagged(vec![
+            Arc::new(Says("a", Ok("x"), 0)),
+            Arc::new(Tag("b", 0, false)),
+        ]);
+        let info = r.tech_info();
+        assert_eq!(info.len(), 1, "modules without facts are left out");
+        assert_eq!(info[0].module, "a");
+        assert_eq!(info[0].items[0].label, "Runtime");
+        let w = r.windows();
+        assert_eq!(w.len(), 1);
+        assert_eq!((w[0].0, w[0].1.title), ("a", "A"));
+        r.shutdown_all();
+        assert!(r.windows().is_empty() && r.tech_info().is_empty());
     }
 
     #[test]

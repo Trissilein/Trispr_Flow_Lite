@@ -137,6 +137,42 @@ pub struct Transcript {
     /// The language code set in settings, or `None` for "auto" (the json
     /// answer does not name the detected language).
     pub language: Option<String>,
+    /// Duration of the `/inference` request, without an engine start.
+    pub ms: u64,
+    /// File name of the model that answered.
+    pub model: Option<String>,
+}
+
+/// What `engine_info` reports about the speech engine.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct EngineInfo {
+    /// whisper.cpp version; "unknown" when nothing names it (the packs carry
+    /// no version resource and whisper-server has no `--version`).
+    pub version: String,
+    /// `vulkan`, `cuda`, `cpu` from the libraries next to the exe, else "unknown".
+    pub backend: &'static str,
+    pub engine_dir: Option<String>,
+    pub model: Option<String>,
+    pub running: bool,
+    pub port: Option<u16>,
+}
+
+/// Backend from the ggml libraries in the engine folder.
+pub fn backend_of(dir: &Path) -> &'static str {
+    let has = |f: &str| dir.join(f).is_file();
+    if has("ggml-cuda.dll") {
+        "cuda"
+    } else if has("ggml-vulkan.dll") {
+        "vulkan"
+    } else if has("ggml-cpu.dll") || has("whisper.dll") {
+        "cpu"
+    } else {
+        "unknown"
+    }
+}
+
+fn file_name(p: &Path) -> Option<String> {
+    p.file_name().map(|n| n.to_string_lossy().into_owned())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,6 +255,24 @@ impl Engine {
 
     pub fn is_running(&self) -> bool {
         self.lock().phase == Phase::Running
+    }
+
+    /// Version, backend, paths, running state and port, read on demand.
+    pub fn info(&self, settings: &Settings) -> EngineInfo {
+        let (running, port) = {
+            let g = self.lock();
+            (g.phase == Phase::Running, g.port)
+        };
+        let paths = self.paths(settings);
+        let dir = paths.exe.parent().filter(|d| !d.as_os_str().is_empty());
+        EngineInfo {
+            version: "unknown".into(),
+            backend: dir.map(backend_of).unwrap_or("unknown"),
+            engine_dir: dir.map(|d| d.display().to_string()),
+            model: file_name(&paths.model),
+            running,
+            port: running.then_some(port),
+        }
     }
 
     /// No request in flight (or not running). For the updater: swap only then.
@@ -435,13 +489,17 @@ impl Engine {
         prompt: Option<&str>,
     ) -> Result<Transcript, String> {
         self.lock().busy += 1;
-        let result = self
-            .ensure_running(settings)
-            .and_then(|port| request(port, &encode_wav(samples), &settings.language, prompt));
+        let result = self.ensure_running(settings).and_then(|port| {
+            let t = Instant::now();
+            let mut r = request(port, &encode_wav(samples), &settings.language, prompt)?;
+            r.ms = t.elapsed().as_millis() as u64;
+            Ok(r)
+        });
         let mut g = self.lock();
         g.busy -= 1;
         g.last_used = Instant::now();
-        result
+        let model = g.paths.as_ref().and_then(|p| file_name(&p.model));
+        result.map(|t| Transcript { model, ..t })
     }
 
     /// For modules (live transcript). Never starts the engine, never queues:
@@ -575,6 +633,8 @@ fn parse_answer(value: &serde_json::Value) -> Result<Transcript, String> {
             .get("language")
             .and_then(|v| v.as_str())
             .map(str::to_string),
+        ms: 0,
+        model: None,
     })
 }
 
@@ -738,7 +798,9 @@ mod tests {
             parse_answer(&v).unwrap(),
             Transcript {
                 text: " hi".into(),
-                language: Some("german".into())
+                language: Some("german".into()),
+                ms: 0,
+                model: None,
             }
         );
         assert!(parse_answer(&serde_json::json!({"error": "x"})).is_err());
@@ -747,6 +809,20 @@ mod tests {
         assert!(body.contains("name=\"prompt\"\r\n\r\nTrispr, Codex"));
         let body = inference_body(b"", "auto", Some("  "), "B");
         assert!(!String::from_utf8_lossy(&body).contains("prompt"));
+    }
+
+    #[test]
+    fn backend_from_the_libraries() {
+        let dir = std::env::temp_dir().join(format!("tfl-backend-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(backend_of(&dir), "unknown");
+        std::fs::write(dir.join("whisper.dll"), b"").unwrap();
+        assert_eq!(backend_of(&dir), "cpu");
+        std::fs::write(dir.join("ggml-vulkan.dll"), b"").unwrap();
+        assert_eq!(backend_of(&dir), "vulkan");
+        std::fs::write(dir.join("ggml-cuda.dll"), b"").unwrap();
+        assert_eq!(backend_of(&dir), "cuda");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

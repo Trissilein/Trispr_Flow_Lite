@@ -3,6 +3,7 @@
 
 pub mod audio;
 pub mod cleanup;
+pub mod dictation;
 pub mod engine;
 pub mod events;
 pub mod hotkey;
@@ -11,6 +12,7 @@ pub mod paste;
 pub mod pipeline;
 pub mod platform;
 pub mod settings;
+pub mod window;
 
 use std::path::PathBuf;
 use std::sync::Arc;

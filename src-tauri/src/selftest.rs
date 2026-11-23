@@ -1,8 +1,10 @@
 //! Headless self-tests. No hotkey, no paste, no window; one JSON object out.
 //!
-//! `--selftest <wav>`: WAV -> mono -> 16 kHz -> engine -> cleanup -> enabled
-//! text stages in their real order, then `text_ready` on the bus so modules
-//! (History) react as in the app; module queues are drained before the end.
+//! `--selftest <wav>`: WAV -> mono -> 16 kHz -> engine, then the real state
+//! machine (`pipeline::Machine`: cleanup, enabled text stages in their real
+//! order, a paste that does nothing). Its events except state and level go
+//! on the bus so modules (History) react as in the app; module queues are
+//! drained before the end. The JSON carries the `dictation_done` protocol.
 //!
 //! `--selftest <wav> --live`: the whole running chain without a microphone.
 //! The WAV, with 2 s of silence before and after, is fed in real time into
@@ -11,16 +13,19 @@
 //! that only records the text. Reports takes, texts and timings.
 
 use crate::core::audio::{AudioConfig, Capture, Captured};
-use crate::core::cleanup::{self, AudioInfo};
+use crate::core::dictation::Dictation;
 use crate::core::engine::Engine;
 use crate::core::events::{Event, EventBus};
-use crate::core::pipeline::{Deps, Pipeline, PipelineState, TextStages};
+use crate::core::pipeline::{
+    Action, Deps, Input, Machine, Pipeline, PipelineState, StageKind, TextStages,
+};
 use crate::core::settings::{MicMode, SettingsStore};
 use crate::core::{data_dir, logging, platform, CoreHandles};
 use crate::modules::{self, ModuleContext, Registry};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const FLUSH: Duration = Duration::from_secs(5);
 
@@ -97,10 +102,6 @@ fn chain(path: &str) -> Result<Value, String> {
     let engine = Engine::new(bus.clone(), dir.join("logs"));
     let registry = start_modules(&settings, &bus, &dir);
     let paths = engine.paths(&s);
-    let started_unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
     let t = Instant::now();
     let started = engine.ensure_running(&s);
     let engine_start_ms = ms(t);
@@ -108,61 +109,76 @@ fn chain(path: &str) -> Result<Value, String> {
 
     let t = Instant::now();
     let prompt = registry.engine_prompt();
-    let raw = engine.transcribe(&s, &captured.samples, prompt.as_deref());
+    let first = engine.transcribe(&s, &captured.samples, prompt.as_deref());
     let transcribe_ms = ms(t);
     let t = Instant::now();
-    let raw2 = engine.transcribe(&s, &captured.samples, prompt.as_deref());
+    let second = engine.transcribe(&s, &captured.samples, prompt.as_deref());
     let transcribe_warm_ms = ms(t);
+    // While the engine runs: its video memory counts as the app's.
+    let system = platform::system_stats();
     engine.stop();
-    let transcript = raw?;
-    let raw = transcript.text;
+    let transcript = first?;
+    let deterministic = second.as_ref().map(|t| t.text.as_str()) == Ok(transcript.text.as_str());
 
-    let t = Instant::now();
-    let text = cleanup::clean(&raw);
-    let dropped = cleanup::drop_reason(
-        &text,
-        AudioInfo {
-            held_ms: captured.duration_ms(),
-            peak_rms: captured.peak_rms,
-        },
-    );
-    let cleanup_ms = ms(t);
-
-    let t = Instant::now();
-    let (text, stages) = if dropped.is_none() {
-        registry.run_traced(&text)
+    // The app's state machine: a key held for the length of the WAV.
+    let kind = if registry.visible_stage() {
+        StageKind::Visible
+    } else if registry.has_stage() {
+        StageKind::Silent
     } else {
-        (text, Vec::new())
+        StageKind::None
     };
-    let stages_ms = ms(t);
-    let silent_only = registry.has_stage() && !registry.visible_stage();
-    // As in the app: modules see the finished text (History stores it).
-    if dropped.is_none() {
-        bus.publish(Event::TextReady {
-            raw: raw.clone(),
-            text: text.clone(),
-            id: 1,
-            duration_ms: captured.duration_ms(),
-            language: transcript.language.clone(),
-            at_ms: started_unix_ms,
-        });
+    let mut machine = Machine::default();
+    let mut inputs = VecDeque::from([
+        Input::PttDown { at_ms: 0 },
+        Input::PttUp {
+            at_ms: captured.duration_ms(),
+        },
+        Input::Captured(captured.clone()),
+    ]);
+    let (mut stages_ms, mut done) = (0.0, None::<Dictation>);
+    while let Some(input) = inputs.pop_front() {
+        for action in machine.on(input, kind) {
+            match action {
+                Action::Transcribe(_) => {
+                    inputs.push_back(Input::Transcribed(Ok(transcript.clone())))
+                }
+                Action::Refine(text) => {
+                    let t = Instant::now();
+                    let (text, traces) = registry.run_traced(&text);
+                    stages_ms = ms(t);
+                    inputs.push_back(Input::Refined(text, traces));
+                }
+                Action::Paste(_) => inputs.push_back(Input::Pasted(Ok(None))),
+                Action::Publish(Event::DictationDone(d)) => {
+                    done = Some((*d).clone());
+                    bus.publish(Event::DictationDone(d));
+                }
+                Action::Publish(Event::StateChanged { .. } | Event::Level { .. }) => {}
+                Action::Publish(e) => bus.publish(e),
+                _ => {}
+            }
+        }
     }
+    let d = done.ok_or("the state machine ended without dictation_done")?;
     let flushed = registry.flush(FLUSH);
+    let registry_tech = registry.tech_info();
     let modules = registry.infos();
     registry.shutdown_all();
 
     Ok(json!({
-        "ok": dropped.is_none() && !text.is_empty(),
+        "ok": d.outcome == "pasted" && d.text.as_deref().is_some_and(|t| !t.is_empty()),
         "file": path,
         "audio": { "rate": rate, "channels": channels, "duration_ms": captured.duration_ms(), "peak_rms": captured.peak_rms, "voiced_ms": captured.voiced_ms },
-        "raw": raw,
-        "text": text,
-        "dropped": dropped,
-        "language": transcript.language,
-        "deterministic": raw2.as_ref().map(|t| t.text.as_str()) == Ok(raw.as_str()),
+        "raw": d.raw,
+        "text": d.text,
+        "dropped": (d.outcome == "dropped").then_some(&d.reason),
+        "language": d.language,
+        "deterministic": deterministic,
         "prompt": prompt,
-        "stages": stages,
-        "stages_state": if silent_only { "silent (no Refining)" } else if stages.is_empty() { "none" } else { "Refining" },
+        "stages": d.stages,
+        "stages_state": match kind { StageKind::Silent => "silent (no Refining)", StageKind::None => "none", StageKind::Visible => "Refining" },
+        "dictation": d,
         "modules_flushed": flushed,
         "ms": {
             "load_wav": load_ms,
@@ -170,12 +186,13 @@ fn chain(path: &str) -> Result<Value, String> {
             "engine_start": engine_start_ms,
             "transcribe_first": transcribe_ms,
             "transcribe_warm": transcribe_warm_ms,
-            "cleanup": cleanup_ms,
             "stages": stages_ms,
             "total": ms(total),
         },
-        "engine": { "exe": paths.exe, "model": paths.model, "port": port },
+        "engine": { "exe": paths.exe, "model": paths.model, "port": port, "info": engine.info(&s) },
         "modules": modules,
+        "tech": registry_tech,
+        "system": system,
     }))
 }
 
@@ -186,6 +203,7 @@ struct Seen {
     dropped: Vec<String>,
     errors: Vec<String>,
     states: Vec<PipelineState>,
+    dictations: Vec<Dictation>,
 }
 
 fn live_chain(path: &str) -> Result<Value, String> {
@@ -262,6 +280,7 @@ fn live_chain(path: &str) -> Result<Value, String> {
             Event::TextReady { text, .. } => s.texts.push(text.clone()),
             Event::Dropped { reason } => s.dropped.push(reason.clone()),
             Event::Error { stage, message } => s.errors.push(format!("{stage}: {message}")),
+            Event::DictationDone(d) => s.dictations.push((**d).clone()),
             _ => {}
         }
     });
@@ -312,6 +331,8 @@ fn live_chain(path: &str) -> Result<Value, String> {
         "errors": seen.errors,
         "first_words_kept": starts_complete,
         "states": seen.states,
+        "dictations": seen.dictations,
+        "stats": pipeline.stats(),
         "modules_flushed": flushed,
         "ms": { "engine_start": engine_start_ms, "total": ms(total) },
         "modules": modules,
