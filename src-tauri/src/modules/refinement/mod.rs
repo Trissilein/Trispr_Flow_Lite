@@ -313,7 +313,14 @@ impl Module for Refinement {
         let p = config::resolve_paths(&cfg);
         let build = p.exe.is_file().then(|| llama_build(&p.exe));
         let preset = cfg.active();
+        // Reserved label: the engine section shows it as the run state.
+        let state = match server().state() {
+            RunState::Running => "running",
+            RunState::Starting => "starting",
+            RunState::Stopped => "stopped",
+        };
         vec![
+            (super::INFO_STATE.into(), state.into()),
             (
                 "Runtime".into(),
                 build.map_or("not installed".into(), |b| format!("llama.cpp {b}")),
@@ -1054,11 +1061,11 @@ mod tests {
 
     #[test]
     fn info_names_runtime_model_and_preset() {
-        let c = ctx(json!({"preset": "summary", "server_dir": r"Z:
-ope"}));
+        let c = ctx(json!({"preset": "summary", "server_dir": r"Z:\nope"}));
         let info = Refinement.info(&c);
         let get = |k: &str| info.iter().find(|(l, _)| l == k).map(|(_, v)| v.as_str());
         assert_eq!(get("Preset"), Some("Summary (rewrite)"));
+        assert_eq!(get(crate::modules::INFO_STATE), Some("stopped"));
         if std::env::var_os("TFL_REFINE_DIR").is_none() {
             assert_eq!(get("Runtime"), Some("not installed"));
         }
