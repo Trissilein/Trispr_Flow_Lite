@@ -17,6 +17,7 @@ Trispr Flow Lite is a Tauri 2 tray app. Rust does all the work; the frontend is 
 | `src/settings/` | Settings window | settings UI |
 | `src/modules/<name>/` | Frontend part of a module; `settings.ts` exports its settings section | that module |
 | `src/modules/index.ts` | Frontend module list, one line per module | core |
+| `src/ui/` | Shared window parts: `mountHeader(host, {title?})` (header strip: state, level, key figures, optional VRAM and app memory, "Customize"; choices in `localStorage` key `tfl.header`; `systemStats` only while the window is visible and focused, every 5 s and after each `dictation_done`), the flow line (`flow.ts`: Record, Whisper, Rules, Vocabulary, Refinement, Output with the last result and the reason of every bypass in the tooltip), number formats (`metrics.ts`) | header agent |
 
 `src-tauri/src/core/`:
 
@@ -26,7 +27,7 @@ Trispr Flow Lite is a Tauri 2 tray app. Rust does all the work; the frontend is 
 | `events.rs` | `Event` enum and `EventBus` (synchronous listeners; carries the `CoreHandles` that modules reach through `ModuleContext`) |
 | `audio.rs` | cpal capture thread, ring-buffer pre-roll, grace time, resampling to 16 kHz mono, live tap, microphone info |
 | `hotkey.rs` | Push-to-talk (press and release), toggle, Esc while recording, probe; all-or-nothing re-registration |
-| `engine.rs` | `whisper-server` child: lazy start without holding the lock, port, health check, warm-up, idle stop, `/inference` request with prompt, background requests for modules |
+| `engine.rs` | `whisper-server` child: lazy start without holding the lock, port, health check, warm-up, idle stop, exit watcher, `/inference` request with prompt and a time limit from the audio length, one restart and retry when a dictation request fails, background requests for modules |
 | `cleanup.rs` | Tag removal, spacing, capitalisation, hallucination and silence filter |
 | `paste.rs` | Clipboard snapshot, text, Ctrl+V, restore after 350 ms; keeps the user's original across quick dictations; never restores an incomplete snapshot |
 | `pipeline.rs` | The state machine (pure `Machine`) and its runner (`Pipeline`) |
@@ -52,6 +53,19 @@ Idle --PttDown/Toggle/ExternalStart--> Recording --PttUp/Toggle/ExternalStop/Tim
 - The toggle key ends a take that a module started (hands-free), not only its own. The hands-free controller sees the state change and lets go of the take.
 - Short-take rules for module takes: a take started by a module has no key hold, and its length is the detector's (3 s of rustling made a 3.4 s take that Whisper turned into "You"). For these takes the hallucination rule uses the voiced time instead of the hold time: 30 ms windows louder than -40 dBFS that cross zero in under 20 % of samples (voiced speech) count, broadband noise does not. Push-to-talk and toggle keep the key-hold rule unchanged.
 
+## Engine failures and self-healing
+
+A graphics driver update resets the GPU under a running `whisper-server` (Vulkan device lost): before R2 the process stayed, every request failed or hung for 120 s, and dictation stayed broken until the app was restarted or the engine sat idle for `engine_idle_timeout_s` (which never happened while the user kept trying). Cases, as tested in `engine.rs` (fake child and fake server):
+
+| Case | Before R2 | Now |
+|---|---|---|
+| (a) child ends by itself | status kept "running" until the idle stop (up to 300 s); the next dictation found it dead and started a new one, a dictation in flight was lost | the exit watcher (a thread blocked on the process handle, no polling) marks it stopped at once and publishes `engine { running: false }`; the next dictation starts it and counts one restart |
+| (b) child alive, port silent or request hangs | each dictation waited 120 s, then failed; the server was reused: broken until restart | the request gives up after 15 s plus the audio length (at most 120 s), the engine restarts once and the same audio is sent again |
+| (c) child alive, HTTP error or broken answer | each dictation failed at once, the server was reused: broken until restart | restart once, same audio again |
+| (d) child alive, suddenly very slow | up to 120 s per dictation | as (b): given up after the time limit, restart, retry |
+
+Rules: at most one restart per dictation after a failed request (`on_restart` of `Engine::transcribe_with`, the pipeline turns it into `Input::EngineRestarted`). A failed second attempt stops the engine and fails the take with "The speech engine stopped working and could not be restarted. Try again; if it keeps failing, quit and restart Trispr Flow Lite." plus the cause; the state goes back to idle and the next key press starts fresh. A start that fails (setup missing, engine refuses to start) is not retried. `dictation_done.engine_restarts` (restarts this take needed) and `stats.engine_restarts` (since app start) record it. Background requests (live transcript) use the same time limit, never restart and return their error quietly. An empty text is not treated as a failure (silence looks the same). The warm-up request uses the time limit for 1 s of audio (16 s). `--selftest <wav> --kill-engine` ends the engine process hard after its warm-up; the text must still come with one restart.
+
 ## No timers at idle
 
 Measured 2026-11-21: 0 CPU cycles over 15 s in mode B. Threads that exist at idle all block:
@@ -60,6 +74,7 @@ Measured 2026-11-21: 0 CPU cycles over 15 s in mode B. Threads that exist at idl
 |---|---|
 | audio | a command arrives (mode A: cpal's own callback thread runs every 10 ms) |
 | pipeline | an input arrives |
+| engine exit watcher (while the engine runs) | the `whisper-server` process ends |
 | tray, hotkeys | Windows messages |
 
 Each enabled module has its own event thread; it blocks on its queue.
@@ -68,7 +83,7 @@ Periodic work exists only in an active state: the level meter and time limit (50
 
 ## Settings
 
-One JSON file `%LOCALAPPDATA%\TrisprFlowLite\settings.json` (`TFL_DATA_DIR` overrides the folder). Defaults live only in `Settings::default()`. Load is tolerant (wrong type: field default; unknown field: dropped; broken file: renamed to `settings.json.bad`). `update_settings` takes a JSON merge patch (RFC 7396) and is strict: a wrong type or a failed validation changes nothing. Order: preview the new values, register changed hotkeys (on failure the old pair comes back), write the file, then take the values into memory. A failed write leaves memory, file and hotkeys at the old values.
+One JSON file `%LOCALAPPDATA%\TrisprFlowLite\settings.json` (`TFL_DATA_DIR` overrides the folder). Defaults live only in `Settings::default()`. Load is tolerant (wrong type: field default; unknown field: dropped; broken file: renamed to `settings.json.bad`). `update_settings` takes a JSON merge patch (RFC 7396) and is strict: a wrong type or a failed validation changes nothing. Order: preview the new values, register changed hotkeys (on failure the old pair comes back), write the file, then take the values into memory. A failed write leaves memory, file and hotkeys at the old values. The write lock is released before the modules are switched (`Registry::sync`, serialised by its own lock): a module may write its own settings in `init` with `SettingsStore::update` (fixed 2026-11-23; before, that deadlocked and the refinement module had to move it to a thread).
 
 | Field | Default | Note |
 |---|---|---|
@@ -98,7 +113,7 @@ Rust `core::events::Event`, sent to every enabled module (on its own thread, que
 | `state_changed { state }` | every pipeline transition. `recording` is published before the capture starts (the level meter needs the state), so a subscriber that opens a tap on it cannot miss the start; `tap_take` then delivers the ring that the take begins with |
 | `level { rms }` | about 20 per second while recording |
 | `text_ready { raw, text, id, duration_ms, language, at_ms }` | final text of a dictation, before the paste. `id` counts from 1 per run, `duration_ms` is the key-hold time, `language` the settings code (null for auto), `at_ms` the Unix time of the take start |
-| `dictation_done { … }` | the whole protocol of every take, at its end (pasted, cancelled, dropped, failed), after `pasted`/`dropped`/`error` and before `state_changed(idle)`. Fields (flat): `id` (of `text_ready`, null without text), `at_ms`, `take_ms`, `language`, `raw` (Whisper), `cleaned` (after the rules), `text` (final), `stages: [{module, outcome, reason?, ms, model?}]` with `outcome` `changed`, `unchanged`, `rejected`, `failed`, `timeout`, `skipped`, `transcribe_ms` (the request alone), `refine_ms` (stages that ran and are not silent), `whisper_model`, `outcome` `pasted`/`cancelled`/`dropped`/`failed`, `reason` (dropped: `too_short`, `silence`, `hallucination`, `empty`; failed: `<stage>: <message>`), `stats` (as in `get_status`). Texts never go into the log |
+| `dictation_done { … }` | the whole protocol of every take, at its end (pasted, cancelled, dropped, failed), after `pasted`/`dropped`/`error` and before `state_changed(idle)`. Fields (flat): `id` (of `text_ready`, null without text), `at_ms`, `take_ms`, `language`, `raw` (Whisper), `cleaned` (after the rules), `text` (final), `stages: [{module, outcome, reason?, ms, model?}]` with `outcome` `changed`, `unchanged`, `rejected`, `failed`, `timeout`, `skipped`, `transcribe_ms` (the request alone), `refine_ms` (stages that ran and are not silent), `whisper_model`, `engine_restarts` (engine restarts this take needed, 0 normally), stage `output` (only for `rejected`: the text the stage proposed and discarded; protocol only, never logged), `outcome` `pasted`/`cancelled`/`dropped`/`failed`, `reason` (dropped: `too_short`, `silence`, `hallucination`, `empty`; failed: `<stage>: <message>`), `stats` (as in `get_status`). Texts never go into the log |
 | `partial { text }` | preview text while recording (published by the live transcript module) |
 | `pasted { chars, id, target }` | paste done; `id` of the `text_ready`, `target` the window the text went to (HWND as a number, read just before Ctrl+V) |
 | `dropped { reason }` | `too_short`, `cancelled`, `empty`, `hallucination`, `silence` |
@@ -113,20 +128,20 @@ Rust `core::events::Event`, sent to every enabled module (on its own thread, que
 |---|---|---|
 | `get_settings` | | `Settings` |
 | `update_settings` | `patch` (merge patch) | saved `Settings`; re-registers hotkeys, reconfigures audio, restarts the engine on path change, switches modules. Error: `{ field, message }` (`field` null when no single field is to blame). Every `modules.<name>` must be an object and its `enabled` a boolean (`field` names the path) |
-| `get_status` | | `{ version, state, engine_running, last_error, data_dir, modules: [{name, enabled}], microphone: { device, rate, open, silent }, hotkeys_paused, stats: { dictations, pasted, dropped, cancelled, failed, avg_transcribe_ms, avg_refine_ms, window } }`; averages over the last `window` (20) dictations, null before the first |
+| `get_status` | | `{ version, state, engine_running, last_error, data_dir, modules: [{name, enabled}], microphone: { device, rate, open, silent }, hotkeys_paused, stats: { dictations, pasted, dropped, cancelled, failed, engine_restarts, avg_transcribe_ms, avg_refine_ms, window } }`; averages over the last `window` (20) dictations, null before the first |
 | `list_input_devices` | | device names |
 | `list_input_devices_detailed` | | `[{ name, is_default }]` |
 | `open_settings` | | opens or focuses the settings window (880 x 640, at least 720 x 480), centred on the monitor under the mouse pointer |
 | `open_module_window` | `module` | opens or focuses the window of an enabled module (`Module::window`) |
 | `system_stats` | | `{ gpu, vram_total_mb, vram_used_mb, vram_app_mb, ram_app_mb, processes: [{pid, name, ram_mb, vram_mb}], ms }`, read once per call. GPU = the hardware adapter with the most dedicated memory; `vram_used_mb` all programs on it; `vram_app_mb` and `ram_app_mb` this app and every process it started (WebView2, engine, refinement). RAM is the private working set. First call in a run about 0.5 s (counter library loads), later about 15 ms. Nothing polls: call it only while a window shows the figures |
-| `engine_info` | | `{ whisper: { version, backend, engine_dir, model, running, port }, modules: [{module, items: [{label, value}]}] }`. `version` is "unknown" for now (packs carry no version resource, whisper-server has no `--version`; the updater's component state could answer through `Module::info`); `backend` from the ggml libraries next to the exe (`vulkan`, `cuda`, `cpu`) |
+| `engine_info` | | `{ whisper: { version, backend, engine_dir, model, running, port }, modules: [{module, items: [{label, value}]}] }`. `version` comes from the `Module::info` item with the reserved label `whisper.cpp` (`modules::WHISPER_VERSION`; the updater answers it from its components), which is then taken out of `modules`; "unknown" when no module answers (packs carry no version resource, whisper-server has no `--version`); `backend` from the ggml libraries next to the exe (`vulkan`, `cuda`, `cpu`) |
 | `open_path` | `path` | shows an existing absolute folder in Explorer (`ShellExecuteW` "open" on the folder); anything else is refused, files are never opened |
 | `module_call` | `module`, `method`, `args` | whatever `Module::command` returns |
 | `probe_hotkey` | `combo` | `true` when free or already ours; registers for a moment and releases, takes nothing over |
 | `pause_hotkeys`, `resume_hotkeys` | | while the settings window records a new combination; closing the window resumes |
 | `mic_test_start`, `mic_test_stop` | | `level` events without a take (20 per second) while the settings window has the focus; stops when the window closes. In mic mode B the stream opens only for the test |
 
-Folder and file pickers: `tauri-plugin-dialog` 2.8.4, only `open`, only in the settings window; `pickFolder(title?)` and `pickFile(filters?, title?)` in `ipc.ts` return the path or null.
+Folder and file pickers: `tauri-plugin-dialog` 2.8.4, only `open`, only in the settings window and `module-history` (export target); `pickFolder(title?)` and `pickFile(filters?, title?)` in `ipc.ts` return the path or null.
 
 On the first start (`first_run_done` false) the settings window opens by itself. A second start of the exe opens settings. `trispr-flow-lite.exe --quit` ends the running app cleanly. `TFL_WINDOW_POS=x,y` opens the settings window at that position without focus (agent tests).
 
@@ -141,6 +156,8 @@ On the first start (`first_run_done` false) the settings window opens by itself.
 Vite builds one HTML entry per window (`vite.config.ts`, root `src/`, output `dist/`); every `src/modules/<name>/window.html` becomes an entry by itself. The app embeds `dist/` at compile time (`custom-protocol`), so run `npm run build` before `cargo build`.
 
 Tray menu: status line, Settings, module windows (title of `Module::window`), the entries of `tray_items`, Quit.
+
+Settings window event `tfl:goto` (`CustomEvent`, `detail: { section, field? }`): a module's settings part asks the window to show a section and focus a field (the updater's "Change…").
 
 ## Modules
 
@@ -163,11 +180,12 @@ pub trait Module: Send + Sync {
     fn resolve_path(&self, ctx: &ModuleContext, key: &str) -> Option<PathBuf>; // a path this module provides
     fn info(&self, ctx: &ModuleContext) -> Vec<(String, String)>;  // technical facts for engine_info, on demand
     fn model(&self, ctx: &ModuleContext) -> Option<String>;          // a text stage's model file, asked after each run: cheap
+    fn stage_detail(&self, ctx: &ModuleContext) -> Option<String>;   // what the stage ran with (preset), after each run: cheap
     fn window(&self) -> Option<WindowSpec>;                          // own window { title, width, height }
 }
 ```
 
-A text stage reports more than changed or unchanged through its error text: `Err(modules::rejected(reason))` (it discarded its own result, e.g. the refinement guard) and `Err(modules::skipped(reason))` (nothing to do for this text) keep the input like any error and appear as `rejected`/`skipped` with the reason in the protocol; any other error is `failed`, a missed deadline `timeout`.
+A text stage reports more than changed or unchanged through its error text: `Err(modules::rejected(reason))` or `Err(modules::rejected_with(reason, output))` (it discarded its own result, e.g. the refinement guard; `output` becomes `StageTrace.output`) and `Err(modules::skipped(reason))` (nothing to do for this text) keep the input like any error and appear as `rejected`/`skipped` with the reason in the protocol; any other error is `failed`, a missed deadline `timeout`.
 
 All methods except `name` and `default_enabled` have defaults. `ModuleContext` holds `app: Option<AppHandle>` (None in the self-test), `settings`, `bus` and `data_dir`, the methods `ctx.resolve_path(key)` (first existing path an enabled module answers), `ctx.engine_prompt()` (the joined prompt every dictation gets, for preview requests) and `ctx.documents_dir()` (Windows Known Folder Documents, follows OneDrive redirection; `<data>\exports` when there is none), and three handles (all `None` in unit tests; the plain self-test has none, `--selftest --live` has all three):
 
@@ -191,13 +209,13 @@ Read from the module folders (2026-11-21). Settings keys live under `modules.<na
 
 | Module | Purpose | Default | Settings keys | Env variables | Test hooks |
 |---|---|---|---|---|---|
-| `overlay` | Small always-on-top indicator in three styles: `card` (pill and live card), `dot` and `bar` (half-transparent meter without capsule, shrinks while idle). Follows the mouse cursor to its monitor, also during a dictation: one anchor in percent of the work area, the same spot on every monitor; cursor check every 250 ms only while the overlay is visible (`core::platform::cursor_position`). Live text shows whenever Live transcript is on. One webview kept alive, never takes focus | on | `style` (`card`, `dot`, `bar`), `show_idle`, `live_width`, `anchor` ({x, y} percent of the work area) | `TFL_OVERLAY_TEST` enables the test hooks | `get_view`, `move_mode`, `inject` (publishes any event as if from the core), `cursor {x, y}` (pretend pointer; only with `TFL_OVERLAY_TEST`); `follow_cost` (ignored, measures the follow check) |
-| `refinement` | Text stage through a `llama-server` child; guard rules discard translations, rewrites and length outliers (protocol: `rejected`, too short: `skipped`); `info` names the llama.cpp build (`llama-server --version`, about 70 ms, cached per exe) and the model | off | `server_dir`, `model_path`, `preset` (`minimal`, `copy_words`), `custom_prompt`, `deadline_ms` (2500) | `TFL_REFINE_DIR`, `TFL_REFINE_PRESET`, `TFL_REFINE_WAIT` (load the model at start) | `module_call refinement test` runs the real chain with 120 s; `status` |
+| `overlay` | Small always-on-top indicator in three styles: `card` (pill and live card), `dot` and `bar` (half-transparent meter without capsule, shrinks while idle). Follows the mouse cursor to its monitor, also during a dictation: one anchor in percent of the work area, the same spot on every monitor; placed on the monitor under the cursor whenever it appears (at the latest at the key press) and checked once a second while a dictation runs, nothing while idle (`core::platform::cursor_position`); dot and bar at most half the monitor width. Live text shows whenever Live transcript is on. One webview kept alive, never takes focus | on | `style` (`card`, `dot`, `bar`), `show_idle`, `live_width`, `anchor` ({x, y} percent of the work area) | `TFL_OVERLAY_TEST` enables the test hooks | `get_view`, `move_mode`, `inject` (publishes any event as if from the core), `cursor {x, y}` (pretend pointer; only with `TFL_OVERLAY_TEST`); `follow_cost` (ignored, measures the follow check) |
+| `refinement` | Text stage through a `llama-server` child. Presets of two kinds (`presets.rs`): clean (guard rules of `guard::check`: no translation, rewrite or length outlier) and rewrite (only `guard::sane`: not empty, no thinking, no chat reply, no runaway text); seven built-in, own copies, import from the old app. Protocol: `rejected` with the discarded proposal (`rejected_with`), too short: `skipped`, `detail` = active preset and kind ("Summary (rewrite)"). A broken answer (refused connection, HTTP 5xx, unreadable) restarts the server at its next use; three time-outs in a row too. `info` names the llama.cpp build (`llama-server --version`, about 70 ms, cached per exe) and the model | off | `server_dir`, `model_path`, `preset` (id of the active preset), `presets` (own and imported presets), `deadline_ms` (2500, clean), `rewrite_deadline_ms` (6000), `custom_prompt` (only read once: an old custom prompt becomes an own preset) | `TFL_REFINE_DIR`, `TFL_REFINE_PRESET`, `TFL_REFINE_WAIT` (load the model at start) | `module_call refinement` `status`, `state`, `select`, `duplicate`, `update`, `delete`, `import`, `test` (runs the real chain with 120 s) |
 | `vad` | Hands-free: starts a take on speech, ends it after a pause; needs mic mode "always open" | off | `sensitivity` (1 to 5) | `TFL_JFK` (scenario tests) | `module_call vad status`, `pause {on}`; detector scenarios in `vad/scenarios.rs`; `--selftest <wav> --live` |
-| `history` | Every finished dictation in `history.jsonl` under the data folder, list, search, copy, delete, export | on | `export_format` (`md`, `txt`, `json`), `max_entries` (2000) | none | `module_call history list/search/delete/clear/copy/export` |
+| `history` | Every take from `dictation_done` (also cancelled, dropped, failed, marked) in `history.jsonl` under the data folder; own window `module-history` (tray: History, or "Open history" in Settings): list with status, refined text against Whisper's original, word diff, steps with times and models; search, copy, delete, clear all, export | on | `export_format` (`md`, `txt`, `json`), `max_entries` (2000) | none | `module_call history list`/`search`, `delete`, `clear`, `export` with `range`, `format`, `with_original`, `tz_offset_min` (`copy` is gone) |
 | `vocab` | Terms in Whisper's prompt, correction pairs as a silent stage before refinement, opt-in learning window after a paste | off | `learning`, `terms`, `rules`, `suggestions`, `rejected` | `TRISPR_DATA_DIR`, `LOCALAPPDATA` (import of the old app's terms) | `module_call vocab state`, `add_term`, `add_rule`, `accept`, `reject`, `import` |
 | `live_transcript` | Preview text while recording (`partial` events) through `transcribe_background`, fed by `tap_take` (pre-roll included) with the dictation's prompt; switches itself off on a too slow PC | off | none besides `enabled` | `TFL_JFK`, `TFL_START_DELAY_MS`, `TFL_MIC_MODE`, `TFL_RUNS` (harness) | `pipeline_end_to_end`, `long_take_slides` (ignored, need engine and jfk.wav); `module_call live_transcript status` |
-| `updater` | Speech engine, models and refinement runtime from `components/manifest.json`: resumable download, sha256, self-test, switch while idle, rollback. Answers `engine_dir`/`model_path` through `resolve_path` from `<data>\components\state.json` (not written into settings); module components go into `modules.<name>.*` settings. Never downloads over 200 MB without the Download click; a component a module already has (its `resolve_path` answer) counts as external. Tray entry "Check for updates". Frontend channel `tfl:updater` | on | none besides `enabled` (state in `components\state.json`) | `TFL_MANIFEST` (dev manifest, may use `file://`), `TFL_UPDATER_AUTO=1` (install setup components at start) | `module_call updater status`, `check`, `install`, `cancel`, `opt_in {id, on}`, `rollback {id}` |
+| `updater` | Speech engine, models and refinement runtime from `components/manifest.json`: resumable download, sha256, self-test, switch while idle, rollback. Answers `engine_dir`/`model_path` through `resolve_path` from `<data>\components\state.json` (not written into settings); module components go into `modules.<name>.*` settings. Never downloads over 200 MB without the Download click; a component a module already has (its `resolve_path` answer) counts as external. Tray entry "Check for updates". Frontend channel `tfl:updater`. `status` carries `check_note` (why "Check now" finds nothing new) and per item `path`, `folder` (where "Open folder" goes) and `set_by` (the setting that points to an own folder; "Change…" sends `tfl:goto` with that field to the settings window). `info()` answers `whisper.cpp` with the version | on | none besides `enabled` (state in `components\state.json`) | `TFL_MANIFEST` (dev manifest, may use `file://`), `TFL_UPDATER_AUTO=1` (install setup components at start) | `module_call updater status`, `check`, `install`, `cancel`, `opt_in {id, on}`, `rollback {id}` |
 
 Deliberate exception: `modules/vocab/watch.rs` keeps its Win32 code (low-level keyboard hook, UI Automation reads of the focused field). It serves only the learning window, needs the `windows` crate (COM interfaces are not in `windows-sys`), which `--no-default-features` must not pull in, and works on the module's own types. Only the generic part, "which window has the focus", moved to `core::platform::foreground_window`, and the `pasted` event now carries that window. A macOS version of learning would be a second file in the module, next to `watch.rs`.
 
@@ -227,7 +245,7 @@ Shared core files (`src-tauri/src/core/**`, `app.rs`, `modules/mod.rs`, `Cargo.t
 |---|---|---|
 | `vad` (3, built) | `ctx.capture().tap(n)`, `ctx.pipeline().start_take()` / `stop_take()` | Hands-free needs mode A (stream always open); in mode B the tap flows only during a take. Tray entry for "Pause hands-free" through `tray_items` (method `pause`, args `{on}`). |
 | `live_transcript` (3) | `tap`, `ctx.engine().transcribe_background(..)`, publish `Event::Partial { text }` | Background requests yield to dictation; expect `Err("busy")` and skip that window. |
-| `history` (3, built) | `on_event(TextReady { id, duration_ms, language, at_ms, .. })`, `pasted { id }`, `data_dir`, `documents_dir()`, `module_call` | Disk work runs on the module's own event thread; the exit flush keeps the last entry. |
+| `history` (3, built; R2 window) | `on_event(DictationDone(..))` (was `TextReady` plus `Pasted`), `Module::window()`, `data_dir`, `documents_dir()`, `module_call` | Disk work runs on the module's own event thread; the exit flush keeps the last entry. |
 | `vocab` (3, built) | `Module::engine_prompt`, `stage_order` -10, `silent_stage`, `on_event(Pasted { target })` to arm the post-paste window | The prompt is asked before every transcription. |
 | `updater` (4) | `ctx.engine().is_idle()` / `stop()`, `ctx.pipeline().state()`, `module_call` | Swap components only while the pipeline is idle and the engine has no request. |
 
@@ -250,9 +268,24 @@ New trait methods always get a default implementation, so existing modules do no
 | `core::platform::cursor_position()` | `Option<(i32, i32)>` physical px | cheap pointer position for modules (overlay) |
 | `FrontendModule.order`, `.section` | `number`, settings section id | place in the settings navigation; `placement` is gone |
 
+## New in core for wave R2, part 2 (2026-11-23)
+
+| Name | Type | Use |
+|---|---|---|
+| `dictation_done.engine_restarts` | `u32` | engine restarts this take needed (failed request or engine had ended); 0 normally. Flow line: mark the Whisper step |
+| `stats.engine_restarts` | `u64` | restarts since app start |
+| `StageTrace.output` | `Option<String>` | for `rejected` only: the discarded proposal |
+| `StageTrace.detail`, `Module::stage_detail(ctx) -> Option<String>` | trait default None | what a stage ran with; refinement: "Summary (rewrite)" |
+| `update_settings` releases the settings write lock before `Registry::sync` | behaviour | `init` may call `ctx.settings.update` |
+| `modules::rejected_with(reason, output)` | `String` for `Err` | rejected with the discarded text |
+| `modules::WHISPER_VERSION` (`"whisper.cpp"`) | reserved `info()` label | fills `engine_info.whisper.version` |
+| `Engine::transcribe_with(settings, samples, prompt, on_restart)` | self-healing request | the pipeline uses it; `transcribe` = without callback |
+| `engine::request_timeout(samples)` | `Duration` | 15 s plus audio, at most 120 s |
+| `platform::process_exit(&Child)` | `Option<ProcessExit>`, `wait()` blocks | wait for a child's end on another thread |
+
 ## Refinement guard
 
-`modules/refinement/guard.rs` decides whether the model's answer may replace the raw text. Counts: the answer must keep 45 to 130 % of the words, bring in at most 20 % new words, and not shift the share of English function words by more than 15 % (catches a translated sentence). `guard::meaning()` checks word for word what carries the sense: negations, numbers, names, nouns and identifiers, and the form of address ("sie" must not become "Sie"); words inside a spoken self-correction ("nein warte", "ich meine") may go. Known limits: the counts ignore word order; a digit that becomes a number word is rejected; a noun at the start of a sentence is not protected (German capitalises every first word).
+`modules/refinement/guard.rs` decides whether the model's answer may replace the raw text. Two kinds of preset: a clean preset goes through `guard::check` (below); a rewrite preset (summary, task list, prompt) only through `guard::sane` (not empty, no thinking, no chat reply to the speaker, no runaway text), because a summary breaks every clean rule by design, and it waits up to `rewrite_deadline_ms` (6 s) instead of 2.5 s. Clean counts: the answer must keep 45 to 130 % of the words, bring in at most 20 % new words, and not shift the share of English function words by more than 15 % (catches a translated sentence). `guard::meaning()` checks word for word what carries the sense: negations, numbers, names, nouns and identifiers, and the form of address ("sie" must not become "Sie"); words inside a spoken self-correction ("nein warte", "ich meine") may go. Known limits: the counts ignore word order; a digit that becomes a number word is rejected; a noun at the start of a sentence is not protected (German capitalises every first word).
 
 ## Notes from the module agents
 

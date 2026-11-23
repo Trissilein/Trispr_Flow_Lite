@@ -6,6 +6,20 @@ All user-visible changes. Newest first.
 
 ### Changed
 
+- History has its own window (tray: History, or "Open history" in Settings): list with status, the refined text next to Whisper's original, the words that changed, and the steps with times and models. Search, copy, delete, clear all.
+- History export: today, yesterday, last 7 days, last 30 days or everything, as Markdown, text or JSON, with or without the original.
+- History also keeps dictations that were not pasted (cancelled, dropped, failed), marked as such. Older entries still show.
+- Refinement: seven built-in presets to choose from (Minimal, Copy words, Wording, Summary, Action items, Technical specs, LLM prompt). Clean presets keep what you said and are checked for it; rewrite presets may change everything and are only checked for empty, chat-like or runaway answers.
+- Refinement: your own presets: make a copy of any preset, then rename, edit, change its kind or delete it. A custom prompt from an earlier version becomes one of them.
+- Refinement: "Import from Trispr Flow" takes over your presets, edited built-in presets and custom prompt (as rewrite presets, nothing twice) and sets the active preset when it is clear which one it was.
+- Refinement: rewrite presets wait up to 6 s for the model (clean ones 2.5 s).
+- Header strip in the settings and history windows: state, input level, average transcription and refinement time, dictations, optional video and app memory; choose what shows with "Customize".
+- Flow line under the header: Record, Whisper, Rules, Vocabulary, Refinement, Output with the result of the last dictation (Raw, Refined, Cancelled, Dropped, Failed) and the reason for every bypass, rejection, timeout or failure in the tooltip.
+- Engine section lists what runs: whisper.cpp version and backend, running state and port, speech model, refinement runtime and model; folder and file paths moved under "Advanced".
+- Updates: "Uses your own folder" now shows the real path with "Open folder" and "Change…", and a sentence says why "Check now" finds nothing new yet.
+- Live transcript: the "Last dictation" cost line is gone (the header shows the transcription time).
+- Overlay follows the mouse lazily: it is placed on the monitor under the cursor whenever it appears (at the latest when you press the key), and checked once a second while you dictate; nothing runs while it is idle. The dot and bar are limited to half the monitor width.
+- Overlay dot and bar use the old app's sizes (dot 16 to 128 px, bar 20 to 700 px by 13 px) and its level curve and smoothing, half transparent.
 - Settings window: navigation on the left, one section at a time instead of one long page. Modules have their own section with the switch on top; Updates sits in Engine.
 - Hotkey recording reads the key by keyboard layout: on a German keyboard the Y key is shown and registered as Y. Keys that depend on the layout (umlauts, #, <) are refused with a message.
 - Engine folder and model file: Browse button for the Windows dialog and a Save button inside the field (also Enter); the field shows "Saved" and no longer saves while typing.
@@ -23,6 +37,8 @@ All user-visible changes. Newest first.
 
 ### Fixed
 
+- The refinement runtime restarts at its next use after a broken answer (for example after a graphics driver update), not only after three failures; the dictation still gets the unrefined text.
+- The speech engine restarts itself when it stops answering, for example after a graphics driver update; the dictation is transcribed again instead of being lost.
 - A damaged components state file no longer deletes installed components; it is kept as `state.json.bad` and rebuilt.
 - A tampered state file can no longer point the speech engine at a folder outside the components folder.
 - A component switch that fails half way keeps the previous version active and retries later.
