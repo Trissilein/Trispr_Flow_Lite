@@ -4,6 +4,7 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- Dependency: `cookie` 0.18.2 to 0.18.3 (RUSTSEC-2026-0594, not reachable in this app: no fork on Windows, no private cookie jar). `npm run audit` passes again, which CI's audit step needs.
 - Security: network and device paths (`\\host\share`, `\\?\`, `\\.\`, also with `//`) are refused for the engine and runtime folders, model files, "Open folder" and the History export target (a typed or remembered folder). Opening such a path made Windows connect to another machine with your credentials, and an export could have gone there. The export otherwise works as before.
 - Security: the graphics library `dxgi.dll` (video memory in the footer) is loaded from the Windows System32 folder only, not by bare name, so a copy placed next to the program cannot take its place.
 - Security: without a refinement runtime set or installed (and in builds without `dev-paths`) the app no longer falls back to a relative `llama-server.exe`, which the folder it was started from could have answered; it reports "Refinement runtime not found" instead. The dev defaults are optional now, as in the speech engine.
