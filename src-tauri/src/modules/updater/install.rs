@@ -721,7 +721,12 @@ mod tests {
             })
             .unwrap();
             test(&c, &dir, &s.get(), &data).unwrap();
+            // the run marks the version pending before it switches it in
+            let mut st = l.load();
+            st.pending.insert("eng".into(), v.into());
+            l.save(&st).unwrap();
             assert!(activate(&c, &l, &s).unwrap().is_empty());
+            assert!(l.load().pending.is_empty(), "no longer pending once active");
             assert_eq!(
                 provided(&[&c], &l.load(), &l, "engine_dir"),
                 Some(dir.clone())
