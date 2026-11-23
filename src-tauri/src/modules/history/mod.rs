@@ -633,8 +633,12 @@ mod tests {
         let st = &v["entries"][0]["stages"][0];
         assert_eq!(st["output"], "A rejected proposal.");
         assert_eq!(st["detail"], "Wording (rewrite)");
-        assert_eq!(v["entries"][0]["status"]["label"], "Refine rejected");
-        assert_eq!(v["entries"][0]["status"]["why"], "translation suspected");
+        assert_eq!(v["entries"][0]["status"]["label"], "Raw pasted");
+        assert_eq!(v["entries"][0]["status"]["tone"], "plain");
+        assert_eq!(
+            v["entries"][0]["status"]["why"],
+            "refinement rejected (translation suspected)"
+        );
         assert!(v["entries"][1]["stages"][0].get("output").is_none());
         assert_eq!(v["entries"][1]["engine_restarts"], 0);
         assert_eq!(v["total"], 3);

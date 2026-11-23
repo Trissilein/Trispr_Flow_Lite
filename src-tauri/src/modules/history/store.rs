@@ -83,8 +83,8 @@ pub struct Entry {
     pub pasted: bool,
 }
 
-/// How an entry looks as a chip: the tone (`ok`, `plain`, `alert`), a short
-/// label that fits a chip, and the reason in full where there is a long one.
+/// How an entry looks as a chip: the tone (`ok`, `plain`, `alert`; red only when
+/// nothing was pasted), a short label that fits a chip, and the reason in full.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Status {
     pub tone: &'static str,
@@ -112,9 +112,10 @@ impl Status {
 
 impl Entry {
     /// One status for the list and the export. Refinement decides for a pasted
-    /// dictation; for one that was not pasted, the reason does. The short
-    /// reasons of the pipeline (cancelled, too short, silence, ...) stay in the
-    /// label; free text (a refinement guard, a failure) goes to `why`.
+    /// dictation (a refinement that did not deliver still pasted the raw text:
+    /// "Raw pasted", not an alarm); for one that was not pasted, the reason
+    /// does. The short reasons of the pipeline (cancelled, too short, ...) stay
+    /// in the label; free text (a guard, a failure) goes to `why`.
     pub fn status(&self) -> Status {
         let plain = |s: &str| s.split_once(": ").map_or(s, |(_, m)| m).replace('_', " ");
         let reason = self.reason.as_deref().map(plain);
@@ -132,13 +133,18 @@ impl Entry {
                 let Some(st) = self.stages.iter().find(|s| s.module == "refinement") else {
                     return Status::new("plain", "Raw only", None);
                 };
-                let why = st.reason.as_deref().map(|r| r.replace('_', " "));
+                let why = |what: &str| {
+                    let r = st.reason.as_deref().map(|r| r.replace('_', " "));
+                    Some(r.map_or(what.to_string(), |r| format!("{what} ({r})")))
+                };
                 match st.outcome.as_str() {
                     "changed" => Status::new("ok", "Refined", None),
                     "unchanged" => Status::new("plain", "Refined, no change", None),
-                    "rejected" => Status::new("alert", "Refine rejected", why),
-                    "failed" => Status::new("alert", "Refine failed", why),
-                    "timeout" => Status::new("alert", "Timeout", None),
+                    "rejected" => Status::new("plain", "Raw pasted", why("refinement rejected")),
+                    "failed" => Status::new("plain", "Raw pasted", why("refinement failed")),
+                    "timeout" => {
+                        Status::new("plain", "Raw pasted", Some("refinement timed out".into()))
+                    }
                     _ => Status::new("plain", "Raw only", None),
                 }
             }
@@ -739,22 +745,22 @@ mod tests {
         assert_eq!(
             st(with("pasted", None, r("rejected", long))),
             s(
-                "alert",
-                "Refine rejected",
-                "translation suspected: too many English words"
+                "plain",
+                "Raw pasted",
+                "refinement rejected (translation suspected: too many English words)"
             )
         );
         assert_eq!(
             with("pasted", None, r("rejected", long)).status().full(),
-            "Refine rejected: translation suspected: too many English words"
+            "Raw pasted: refinement rejected (translation suspected: too many English words)"
         );
         assert_eq!(
             st(with("pasted", None, r("failed", Some("x")))),
-            s("alert", "Refine failed", "x")
+            s("plain", "Raw pasted", "refinement failed (x)")
         );
         assert_eq!(
             st(with("pasted", None, r("timeout", None))),
-            s("alert", "Timeout", "")
+            s("plain", "Raw pasted", "refinement timed out")
         );
         assert_eq!(
             st(with("pasted", None, r("skipped", Some("too short")))),

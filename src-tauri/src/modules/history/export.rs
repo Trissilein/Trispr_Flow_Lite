@@ -321,7 +321,7 @@ gleich
             output: Some("This is a test.\nSecond line.".into()),
         }];
         let md = render(&[e.clone()], Format::Md, 0, true);
-        assert!(md.contains("_2.5 s, de, Refine rejected: translation_"));
+        assert!(md.contains("_2.5 s, de, Raw pasted: refinement rejected (translation)_"));
         assert!(md.contains("> Original: das ist ein test"));
         assert!(md.contains("> Rejected suggestion: This is a test.\n> Second line."));
         let txt = render(&[e.clone()], Format::Txt, 0, true);
