@@ -88,7 +88,7 @@ pub fn clamp_into(x: i32, y: i32, w: i32, h: i32, area: Rect) -> (i32, i32) {
 }
 
 /// Usable area of a monitor; the full bounds when the work area is empty.
-fn area(m: &Mon) -> Rect {
+pub fn area(m: &Mon) -> Rect {
     if m.work.w > 0 && m.work.h > 0 {
         m.work
     } else {
@@ -179,17 +179,25 @@ pub fn target(
 /// The anchor for a window the user dropped at `(x, y)` (physical top-left).
 /// The monitor is the one that holds the window's anchor point; `None` when it is on none.
 pub fn to_anchor(x: i32, y: i32, origin: (f64, f64), mons: &[Mon]) -> Option<Anchor> {
+    let (m, px, py) = holder(x, y, origin, mons)?;
+    let a = area(m);
+    Some(
+        Anchor {
+            x: f64::from(px - a.x) / f64::from(a.w.max(1)) * 100.0,
+            y: f64::from(py - a.y) / f64::from(a.h.max(1)) * 100.0,
+        }
+        .tidy(),
+    )
+}
+
+/// The monitor that holds the `origin` of a window at `(x, y)` (physical top-left), and where that point is.
+pub fn holder(x: i32, y: i32, origin: (f64, f64), mons: &[Mon]) -> Option<(&Mon, i32, i32)> {
     mons.iter().find_map(|m| {
         let px = x + (origin.0 * m.scale).round() as i32;
         let py = y + (origin.1 * m.scale).round() as i32;
-        m.bounds.contains(f64::from(px), f64::from(py)).then(|| {
-            let a = area(m);
-            Anchor {
-                x: f64::from(px - a.x) / f64::from(a.w.max(1)) * 100.0,
-                y: f64::from(py - a.y) / f64::from(a.h.max(1)) * 100.0,
-            }
-            .tidy()
-        })
+        m.bounds
+            .contains(f64::from(px), f64::from(py))
+            .then_some((m, px, py))
     })
 }
 
@@ -203,18 +211,13 @@ pub fn snap_centre(a: Anchor, zone: f64) -> (Anchor, bool) {
 }
 
 /// While dragged: the left edge that puts a window at `(x, y)` (physical) with its `origin` on the
-/// centre line of its monitor's work area, when it is within `zone` percent of it.
+/// centre line of its monitor's work area, when it is within `zone` percent of it. The move grid
+/// covers the work area and draws its pink line at the same column (overlay.css).
 pub fn snap_x(x: i32, y: i32, origin: (f64, f64), mons: &[Mon], zone: f64) -> Option<i32> {
-    mons.iter().find_map(|m| {
-        let (ox, oy) = phys(origin, m.scale);
-        let (px, py) = (x + ox, y + oy);
-        if !m.bounds.contains(f64::from(px), f64::from(py)) {
-            return None;
-        }
-        let a = area(m);
-        let mid = a.x + a.w / 2;
-        (f64::from((px - mid).abs()) <= f64::from(a.w) * zone / 100.0).then_some(mid - ox)
-    })
+    let (m, px, _) = holder(x, y, origin, mons)?;
+    let a = area(m);
+    let mid = a.x + a.w / 2;
+    (f64::from((px - mid).abs()) <= f64::from(a.w) * zone / 100.0).then_some(x + mid - px)
 }
 
 /// A 0.2.0 position as an anchor. `origin` is where the anchor sits in the

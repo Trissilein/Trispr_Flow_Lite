@@ -45,6 +45,8 @@ use view::{
 };
 
 const NAME: &str = "overlay";
+/// Label of the move grid: a click-through window over the overlay's monitor, only in move mode.
+const GRID: &str = "overlay-grid";
 /// Rust to the overlay webview: the current `View`.
 const VIEW_EVENT: &str = "overlay:view";
 /// A drag is saved once the window has been still for this long.
@@ -152,6 +154,7 @@ impl Module for Overlay {
             cur_mon: None,
             changed_at: None,
             look_at: None,
+            grid: None,
         };
         spawn("overlay", move || worker.run(rx)).map_err(|e| e.to_string())
     }
@@ -258,23 +261,7 @@ fn ensure_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    let window = WebviewWindowBuilder::new(
-        app,
-        NAME,
-        WebviewUrl::App("modules/overlay/index.html".into()),
-    )
-    .title("Trispr Flow Lite overlay")
-    .inner_size(44.0, 32.0)
-    .visible(false)
-    .decorations(false)
-    .transparent(true)
-    .shadow(false)
-    .resizable(false)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .focusable(false)
-    .focused(false)
-    .build()?;
+    let window = bare_window(app, NAME)?;
     window.on_window_event(|e| {
         if matches!(e, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
             send(Msg::Changed);
@@ -289,6 +276,25 @@ fn ensure_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         })?;
     }
     Ok(window)
+}
+
+/// A hidden, borderless, transparent, topmost window of the overlay page that never takes focus.
+/// The page draws the move grid when its label is `GRID` (main.ts).
+fn bare_window(app: &AppHandle, label: &str) -> tauri::Result<WebviewWindow> {
+    let url = WebviewUrl::App("modules/overlay/index.html".into());
+    WebviewWindowBuilder::new(app, label, url)
+        .title("Trispr Flow Lite overlay")
+        .inner_size(44.0, 32.0)
+        .visible(false)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .resizable(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .focusable(false)
+        .focused(false)
+        .build()
 }
 
 /// The settings patch that moves a 0.2.0 config to the anchor format: the old
@@ -336,6 +342,8 @@ struct Worker {
     changed_at: Option<Instant>,
     /// Next look at the cursor, only while the idle marker is shown.
     look_at: Option<Instant>,
+    /// Move mode: the grid window and the monitor it covers.
+    grid: Option<(WebviewWindow, String)>,
 }
 
 /// When the idle marker next looks for the cursor: `LOOK_EVERY` after it appeared or was last
@@ -370,6 +378,7 @@ impl Worker {
             if let Some(m) = got {
                 if !self.handle(m, now) {
                     let _ = self.window.destroy();
+                    let _ = self.grid.take().map(|(g, _)| g.destroy());
                     return;
                 }
             }
@@ -410,6 +419,7 @@ impl Worker {
                         .dropped_anchor()
                         .is_some_and(|a| place::snap_centre(a, SNAP_PCT).1);
                     self.model.set_centred(centred);
+                    self.sync_grid();
                 }
             }
             Msg::Check => self.follow_tick(now),
@@ -495,6 +505,40 @@ impl Worker {
         *VIEW.locked() = Some(v.clone());
         *SNAP.locked() = v.interactive.then(|| (v.origin, self.mons.clone()));
         self.shown = v;
+        self.sync_grid();
+    }
+
+    /// Move mode: the grid over the work area of the monitor the overlay is on, under the overlay;
+    /// it follows the overlay to another monitor. Created when move mode starts, destroyed after.
+    fn sync_grid(&mut self) {
+        if self.shown.kind != Kind::Move {
+            let _ = self.grid.take().map(|(g, _)| g.destroy());
+            return;
+        }
+        let pos = self.window.outer_position().ok();
+        let Some((m, ..)) =
+            pos.and_then(|p| place::holder(p.x, p.y, self.shown.origin, &self.mons))
+        else {
+            return;
+        };
+        if self.grid.as_ref().is_some_and(|(_, on)| *on == m.name) {
+            return;
+        }
+        let grid = match self.grid.take() {
+            Some((g, _)) => g,
+            None => match bare_window(&self.app, GRID) {
+                Ok(g) => g,
+                Err(e) => return log::warn!("overlay: no grid: {e}"),
+            },
+        };
+        let a = place::area(m);
+        let _ = grid.set_ignore_cursor_events(true);
+        let _ = grid.set_position(PhysicalPosition::new(a.x, a.y));
+        let _ = grid.set_size(PhysicalSize::new(a.w as u32, a.h as u32));
+        let _ = grid.show();
+        pin(&grid);
+        pin(&self.window); // the overlay above its grid
+        self.grid = Some((grid, m.name.clone()));
     }
 
     /// Where the mouse cursor is, physical px.

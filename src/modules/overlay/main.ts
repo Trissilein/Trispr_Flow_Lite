@@ -207,4 +207,6 @@ async function main(): Promise<void> {
   if (v && !pushed) render(v);
 }
 
-void main();
+// The same page is the move grid (window `overlay-grid`, mod.rs): only CSS, no events, nothing runs.
+if (getCurrentWindow().label === "overlay-grid") document.documentElement.toggleAttribute("data-grid", true);
+else void main();

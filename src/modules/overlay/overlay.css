@@ -136,30 +136,16 @@ body {
 .pill[data-centred] .dot {
   background: var(--accent);
 }
-/* Move mode: the card's middle (it sits on the anchor) as a tick on its top and bottom edge, like the line
-   through a meter below; accent and longer while the card sits on the centre line. */
-.pill[data-kind="move"] {
-  position: relative;
-}
-.pill[data-kind="move"]::before,
-.pill[data-kind="move"]::after {
-  content: "";
-  position: absolute;
-  left: calc(50% - 1px);
-  width: 2px;
-  height: 6px;
-  background: var(--muted);
-}
-.pill[data-kind="move"]::before {
-  top: 0;
-}
-.pill[data-kind="move"]::after {
-  bottom: 0;
-}
-.pill[data-centred]::before,
-.pill[data-centred]::after {
-  height: 9px;
-  background: var(--accent);
+/* Move grid (window overlay-grid over the work area, click-through, under the overlay): faint grey lines
+   every tenth, the horizontal middle a little stronger, the vertical middle pink. That pink line is the
+   snap line: 50 % of the window is the work area's middle column, where place::snap_x puts the overlay. */
+html[data-grid] body {
+  --g: rgb(220 220 220 / 0.14);
+  background:
+    linear-gradient(#ff2e93, #ff2e93) 50% 0 / 2px 100% no-repeat,
+    linear-gradient(rgb(220 220 220 / 0.3), rgb(220 220 220 / 0.3)) 0 50% / 100% 1px no-repeat,
+    repeating-linear-gradient(90deg, var(--g) 0 1px, transparent 1px 10%),
+    repeating-linear-gradient(var(--g) 0 1px, transparent 1px 10%);
 }
 
 /* The call to action of move mode: accent, and the window is fully opaque there (main.ts). */
@@ -288,20 +274,6 @@ body {
 }
 .hal[data-kind="error"] .core {
   background: var(--danger);
-}
-
-/* Move mode: a line through the meter's centre; solid accent where the overlay snaps to the centre. */
-.hal[data-kind="move"] .stage::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 50%;
-  border-left: 1px dashed var(--muted);
-}
-.hal[data-centred] .stage::before {
-  margin-left: -1px;
-  border-left: 3px solid var(--accent);
 }
 
 /* Refinement: two rings spread from the resting meter and fade (the old app pulse, one fixed setting). main.ts

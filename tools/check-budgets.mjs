@@ -1,4 +1,4 @@
-// Line budgets (docs/PLAN.md): Rust under 16,000 (raised 2026-11-23 for R4; optimisation passes follow once everything is implemented), TypeScript under 4,000, one
+// Line budgets (docs/PLAN.md): Rust under 16,200 (raised 2026-11-23 for R4, then for the R6 move grid; optimisation passes follow once everything is implemented), TypeScript under 4,000, one
 // stylesheet under 800. Reports, never fails. Run: npm run budget
 //
 // How Rust is counted (two numbers per area):
@@ -14,7 +14,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, sep, dirname, basename } from "node:path";
 
 const root = join(import.meta.dirname, "..");
-const BUDGET = { rust: 16000, ts: 4000, css: 800 };
+const BUDGET = { rust: 16200, ts: 4000, css: 800 };
 
 function walk(dir, ext) {
   const out = [];
