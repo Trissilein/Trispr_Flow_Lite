@@ -104,7 +104,8 @@ export function engineGroup(): Engine {
         const title = frontendModules.find((f) => f.name === m.module)?.title ?? titleCase(m.module);
         return m.items.map((i) => {
           const f = fact(`${title} ${i.label.toLowerCase()}`, "");
-          f.set(i.value);
+          // A module that reports its running state does so as an item labelled "State"; it gets the same dot as the speech engine.
+          f.set(i.label.toLowerCase() === "state" ? h("span", { class: "engine-state" }, h("span", { class: "dot", "data-state": /^(running|ready|loaded)/i.test(i.value) ? "on" : "idle" }), i.value) : i.value);
           return f.el;
         });
       }),

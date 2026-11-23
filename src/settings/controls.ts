@@ -123,7 +123,7 @@ export function pathField(key: "engine_dir" | "model_path", label: string, place
     flash = setTimeout(() => ((flash = undefined), paint()), 1500);
     paint();
   };
-  input.addEventListener("input", () => ((edited = true), paint()));
+  input.addEventListener("input", () => ((edited = true), setError(key, null), paint())); // a new try: the old refusal no longer applies
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") void commit(input.value);
     else if (e.key === "Escape" && edited) ((edited = false), (input.value = stored()), paint());
