@@ -1,6 +1,6 @@
 # Architecture
 
-Trispr Flow Lite is a Tauri 2 tray app. Rust does all the work; the frontend is plain TypeScript for the settings window, the overlay and module windows. State of this file: rework waves R4 to R6 (reduction pass, `core::child`, theme and microphone boost, overlay options and move mode, model picker, memory footer, review fixes), version 0.4.0, 2026-11-23.
+Trispr Flow Lite is a Tauri 2 tray app. Rust does all the work; the frontend is plain TypeScript for the settings window, the overlay and module windows. State of this file: rework waves R4 to R6 (reduction pass, `core::child`, theme and microphone boost, overlay options and move mode, model picker, memory footer, review fixes), version 0.4.0 at its close (95fde61 and the documents after it), 2026-11-24.
 
 ## Folders
 
@@ -165,7 +165,7 @@ On the first start (`first_run_done` false) the settings window opens by itself.
 |---|---|---|
 | `settings` | `settings/index.html` | `app::open_settings_window`, on demand, destroyed on close |
 | `overlay` | `modules/overlay/index.html` | the overlay module |
-| `module-<name>` | `modules/<name>/window.html` | `Module::window()`: core adds a tray entry and opens it on demand (`open_module_window`), destroyed on close, centred on the monitor under the pointer, `TFL_WINDOW_POS` as for settings. The capability `default.json` covers `module-*`, so module windows may call every core command |
+| `module-<name>` | `modules/<name>/window.html` | `Module::window()`: core adds a tray entry and opens it on demand (`open_module_window`), destroyed on close, centred on the monitor under the pointer, `TFL_WINDOW_POS` as for settings. Each module window has its own capability file (see "Window permissions"; there is no `default.json`) |
 
 Vite builds one HTML entry per window (`vite.config.ts`, root `src/`, output `dist/`); every `src/modules/<name>/window.html` becomes an entry by itself. The app embeds `dist/` at compile time (`custom-protocol`), so run `npm run build` before `cargo build`.
 
@@ -371,7 +371,7 @@ Install mode is `both` (`tauri.conf.json`, NSIS `installMode`; Tauri uses NSIS M
 
 - A previous install decides the preselection on the next run (value `CurrentUser` under the uninstall key). The folder page always follows; the user may pick any folder.
 - The exe is always `$INSTDIR\trispr-flow-lite.exe` (the root, no sub-folder); next to it only `uninstall.exe`. Settings, logs, history, components and models live in `%LOCALAPPDATA%\TrisprFlowLite` per user, the WebView2 profile in `%LOCALAPPDATA%\com.trispr.flow.lite` (Tauri default). The app never writes next to the exe, which Program Files forbids.
-- Autostart is a per-user `HKCU\...\Run` entry that holds the quoted path of the running exe, so it stays correct per user in both modes. The uninstaller deletes that value for the user who runs it; other users keep a dangling entry that does nothing.
+- Autostart (a setting with no switch in the UI) is a per-user `HKCU\...\Run` entry that holds the quoted path of the running exe, so it stays correct per user in both modes. The uninstaller deletes that value for the user who runs it; other users keep a dangling entry that does nothing.
 - The uninstaller finds its mode in the registry (`HKLM` or `HKCU`) and removes the exe, `uninstall.exe`, shortcuts and its own key. With "Delete app data" it removes `%LOCALAPPDATA%\com.trispr.flow.lite` only, not `TrisprFlowLite` (settings, models), and not other users' data.
 - Single instance is per Windows session; `--quit` ends only the instance of the calling session. Two users logged in at once each run their own copy.
 - Consequence: an app self-update (T9, not built) under Program Files needs elevation each time; component updates (engine, model) go to the data folder and need none.

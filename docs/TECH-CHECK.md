@@ -521,6 +521,31 @@ Limits of this benchmark:
 - One device (RODE NT-USB, 48 kHz), one idle machine, one 120 s run per variant. Not measured: hours of running, behaviour while a game or the old app runs (callback jitter under load), a stalled stream after Windows suspends the endpoint, Bluetooth.
 - Mode B was not measured beyond the cold-open numbers above.
 
+## 0.4.0 close: self-test on the final exe (2026-11-24)
+
+`out\trispr-flow-lite-dev.exe` built from 95fde61 (copied, run from a scratch folder, one `TFL_DATA_DIR` per run, RTX 5070 Ti with Vulkan, GPU otherwise idle, no window, no input, nothing written to `out\` or the real data folder). The refinement runs set `TFL_REFINE_WAIT=1`. All runs exited 0 and left no process behind.
+
+| Run | Result |
+|---|---|
+| `--selftest jfk.wav` cold (first start of the engine) | `ok`; text is the reference sentence ("And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country."); engine start 1469 ms, first request 116 ms, warm request 109 ms, total 2135 ms |
+| same, second process | same text; engine start 1274 ms, first 112 ms, warm 106 ms, total 1874 ms |
+| refinement on (Minimal), German mixed clip t03 | stage refinement `unchanged`, 434 ms (includes the runtime's first use); text kept, English sentence between German ones kept |
+| refinement on (Minimal), German clip t09 "Ich muss das noch refinen und dann forwarden." | Whisper heard "riffinen ... fordern"; stage `unchanged`, 103 ms; the model changed nothing |
+| `--free` after t09 | `ok`: refused while recording ("Memory can be freed only while no dictation runs."); processes before: app, llama-server; after: only the app; app video memory 2931 MB to 0; next take had text, refinement `unchanged` 351 ms, take 2121 ms |
+| `--live` (jfk.wav with 2 s silence each side, hands-free on) | `ok`: exactly 1 take, first words kept, states recording, transcribing, pasting, idle; text is the reference sentence; transcription 328 ms; whole run 16.1 s |
+| `--kill-engine` | `ok`: engine ended hard after warm-up, one restart (`engine_restarts` 1), text is the reference sentence; first request 1446 ms (restart), warm 108 ms |
+
+Guard on the real model after 17824ad (`respelled` compares word sets). Same preset text "Grammar fix", only the kind differs; sentences g2 and g3 of `gpu-040` (text to speech):
+
+| Kind | Sentence | Model answer | Verdict |
+|---|---|---|---|
+| clean | g2 "Ich habe gestern den Kollegen das neue Ticket gegeben ..." | "... dem Kollegen gestern das neue Ticket ..." (respelled and moved) | rejected, "result changes the spelling of a spoken word" (166 ms); raw kept |
+| clean | g3 "... der Kollege hilft mich morgen beim Test ..." | "... hilft mir ..." | rejected, same reason (174 ms); raw kept |
+| grammar | g2 | "... dem Kollegen gestern ..." | accepted (`changed`, 158 ms) |
+| grammar | g3 | "... hilft mir ..." | accepted (`changed`, 174 ms) |
+
+Matches the expectation: clean rejects both corrections, grammar accepts both. Before 17824ad the clean preset accepted g2 (see the earlier run in this section's neighbour "R5"). Not covered: a take through the real microphone, hotkey and paste, the installer build.
+
 ## Still to measure
 
 | # | What | Where |

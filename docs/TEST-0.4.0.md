@@ -1,10 +1,10 @@
 # Acceptance test 0.4.0
 
-About 15 minutes, on the home PC, with the real exe (`npm run app`, or the exe you normally run). One action per step. Note the step number of anything that differs from "Expect".
+About 15 minutes, with the real exe (`npm run app`, or the exe you normally run; on a PC without the engine and model files see "Office note" in `STATUS.md` first). One action per step. Note the step number of anything that differs from "Expect".
 
-Marked **[manual only]**: no agent could test this step. Agents had no interactive desktop; R5 and R6 were checked only in a browser mock or with simulated input.
+Marked **[manual only]**: no agent could test this step. Agents had no interactive desktop; the overlay, the model table and the settings were checked only in a browser mock, with simulated input or in isolated instances. Dictation itself (engine, refinement, the guard on a real model) was proven headless with the self-test on 2026-11-24 (`docs/TECH-CHECK.md`, "0.4.0 close").
 
-Needs: a microphone, Notepad, a second monitor for part 2. Refinement and Live transcript on for parts 2 and 5.
+Needs: a microphone, Notepad, a second monitor for part 2 (skip steps 11 and 14 without one). Refinement and Live transcript on for parts 2 and 5.
 
 ## 1. Dictation basics
 
@@ -12,19 +12,19 @@ Needs: a microphone, Notepad, a second monitor for part 2. Refinement and Live t
    Expect: the text appears in Notepad within a moment.
 2. Copy some text (for example the word "keep") before the next step. Do step 1 again.
    Expect: after the paste, Ctrl+V in Notepad pastes "keep" again (clipboard restored). **[manual only]**
-3. Press `Ctrl+Alt+Shift+D`, speak a sentence, press `Ctrl+Alt+Shift+D` again.
+3. Press `Win+V` (Windows clipboard history).
+   Expect: the history shows "keep" but none of your dictations. Close it with Esc. **[manual only]**
+4. Press `Ctrl+Alt+Shift+D`, speak a sentence, press `Ctrl+Alt+Shift+D` again.
    Expect: the sentence is pasted after the second press. **[manual only]**
-4. Hold `Ctrl+Alt+D`, speak, press Esc, release.
-   Expect: overlay shows "Cancelled", nothing is pasted. **[manual only]**
-5. Press Esc in Notepad with no dictation running.
-   Expect: Esc works as usual (nothing special happens). **[manual only]**
+5. Hold `Ctrl+Alt+D`, speak, press Esc, release.
+   Expect: overlay shows "Cancelled", nothing is pasted. Esc pressed in Notepad with no dictation running works as usual. **[manual only]**
 
 ## 2. Overlay
 
 Settings, Overlay.
 
-6. Set Style to Dot. Hold `Ctrl+Alt+D`.
-   Expect: a meter dot that follows your voice. Then Bar: a bar meter. Then Card: a pill with a label. **[manual only]**
+6. Set Style to Dot. Hold `Ctrl+Alt+D` and speak loudly.
+   Expect: a meter dot that follows your voice and grows around its centre (it does not climb upwards from a fixed bottom edge). Then Bar: a bar meter. Then Card: a pill with a label. **[manual only]**
 7. Move the Opacity slider.
    Expect: the overlay appears for about a second at that opacity, as it looks while recording, with no frame, no "Drag to move" and no Done; it does not open move mode. It hides about a second after you stop. **[manual only]**
 8. Click "Move overlay".
@@ -42,45 +42,48 @@ Settings, Overlay.
 14. Settings, Show when idle on. Move the mouse to the other monitor and wait about a second.
     Expect: the idle marker follows the cursor to that monitor. **[manual only]**
 
-## 3. Settings
+## 3. Settings window
 
-15. Settings, Hands-free (Microphone section): switch it off.
-    Expect: the fold still shows its options (Sensitivity), greyed out and disabled. Switch on: they are active. **[manual only]**
-16. Same for Live transcript (Overlay section): off shows Text width, Text size and Text colour greyed; on makes them active. **[manual only]**
-17. Appearance, Theme: choose Light, Dark, then Same as Windows.
+15. Hands-free (Microphone section): switch it off.
+    Expect: the fold still shows its options (Sensitivity), greyed out and disabled. Switch on: they are active. Same for Live transcript (Overlay section: Text width, size, colour). **[manual only]**
+16. Appearance, Theme: choose Light, Dark, then Same as Windows.
     Expect: the settings window and the overlay follow at once. **[manual only]**
-18. Microphone, Boost: move the slider to +12 dB and speak.
+17. Microphone, Boost: move the slider to +12 dB and speak.
     Expect: the level bar next to the slider rises with it. Set it back to 0. **[manual only]**
+18. Drag the settings window edge smaller and larger.
+    Expect: it stops at about 720 x 480 at the smallest and 1280 x 960 at the largest; the content fills the width with an even margin; no maximise button. **[manual only]**
 
 ## 4. Engine
 
-19. Open Engine and click the speech model dropdown.
-    Expect: the list sits right under the dropdown, right edges aligned, and does not jump when you scroll; Esc or a click outside closes it. Resize the window: the list follows. **[manual only]**
-20. Read the rows.
-    Expect: a table with columns Model, Size, State and actions. A model not on the PC shows "Not downloaded" with Download; an installed one shows "Installed" with Use and Delete; the one in use shows "In use" with no Use and no Delete. **[manual only]**
-21. Click Delete on an installed model that is not in use.
-    Expect: the button turns to Confirm; Confirm deletes it only after a second click; closing the list cancels. Only do the second click on a model you can download again. **[manual only]**
+19. Open Engine. Read the speech engine and the refinement runtime lines.
+    Expect: both show a dot and a state (Running, Starting or Stopped); after a dictation with refinement on the refinement runtime reads Running. **[manual only]**
+20. Click the speech model dropdown.
+    Expect: the list sits right under the dropdown, right edges aligned, and does not jump when you scroll; Esc or a click outside closes it. A table with columns Model, Size, State and actions: "Not downloaded" with Download; "Installed" with Use and Delete; the one in use shows "In use" with no Use and no Delete. **[manual only]**
+21. Click Delete on an installed model that is not in use (only one you can download again).
+    Expect: the button turns to Confirm; the model is deleted only by a second click; closing the list cancels. **[manual only]**
 22. If a model is served by your own file: look at its row.
     Expect: State reads "On this PC" and the action is "Open folder", which opens Explorer on its folder. No Delete button; the app never deletes your own file. **[manual only]**
 
 ## 5. Refinement
 
-23. Settings, Refinement on. Open the preset list.
-    Expect: Minimal and Copy words built in; "New preset" makes an own one. **[manual only]**
-24. Dictate a sentence with a preset active, then look at the flow line in the header.
+23. Settings, Refinement on. Open the preset list, click "New preset", and open its kind.
+    Expect: Minimal and Copy words built in; the new preset offers the kinds Clean, Grammar and Rewrite. **[manual only]**
+24. Make the new preset kind Grammar with the prompt "Fix grammar mistakes in the German text. Output only the corrected text.", make it active, and dictate "Ich denke, das wir den Build morgen starten sollten, weil dass Wetter sonst schlechter wird."
+    Expect: the text is corrected ("dass", "das"); the flow line reads Refined. With Minimal active the same sentence keeps its words and the flow line reads Raw or Unchanged, never a changed word. **[manual only]**
+25. Dictate a sentence with a preset active, then look at the flow line in the header.
     Expect: a refinement that ran and changed nothing reads "Unchanged"; "Raw" appears only when refinement did not run, was rejected, failed or timed out, with the reason in the tooltip. **[manual only]**
-25. With Minimal active, say a German sentence with an English word, for example "Ich muss das noch refinen und dann forwarden."
+26. With Minimal active, say a German sentence with an English word: "Ich muss das noch refinen und dann forwarden."
     Expect: the English words stay as spoken (not "refinieren", not "fordere"). **[manual only]**
 
 ## 6. Footer and History
 
-26. Look at the footer of the settings window.
-    Expect: three readings, Video memory, This app's video, App memory, with numbers, and a "Free memory" button. **[manual only]**
-27. Dictate once, then look at the footer.
-    Expect: the numbers update after the dictation. **[manual only]**
+27. Look at the footer of the settings window. Dictate once.
+    Expect: three readings, Video memory, This app's video, App memory, with numbers that update after the dictation, and a "Free memory" button. **[manual only]**
 28. Click "Free memory" (no dictation running).
     Expect: the button reads "Freed" for 2 seconds; video memory drops; the next dictation works and starts the engine again. **[manual only]**
-29. Click "History" in the navigation (amber outlined button with an arrow).
-    Expect: the History window opens with your last dictation, grouped by day. **[manual only]**
+29. Dictate once more, then click "History" in the navigation (amber outlined button with an arrow).
+    Expect: the History window opens with your last dictation, grouped by day, and its header at once shows the flow and result of that dictation (not "No dictation yet"). **[manual only]**
+30. Drag the History window smaller.
+    Expect: it stops at about 480 x 400. **[manual only]**
 
 When done, tell the orchestrator which numbers failed and what you saw.

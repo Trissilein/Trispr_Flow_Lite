@@ -2,37 +2,84 @@
 
 This file is the handover between sessions and machines. Read it first. Update it and push before you stop.
 
-Last update: 2026-11-23, home PC (build 0.4.0, feature freeze: from here on only fixes).
+Last update: 2026-11-24, home PC. Version 0.4.0 is closed: feature freeze, nothing released, from here on only fixes.
 
-## Next step
+## Handover (read this first)
 
-Version 0.4.0 is built on branch `build/mvp-1` (PLAN steps 1 to 10 in a first form; R4 to R6 done).
+State at HEAD of `build/mvp-1`: version 0.4.0 (never released; `CHANGELOG.md` holds everything as one 0.4.0 section, "Unreleased" is empty). `npm run check` exit 0: 460 Rust tests with default features (12 ignored), 159 without modules (3 ignored), 64 frontend tests. `npm run budget` (recounted 2026-11-24, Rust production code without tests): Rust 15,252 of 16,200, TypeScript 3,605 of 4,000, CSS 684 of 800. The exe in `out\trispr-flow-lite-dev.exe` is built from 95fde61 (the documents of the close came after it). `out\Trispr Flow Lite_0.2.0_x64-setup.exe` is a stale 0.2.0 installer; ignore it.
 
-What exists: dictation core (hold and toggle keys, Esc cancel, paste with clipboard restore), overlay (card, dot, bar; opacity preview; move mode with a 40 px grid, frame, toolbar, snap to the monitor centre, follows the cursor to another monitor, stays above other topmost windows), refinement with presets and a guard against swapped look-alike words, hands-free, live transcript, history window, vocabulary, component updater, model picker (Download, Use, Delete, "On this PC" with Open folder), footer with memory figures and "Free memory", theme and microphone boost, NSIS installer definition.
+What was done on 2026-11-23:
+
+- Built R5 and R6 (the 0.4.0 UI): fold rule, model picker as a table with Delete and "On this PC", memory footer with "Free memory", flow label "Unchanged", overlay move mode (own drag with content, 40 px grid, snap to the centre line, click on the grid ends it), opacity preview, topmost and Alt+Tab fixes, dot grows around its centre, size range for settings and History, History header filled when opened later.
+- Refinement: guard against a spoken word swapped for a look-alike (clean presets), then fixed to compare word sets so it also catches a respelled word when the model moved others (17824ad); new preset kind "Grammar" that may correct words.
+- Security: read-only review (SEC-FULL) and fixes (SEC-FIX): random request path for whisper-server, trust a server only if our child owns the port, dictated text kept out of Win+V and Cloud Clipboard, network and device paths refused, no relative `llama-server.exe`, `dxgi.dll` from System32, `cookie` 0.18.3, one capability per window.
+- Review findings of core, overlay, updater and refinement fixed (Opus agents; the Codex workspace was out of credits).
+- Removed: CUDA option, remote manifest and rollback in the updater, imports from the old Trispr Flow, old migrations, dead commands.
+- Reduction pass (waves 1 and 2 of the plan): Rust 16,048 to 15,252, TypeScript 3,717 to 3,605. The medium items (QA tooling, 417 lines) were not done: they are decision 18 below.
+- Final headless self-test of the shipped exe on the GPU (2026-11-24): `--selftest`, refinement, `--free`, `--live`, `--kill-engine`, and the guard on the real model (`docs/TECH-CHECK.md`, "0.4.0 close").
 
 What is proven how:
-- `npm run check` (build, lint, unit tests) passes. Headless `--selftest` runs (fed WAV through capture, pipeline, engine, refinement, `--free`) passed in earlier waves.
-- R5 and R6 changes (fold rule, model picker table and delete, footer, move mode grid, snap, opacity preview, topmost fix, "Unchanged" flow label, look-alike guard) were checked only in a browser mock or with driven or simulated input in isolated instances. Nobody has used them by hand in the real window.
 
-What is unproven:
-- Real mouse drag and snap of the overlay, a real monitor change, live text options on the real overlay.
-- Hotkeys and paste in real apps, a real microphone, hands-free on a real microphone.
-- GPU: no GPU self-test of the current exe (M2 Vulkan on AMD, M3, M7, M10 still open).
-- Installer: the file in `out\` is still 0.2.0 and was never run; install and uninstall in both modes, autostart removal, and the 0.4.0 setup (`npm run bundle`) are untested.
-- The engine pack is not published (`whisper-vulkan` in `components/manifest.json` is `available: false`), so no real component download ran. Until then only `npm run app` (with `dev-paths`) reaches a dictation on this PC; the installer build reports "Setup needed".
+- `npm run check` (build, lint for both feature sets, unit tests).
+- Headless self-test on the final exe, RTX 5070 Ti with Vulkan: reference sentence exact; cold start 1.3 to 1.5 s, warm request about 0.1 s; refinement stage 0.1 to 0.4 s; `--free` returns video memory of the app from 2.9 GB to 0 and the next take works; `--live` gives exactly one take; `--kill-engine` recovers with one restart. The guard on the real model: a clean preset rejects both look-alike corrections, a grammar preset accepts them.
+- Isolated instances with simulated input and a browser mock for the settings window, History and the overlay (109 checks for the window permissions).
 
-Next, in this order:
+What is NOT proven:
 
-1. User acceptance test by the owner: [TEST-0.4.0.md](TEST-0.4.0.md), about 15 minutes.
-2. Codex code review in three parts: core, overlay, updater and refinement.
-3. Line reduction. Rust is 16,048 lines (limit 16,200); realistic target about 14,500. TypeScript 3,717 of 4,000, CSS 681 of 800.
-4. Full security check: done as a read-only review (SEC-FULL) and the fixes SEC-FIX (see "Security notes for a release"); what is left there needs the owner.
-5. GPU runs: M2, M3, M7, M10 and a self-test of the current exe.
-6. Installer and release decisions (the owner): engine pack and where it is published, the public releases repository, signing key, taking `dev-paths` out of the Cargo `default` features, licence. Then M8 (installer on clean virtual machines) and step 11, one week of daily use by the group.
+- Everything by hand in the real window: every step of [TEST-0.4.0.md](TEST-0.4.0.md) is still "manual only".
+- A real mouse drag of the overlay (snap, grid, monitor change) with "show window contents while dragging" off.
+- Refinement paths that the updater answers in an installer build (no `dev-paths`): installed runtime and model found, setup card, downloads. The engine pack is not published (`whisper-vulkan` in `components/manifest.json` is `available: false`), so no real component download ever ran.
+- A real paste with the new clipboard formats (Win+V must show no dictation) and hotkeys, paste, microphone and hands-free in real applications.
+- The installer: `npm run bundle` output was never run; install and uninstall in both modes, autostart removal.
 
-Local leftovers on the home PC, not in git: `spikes/` (about 1.1 GB: `rt195` engine packs and `m1` raw results).
+Known weaknesses: see "Security notes for a release" (accepted risks and the open review items). In short: History is plain text on disk; a program under your account is trusted; the uninstaller leaves the data folder; model URLs point to a branch; whisper-server still has `/load` and an open CORS header (closed to other programs by the request path); `app.log` has no size limit; autostart has no switch in the UI; a refinement answer is judged by word heuristics (a change of address "sie" to "Sie" or of a number format is not caught everywhere).
 
-Local leftovers on the office PC, not in git: `spikes/` (11 GB: llama-server, two models, the overlay spike with its build folder). Safe to delete; the README in `tools/measure` rebuilds what is needed.
+### Office note: engine and models are not in git
+
+`spikes/` is git-ignored, so engine binaries and models are not in the repository. On a PC without them the app shows "Setup needed" and cannot dictate until the engine pack is published or the files are copied. The `dev-paths` defaults (first match wins after the environment variables `TFL_ENGINE_DIR`, `TFL_MODEL`, `TFL_REFINE_DIR`, `TFL_REFINE_MODEL` and the settings fields) expect these folders; the repository part is fixed at build time to the folder the exe was built in (`CARGO_MANIFEST_DIR/..`), so an exe built on the office PC looks under `C:\GIT\Trispr_Flow_Lite\`:
+
+| What | Default path | Size on the home PC |
+|---|---|---|
+| Speech engine (holds `whisper-server.exe`) | `<repo>\spikes\rt195\vulkan` | 48 MB |
+| Speech model | `D:\GIT\whisper.cpp\models\ggml-large-v3-turbo.bin` (absolute, also on the office PC; set `TFL_MODEL` or `model_path` if it lives elsewhere) | 1.6 GB |
+| Refinement runtime (`llama-server.exe`) | `<repo>\spikes\llama\server` | 106 MB |
+| Refinement model | `<repo>\spikes\llama\models\Qwen3.5-4B-Q4_K_M.gguf` | 2.6 GB |
+
+`tools/measure/README.md` says how to fetch the engine pack. The old note that the office PC holds `spikes/` with 11 GB (llama-server, two models, the overlay spike) was not rechecked; it may hold the refinement files but probably not `rt195`. Easiest path for the acceptance test: copy `out\trispr-flow-lite-dev.exe` and the four items above from the home PC, or set the four environment variables.
+
+## Decisions for the owner
+
+Release decisions:
+
+1. Publish the engine pack (`whisper-vulkan`, then the models) and where; until then the installer build cannot dictate.
+2. The public releases-only repository for components and app releases.
+3. Code signing: certificate or none (SmartScreen warns on an unsigned installer).
+4. Take `dev-paths` out of the Cargo `default` features before the first external release (the installer build already omits it).
+5. App self-updater (Tauri updater, T9): build it or ship new versions by installer only.
+6. Licence, and review of `THIRD_PARTY_NOTICES.md`.
+7. History encryption (plain `history.jsonl` today) and the default export folder (Documents may sync to OneDrive).
+8. Uninstaller data removal (F8): remove `%LOCALAPPDATA%\TrisprFlowLite` (history, settings, models) on uninstall, ask, or leave it.
+9. Model URLs pinned to a commit instead of a branch (F10).
+
+Product decisions from the reduction plan (lines are saved if the item is cut; recount before acting, some were touched by the passes):
+
+10. PD1 Autostart has no UI (setting only): remove it (105 Rust, 1 TS) or add a "Start with Windows" switch (+3 TS).
+11. PD2 Vocabulary auto-learning (watch, learn and glue): remove (about 750 lines); terms and correction rules stay.
+12. PD3 History export formats: keep Markdown, text and JSON with the "original" option, or one format (66 to 305 lines; the whole export is about 220 Rust and 85 TS).
+13. PD4 History `max_entries` fixed at its default (15).
+14. PD5 Refinement deadlines (`deadline_ms`, `rewrite_deadline_ms`, no UI) as constants (17).
+15. PD6 Refinement "Runtime" info row (`llama-server --version`, 33), PD7 Updater `check_note` hint (18), PD8 Updater "your own path was kept" note (30), PD9 `whisper_version` fallback steps (12): cut or keep (93 together).
+16. PD10 Refinement "Try with sample text" (27 TS plus the Rust command), PD11 hands-free "Listening" display and its 250 ms poll (25 TS), PD12 updater legend, read-only Accent row, footer "This app's video" (22 TS): any one closes a TS gap if you want TypeScript at 3,500.
+17. PD13 (show the refinement state in the Engine section) was decided as a visible fix and is done; PD14 whole modules (live_transcript 595, vad 738 lines) only for completeness: keep.
+18. Cut the QA tooling (the medium items, 417 Rust lines: the in-exe `--live`/`--free` self-tests moved to ignored tests, updater dev hooks, overlay test hooks) to reach 14,500, or keep it until the release. Today's Rust is 15,252; with the cut about 14,835, with PD1 about 14,730. The 14,500 target needs the cut, PD1, the comment pass (about 160) and one of PD3 to PD9.
+
+Next steps, in order:
+
+1. Owner acceptance test with [TEST-0.4.0.md](TEST-0.4.0.md), about 15 minutes, on a PC that has the engine files (see the office note).
+2. Decisions above (at least 1 to 4 and 8 before an installer is built for others).
+3. Installer: `npm run bundle`, then M8 on clean virtual machines, then step 11 (one week of daily use by the group).
+
+Local leftovers on the home PC, not in git: `spikes/` (engine packs, llama runtime, models, raw measurement results). Safe to delete only with the files in the office note in mind.
 
 ## Security notes for a release
 
@@ -54,6 +101,8 @@ Still open, owner decisions or installer phase: the uninstaller leaves `%LOCALAP
 
 ## Done
 
+- 2026-11-24: Closed 0.4.0: final headless self-test of the shipped exe (reference sentence, refinement, `--free`, `--live`, `--kill-engine`, guard on the real model with clean and grammar presets), changelog merged into one 0.4.0 section, handover, acceptance checklist updated.
+- 2026-11-23: Security review and fixes, review fixes, reduction pass (waves 1 and 2), removals (CUDA, remote manifest, imports): see the handover at the top and `CHANGELOG.md` 0.4.0.
 - 2026-11-23: Built version 0.4.0 (R5 and R6, feature freeze): fold rule, model picker table with Delete and "On this PC", footer strip and "Free memory", flow label "Unchanged", look-alike guard, overlay move mode (grid, frame, toolbar, snap, own drag with content, click on grid ends it), opacity preview, topmost and Alt+Tab fixes, 250 ms cursor look. `npm run check` passes; no real-window use by the agents.
 - 2026-11-23: FIX-RESPELLED: `guard::respelled` compares word sets instead of walking the sequence, so a look-alike swap is caught when the model also moves, adds or drops words (real-model g2 sentence); 80 stored M10 answers: 68 accepted before and after, no verdict flipped.
 - 2026-11-23: R5-CORE: why dictations ended "Raw" (the model ran and changed nothing: `unchanged`, shown as Raw by the flow line; "skipped" was a take under 6 words; see TECH-CHECK "R5"), guard rule against a spoken word swapped for a look-alike (English words in German sentences), command `free_memory` with the hook `Module::free_memory` and `--selftest <wav> --free`.
@@ -134,7 +183,7 @@ Not started. Open topics collected so far:
 | vocab | 1307 | 1280 | 1039 |
 | total | 16001 | 15383 | 12614 |
 
-State at the end of R4 (0.3.0; at 0.4.0 Rust is 16,048, TypeScript 3,717, CSS 681 of 800, limit Rust 16,200 after the R6 move grid; `npm run budget`, same counting): Rust **15,625** of 16,000 (dense 12,800; limit raised from 15,000 on 2026-11-23 for R4, optimisation passes follow once everything is implemented), TypeScript 3,552 of 4,000, CSS 608 of 800. Per area: core 6,036, history 840, live_transcript 625, overlay 1,558, refinement 2,042, updater 2,468, vad 776, vocab 1,280. Since R4a: +242, of which overlay +27 (live text options, idle look), updater +201 (model picker and the one-lock state writes), refinement +7, core +7. The limit is now 16,000 (the owner, 2026-11-23: raised for R4; optimisation passes follow once everything is implemented).
+State at the end of R4 (0.3.0; at 0.4.0 after the reduction pass: Rust 15,252, TypeScript 3,605, CSS 684 of 800, limit Rust 16,200 after the R6 move grid; `npm run budget`, same counting, recounted 2026-11-24; before the pass 16,048, 3,717, 681): Rust **15,625** of 16,000 (dense 12,800; limit raised from 15,000 on 2026-11-23 for R4, optimisation passes follow once everything is implemented), TypeScript 3,552 of 4,000, CSS 608 of 800. Per area: core 6,036, history 840, live_transcript 625, overlay 1,558, refinement 2,042, updater 2,468, vad 776, vocab 1,280. Since R4a: +242, of which overlay +27 (live text options, idle look), updater +201 (model picker and the one-lock state writes), refinement +7, core +7. The limit is now 16,000 (the owner, 2026-11-23: raised for R4; optimisation passes follow once everything is implemented).
 
 The PLAN budget of 8,000 Rust lines was exceeded with the full scope. Decided 2026-11-23 (the owner): raised to 15,000 for now; the R4a target of 13,500 is not reached (15,383, still over 15,000). The core lost 530 lines while it took in theme, microphone boost, a meter fix and five shared helpers for the modules (`core::child`, `spawn`, `Lock`, `unix_ms`, `gpu_adapters`, `edit_module`). TypeScript 3382 of 4000 (before 3957), CSS 609 of 800 (before 693).
 
