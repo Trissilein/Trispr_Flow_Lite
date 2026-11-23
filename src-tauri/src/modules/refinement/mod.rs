@@ -203,6 +203,13 @@ fn run(ctx: &ModuleContext, cfg: &Config, text: &str, until: Instant) -> Result<
     })
 }
 
+fn kind_word(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Clean => "clean",
+        Kind::Rewrite => "rewrite",
+    }
+}
+
 /// Runtime state for the section's status line.
 fn status(cfg: &Config) -> Value {
     let paths = config::resolve_paths(cfg);
@@ -299,10 +306,12 @@ impl Module for Refinement {
         }
     }
 
-    /// llama.cpp build (from `llama-server --version`, once per exe) and model.
+    /// llama.cpp build (from `llama-server --version`, once per exe), model and preset.
     fn info(&self, ctx: &ModuleContext) -> Vec<(String, String)> {
-        let p = config::resolve_paths(&config(ctx));
+        let cfg = config(ctx);
+        let p = config::resolve_paths(&cfg);
         let build = p.exe.is_file().then(|| llama_build(&p.exe));
+        let preset = cfg.active();
         vec![
             (
                 "Runtime".into(),
@@ -311,6 +320,10 @@ impl Module for Refinement {
             (
                 "Model".into(),
                 self.model(ctx).unwrap_or_else(|| "none".into()),
+            ),
+            (
+                "Preset".into(),
+                format!("{} ({})", preset.name, kind_word(preset.kind)),
             ),
         ]
     }
@@ -659,7 +672,10 @@ mod tests {
             let t = Instant::now();
             let r = run(&c, &cfg, &input, t + Duration::from_secs(60));
             let ms = t.elapsed().as_millis();
-            println!("--- 0{n}: {ms} ms (deadline {} ms)", cfg.deadline_ms());
+            println!(
+                "--- 0{n}: {ms} ms (deadline {} ms)",
+                cfg.active_deadline_ms()
+            );
             match r {
                 Ok(Outcome::Accepted(o)) => println!("ACCEPTED: {o}"),
                 Ok(Outcome::Rejected { output, reason }) => {
@@ -1021,6 +1037,19 @@ mod tests {
                 ("failed", Some("refinement runtime not installed"))
             );
         }
+    }
+
+    #[test]
+    fn info_names_runtime_model_and_preset() {
+        let c = ctx(json!({"preset": "summary", "server_dir": r"Z:
+ope"}));
+        let info = Refinement.info(&c);
+        let get = |k: &str| info.iter().find(|(l, _)| l == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("Preset"), Some("Summary (rewrite)"));
+        if std::env::var_os("TFL_REFINE_DIR").is_none() {
+            assert_eq!(get("Runtime"), Some("not installed"));
+        }
+        assert!(get("Model").is_some());
     }
 
     #[test]
