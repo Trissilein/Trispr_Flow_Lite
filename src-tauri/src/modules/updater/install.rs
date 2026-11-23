@@ -31,7 +31,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// One writer of `state.json` at a time, whichever folder it is.
-static STATE_LOCK: Mutex<()> = Mutex::new(());
+pub(super) static STATE_LOCK: Mutex<()> = Mutex::new(());
 
 const TESTED: &str = ".tfl-tested";
 const ACTIVE: &str = ".tfl-active";
@@ -210,10 +210,6 @@ impl Layout {
     }
     pub fn owns(&self, p: &Path) -> bool {
         p.starts_with(&self.root)
-    }
-    #[cfg(test)]
-    pub fn guard_is_held(&self) -> bool {
-        STATE_LOCK.try_lock().is_err()
     }
 }
 

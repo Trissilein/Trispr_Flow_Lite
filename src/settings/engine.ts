@@ -91,12 +91,18 @@ export function engineGroup(): Engine {
       ...(el.querySelector(".md") ? [] : [model.el]),
       ...r.modules.flatMap((m) => {
         const title = frontendModules.find((f) => f.name === m.module)?.title ?? titleCase(m.module);
-        return m.items.filter((i) => i.label.toLowerCase() !== "model").map((i) => {
+        const rows = m.items.filter((i) => i.label.toLowerCase() !== "model").map((i) => {
           const f = fact(`${title} ${i.label.toLowerCase()}`, "");
-          // A module that reports its running state does so as an item labelled "State"; it gets the same dot as the speech engine.
-          f.set(i.label.toLowerCase() === "state" ? running(/^(running|ready|loaded)/i.test(i.value), i.value) : i.value);
+          f.set(i.value);
           return f.el;
         });
+        // A module that runs something reports its run state apart from its items (`ModuleTech.state`); it gets the same dot as the speech engine.
+        if (m.state) {
+          const f = fact(`${title} state`, "");
+          f.set(running(m.state === "running", titleCase(m.state)));
+          rows.unshift(f.el);
+        }
+        return rows;
       }),
     );
   }

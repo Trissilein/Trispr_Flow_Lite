@@ -99,28 +99,22 @@ fn edit<T>(
 /// One short English sentence for the stage trace (shown in the history): no
 /// text of the user, no paths. The full error goes to the log.
 fn failure_reason(e: &str) -> &'static str {
-    let starts = |p: &str| e.starts_with(p);
-    if starts("Refinement runtime not found") {
-        "refinement runtime not installed"
-    } else if starts("Refinement model not found") {
-        "refinement model file not found"
-    } else if starts("Refinement runtime could not start") {
-        "refinement runtime could not start"
-    } else if starts("Refinement runtime stopped") {
-        "refinement runtime stopped during start"
-    } else if starts("Refinement runtime did not answer") {
-        "refinement runtime did not start in time"
-    } else if starts("runtime start used up") {
-        "model start used up the time limit"
-    } else if starts("refinement request timed out") {
-        "model did not answer in time"
-    } else if starts("refinement request failed") {
-        "model server not reachable"
-    } else if starts("refinement HTTP") {
-        "model server returned an error"
-    } else {
-        "refinement failed"
-    }
+    #[rustfmt::skip]
+    const REASONS: [(&str, &str); 9] = [
+        ("Refinement runtime not found", "refinement runtime not installed"),
+        ("Refinement model not found", "refinement model file not found"),
+        ("Refinement runtime could not start", "refinement runtime could not start"),
+        ("Refinement runtime stopped", "refinement runtime stopped during start"),
+        ("Refinement runtime did not answer", "refinement runtime did not start in time"),
+        ("runtime start used up", "model start used up the time limit"),
+        ("refinement request timed out", "model did not answer in time"),
+        ("refinement request failed", "model server not reachable"),
+        ("refinement HTTP", "model server returned an error"),
+    ];
+    REASONS
+        .iter()
+        .find(|(prefix, _)| e.starts_with(prefix))
+        .map_or("refinement failed", |r| r.1)
 }
 
 pub struct Refinement;
@@ -199,11 +193,17 @@ fn run(ctx: &ModuleContext, cfg: &Config, text: &str, until: Instant) -> Result<
     })
 }
 
-fn kind_word(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Clean => "clean",
-        Kind::Grammar => "grammar",
-        Kind::Rewrite => "rewrite",
+fn kind_word(kind: Kind) -> String {
+    format!("{kind:?}").to_lowercase()
+}
+
+/// The optional `kind` argument; `None` when absent or null.
+fn kind_arg(args: &Value) -> Result<Option<Kind>, &'static str> {
+    match args.get("kind") {
+        None | Some(Value::Null) => Ok(None),
+        Some(k) => serde_json::from_value(k.clone())
+            .map(Some)
+            .map_err(|_| "The kind is 'clean' or 'rewrite'."),
     }
 }
 
@@ -222,8 +222,6 @@ fn status(ctx: &ModuleContext, cfg: &Config) -> Value {
     json!({
         "state": state,
         "error": error,
-        "model": paths.model.file_name().map(|n| n.to_string_lossy()),
-        "deadline_ms": cfg.active_deadline_ms(),
     })
 }
 
@@ -377,11 +375,7 @@ impl Module for Refinement {
             }
             // A new own preset, made active; blanks take a name and the Minimal prompt.
             "create" => {
-                let kind = match args.get("kind") {
-                    None | Some(Value::Null) => Kind::Clean,
-                    Some(k) => serde_json::from_value(k.clone())
-                        .map_err(|_| "The kind is 'clean' or 'rewrite'.")?,
-                };
+                let kind = kind_arg(&args)?.unwrap_or(Kind::Clean);
                 let blank = |k: &str, d: &'static str| {
                     text(k)
                         .map(str::trim)
@@ -417,13 +411,7 @@ impl Module for Refinement {
             }
             "update" => {
                 let id = id()?;
-                let kind = match args.get("kind") {
-                    None | Some(Value::Null) => None,
-                    Some(k) => Some(
-                        serde_json::from_value::<Kind>(k.clone())
-                            .map_err(|_| "The kind is 'clean' or 'rewrite'.")?,
-                    ),
-                };
+                let kind = kind_arg(&args)?;
                 edit(ctx, |c| {
                     presets::update(&mut c.presets, id, text("name"), text("prompt"), kind)?;
                     Ok(Value::Null)

@@ -2055,7 +2055,7 @@ one"
             .unwrap();
         let mut locked = false;
         install::remove(&l, tiny, |_| {
-            locked = l.guard_is_held();
+            locked = install::STATE_LOCK.try_lock().is_err();
             false
         })
         .unwrap();

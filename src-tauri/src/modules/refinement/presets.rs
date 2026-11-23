@@ -121,9 +121,6 @@ pub fn sanitize(list: &mut Vec<Preset>) {
         p.id = p.id.trim().to_string();
         p.name = p.name.trim().to_string();
         p.prompt = p.prompt.trim().to_string();
-        if p.origin == Origin::BuiltIn {
-            p.origin = Origin::User;
-        }
         !p.id.is_empty()
             && !p.name.is_empty()
             && !p.prompt.is_empty()
@@ -366,15 +363,11 @@ mod tests {
             user("b", " ", "text"),
             user("c", "No prompt", "  "),
             user("copy_words", "Shadow", "text"),
-            Preset {
-                origin: Origin::BuiltIn,
-                ..user("d", "Claims built-in", "text")
-            },
+            user("d", "Fine", "text"),
         ];
         sanitize(&mut list);
         let ids: Vec<_> = list.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, ["a", "d"]);
-        assert_eq!(list[1].origin, Origin::User, "only the table is built-in");
     }
 
     #[test]

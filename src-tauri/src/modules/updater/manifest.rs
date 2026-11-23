@@ -37,9 +37,6 @@ pub struct Component {
     #[serde(default)]
     pub provides: Vec<Provide>,
     pub selftest: SelfTest,
-    /// Weekly upstream check in CI (tools/ci/components-check.mjs).
-    #[serde(default)]
-    pub upstream: Option<serde_json::Value>,
     /// One of several models for the setting it provides (the Engine
     /// section's picker); the first one in the manifest is the default.
     #[serde(default)]
@@ -262,7 +259,6 @@ pub(crate) mod tests {
             contents: vec![],
             provides: vec![],
             selftest: SelfTest::File,
-            upstream: None,
             choice: None,
         }
     }

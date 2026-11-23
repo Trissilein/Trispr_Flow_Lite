@@ -18,22 +18,11 @@ const CHUNK: usize = 256 * 1024;
 /// path) exist only in builds with the `dev-paths` feature. The installer
 /// build (`npm run bundle`) has no such feature: there only HTTPS counts.
 pub fn dev_sources() -> bool {
-    cfg!(feature = "dev-paths") || test_local()
-}
-
-#[cfg(test)]
-thread_local! {
-    static ALLOW_LOCAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-fn test_local() -> bool {
-    ALLOW_LOCAL.with(|c| c.get())
-}
-
-#[cfg(not(test))]
-fn test_local() -> bool {
-    false
+    #[cfg(test)]
+    if tests::local_allowed() {
+        return true;
+    }
+    cfg!(feature = "dev-paths")
 }
 
 /// HTTPS always; the developer sources only in dev builds.
@@ -271,11 +260,7 @@ pub fn sha256_file(path: &Path, cancel: &AtomicBool) -> Result<String, String> {
         }
         h.update(&buf[..n]);
     }
-    Ok(hex(&h.finalize()))
-}
-
-pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    Ok(format!("{:x}", h.finalize()))
 }
 
 #[cfg(test)]
@@ -296,6 +281,14 @@ pub(crate) mod tests {
     /// Allow local sources on this test thread, as a dev build does.
     pub fn allow_local(on: bool) {
         ALLOW_LOCAL.with(|c| c.set(on));
+    }
+
+    thread_local! {
+        static ALLOW_LOCAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub fn local_allowed() -> bool {
+        ALLOW_LOCAL.with(|c| c.get())
     }
 
     /// Also allows local sources on the calling thread (`allow_local`).
@@ -408,7 +401,7 @@ pub(crate) mod tests {
     }
 
     pub fn sha(bytes: &[u8]) -> String {
-        hex(&Sha256::digest(bytes))
+        format!("{:x}", Sha256::digest(bytes))
     }
 
     fn file_ref(url: &str, body: &[u8]) -> FileRef {

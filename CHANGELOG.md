@@ -27,6 +27,7 @@ All user-visible changes. Newest first.
 - Removed the CUDA option (decided by the owner): the opt-in checkbox, the CUDA pack entry in the component list, the graphics card, driver and compute capability checks and the loading of `nvcuda.dll`. Only the check for a Vulkan driver stays. An old `state.json` with an opt-in still loads.
 - Removed the import of presets from the old Trispr Flow (the section "Import from Trispr Flow", the `import` command and the one-time seeding of the old five presets). Presets you already imported stay as they are. A new preset kind "Grammar" exists for presets that correct words.
 - Removed the import of vocabulary from the old Trispr Flow (the section "Import from Trispr Flow" and the `import` command). Terms and corrections you already imported stay as they are.
+- Fixed: Settings > Engine now shows the refinement runtime state (Running, Starting, Stopped) with the same dot as the speech engine; it was reported but never drawn.
 
 ## 0.4.0 (2026-11-23)
 
