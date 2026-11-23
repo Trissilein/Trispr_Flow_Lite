@@ -180,12 +180,22 @@ function loadLook(): void {
     .catch(() => {});
 }
 
-// Drag while the overlay is interactive (idle card dot, move mode). The buttons keep their clicks.
+// Drag while the overlay is interactive (idle card dot, move mode). The buttons keep their clicks. The page holds
+// the pointer and Rust moves the window to the cursor, at most once a frame (`drag` in mod.rs): Windows' own move
+// loop showed only an outline when "show window contents while dragging" is off.
+const drag = (phase: boolean | null): void => void moduleCall("overlay", "drag", { phase }).catch(() => {});
+let step = 0;
 for (const el of [pill, hal]) {
   el.addEventListener("pointerdown", (e) => {
     if (e.button !== 0 || !el.hasAttribute("data-drag") || (e.target as HTMLElement).closest("button")) return;
-    void getCurrentWindow().startDragging();
+    if (view?.kind === "move" && view.style === "card" && view.lines > 0 && e.clientX >= innerWidth - 8) return; // the width edge
+    el.setPointerCapture(e.pointerId);
+    drag(true);
   });
+  el.addEventListener("pointermove", (e) => {
+    if (el.hasPointerCapture(e.pointerId) && !step) step = requestAnimationFrame(() => ((step = 0), drag(null)));
+  });
+  el.addEventListener("lostpointercapture", () => drag(false));
 }
 for (const b of document.querySelectorAll(".done")) {
   b.addEventListener("click", () => void moduleCall("overlay", "move_mode", { on: false }).catch(() => {}));
@@ -207,6 +217,8 @@ async function main(): Promise<void> {
   if (v && !pushed) render(v);
 }
 
-// The same page is the move grid (window `overlay-grid`, mod.rs): only CSS, no events, nothing runs.
-if (getCurrentWindow().label === "overlay-grid") document.documentElement.toggleAttribute("data-grid", true);
-else void main();
+// The same page is the move grid (window `module-overlay-grid`, mod.rs): CSS only; a click on it ends move mode.
+if (getCurrentWindow().label === "module-overlay-grid") {
+  document.documentElement.toggleAttribute("data-grid", true);
+  addEventListener("pointerdown", () => void moduleCall("overlay", "move_mode", { on: false }).catch(() => {}));
+} else void main();

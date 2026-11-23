@@ -24,7 +24,7 @@ All user-visible changes. Newest first.
 - Flow line: a refinement that ran and changed nothing shows "Unchanged" instead of "Raw". "Raw" means refinement did not run, was rejected, failed or took too long.
 - Overlay: moving the opacity, live text or pulse sliders shows a preview of the overlay as it looks while recording for about a second instead of opening move mode.
 - Overlay move mode: Done is the accent button and always fully opaque, whatever the opacity setting; the frame text too.
-- Overlay move mode: dot, bar and card snap to the monitor's centre line while you drag (held there within 2 % of it), not after the drop, when the overlay used to vanish in the same moment; a faint grid with a pink centre line covers the monitor while moving, and move mode stays until Done.
+- Overlay move mode: the overlay moves with its content visible (also with "Show window contents while dragging" off in Windows) and snaps to the monitor's centre line while you drag (held within 2 % of it); a fine grid (40 px) with a pink centre line covers the monitor; a thin frame with corner handles and one toolbar (grip, label, Done); a click on the grid ends move mode like Done.
 - Overlay: it looks for the mouse cursor every 250 ms (was once a second) while a take records and while the idle marker is on screen, so it follows the cursor to another monitor without a noticeable delay. With the marker hidden and no take running there is still no timer.
 
 ### Fixed

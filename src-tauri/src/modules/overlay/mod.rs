@@ -45,8 +45,9 @@ use view::{
 };
 
 const NAME: &str = "overlay";
-/// Label of the move grid: a click-through window over the overlay's monitor, only in move mode.
-const GRID: &str = "overlay-grid";
+/// Label of the move grid, a window over the overlay's monitor in move mode; a click on it ends the mode.
+/// `module-` gives it the default capability (`module_call`).
+const GRID: &str = "module-overlay-grid";
 /// Rust to the overlay webview: the current `View`.
 const VIEW_EVENT: &str = "overlay:view";
 /// A drag is saved once the window has been still for this long.
@@ -94,6 +95,8 @@ enum Msg {
     /// Look where the cursor is (throttled, from level events).
     Check,
     MoveMode(bool),
+    /// The page drags the window: `Some(true)` pointer down, `None` a step, `Some(false)` released.
+    Drag(Option<bool>),
     /// A setting is being tuned: show a sample of it, with this opacity if given (saved later by the settings page).
     Preview(Kind, Option<u8>),
     Stop,
@@ -107,9 +110,6 @@ static VIEW: Mutex<Option<View>> = Mutex::new(None);
 static LAST_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
 /// Test hook (`TFL_OVERLAY_TEST`): where the worker believes the cursor is.
 static TEST_CURSOR: Mutex<Option<(f64, f64)>> = Mutex::new(None);
-/// While the overlay can be dragged: its origin and the monitors, for the snap during the drag (`moving`).
-type Snap = ((f64, f64), Vec<Mon>);
-static SNAP: Mutex<Option<Snap>> = Mutex::new(None);
 
 fn send(msg: Msg) -> bool {
     WORKER
@@ -155,6 +155,7 @@ impl Module for Overlay {
             changed_at: None,
             look_at: None,
             grid: None,
+            grab: None,
         };
         spawn("overlay", move || worker.run(rx)).map_err(|e| e.to_string())
     }
@@ -192,6 +193,10 @@ impl Module for Overlay {
                 VIEW.locked().clone().unwrap_or_else(View::hidden),
             )
             .unwrap_or(Value::Null)),
+            "drag" => {
+                send(Msg::Drag(args["phase"].as_bool()));
+                Ok(Value::Null)
+            }
             "move_mode" => {
                 let on = args.get("on").and_then(Value::as_bool).unwrap_or(true);
                 send(Msg::MoveMode(on));
@@ -267,14 +272,6 @@ fn ensure_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
             send(Msg::Changed);
         }
     });
-    #[cfg(windows)]
-    if let Ok(h) = window.hwnd() {
-        let h = h.0 as isize;
-        // SAFETY: our own window, subclassed on its own thread (the only one allowed to); `moving` lives as long as the program.
-        window.run_on_main_thread(move || unsafe {
-            windows_sys::Win32::UI::Shell::SetWindowSubclass(h as _, Some(moving), 1, 0);
-        })?;
-    }
     Ok(window)
 }
 
@@ -342,6 +339,8 @@ struct Worker {
     changed_at: Option<Instant>,
     /// Next look at the cursor, only while the idle marker is shown.
     look_at: Option<Instant>,
+    /// While the page drags the window: the cursor's offset from the window's top-left, physical px.
+    grab: Option<(i32, i32)>,
     /// Move mode: the grid window and the monitor it covers.
     grid: Option<(WebviewWindow, String)>,
 }
@@ -423,7 +422,14 @@ impl Worker {
                 }
             }
             Msg::Check => self.follow_tick(now),
-            Msg::MoveMode(on) => self.model.set_move_mode(on),
+            Msg::MoveMode(on) => {
+                // A width just dragged is stored before the mode ends (Done, a click on the grid).
+                if !on && self.save_at.take().is_some() {
+                    self.persist_geometry();
+                }
+                self.model.set_move_mode(on);
+            }
+            Msg::Drag(phase) => self.drag(phase),
             Msg::Preview(kind, opacity) => {
                 if let Some(v) = opacity {
                     self.cfg.opacity = v;
@@ -503,9 +509,31 @@ impl Worker {
             let _ = self.app.emit_to(NAME, VIEW_EVENT, &v);
         }
         *VIEW.locked() = Some(v.clone());
-        *SNAP.locked() = v.interactive.then(|| (v.origin, self.mons.clone()));
         self.shown = v;
         self.sync_grid();
+    }
+
+    /// The window follows the cursor while the page holds the pointer, held on the centre line near it
+    /// (`snap_x`). Windows' own move loop showed only an outline with "show window contents while
+    /// dragging" off (R6). The drop is stored at once, so Done or a click on the grid right after keeps it.
+    fn drag(&mut self, phase: Option<bool>) {
+        if phase == Some(false) {
+            if self.grab.take().is_some() {
+                self.persist_geometry();
+            }
+            return;
+        }
+        let (Some((cx, cy)), Ok(p)) = (self.cursor(), self.window.outer_position()) else {
+            return;
+        };
+        let (cx, cy) = (cx.round() as i32, cy.round() as i32);
+        if phase == Some(true) {
+            self.grab = Some((cx - p.x, cy - p.y));
+        } else if let Some((gx, gy)) = self.grab {
+            let (x, y) = (cx - gx, cy - gy);
+            let x = place::snap_x(x, y, self.shown.origin, &self.mons, SNAP_PCT).unwrap_or(x);
+            let _ = self.window.set_position(PhysicalPosition::new(x, y));
+        }
     }
 
     /// Move mode: the grid over the work area of the monitor the overlay is on, under the overlay;
@@ -532,7 +560,6 @@ impl Worker {
             },
         };
         let a = place::area(m);
-        let _ = grid.set_ignore_cursor_events(true);
         let _ = grid.set_position(PhysicalPosition::new(a.x, a.y));
         let _ = grid.set_size(PhysicalSize::new(a.w as u32, a.h as u32));
         let _ = grid.show();
@@ -696,7 +723,7 @@ impl Worker {
         }
         // Move mode stays until "Done": a drop ending it hid the overlay in the moment it snapped (R6).
         if let Some(a) = place::to_anchor(pos.x, pos.y, self.shown.origin, &self.mons) {
-            // Near the middle: exactly the middle (the drag already held the window there, `moving`).
+            // Near the middle: exactly the middle (the drag already held the window there, `drag`).
             let (a, snapped) = place::snap_centre(a, SNAP_PCT);
             self.applied = Some((pos.x, pos.y));
             self.store(json!({ "anchor": a }));
@@ -774,32 +801,6 @@ fn pin_hwnd(hwnd: isize) {
 
 #[cfg(not(windows))]
 fn pin(_: &WebviewWindow) {}
-
-/// Windows' move loop asks before every step of a mouse drag (`WM_MOVING`, the rectangle it will use).
-/// Near a snap line the window goes onto it, so the snap is felt while dragging, not after the drop.
-#[cfg(windows)]
-unsafe extern "system" fn moving(
-    h: *mut std::ffi::c_void,
-    msg: u32,
-    wp: usize,
-    lp: isize,
-    _: usize,
-    _: usize,
-) -> isize {
-    if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_MOVING {
-        // SAFETY: for WM_MOVING the system passes a valid RECT that we may change.
-        let r = unsafe { &mut *(lp as *mut windows_sys::Win32::Foundation::RECT) };
-        let snap = SNAP
-            .locked()
-            .as_ref()
-            .and_then(|(o, mons)| place::snap_x(r.left, r.top, *o, mons, SNAP_PCT));
-        if let Some(x) = snap {
-            (r.left, r.right) = (x, x + r.right - r.left);
-        }
-    }
-    // SAFETY: the arguments as received, passed on to the next procedure.
-    unsafe { windows_sys::Win32::UI::Shell::DefSubclassProc(h, msg, wp, lp) }
-}
 
 /// True at most once per `every`: the first call, then again once `every` has passed.
 fn throttle(last: &mut Option<Instant>, now: Instant, every: Duration) -> bool {
