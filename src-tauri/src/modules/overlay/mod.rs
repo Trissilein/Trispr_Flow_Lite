@@ -422,7 +422,7 @@ impl Worker {
         if let Some(c) = *lock(&TEST_CURSOR) {
             return Some(c);
         }
-        self.app.cursor_position().ok().map(|p| (p.x, p.y))
+        crate::core::platform::cursor_position().map(|(x, y)| (x as f64, y as f64))
     }
 
     /// The cursor is on another monitor: move there. Not while the user drags
@@ -793,9 +793,11 @@ mod tests {
         let (mut checks, mut current) = (0u32, None::<String>);
         while start.elapsed() < span {
             std::thread::sleep(FOLLOW_EVERY);
-            let c = app.cursor_position().unwrap();
-            let _ = place::follow((c.x, c.y), current.as_deref(), &mons);
-            current = place::monitor_at((c.x, c.y), &mons).map(|m| m.name.clone());
+            // The path `cursor()` takes since R1: core's GetCursorPos.
+            let (x, y) = crate::core::platform::cursor_position().unwrap();
+            let c = (f64::from(x), f64::from(y));
+            let _ = place::follow(c, current.as_deref(), &mons);
+            current = place::monitor_at(c, &mons).map(|m| m.name.clone());
             checks += 1;
         }
         let visible = cycles() - visible_from;
