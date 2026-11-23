@@ -13,13 +13,13 @@
 .md-btn { width: 100%; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .md-btn::after { content: "▾"; float: right; color: var(--muted); }
 .md-list { position: fixed; inset: auto; position-area: bottom span-left; position-try-fallbacks: flip-block; position-try-order: most-block-size; width: min(660px, calc(100% - var(--md-min, calc(176px + var(--s4))))); max-height: 100%; margin: var(--s1) 0; padding: 0; overflow: auto; list-style: none; container-type: inline-size; }
-.md-list > * + * { border-top: 1px solid var(--line); }
+.md-list > * + * { border-top: 1px solid var(--pop-line); }
 .md-item { display: grid; grid-template-columns: minmax(0, 1fr) 64px 116px 84px 128px; align-items: center; gap: var(--s3); padding: var(--s3) var(--s4); }
 .md-head { padding-block: var(--s2); color: var(--muted); font-size: 12px; }
 .md-head span:nth-child(2), .md-size { text-align: right; }
 .md-size { font: 13px var(--mono); }
 .md-act .btn { width: 100%; }
-.md-more { display: flex; align-items: center; justify-content: flex-end; gap: var(--s3); }
+.md-more { display: flex; align-items: center; justify-content: flex-end; gap: var(--s3); white-space: nowrap; }
 .md-more .md-del { color: var(--danger); }
 .md-item .tag { justify-self: start; }
 @container (max-width: 560px) { .md-item { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s3); } .md-item > :first-child { flex: 1 0 100%; } .md-head { display: none; } .md-act .btn { width: auto; } .md-more { margin-left: auto; } }

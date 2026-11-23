@@ -1,6 +1,6 @@
 // Model picker at the top of the Engine section: one dropdown per kind of model (speech, refinement). The row
 // carries the file name of the model in use (for an own file: where to change it). The list is a table, columns
-// name and note, size, state, one action (Download, or Use) and Source / Delete. The model in use has no Use and
+// name and note, size, state, one action (Download, or Use) and Source / Delete (a file of the user's own: Open folder). The model in use has no Use and
 // no Delete; Delete asks a second click and only removes what the app downloaded. Opening the list
 // or moving through it does nothing; only the buttons act, and a pick takes effect with the next
 // dictation. The list is `components/manifest.json` (entries with `choice`). Repaints on `tfl:updater`.
@@ -35,7 +35,7 @@ function state(m: Model, s: UpdaterStatus): [string, string?] {
   const { phase, title, done, total } = s.live;
   if (s.busy && phase === "downloading" && title === m.title && total > 0) return [`Downloading ${Math.floor((done * 100) / total)} %`];
   if (!m.here) return [m.available ? "Not downloaded" : "Not published"];
-  return m.used ? ["In use", "ok"] : ["Installed"];
+  return m.used ? ["In use", "ok"] : [m.installed ? "Installed" : "On this PC"];
 }
 
 function picker(key: string, first: UpdaterStatus, paintAll: (s: UpdaterStatus) => void): { el: HTMLElement; paint(s: UpdaterStatus): void } {
@@ -77,9 +77,12 @@ function picker(key: string, first: UpdaterStatus, paintAll: (s: UpdaterStatus) 
     const use = !m.used && (m.here || m.default) && button("Use", () => act("use", m.id), "btn sm");
     const get = !m.here && m.available && button("Download", () => act("download", m.id), "btn sub sm");
     const sure = ask === m.id;
-    const del = m.installed && !m.used && (sure ? button("Confirm", () => ((ask = ""), act("delete", m.id)), "btn danger sm") : button("Delete", () => ((ask = m.id), paintAll(s)), "link md-del"));
-    for (const b of [use, get, del]) if (b) b.disabled = s.busy;
-    if (del) del.title = sure ? `Deletes ${m.name} from this PC. Download it again to get it back.` : `Delete ${m.name} from this PC`;
+    // A file of the user's own: the app never deletes it; Explorer opens its folder and he does.
+    const mine = m.here && !m.installed && button("Open folder", () => void act("reveal", m.id), "link");
+    if (mine) mine.title = "Your own file. Delete it in Explorer if you no longer need it.";
+    const del = mine || m.installed && !m.used && (sure ? button("Confirm", () => ((ask = ""), act("delete", m.id)), "btn danger sm") : button("Delete", () => ((ask = m.id), paintAll(s)), "link md-del"));
+    for (const b of [use, get, del]) if (b && b !== mine) b.disabled = s.busy;
+    if (del && !mine) del.title = sure ? `Deletes ${m.name} from this PC. Download it again to get it back.` : `Delete ${m.name} from this PC`;
     const source = h("a", { class: "link", href: m.page, title: m.page }, "Source");
     source.addEventListener("click", (e) => (e.preventDefault(), void call("source", m.id).catch((x) => r.error(errText(x)))));
     return h(

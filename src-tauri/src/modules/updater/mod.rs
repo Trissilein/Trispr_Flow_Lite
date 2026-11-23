@@ -14,7 +14,7 @@
 //!
 //! `module_call` methods: `status`, `check`, `install`, `cancel`,
 //! `opt_in {id, on}`, `rollback {id}`; the model picker (docs/ARCHITECTURE.md):
-//! `download {id}`, `use {id}`, `source {id}`.
+//! `download {id}`, `use {id}`, `reveal {id}`, `source {id}`.
 //!
 //! Developer hooks (only with the `dev-paths` feature, never in the installer
 //! build): `TFL_MANIFEST` (path or URL of a dev manifest, may use `file://` and
@@ -250,6 +250,24 @@ fn external_path(
         }
     }
     first
+}
+
+/// The folder of a model file the user put on this PC (the picker's "On this PC"), resolved here, never
+/// taken from the UI. A model the app installed has none: it is deleted, not opened.
+fn own_folder(
+    c: &Component,
+    l: &Layout,
+    st: &State,
+    s: &crate::core::settings::Settings,
+    ask: Ask,
+) -> Option<std::path::PathBuf> {
+    l.active_dir(st, &c.id).is_none().then_some(())?;
+    let p = external_path(c, l, s, ask)?.shown;
+    if p.is_dir() {
+        Some(p)
+    } else {
+        p.parent().map(std::path::Path::to_path_buf)
+    }
 }
 
 /// Requirements with the compute capability read only when it can matter.
@@ -996,6 +1014,16 @@ impl Module for Updater {
                 }
                 install::remove(&l, id)?;
             }
+            // The folder of the user's own model file; Explorer shows it, the user deletes the file himself.
+            "reveal" => {
+                let c = model(id()?).ok_or("unknown model")?;
+                let dir = own_folder(c, &l, &l.load(), &ctx.settings.get(), &|k| {
+                    ctx.resolve_path(k)
+                });
+                crate::core::platform::open_folder(
+                    &dir.ok_or("This model is not a file of yours.")?,
+                )?;
+            }
             "source" => {
                 let c = model(id()?).ok_or("unknown model")?;
                 crate::core::platform::open_url(&source_page(&c.files[0].url))?;
@@ -1106,6 +1134,35 @@ mod tests {
             path: None,
             folder: None,
             set_by: None,
+        }
+    }
+
+    #[test]
+    fn own_model_file_resolves_to_its_folder_only() {
+        let d = fetch::tests::tmp("reveal");
+        let (l, m) = (Layout::new(&d), embedded());
+        let c = m
+            .components
+            .iter()
+            .find(|c| c.group() == Some("model_path"))
+            .unwrap();
+        let file = d.join("mine.bin");
+        std::fs::write(&file, b"x").unwrap();
+        let s = Settings {
+            model_path: Some(file.display().to_string()),
+            ..Settings::default()
+        };
+        let got = own_folder(c, &l, &State::default(), &s, &|_| None);
+        assert_eq!(
+            got.map(|p| p.canonicalize().unwrap()),
+            Some(d.canonicalize().unwrap())
+        );
+        let gone = Settings {
+            model_path: Some(d.join("none.bin").display().to_string()),
+            ..Settings::default()
+        };
+        if !crate::core::engine::resolve_paths(&gone).model.is_file() {
+            assert!(own_folder(c, &l, &State::default(), &gone, &|_| None).is_none());
         }
     }
 

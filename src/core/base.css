@@ -7,6 +7,7 @@
   --raised: #232734;
   --line: #2a2e3a;
   --pop: #2e3342; /* popovers and menus: one step above the cards */
+  --pop-line: #474e63; /* dividers on the popover surface */
   --pop-shadow: 0 10px 28px rgb(0 0 0 / 55%);
   --line-strong: #6b7285;
   --text: #e8ebf1;
@@ -35,6 +36,7 @@
   --raised: #eceef2;
   --line: #dfe2e8;
   --pop: #ffffff;
+  --pop-line: #c9cdd8;
   --pop-shadow: 0 10px 28px rgb(26 29 36 / 22%);
   --line-strong: #858b9a;
   --text: #1a1d24;
