@@ -6,7 +6,7 @@ import { hotkeyRow } from "./hotkey";
 import { deviceRow, levelMeter } from "./mic";
 import { bind, errorSlot, firstRunDone, markFirstRunDone, settings } from "./store";
 
-export function firstRunCard(hasRefinement: boolean): HTMLElement | null {
+export function firstRunCard(hasRefinement: boolean, onDone: () => void): HTMLElement | null {
   if (firstRunDone(settings())) return null;
   const headId = uid("firstrun");
   const err = h("p", { class: "err", role: "alert", hidden: true });
@@ -37,7 +37,7 @@ export function firstRunCard(hasRefinement: boolean): HTMLElement | null {
       "div",
       { class: "fr-head" },
       h("h2", { id: headId }, "Welcome to Trispr Flow Lite"),
-      h("p", { class: "hint" }, "Two choices and a microphone check. You can change all of this later on this page."),
+      h("p", { class: "hint" }, "Two choices and a microphone check. You can change all of this later in the settings."),
     ),
     hotkeyRow("hotkey_ptt", "Dictation hotkey", "Hold it to talk, release to paste. Click it to change it.").el,
     refine,
@@ -47,7 +47,9 @@ export function firstRunCard(hasRefinement: boolean): HTMLElement | null {
   );
   done.addEventListener("click", () =>
     void markFirstRunDone().then(() => {
-      if (firstRunDone(settings())) el.remove();
+      if (!firstRunDone(settings())) return;
+      el.remove();
+      onDone();
     }),
   );
   return el;

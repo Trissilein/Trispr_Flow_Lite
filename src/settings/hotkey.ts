@@ -1,33 +1,10 @@
 // Hotkey field: a keycap button that records a key combination when clicked.
-// Strings follow the Rust side (`global-hotkey` names): "Ctrl+Alt+Shift+Super+<Key>".
+// Strings follow the Rust side (`global-hotkey` names): "Ctrl+Alt+Shift+Super+<Key>". The key is read by keyboard layout (keymap.ts).
 import { pauseHotkeys, probeHotkey, resumeHotkeys } from "../core/ipc";
 import { row, type Row, uid } from "./controls";
 import { h } from "./dom";
+import { captureKey, type Layout, MODIFIER_KEYS, modifierNames } from "./keymap";
 import { bind, save, setError, settings } from "./store";
-
-const MODIFIER_KEYS = new Set(["Control", "Alt", "Shift", "Meta", "AltGraph"]);
-
-/** `KeyboardEvent.code` -> key name that `global-hotkey` parses. */
-function keyName(code: string): string | null {
-  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
-  if (/^Digit\d$/.test(code)) return code.slice(5);
-  if (/^F([1-9]|1\d|2[0-4])$/.test(code)) return code;
-  if (/^(Numpad|Arrow|Page)\w+$/.test(code)) return code;
-  const named = [
-    "Space", "Enter", "Backspace", "Insert", "Delete", "Home", "End", "Minus", "Equal", "Comma",
-    "Period", "Slash", "Backslash", "Semicolon", "Quote", "Backquote", "BracketLeft", "BracketRight",
-  ];
-  return named.includes(code) ? code : null;
-}
-
-function modifiers(e: KeyboardEvent): string[] {
-  const m: string[] = [];
-  if (e.ctrlKey) m.push("Ctrl");
-  if (e.altKey) m.push("Alt");
-  if (e.shiftKey) m.push("Shift");
-  if (e.metaKey) m.push("Super");
-  return m;
-}
 
 /** Client-side check; the server validates again and its error wins. */
 export function checkHotkey(combo: string): string | null {
@@ -38,6 +15,16 @@ export function checkHotkey(combo: string): string | null {
     return "Add Ctrl, Alt or Win, otherwise the key would stop working for typing.";
   }
   return null;
+}
+
+/** The browser's layout map (Chromium; WebView2 has it). Read again at each recording, the layout may have changed. */
+async function readLayout(): Promise<Layout | null> {
+  try {
+    const kb = (navigator as unknown as { keyboard?: { getLayoutMap?: () => Promise<Layout> } }).keyboard;
+    return (await kb?.getLayoutMap?.()) ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export interface HotkeyField {
@@ -55,6 +42,8 @@ export function hotkeyField(
 ): HotkeyField {
   let value = "";
   let capturing = false;
+  let layout: Layout | null = null;
+  void readLayout().then((l) => (layout ??= l)); // ready before the first click when the window has focus
   const button = h("button", { type: "button", id, class: "keys" });
 
   const render = (parts: string[], hint?: string): void => {
@@ -76,6 +65,7 @@ export function hotkeyField(
   button.addEventListener("click", () => {
     if (capturing) return;
     capturing = true;
+    void readLayout().then((l) => (layout = l));
     onCapture(true);
     onReject("");
     button.classList.add("recording");
@@ -87,11 +77,11 @@ export function hotkeyField(
     if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey) return; // let focus move away, blur cancels
     e.preventDefault();
     if (e.key === "Escape") return stop();
-    const mods = modifiers(e);
+    const mods = modifierNames(e);
     if (MODIFIER_KEYS.has(e.key)) return render(mods, mods.length ? undefined : "Press keys");
-    const key = keyName(e.code);
-    if (!key) return onReject(`The key "${e.key}" cannot be used as a hotkey.`);
-    const combo = [...mods, key].join("+");
+    const got = captureKey(e, layout);
+    if ("error" in got) return onReject(got.error);
+    const combo = [...mods, got.key].join("+");
     stop();
     const problem = checkHotkey(combo);
     if (problem) return onReject(problem);
@@ -99,7 +89,7 @@ export function hotkeyField(
   });
   button.addEventListener("keyup", (e) => {
     if (capturing && MODIFIER_KEYS.has(e.key)) {
-      const mods = modifiers(e);
+      const mods = modifierNames(e);
       render(mods, mods.length ? undefined : "Press keys");
     }
   });

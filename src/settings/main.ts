@@ -1,14 +1,15 @@
-// Entry of the settings window (label "settings"): one page, grouped, every change saved at once.
+// Entry of the settings window (label "settings"): navigation on the left, one section at a time, every change saved at once.
 import "../core/base.css";
 import "./settings.css";
 import { getStatus, onAppEvent, resumeHotkeys } from "../core/ipc";
-import type { AppEvent, MicMode, PipelineState, Status } from "../core/types";
-import { frontendModules } from "../modules";
-import { card, group, row, select, slider, textField, toggle, uid } from "./controls";
+import type { AppEvent, MicMode, ModuleInfo, PipelineState, Status } from "../core/types";
+import { frontendModules, type FrontendModule } from "../modules";
+import { card, group, pathField, pickFile, pickFolder, row, select, slider, toggle, uid } from "./controls";
 import { errText, h, titleCase } from "./dom";
 import { firstRunCard } from "./firstrun";
 import { hotkeyRow } from "./hotkey";
 import { deviceRow, feedLevel, levelMeter, refreshMic } from "./mic";
+import { buildShell, type Section, type Shell } from "./shell";
 import { bind, errorSlot, reload, save, setError } from "./store";
 
 const STATE_TEXT: Record<PipelineState, string> = {
@@ -56,7 +57,6 @@ const TAKE_OPTIONS: [string, string][] = [
   ["3600", "1 hour"],
 ];
 
-
 // ---------------------------------------------------------------- header
 
 function buildHeader(): { el: HTMLElement; setState(s: PipelineState): void } {
@@ -67,6 +67,8 @@ function buildHeader(): { el: HTMLElement; setState(s: PipelineState): void } {
     { class: "top" },
     h("h1", {}, "Trispr Flow Lite"),
     h("div", { class: "live" }, h("p", { class: "state", role: "status" }, dot, text), levelMeter()),
+    // Room for the key figures (transcription and refinement time, memory); the header strip fills it.
+    h("div", { id: "metrics", class: "metrics" }),
   );
   return {
     el,
@@ -78,27 +80,7 @@ function buildHeader(): { el: HTMLElement; setState(s: PipelineState): void } {
   };
 }
 
-/** Jump links to the groups; the one in view is marked. Links of hidden groups hide too. No timers: an IntersectionObserver reports. */
-function buildNav(groups: HTMLElement[]): HTMLElement {
-  const links = groups.map((g) => h("a", { href: `#${g.id}` }, g.querySelector("h2")?.textContent ?? ""));
-  const seen = new Set<Element>();
-  const mark = (): void => {
-    const now = groups.map((g) => seen.has(g)).lastIndexOf(true);
-    links.forEach((l, i) => (i === now ? l.setAttribute("aria-current", "true") : l.removeAttribute("aria-current")));
-  };
-  const io = new IntersectionObserver(
-    (entries) => {
-      entries.forEach((e) => (e.isIntersecting ? seen.add(e.target) : seen.delete(e.target)));
-      mark();
-    },
-    { rootMargin: "-96px 0px -70% 0px" },
-  );
-  groups.forEach((g) => io.observe(g));
-  bind(() => links.forEach((l, i) => (l.hidden = groups[i].hidden)));
-  return h("nav", { class: "jump", "aria-label": "Sections" }, ...links);
-}
-
-// ---------------------------------------------------------------- groups
+// ---------------------------------------------------------------- sections
 
 function dictationGroup(): HTMLElement {
   return group(
@@ -145,46 +127,55 @@ function micGroup(): HTMLElement {
   );
 }
 
-async function modulesGroup(status: Status): Promise<HTMLElement[]> {
-  const body: HTMLElement[] = [];
-  const own: HTMLElement[] = [];
-  const known = new Map(frontendModules.map((m) => [m.name, m]));
-  for (const info of status.modules) {
-    const mod = known.get(info.name);
-    const title = mod?.title ?? titleCase(info.name);
-    const desc = mod?.description ?? "Optional module.";
-    // Long content gets a group of its own; the switch stays in the Modules card.
-    const standalone = mod?.placement === "group";
-    const host = h("div", { class: standalone ? "module-body own" : "module-body" });
-    const wrap = standalone ? group(title, null, card(host)) : null;
-    let was: boolean | undefined;
-    const sw = toggle(
-      (s) => s.modules[info.name]?.enabled ?? info.enabled,
-      (on) => ({ modules: { [info.name]: { enabled: on } } }),
-      `module:${info.name}`,
-      (on) => {
-        host.hidden = !on || !host.childElementCount;
-        if (wrap) wrap.hidden = !on;
-        if (was !== undefined && was !== on) mod?.onEnabledChange?.(on);
-        was = on;
-      },
-    );
-    body.push(row(title, desc, sw, `module:${info.name}`).el);
-    if (wrap) own.push(wrap);
-    else body.push(host);
-    if (mod?.mountSettings) {
-      try {
-        await mod.mountSettings(host);
-      } catch (e) {
-        host.replaceChildren(h("p", { class: "err" }, `Settings of this module did not load: ${errText(e)}`));
-      }
-      host.hidden = !sw.checked || !host.childElementCount;
+/**
+ * TRANSITION: where a module sits comes from `order` and `section` on its FrontendModule (wish to the core agent).
+ * Until they exist the values come from here, the only place in the settings window that names modules.
+ * `section` puts the module inside that section instead of giving it one of its own.
+ */
+const PLACED: Record<string, { order: number; section?: string }> = {
+  overlay: { order: 100 },
+  refinement: { order: 110 },
+  vocab: { order: 120 },
+  vad: { order: 130 },
+  live_transcript: { order: 140 },
+  history: { order: 150 },
+  updater: { order: 900, section: "engine" },
+};
+type Placed = FrontendModule & { order?: number; section?: string };
+
+/** One module: its switch on top, its own settings below (hidden while it is off). `tag` is h2 for a section, h3 inside another. */
+async function moduleBlock(info: ModuleInfo, mod: Placed | undefined, tag: "h2" | "h3"): Promise<HTMLElement> {
+  const title = mod?.title ?? titleCase(info.name);
+  const host = h("div", { class: "module-body" });
+  let was: boolean | undefined;
+  const sw = toggle(
+    (s) => s.modules[info.name]?.enabled ?? info.enabled,
+    (on) => ({ modules: { [info.name]: { enabled: on } } }),
+    `module:${info.name}`,
+    (on) => {
+      host.hidden = !on || !host.childElementCount;
+      if (was !== undefined && was !== on) mod?.onEnabledChange?.(on);
+      was = on;
+    },
+  );
+  const el = h("section", { class: "group" }, h(tag, {}, title), card(row("Enabled", mod?.description ?? "Optional module.", sw, `module:${info.name}`).el, host));
+  if (mod?.mountSettings) {
+    try {
+      await mod.mountSettings(host);
+    } catch (e) {
+      host.replaceChildren(h("p", { class: "err" }, `Settings of this module did not load: ${errText(e)}`));
     }
+    host.hidden = !sw.checked || !host.childElementCount;
   }
-  if (!body.length) body.push(h("p", { class: "empty" }, "This build has no optional modules."));
-  return [group("Modules", "Optional features. Switch off what you do not use.", card(...body)), ...own];
+  return el;
 }
 
+/** A row whose field gets a line of its own under the text. */
+function pathRow(label: string, hint: string, field: HTMLElement, key: string): HTMLElement {
+  const r = row(label, hint, field, key).el;
+  r.classList.add("wide");
+  return r;
+}
 
 function engineGroup(initial: Status): { el: HTMLElement; setRunning(on: boolean): void } {
   const dot = h("span", { class: "dot", "data-state": "idle" });
@@ -195,21 +186,7 @@ function engineGroup(initial: Status): { el: HTMLElement; setRunning(on: boolean
     text.textContent = on ? "Running" : "Stopped";
   };
   setRunning(initial.engine_running);
-  const advanced = h(
-    "details",
-    { class: "advanced" },
-    h("summary", {}, "Advanced"),
-    card(
-      row(
-        "Longest recording",
-        "A recording ends by itself after this time, in case a toggle is left on.",
-        select("max_take_s", TAKE_OPTIONS, String, Number, (v) => `${v} seconds`),
-        "max_take_s",
-      ).el,
-      row("Engine folder", "Folder with whisper-server. Empty uses the built-in location.", textField("engine_dir", "Default"), "engine_dir").el,
-      row("Model file", "Whisper model (.bin). Empty uses the default model.", textField("model_path", "Default"), "model_path").el,
-    ),
-  );
+  const modelFilters = [{ name: "Whisper model", extensions: ["bin"] }];
   const el = group(
     "Engine",
     null,
@@ -221,8 +198,20 @@ function engineGroup(initial: Status): { el: HTMLElement; setRunning(on: boolean
         select("engine_idle_timeout_s", IDLE_OPTIONS, String, Number, (v) => `${Math.round(Number(v) / 60)} minutes`),
         "engine_idle_timeout_s",
       ).el,
+      row(
+        "Longest recording",
+        "A recording ends by itself after this time, in case a toggle is left on.",
+        select("max_take_s", TAKE_OPTIONS, String, Number, (v) => `${v} seconds`),
+        "max_take_s",
+      ).el,
+      pathRow("Engine folder", "Folder with whisper-server. Empty uses the built-in location.", pathField("engine_dir", "engine folder", "Default", pickFolder), "engine_dir"),
+      pathRow(
+        "Model file",
+        "Whisper model (.bin). Empty uses the default model.",
+        pathField("model_path", "model file", "Default", pickFile && ((f) => () => f(modelFilters))(pickFile)),
+        "model_path",
+      ),
     ),
-    advanced,
   );
   return { el, setRunning };
 }
@@ -259,8 +248,6 @@ async function main(): Promise<void> {
   if (!app) return;
   const header = buildHeader();
   app.append(header.el);
-  const content = h("div", { class: "content" });
-  app.append(content);
 
   let engine: ReturnType<typeof engineGroup> | undefined;
   let about: ReturnType<typeof aboutGroup> | undefined;
@@ -293,18 +280,45 @@ async function main(): Promise<void> {
   engine = engineGroup(status);
   about = aboutGroup(status);
 
-  // Cards on top only when there is something to do; both are settled before anything is shown, so the page does not jump.
-  const setup = h("div", { class: "setup" });
-  const compiled = new Set(status.modules.map((m) => m.name));
-  let setupNeeded = false;
-  for (const m of frontendModules) {
-    if (compiled.has(m.name) && m.mountSetup && (await m.mountSetup(setup).catch(() => false))) setupNeeded = true;
+  // Everything is built before anything is shown, so the page does not jump.
+  const placed: (Section & { order: number })[] = [
+    { id: "dictation", title: "Dictation", el: dictationGroup(), order: 10 },
+    { id: "microphone", title: "Microphone", el: micGroup(), order: 20 },
+    { id: "engine", title: "Engine", el: engine.el, order: 900 },
+    { id: "appearance", title: "Appearance", el: appearanceGroup(), order: 910 },
+    { id: "about", title: "About", el: about.el, order: 920 },
+  ];
+  const known = new Map(frontendModules.map((m) => [m.name, m as Placed]));
+  for (const info of status.modules) {
+    const mod = known.get(info.name);
+    const at = { ...PLACED[info.name], ...(mod?.order !== undefined && { order: mod.order }), ...(mod?.section && { section: mod.section }) };
+    const target = at.section ? placed.find((p) => p.id === at.section) : undefined;
+    const block = await moduleBlock(info, mod, target ? "h3" : "h2");
+    if (target) target.el.append(block);
+    else placed.push({ id: info.name, title: mod?.title ?? titleCase(info.name), el: block, order: at.order ?? 500 });
   }
-  const welcome = firstRunCard(status.modules.some((m) => m.name === "refinement"));
-  const [modules, ...own] = await modulesGroup(status);
-  const groups = [dictationGroup(), micGroup(), modules, engine.el, appearanceGroup(), about.el, ...own];
-  header.el.append(buildNav(groups));
-  content.append(...(setupNeeded ? [setup] : []), ...(welcome ? [welcome] : []), ...groups);
+
+  // Welcome and setup come first, for as long as they are needed.
+  const setup = h("div", { class: "setup" });
+  let setupNeeded = false;
+  for (const info of status.modules) {
+    const mount = known.get(info.name)?.mountSetup;
+    if (mount && (await mount(setup).catch(() => false))) setupNeeded = true;
+  }
+  let shell: Shell | undefined;
+  const welcome = firstRunCard(status.modules.some((m) => m.name === "refinement"), () => {
+    if (setupNeeded) shell?.rename("welcome", "Setup");
+    else shell?.remove("welcome");
+    shell?.select("dictation");
+  });
+  if (setupNeeded || welcome) {
+    // The welcome card carries its own heading.
+    const first = h("section", { class: "group" }, ...(welcome ? [] : [h("h2", {}, "Setup")]), ...(setupNeeded ? [setup] : []), ...(welcome ? [welcome] : []));
+    placed.push({ id: "welcome", title: welcome ? "Welcome" : "Setup", el: first, order: 0 });
+  }
+  placed.sort((a, b) => a.order - b.order);
+  shell = buildShell(placed, placed[0].id);
+  app.append(shell.el);
 }
 
 main().catch((e) => {

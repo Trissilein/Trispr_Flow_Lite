@@ -1,7 +1,8 @@
 // Building blocks of the settings page: rows, switches, selects, sliders, text fields.
+import * as ipc from "../core/ipc";
 import type { Settings } from "../core/types";
-import { h } from "./dom";
-import { bind, errorSlot, save } from "./store";
+import { errText, h } from "./dom";
+import { bind, errorSlot, save, setError, settings } from "./store";
 
 let counter = 0;
 export const uid = (prefix: string): string => `${prefix}-${++counter}`;
@@ -39,8 +40,7 @@ export function row(label: string, hint: string, control: HTMLElement, errKey?: 
 export const card = (...rows: HTMLElement[]): HTMLElement => h("div", { class: "card" }, ...rows);
 
 export function group(title: string, lede: string | null, ...body: HTMLElement[]): HTMLElement {
-  const id = `g-${title.toLowerCase().replace(/\W+/g, "-")}`;
-  return h("section", { class: "group", id }, h("h2", {}, title), lede && h("p", { class: "lede" }, lede), ...body);
+  return h("section", { class: "group" }, h("h2", {}, title), lede && h("p", { class: "lede" }, lede), ...body);
 }
 
 /** Replace the options of a select, keeping an unknown stored value visible instead of dropping it. */
@@ -94,17 +94,54 @@ export function toggle(read: (s: Settings) => boolean, patch: (on: boolean) => R
   return el;
 }
 
-/** Text field for an optional string setting: empty means "use the default" (null). */
-export function textField(key: "engine_dir" | "model_path", placeholder: string): HTMLInputElement {
-  const el = h("input", { type: "text", class: "text", placeholder, spellcheck: false, autocomplete: "off" });
-  let typing = false;
-  el.addEventListener("input", () => (typing = true));
-  el.addEventListener("change", () => {
-    typing = false;
-    void save({ [key]: el.value.trim() || null }, key);
+// TRANSITION: the core agent adds pickFolder()/pickFile() to ipc.ts (tauri-plugin-dialog). Until they exist the
+// Browse button says so; then import them directly and delete this cast.
+const dialogs = ipc as unknown as { pickFolder?: () => Promise<string | null>; pickFile?: (filters?: { name: string; extensions: string[] }[]) => Promise<string | null> };
+export const pickFolder = dialogs.pickFolder;
+export const pickFile = dialogs.pickFile;
+
+/**
+ * Path field for an optional string setting (empty = use the default). Saves only on the Save button or Enter,
+ * never while typing; Browse opens the Windows dialog and saves what was chosen. `row()` needs the id of the wrapper for its label.
+ */
+export function pathField(key: "engine_dir" | "model_path", label: string, placeholder: string, pick: (() => Promise<string | null>) | undefined): HTMLElement {
+  const id = uid("path");
+  const input = h("input", { type: "text", class: "text", placeholder, spellcheck: false, autocomplete: "off", "aria-labelledby": `${id}-label`, "aria-describedby": `${id}-hint` });
+  const ok = h("button", { type: "button", class: "path-ok", "aria-label": `Save ${label}` }, "Save");
+  const browse = h("button", { type: "button", class: "btn sub" }, "Browse…");
+  let edited = false;
+  let flash: ReturnType<typeof setTimeout> | undefined;
+  const stored = (): string => settings()[key] ?? "";
+  const paint = (): void => {
+    const dirty = input.value.trim() !== stored();
+    ok.dataset.state = flash ? "saved" : dirty ? "dirty" : "idle";
+    ok.textContent = flash ? "Saved" : "Save";
+    ok.disabled = !dirty && !flash;
+  };
+  const commit = async (value: string): Promise<void> => {
+    if (value.trim() === stored()) return;
+    await save({ [key]: value.trim() || null }, key);
+    if (stored() !== value.trim()) return paint(); // refused: the row shows why, the text stays for correction
+    edited = false;
+    input.value = stored();
+    clearTimeout(flash);
+    flash = setTimeout(() => ((flash = undefined), paint()), 1500);
+    paint();
+  };
+  input.addEventListener("input", () => ((edited = true), paint()));
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") void commit(input.value);
+    else if (e.key === "Escape" && edited) ((edited = false), (input.value = stored()), paint());
   });
-  bind((s) => {
-    if (!typing) el.value = s[key] ?? "";
+  ok.addEventListener("click", () => void commit(input.value));
+  browse.addEventListener("click", async () => {
+    if (!pick) return setError(key, "The folder dialog is not available in this build. Type the path instead.");
+    const chosen = await pick().catch((e) => (setError(key, errText(e)), null));
+    if (chosen) ((input.value = chosen), void commit(chosen));
   });
-  return el;
+  bind(() => {
+    if (!edited) input.value = stored();
+    paint();
+  });
+  return h("div", { class: "pathfield", id, role: "group" }, h("div", { class: "path-in" }, input, ok), browse);
 }
