@@ -231,7 +231,7 @@ impl Module for Overlay {
 }
 
 fn test_hooks() -> bool {
-    std::env::var_os("TFL_OVERLAY_TEST").is_some()
+    crate::core::dev_env("TFL_OVERLAY_TEST").is_some()
 }
 
 /// The module's settings and whether the live transcript module is on.
@@ -748,6 +748,19 @@ fn parse_event(v: &Value) -> Option<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The test hooks follow `core::dev_env` like every other `TFL_*`
+    /// variable: an empty value is no value (and a build for others has none).
+    #[test]
+    fn test_hooks_follow_dev_env() {
+        std::env::remove_var("TFL_OVERLAY_TEST");
+        assert!(!test_hooks());
+        std::env::set_var("TFL_OVERLAY_TEST", " ");
+        assert!(!test_hooks());
+        std::env::set_var("TFL_OVERLAY_TEST", "1");
+        assert!(test_hooks());
+        std::env::remove_var("TFL_OVERLAY_TEST");
+    }
 
     #[test]
     fn only_the_idle_marker_looks_for_the_cursor() {
