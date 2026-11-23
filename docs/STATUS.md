@@ -2,15 +2,15 @@
 
 This file is the handover between sessions and machines. Read it first. Update it and push before you stop.
 
-Last update: 2026-11-23, home PC (build 0.2.0, rework R4a).
+Last update: 2026-11-23, home PC (build 0.3.0, rework R4 finished: R4a, overlay, model picker, review fixes).
 
 ## Next step
 
-Version 0.2.0 is built on branch `build/mvp-1` (PLAN steps 1 to 10 in a first form). Next, in this order:
+Version 0.3.0 is built on branch `build/mvp-1` (PLAN steps 1 to 10 in a first form; R4 done: reduction pass, design system and header, theme, microphone boost, overlay look and live text options, model picker, five review fixes). What the agents could not prove, because they have no interactive desktop and the installer never ran: a real monitor change of the overlay, dragging the card with the mouse in move mode, live text options on the real overlay, the installer (install and uninstall in both modes), hotkeys and paste in real apps. Next, in this order:
 
-1. Manual checks by the owner on the home PC (the agents have no interactive desktop): hold `Ctrl+Alt+D`, speak, release into Notepad, a browser field and a terminal; toggle `Ctrl+Alt+Shift+D`; Esc during a take; overlay position and drag; settings window, first-run card, microphone bars without a key; refinement and hands-free on; tray menu; autostart on and off (check `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Trispr Flow Lite`; the uninstaller must remove it); install `out\Trispr Flow Lite_0.2.0_x64-setup.exe` once and uninstall it, in both modes (all users, only me; check the install folder, `uninstall.exe`, the start menu entry, autostart and that the uninstall removes them again).
+1. Manual checks by the owner on the home PC (the agents have no interactive desktop): hold `Ctrl+Alt+D`, speak, release into Notepad, a browser field and a terminal; toggle `Ctrl+Alt+Shift+D`; Esc during a take; overlay position and drag; settings window, first-run card, microphone bars without a key; refinement and hands-free on; tray menu; autostart on and off (check `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Trispr Flow Lite`; the uninstaller must remove it); install the 0.3.0 setup (`npm run bundle`, `out\Trispr Flow Lite_0.3.0_x64-setup.exe`; the file in `out\` is still 0.2.0 until it is rebuilt) once and uninstall it, in both modes (all users, only me; check the install folder, `uninstall.exe`, the start menu entry, autostart and that the uninstall removes them again).
 2. Publish the engine pack (`whisper-vulkan` in `components/manifest.json` is `available: false`) in the public releases repository, then take `dev-paths` out of the Cargo `default` features. Until then only `npm run app` (with `dev-paths`) reaches a dictation on this PC; the installer build reports "Setup needed".
-3. Line budget: 15,000 Rust lines until the reduction pass; after R4a 15,383 with the corrected count (see "Budget" below).
+3. Line budget: the limit stays 15,000 Rust lines; the real count is over it (see "Budget" below). The owner decides: raise the limit again or run a second reduction pass.
 4. Open measurements: M2 (Vulkan on an AMD GPU), M3 (preview model on mixed German and English), M7 (hooks only after a paste), M8 (installer on clean virtual machines), M10 (refinement prompt and model on real dictations).
 5. Then step 11: one week of daily use by the group.
 
@@ -20,6 +20,7 @@ Local leftovers on the office PC, not in git: `spikes/` (11 GB: llama-server, tw
 
 ## Done
 
+- 2026-11-23: Built version 0.3.0 (rework R4): reduction pass, design system, header strip, theme, microphone boost, overlay look (live text size, width and colour, pulse colour, centred card, idle marker), model picker, five fixes from the Codex review (pick during a dictation, one lock for the component state, no port 0, pre-roll clipping, active old preset with 40 own presets). `npm run check` passes; nothing was run on a real desktop by the agents.
 - 2026-11-21: Built version 0.2.0: core loop, overlay, refinement, hands-free, history, vocabulary, live transcript, component updater, settings window with first run, NSIS installer (not run). Proof per wave in the commit messages and `.agents/BUILD-BRIEF.md` findings.
 
 - 2026-11-21: Measured M5 on the home PC (cold open 46 to 48 ms on RODE NT-USB; always-open stream with ring buffer under 0.2 % of one core, no dropouts) and decided T5 with the owner: two microphone modes, proposed default A, to be confirmed.
@@ -95,6 +96,8 @@ Not started. Open topics collected so far:
 | vad | 782 | 776 | 598 |
 | vocab | 1307 | 1280 | 1039 |
 | total | 16001 | 15383 | 12614 |
+
+State at the end of R4 (0.3.0, `npm run budget`, same counting): Rust **15,625** of 15,000 (dense 12,800), TypeScript 3,552 of 4,000, CSS 608 of 800. Per area: core 6,036, history 840, live_transcript 625, overlay 1,558, refinement 2,042, updater 2,468, vad 776, vocab 1,280. Since R4a: +242, of which overlay +27 (live text options, idle look), updater +201 (model picker and the one-lock state writes), refinement +7, core +7. The limit stays 15,000 and is exceeded by 625 lines; **decision open (the owner):** raise the limit again, or run a second reduction pass (the updater is the largest module and the first candidate).
 
 The PLAN budget of 8,000 Rust lines was exceeded with the full scope. Decided 2026-11-23 (the owner): raised to 15,000 for now; the R4a target of 13,500 is not reached (15,383, still over 15,000). The core lost 530 lines while it took in theme, microphone boost, a meter fix and five shared helpers for the modules (`core::child`, `spawn`, `Lock`, `unix_ms`, `gpu_adapters`, `edit_module`). TypeScript 3382 of 4000 (before 3957), CSS 609 of 800 (before 693).
 

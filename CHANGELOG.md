@@ -2,7 +2,7 @@
 
 All user-visible changes. Newest first.
 
-## Unreleased
+## 0.3.0 (2026-11-23)
 
 ### Added
 
@@ -11,10 +11,17 @@ All user-visible changes. Newest first.
 - Overlay: one opacity setting for card, dot and bar (20 to 100 %, default 90 %).
 - Overlay move mode: a centre line; near the middle it turns solid and the overlay snaps to the centre.
 - Refinement: "New preset" creates an own preset.
+- Overlay: live text options for dot and bar, in one closed fold shown only while Live transcript is on: width (240 to 800 px), size (11 to 16 px) and colour.
+- Overlay: pulse colour for dot and bar while refining (default: the accent colour).
 - Engine: model picker for the speech model (Whisper large-v3 turbo, turbo q8, small, tiny) and the refinement model (Qwen3.5 4B, 2B, 9B). Each entry shows size, state, Use or Download and a link to its source page. Nothing downloads without the click; a pick takes effect with the next dictation; an own file under Advanced still wins.
 
 ### Changed
 
+- Overlay pulse and working dot run on the Web Animations API, so they also move when Windows "Animation effects" is off (reduced motion shows a fade there); no frame loop runs for them.
+- Overlay idle marker: a fixed 20 % opacity, whatever the opacity setting. The card never drops below 60 % while active and 50 % when idle.
+- Overlay card is anchored by its middle and grows both ways, so it snaps to the centre line.
+- Overlay idle marker follows the mouse cursor to another monitor: one look per second, only while the idle marker is on screen. Nothing runs when it is hidden.
+- The overlay window takes theme and accent colour like the settings window.
 - Overlay meter moves smoothly: 40 level updates a second while recording, animated per frame, faster rise and fall; the level shows the loudest moment since the last update instead of a random 10 ms slice.
 - Overlay dot grows upwards from a fixed bottom edge, so the live text line under it stays put; the text line sits on a small capsule that reads on light backgrounds.
 - Refinement: only Minimal and Copy words are built in. Wording, Summary, Action items, Technical specs and LLM prompt become your own presets: editable, deletable, kind changeable. The preset list shows the active preset on top and Edit, Delete or Copy per row.
@@ -36,7 +43,7 @@ All user-visible changes. Newest first.
 - Engine section lists what runs: whisper.cpp version and backend, running state and port, speech model, refinement runtime and model; folder and file paths moved under "Advanced".
 - Updates: "Uses your own folder" now shows the real path with "Open folder" and "Change…", and a sentence says why "Check now" finds nothing new yet.
 - Live transcript: the "Last dictation" cost line is gone (the header shows the transcription time).
-- Overlay follows the mouse lazily: it is placed on the monitor under the cursor whenever it appears (at the latest when you press the key), and checked once a second while you dictate; nothing runs while it is idle. The dot and bar are limited to half the monitor width.
+- Overlay follows the mouse lazily: it is placed on the monitor under the cursor whenever it appears (at the latest when you press the key), and checked once a second while you dictate. Nothing runs while it is idle, except the idle marker's own look at the cursor (see above). The dot and bar are limited to half the monitor width.
 - Overlay dot and bar use the old app's sizes (dot 16 to 128 px, bar 20 to 700 px by 13 px) and its level curve and smoothing, half transparent.
 - Settings window: navigation on the left, one section at a time instead of one long page. Modules have their own section with the switch on top; Updates sits in Engine.
 - Hotkey recording reads the key by keyboard layout: on a German keyboard the Y key is shown and registered as Y. Keys that depend on the layout (umlauts, #, <) are refused with a message.
@@ -55,6 +62,11 @@ All user-visible changes. Newest first.
 
 ### Fixed
 
+- Model picker: "Use" during a dictation is refused ("Dictation is running; try again when it is done") instead of switching the model between the live text and the final text of one dictation.
+- Model picker: a background update check no longer puts the previous model choice back when it saves its result; every write to the component state is one step under one lock.
+- Refinement: with 40 own presets already, the old preset that was active is still put in (one over the limit) instead of falling back to Minimal.
+- Microphone boost: clipping inside the pre-roll (the audio kept before you pressed the key) is counted in the log line, not only clipping after the press.
+- A local server (speech engine, refinement runtime, component self-test) that finds no free port now fails at once with "No free local port for the server" instead of starting on port 0 and waiting 90 to 120 seconds.
 - Engine folder and model file: a path that does not exist, a folder without whisper-server.exe or a file that is not a .bin model is refused with a message instead of being saved and silently ignored.
 - Error messages from Windows and the network library no longer appear in German or as raw system text; the app shows a short English sentence and keeps the original in the log.
 - Engine and data paths are shown without "..".
