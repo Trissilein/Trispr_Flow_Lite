@@ -1,18 +1,39 @@
 /* Refinement section. Rows, modes, hints, inputs and buttons come from the settings page. */
 .rf .label { margin-bottom: 0; }
 .rf > .row-text + * { margin-top: 12px; }
-.modes.rf-list { grid-template-columns: 1fr; gap: 8px; }
-.rf-list .mode { gap: 2px 8px; padding: 8px 16px; }
-.rf-list .hint { max-width: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rf .hint { max-width: none; }
+
+/* preset list: one line each, scrolls by itself from 7 entries */
+.modes.rf-list { position: relative; grid-template-columns: minmax(0, 1fr); gap: 2px; max-height: 210px; overflow: hidden auto; }
+.rf-list .mode { display: flex; align-items: center; gap: 8px; padding: 3px 12px; }
+.rf-list .mode input { flex: none; margin: 0; }
+.rf-list .mode-title { flex: none; }
+.rf-list .hint { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rf-tag { margin-left: 8px; padding: 0 6px; border: 1px solid var(--border); border-radius: 4px; color: var(--muted); font-size: 12px; font-weight: 400; }
 .rf-tag[data-kind="rewrite"] { border-color: var(--accent); color: var(--accent); }
+
+/* closed sections */
+.row.rf-more { padding-block: 10px; }
+.rf-more > summary { display: flex; align-items: baseline; gap: 12px; cursor: pointer; list-style: none; }
+.rf-more > summary::-webkit-details-marker { display: none; }
+.rf-more > summary::before { content: "›"; flex: none; width: 8px; color: var(--muted); transition: transform 120ms ease; }
+.rf-more[open] > summary::before { transform: rotate(90deg); }
+.rf-more > summary .hint { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rf-body { display: grid; gap: 12px; margin-top: 12px; }
+.rf-file { display: grid; gap: 4px; }
+
 .rf-edit { display: grid; gap: 12px; }
 .rf-edit .text, .rf-edit .select { width: 100%; }
 .rf-edit textarea.text { height: auto; padding: 8px 12px; resize: vertical; }
-.rf-edit .hint { max-width: none; }
 .rf-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .rf-bar .text { flex: 1 1 200px; width: auto; }
 .rf-bar .select { flex: 0 1 260px; width: auto; }
 .btn:disabled:not([data-flash]) { opacity: 0.45; cursor: default; }
-.rf-out { display: grid; gap: 4px; margin-top: 12px; padding: 12px 16px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* sample test */
+.rf-out { display: grid; grid-column: 1 / -1; gap: 4px; padding: 12px 16px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); white-space: pre-wrap; overflow-wrap: anywhere; }
 .rf-ok { color: var(--accent); }
+.rf-chips { display: flex; flex-wrap: wrap; gap: 4px; white-space: normal; }
+.rf-chip { padding: 0 8px; border-radius: 10px; background: var(--raised); font-size: 13px; }
+.rf-chip.removed { color: var(--muted); text-decoration: line-through; }
+.rf-chip.added { color: var(--accent); }

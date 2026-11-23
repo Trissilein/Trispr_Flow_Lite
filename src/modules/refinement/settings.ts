@@ -3,7 +3,8 @@
 // old app, the status and the test. Markup uses the settings page's classes
 // (row, mode, text, select, btn, pathfield); refinement.css adds a few lines.
 import type { FrontendModule } from "../index";
-import { moduleCall, onAppEvent, pickFile } from "../../core/ipc";
+import { moduleCall, onAppEvent, pickFile, pickFolder, updateSettings } from "../../core/ipc";
+import { changedWords } from "./diff";
 import "./refinement.css";
 
 type Kind = "clean" | "rewrite";
@@ -26,6 +27,8 @@ interface State {
   presets: Preset[];
   active: string;
   old_path: string | null;
+  server_dir: string | null;
+  model_path: string | null;
   status: Status;
 }
 
@@ -47,7 +50,7 @@ interface ImportResult {
 }
 
 const STATUS_TEXT: Record<Status["state"], string> = {
-  idle: "Ready. The model loads when you start dictating and unloads when idle.",
+  idle: "Ready. The model loads when you dictate.",
   starting: "Loading the model.",
   running: "Running. The model is loaded.",
   error: "Error",
@@ -55,8 +58,7 @@ const STATUS_TEXT: Record<Status["state"], string> = {
 
 const KIND_LABEL: Record<Kind, string> = { clean: "Clean", rewrite: "Rewrite" };
 
-const EXPLAIN =
-  "Clean presets keep what you said and are checked for it; rewrite presets (a summary, a task list) may change everything and are only checked for nonsense.";
+const EXPLAIN = "Clean presets are checked against what you said; rewrite presets may change it all.";
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -77,13 +79,16 @@ const message = (e: unknown): string =>
 const label = (name: string, hint: string): HTMLElement =>
   el("div", { class: "row-text" }, el("p", { class: "label" }, name), el("p", { class: "hint" }, hint));
 
-/** Row of the settings page: text on the left, control on the right (below the text when `wide`). */
-function row(name: string, hint: string, control: HTMLElement, kind: "" | "wide" = "", ...more: HTMLElement[]): HTMLElement {
-  return el("div", { class: `row ${kind}` }, label(name, hint), el("div", { class: "row-control" }, control), ...more);
-}
-
 /** Row whose content takes the full width under its text. */
 const block = (name: string, hint: string, ...kids: HTMLElement[]): HTMLElement => el("div", { class: "row stack rf" }, label(name, hint), ...kids);
+
+/** A closed section: one line (title and a short hint) until it is opened. */
+function more(title: string, hint: string, ...kids: HTMLElement[]) {
+  const t = el("span", { class: "label" }, title);
+  const h = el("span", { class: "hint" }, hint);
+  const d = el("details", { class: "row stack rf rf-more" }, el("summary", {}, t, h), el("div", { class: "rf-body" }, ...kids));
+  return { el: d, title: t, hint: h };
+}
 
 const button = (text: string, extra = "btn sub"): HTMLButtonElement => el("button", { type: "button", class: extra }, text);
 
@@ -103,7 +108,8 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   const call = <T,>(method: string, args: unknown = null) => moduleCall<T>("refinement", method, args);
 
   // ---- status ----
-  const status = el("span", { class: "val" });
+  // The status is the hint line of the "Try it" row: one row less.
+  const status = el("p", { class: "hint" });
   const paintStatus = (s: Status): void => {
     status.textContent = s.state === "error" ? `Error: ${s.error ?? "unknown"}` : STATUS_TEXT[s.state];
     status.classList.toggle("bad", s.state === "error");
@@ -129,13 +135,16 @@ async function mountSettings(host: HTMLElement): Promise<void> {
             { class: "mode" },
             radio,
             el("span", { class: "mode-title" }, p.name, ...tags),
-            el("span", { class: "hint", title: p.prompt }, p.hint ?? p.prompt.replace(/\s+/g, " ")),
+            el("span", { class: "hint", title: p.hint ?? p.prompt }, p.hint ?? p.prompt.replace(/\s+/g, " ")),
           );
         }),
       );
       if (hadFocus) list.querySelector<HTMLInputElement>("input:checked")?.focus();
     }
     list.querySelectorAll<HTMLInputElement>("input").forEach((r) => (r.checked = r.value === s.active));
+    // The list scrolls by itself from 7 entries on: keep the chosen one in view.
+    const row = list.querySelector<HTMLElement>(".mode:has(:checked)");
+    if (row && (row.offsetTop < list.scrollTop || row.offsetTop + row.offsetHeight > list.scrollTop + list.clientHeight)) list.scrollTop = row.offsetTop - 4;
   };
 
   // ---- editor ----
@@ -148,6 +157,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   const del = button("Delete");
   const editErr = el("p", { class: "err", role: "alert", hidden: true });
   const builtinNote = el("p", { class: "hint" }, "Built-in presets cannot be changed. Make a copy to edit the prompt.");
+  const promptBox = more("Prompt", "", el("div", { class: "rf-edit" }, el("div", { class: "rf-bar" }, name, kind), prompt, builtinNote, editErr, el("div", { class: "rf-bar" }, save, copy, del)));
   let loaded: Preset | undefined;
   const differs = (p: Preset): boolean => name.value.trim() !== p.name || prompt.value.trim() !== p.prompt || kind.value !== p.kind;
   const dirty = (): boolean => !!loaded && loaded.origin !== "built_in" && differs(loaded);
@@ -164,6 +174,8 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     save.hidden = del.hidden = !own;
     copy.textContent = own ? "Make a copy" : "Make an editable copy";
     builtinNote.hidden = own;
+    promptBox.title.textContent = own ? "Edit prompt" : "View prompt";
+    promptBox.hint.textContent = own ? p.name : `${p.name}, built in`;
     editErr.hidden = true;
     resetDelete();
     paintSave();
@@ -221,6 +233,14 @@ async function mountSettings(host: HTMLElement): Promise<void> {
       importErr.hidden = false;
     }
   };
+  const importBox = more(
+    "Import from Trispr Flow",
+    "Your own and edited presets from the old app",
+    el("p", { class: "hint" }, "Imported presets are rewrite until you change them. Nothing is imported twice."),
+    el("div", { class: "pathfield", role: "group" }, el("div", { class: "path-in" }, importPath, importOk), importBrowse),
+    importMsg,
+    importErr,
+  );
   importPath.addEventListener("input", () => paintImport());
   importPath.addEventListener("keydown", (e) => e.key === "Enter" && void runImport());
   importOk.addEventListener("click", () => void runImport());
@@ -231,10 +251,83 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     );
   });
 
+  // ---- files ----
+  function fileBox(key: "server_dir" | "model_path", name: string, pick: () => Promise<string | null>) {
+    const input = el("input", { type: "text", class: "text", placeholder: "Default", ariaLabel: name, spellcheck: false, autocomplete: "off" });
+    const ok = el("button", { type: "button", class: "path-ok", ariaLabel: `Save ${name}` }, "Save");
+    const browse = button("Browse…");
+    const err = el("p", { class: "err", role: "alert", hidden: true });
+    let stored = "";
+    let edited = false;
+    let saved = false;
+    const paint = (): void => {
+      const dirty = input.value.trim() !== stored;
+      ok.dataset.state = saved ? "saved" : dirty ? "dirty" : "idle";
+      ok.textContent = saved ? "Saved" : "Save";
+      ok.disabled = !dirty && !saved;
+    };
+    const commit = async (value: string): Promise<void> => {
+      const v = value.trim();
+      if (v === stored) return;
+      try {
+        await updateSettings({ modules: { refinement: { [key]: v || null } } });
+      } catch (e) {
+        err.textContent = message(e);
+        err.hidden = false;
+        return;
+      }
+      (err.hidden = true), (stored = v), (edited = false), (saved = true);
+      paint();
+      setTimeout(() => ((saved = false), paint()), 1500);
+    };
+    input.addEventListener("input", () => ((edited = true), paint()));
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") void commit(input.value);
+      else if (e.key === "Escape" && edited) ((edited = false), (input.value = stored), paint());
+    });
+    ok.addEventListener("click", () => void commit(input.value));
+    browse.addEventListener("click", () =>
+      pick().then(
+        (p) => p && ((input.value = p), void commit(p)),
+        (e) => ((err.textContent = message(e)), (err.hidden = false)),
+      ),
+    );
+    const field = el("div", { class: "pathfield", role: "group" }, el("div", { class: "path-in" }, input, ok), browse);
+    field.setAttribute("data-key", `modules.refinement.${key}`);
+    return {
+      el: el("div", { class: "rf-file" }, el("p", { class: "hint" }, name), field, err),
+      set(v: string | null): void {
+        stored = v ?? "";
+        if (!edited) input.value = stored;
+        paint();
+      },
+      focus: () => input.focus(),
+    };
+  }
+  const runtimeFile = fileBox("server_dir", "Runtime folder (llama-server)", () => pickFolder("Refinement runtime folder"));
+  const modelFile = fileBox("model_path", "Model file (.gguf)", () => pickFile([{ name: "GGUF model", extensions: ["gguf"] }], "Refinement model"));
+  const filesBox = more("Runtime and model files", "Where llama-server and the model are; empty uses the default", runtimeFile.el, modelFile.el);
+  // "Change..." in the Updates block lands here.
+  window.addEventListener("tfl:goto", (e) => {
+    const { section, field } = (e as CustomEvent<{ section: string; field?: string }>).detail;
+    if (section !== "refinement" || (field && !field.startsWith("modules.refinement."))) return;
+    filesBox.el.open = true;
+    (filesBox.el.querySelector<HTMLInputElement>(`[data-key="${field ?? ""}"] input`) ?? filesBox.el.querySelector("input"))?.focus();
+  });
+
   // ---- test ----
   const test = button("Try with sample text");
   const out = el("div", { class: "rf-out", hidden: true });
   const part = (label: string, body: string): Node[] => [el("p", { class: "hint" }, label), el("p", {}, body)];
+  /** What the model changed, as chips: shown for clean presets, where "what changed" is the question. */
+  const changes = (before: string, after: string): Node[] => {
+    const { chips, more } = changedWords(before, after);
+    if (!chips.length) return [el("p", { class: "hint" }, "No words changed (punctuation and case may have)")];
+    return [
+      el("p", { class: "hint" }, "Changed words"),
+      el("p", { class: "rf-chips" }, ...chips.map((c) => el("span", { class: `rf-chip ${c.kind}` }, c.word)), ...(more ? [el("span", { class: "hint" }, `+${more} more`)] : [])),
+    ];
+  };
   test.addEventListener("click", () =>
     void (async () => {
       test.disabled = true;
@@ -245,11 +338,12 @@ async function mountSettings(host: HTMLElement): Promise<void> {
         const verdict = !r.accepted
           ? `${r.note} Your text would be pasted as spoken.`
           : r.kind === "clean"
-            ? "Protection: the result keeps what you said and would be pasted."
-            : "Protection: passed the basic checks. A rewrite is not compared with your wording.";
+            ? "Passed the checks: same language, and negations, numbers and names are still there. Wording and verb forms can still change."
+            : "Passed the basic checks (not empty, not a chat reply, not runaway). A rewrite is not compared with your wording.";
         out.replaceChildren(
           ...part("Input", r.input),
           ...part(`Output (${r.preset})`, r.output),
+          ...(r.kind === "clean" ? changes(r.input, r.output) : []),
           el("p", { class: r.accepted ? "rf-ok" : "bad" }, verdict),
           el("p", { class: "hint" }, `${r.ms} ms`),
         );
@@ -284,6 +378,8 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     paintStatus(state.status);
     if (!importPath.value && state.old_path) importPath.value = state.old_path;
     paintImport();
+    runtimeFile.set(state.server_dir);
+    modelFile.set(state.model_path);
     const active = state.presets.find((p) => p.id === state.active);
     // Show the stored preset unless the user is in the middle of an edit (what was just saved counts as stored).
     const changed = !loaded || loaded.id !== active?.id || JSON.stringify(loaded) !== JSON.stringify(active);
@@ -300,22 +396,11 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   }
 
   host.replaceChildren(
-    el("div", { class: "row info" }, el("p", { class: "label" }, "Status"), status),
     block("Preset", EXPLAIN, list),
-    block(
-      "Prompt",
-      "What the model is told to do with your text.",
-      el("div", { class: "rf-edit" }, el("div", { class: "rf-bar" }, name, kind), prompt, builtinNote, editErr, el("div", { class: "rf-bar" }, save, copy, del)),
-    ),
-    row(
-      "Import from Trispr Flow",
-      "Takes over your own presets and edited built-in presets from the old app. Imported presets are rewrite until you change them.",
-      el("div", { class: "pathfield", role: "group" }, el("div", { class: "path-in" }, importPath, importOk), importBrowse),
-      "wide",
-      importMsg,
-      importErr,
-    ),
-    block("Try it", "Runs the selected preset on a short sample with fillers and a self-correction, and shows whether the protection would keep the result.", test, out),
+    promptBox.el,
+    importBox.el,
+    filesBox.el,
+    el("div", { class: "row" }, el("div", { class: "row-text" }, el("p", { class: "label" }, "Try it"), status), el("div", { class: "row-control" }, test), out),
   );
   paintImport();
   await refresh();
@@ -333,7 +418,7 @@ export const refinement: FrontendModule = {
   name: "refinement",
   order: 110,
   title: "Refinement",
-  description: "Tidies or rewrites the text with a local language model before it is pasted. If the model is slow or fails, the text is pasted as spoken.",
+  description: "Tidies or rewrites your text with a local model.",
   mountSettings,
   onEnabledChange: (on) => on && void refreshSection?.(),
 };
