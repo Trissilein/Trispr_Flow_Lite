@@ -32,6 +32,8 @@ struct Config {
     export_format: String,
     /// Oldest entries fall out beyond this. Not in the UI.
     max_entries: usize,
+    /// The export folder chosen in the window; none = Documents.
+    export_dir: Option<String>,
 }
 
 impl Default for Config {
@@ -40,6 +42,7 @@ impl Default for Config {
             enabled: true,
             export_format: "md".into(),
             max_entries: DEFAULT_CAP,
+            export_dir: None,
         }
     }
 }
@@ -104,13 +107,13 @@ fn export_to(ctx: &ModuleContext, x: Export) -> Result<Value, String> {
     };
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir)
-            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            .map_err(|e| store::fail(&format!("Could not create {}", dir.display()), &e))?;
     }
     std::fs::write(
         &target,
         export::render(&entries, format, off_min, with_original),
     )
-    .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
+    .map_err(|e| store::fail(&format!("Could not write {}", target.display()), &e))?;
     Ok(json!({ "path": target.to_string_lossy(), "count": entries.len(), "format": format.ext() }))
 }
 
@@ -123,8 +126,8 @@ fn list(s: &Store, args: &Value) -> Value {
         .iter()
         .filter_map(|e| {
             let mut v = serde_json::to_value(e).ok()?;
-            let (tone, label) = e.status();
-            v["status"] = json!({ "tone": tone, "label": label });
+            let st = e.status();
+            v["status"] = json!({ "tone": st.tone, "label": st.label, "why": st.why });
             Some(v)
         })
         .collect();
@@ -156,11 +159,14 @@ fn entry_from(d: &Dictation) -> Option<store::Entry> {
                 reason: t.reason.clone(),
                 ms: t.ms.round() as u64,
                 model: t.model.clone(),
+                detail: t.detail.clone(),
+                output: t.output.clone(),
             })
             .collect(),
         transcribe_ms: d.transcribe_ms,
         refine_ms: d.refine_ms,
         whisper_model: d.whisper_model.clone(),
+        engine_restarts: d.engine_restarts,
         outcome: d.outcome.into(),
         reason: d.reason.clone(),
         ..store::Entry::default()
@@ -240,6 +246,8 @@ impl Module for History {
             "export" => {
                 let path = Some(text(&args, "path").trim())
                     .filter(|p| !p.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| config(ctx).export_dir.filter(|d| !d.trim().is_empty()))
                     .map(PathBuf::from);
                 let off = args
                     .get("tz_offset_min")
@@ -356,8 +364,8 @@ mod tests {
             reason: reason.map(Into::into),
             ms: 412.4,
             model: Some("qwen.gguf".into()),
-            output: None,
-            detail: None,
+            output: (outcome == "rejected").then(|| "A rejected proposal.".into()),
+            detail: Some("Wording (rewrite)".into()),
             silent: false,
         }
     }
@@ -384,6 +392,7 @@ mod tests {
         let mut d = done(4, "vier", "Vier.");
         d.outcome = "failed";
         d.reason = Some("paste: no target".into());
+        d.engine_restarts = 1;
         feed(&c, d);
         // cancelled while it still had text
         let mut d = done(5, "fuenf", "Fuenf.");
@@ -408,7 +417,9 @@ mod tests {
         assert_eq!(status(4), "Refined");
         assert_eq!(status(3), "Raw only");
         assert_eq!(status(2), "Not pasted: hallucination");
-        assert_eq!(status(1), "Not pasted: no target");
+        assert_eq!(status(1), "Not pasted");
+        assert_eq!(e[1]["status"]["why"], "no target");
+        assert_eq!(e[1]["engine_restarts"], 1);
         assert_eq!(status(0), "Not pasted: cancelled");
         assert_eq!(e[4]["status"]["tone"], "ok");
         assert_eq!(e[1]["status"]["tone"], "alert");
@@ -431,7 +442,7 @@ mod tests {
         History.init(&c).unwrap();
         let v = call(&c, "list", json!({"limit": 2}));
         assert_eq!(v["total"], 5);
-        assert_eq!(v["entries"][1]["status"]["label"], "Not pasted: no target");
+        assert_eq!(v["entries"][1]["status"]["label"], "Not pasted");
         History.shutdown(&c);
     }
 
@@ -600,6 +611,70 @@ mod tests {
         History.shutdown(&c); // one last try: the file is writable again
         History.init(&c).unwrap();
         assert_eq!(call(&c, "list", Value::Null)["total"], 5);
+        History.shutdown(&c);
+    }
+
+    #[test]
+    fn a_rejected_proposal_is_kept_with_its_preset_and_old_lines_still_read() {
+        let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let c = ctx("rejected", json!({}));
+        // a line of the first format and one of the second (no detail, no output)
+        std::fs::write(
+            c.data_dir.join(FILE),
+            "{\"id\":1,\"text\":\"alt\",\"raw\":\"alt\",\"pasted\":true}\n\
+             {\"id\":2,\"at_ms\":5,\"text\":\"neu\",\"outcome\":\"pasted\",\"stages\":[{\"module\":\"refinement\",\"outcome\":\"rejected\",\"reason\":\"x\",\"ms\":9}]}\n",
+        )
+        .unwrap();
+        History.init(&c).unwrap();
+        let mut d = done(3, "das ist ein test", "Das ist ein Test.");
+        d.stages = vec![refinement("rejected", Some("translation suspected"))];
+        feed(&c, d);
+        let v = call(&c, "list", json!({}));
+        let st = &v["entries"][0]["stages"][0];
+        assert_eq!(st["output"], "A rejected proposal.");
+        assert_eq!(st["detail"], "Wording (rewrite)");
+        assert_eq!(v["entries"][0]["status"]["label"], "Refine rejected");
+        assert_eq!(v["entries"][0]["status"]["why"], "translation suspected");
+        assert!(v["entries"][1]["stages"][0].get("output").is_none());
+        assert_eq!(v["entries"][1]["engine_restarts"], 0);
+        assert_eq!(v["total"], 3);
+        // survives a restart
+        History.shutdown(&c);
+        History.init(&c).unwrap();
+        let v = call(&c, "list", json!({}));
+        assert_eq!(
+            v["entries"][0]["stages"][0]["output"],
+            "A rejected proposal."
+        );
+        History.shutdown(&c);
+    }
+
+    #[test]
+    fn the_export_folder_is_the_remembered_one_and_errors_speak_english() {
+        let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let base = ctx("dir", json!({})).data_dir;
+        let chosen = base.join("chosen");
+        let c = ctx("dir", json!({"export_dir": chosen.to_string_lossy()}));
+        History.init(&c).unwrap();
+        feed(&c, done(1, "a", "b"));
+        let v = call(&c, "export", json!({"format": "txt"}));
+        assert!(PathBuf::from(v["path"].as_str().unwrap()).starts_with(&chosen));
+        // a path given by the window wins over the remembered one
+        let other = c.data_dir.join("other");
+        let v = call(&c, "export", json!({"path": other.to_string_lossy()}));
+        assert!(PathBuf::from(v["path"].as_str().unwrap()).starts_with(&other));
+        // a folder that cannot be made: one English sentence, no system text
+        let file = c.data_dir.join("a-file");
+        std::fs::write(&file, "x").unwrap();
+        let e = History
+            .command(
+                &c,
+                "export",
+                json!({"path": file.join("sub").to_string_lossy()}),
+            )
+            .unwrap_err();
+        assert!(e.starts_with("Could not create "), "{e}");
+        assert!(!e.contains("os error"), "{e}");
         History.shutdown(&c);
     }
 

@@ -100,18 +100,29 @@ fn secs(ms: u64) -> String {
     format!("{:.1} s", ms as f64 / 1000.0)
 }
 
-/// `with_original`: add Whisper's text under entries where it differs (md,
-/// txt); json always carries every field.
+/// `with_original`: add the texts that are not the final one under an entry (md,
+/// txt): Whisper's text where it differs, and a refinement proposal that the
+/// guard discarded. Both are earlier or rejected wordings of the same dictation,
+/// which a clean export does not want; json always carries every field.
 pub fn render(entries: &[Entry], format: Format, off_min: i32, with_original: bool) -> String {
-    let differs = |e: &Entry| e.raw.trim() != e.text.trim() && !e.raw.trim().is_empty();
+    let extras = |e: &Entry| -> Vec<(&'static str, String)> {
+        let mut v = Vec::new();
+        if with_original && e.raw.trim() != e.text.trim() && !e.raw.trim().is_empty() {
+            v.push(("Original", e.raw.trim().to_string()));
+        }
+        let rejected = e.stages.iter().filter_map(|s| s.output.as_deref());
+        if with_original {
+            v.extend(rejected.map(|o| ("Rejected suggestion", o.trim().to_string())));
+        }
+        v
+    };
     match format {
         Format::Txt => entries
             .iter()
             .map(|e| {
                 let mut s = format!("[{}] {}\n", stamp(e.at_ms, off_min), e.text);
-                if with_original && differs(e) {
-                    let raw = e.raw.trim().replace('\n', " ");
-                    s.push_str(&format!("    Original: {raw}\n"));
+                for (label, t) in extras(e) {
+                    s.push_str(&format!("    {label}: {}\n", t.replace('\n', " ")));
                 }
                 s
             })
@@ -126,11 +137,10 @@ pub fn render(entries: &[Entry], format: Format, off_min: i32, with_original: bo
                 s.push_str(&format!("\n## {}\n\n", stamp(e.at_ms, off_min)));
                 let mut meta = vec![secs(e.duration_ms)];
                 meta.extend(e.language.clone());
-                meta.push(e.status().1);
+                meta.push(e.status().full());
                 s.push_str(&format!("_{}_\n\n{}\n", meta.join(", "), e.text));
-                if with_original && differs(e) {
-                    let raw = e.raw.trim().replace('\n', "\n> ");
-                    s.push_str(&format!("\n> Original: {raw}\n"));
+                for (label, t) in extras(e) {
+                    s.push_str(&format!("\n> {label}: {}\n", t.replace('\n', "\n> ")));
                 }
             }
             s
@@ -149,7 +159,7 @@ pub fn render(entries: &[Entry], format: Format, off_min: i32, with_original: bo
                         "raw": e.raw,
                         "cleaned": e.cleaned,
                         "text": e.text,
-                        "status": e.status().1,
+                        "status": e.status().full(),
                         "outcome": e.outcome,
                         "reason": e.reason,
                         "pasted": e.pasted,
@@ -157,6 +167,7 @@ pub fn render(entries: &[Entry], format: Format, off_min: i32, with_original: bo
                         "transcribe_ms": e.transcribe_ms,
                         "refine_ms": e.refine_ms,
                         "whisper_model": e.whisper_model,
+                        "engine_restarts": e.engine_restarts,
                     })
                 })
                 .collect();
@@ -298,6 +309,33 @@ gleich
     }
 
     #[test]
+    fn a_rejected_suggestion_follows_the_original_switch() {
+        let mut e = entry(1, T, "das ist ein test", "Das ist ein Test.", true);
+        e.stages = vec![Stage {
+            module: "refinement".into(),
+            outcome: "rejected".into(),
+            reason: Some("translation".into()),
+            ms: 300,
+            model: None,
+            detail: None,
+            output: Some("This is a test.\nSecond line.".into()),
+        }];
+        let md = render(&[e.clone()], Format::Md, 0, true);
+        assert!(md.contains("_2.5 s, de, Refine rejected: translation_"));
+        assert!(md.contains("> Original: das ist ein test"));
+        assert!(md.contains("> Rejected suggestion: This is a test.\n> Second line."));
+        let txt = render(&[e.clone()], Format::Txt, 0, true);
+        assert!(txt.contains("    Rejected suggestion: This is a test. Second line."));
+        for f in [Format::Md, Format::Txt] {
+            let out = render(&[e.clone()], f, 0, false);
+            assert!(
+                !out.contains("This is a test") && !out.contains("Original"),
+                "{f:?}"
+            );
+        }
+    }
+
+    #[test]
     fn json_is_a_valid_array_with_all_fields() {
         let mut e = entry(7, T, "roh \"x\"", "Text ü", true);
         e.stages = vec![Stage {
@@ -306,7 +344,10 @@ gleich
             reason: None,
             ms: 400,
             model: Some("q.gguf".into()),
+            detail: None,
+            output: Some("An English proposal.".into()),
         }];
+        e.engine_restarts = 1;
         let s = render(&[e], Format::Json, 60, false);
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v[0]["id"], 7);
@@ -316,6 +357,8 @@ gleich
         assert_eq!(v[0]["pasted"], true);
         assert_eq!(v[0]["status"], "Refined");
         assert_eq!(v[0]["stages"][0]["model"], "q.gguf");
+        assert_eq!(v[0]["stages"][0]["output"], "An English proposal.");
+        assert_eq!(v[0]["engine_restarts"], 1);
         assert_eq!(render(&[], Format::Json, 0, false).trim(), "[]");
     }
 }

@@ -35,6 +35,13 @@ pub struct Stage {
     pub ms: u64,
     #[serde(default)]
     pub model: Option<String>,
+    /// What the stage ran with (the refinement preset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// For `rejected`: the proposal that was discarded. Lives in this file and
+    /// the window only; never in the log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -64,6 +71,9 @@ pub struct Entry {
     pub refine_ms: Option<u64>,
     #[serde(default)]
     pub whisper_model: Option<String>,
+    /// Engine restarts this take needed.
+    #[serde(default)]
+    pub engine_restarts: u32,
     /// `pasted`, `cancelled`, `dropped`, `failed`; empty in the first format.
     #[serde(default)]
     pub outcome: String,
@@ -73,37 +83,89 @@ pub struct Entry {
     pub pasted: bool,
 }
 
-/// How an entry looks as a chip: the tone (`ok`, `plain`, `alert`) and the words.
-pub type Status = (&'static str, String);
+/// How an entry looks as a chip: the tone (`ok`, `plain`, `alert`), a short
+/// label that fits a chip, and the reason in full where there is a long one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Status {
+    pub tone: &'static str,
+    pub label: String,
+    pub why: Option<String>,
+}
+
+impl Status {
+    fn new(tone: &'static str, label: impl Into<String>, why: Option<String>) -> Status {
+        Status {
+            tone,
+            label: label.into(),
+            why: why.filter(|w| !w.is_empty()),
+        }
+    }
+
+    /// "Refine rejected: translation suspected": label and reason in one line.
+    pub fn full(&self) -> String {
+        match &self.why {
+            Some(w) => format!("{}: {w}", self.label),
+            None => self.label.clone(),
+        }
+    }
+}
 
 impl Entry {
     /// One status for the list and the export. Refinement decides for a pasted
-    /// dictation; for one that was not pasted, the reason does.
+    /// dictation; for one that was not pasted, the reason does. The short
+    /// reasons of the pipeline (cancelled, too short, silence, ...) stay in the
+    /// label; free text (a refinement guard, a failure) goes to `why`.
     pub fn status(&self) -> Status {
-        let why = |s: &str| s.split_once(": ").map_or(s, |(_, m)| m).replace('_', " ");
-        let reason = self.reason.as_deref().map(why).unwrap_or_default();
+        let plain = |s: &str| s.split_once(": ").map_or(s, |(_, m)| m).replace('_', " ");
+        let reason = self.reason.as_deref().map(plain);
         match self.outcome.as_str() {
-            "" if self.pasted => ("plain", "Pasted".into()),
-            "" => ("plain", "Not pasted".into()),
-            "cancelled" => ("plain", "Not pasted: cancelled".into()),
-            "dropped" => ("plain", format!("Not pasted: {reason}")),
-            "failed" => ("alert", format!("Not pasted: {reason}")),
+            "" if self.pasted => Status::new("plain", "Pasted", None),
+            "" => Status::new("plain", "Not pasted", None),
+            "cancelled" => Status::new("plain", "Not pasted: cancelled", None),
+            "dropped" => Status::new(
+                "plain",
+                format!("Not pasted: {}", reason.unwrap_or_default()),
+                None,
+            ),
+            "failed" => Status::new("alert", "Not pasted", reason),
             _ => {
                 let Some(st) = self.stages.iter().find(|s| s.module == "refinement") else {
-                    return ("plain", "Raw only".into());
+                    return Status::new("plain", "Raw only", None);
                 };
-                let st_reason = st.reason.as_deref().unwrap_or("");
+                let why = st.reason.as_deref().map(|r| r.replace('_', " "));
                 match st.outcome.as_str() {
-                    "changed" => ("ok", "Refined".into()),
-                    "unchanged" => ("plain", "Refined, no change".into()),
-                    "rejected" => ("alert", format!("Refine rejected: {st_reason}")),
-                    "failed" => ("alert", "Refine failed".into()),
-                    "timeout" => ("alert", "Timeout".into()),
-                    _ => ("plain", "Raw only".into()),
+                    "changed" => Status::new("ok", "Refined", None),
+                    "unchanged" => Status::new("plain", "Refined, no change", None),
+                    "rejected" => Status::new("alert", "Refine rejected", why),
+                    "failed" => Status::new("alert", "Refine failed", why),
+                    "timeout" => Status::new("alert", "Timeout", None),
+                    _ => Status::new("plain", "Raw only", None),
                 }
             }
         }
     }
+}
+
+/// An English sentence for a failed file operation, by the kind of error. The
+/// system's own text is in the user's language and goes to the log only.
+pub fn io_text(e: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind as K;
+    match e.kind() {
+        K::NotFound => "the folder or file does not exist",
+        K::PermissionDenied => "Windows does not allow it here",
+        K::StorageFull | K::QuotaExceeded => "the disk is full",
+        K::ReadOnlyFilesystem => "the disk is read-only",
+        K::AlreadyExists | K::NotADirectory | K::IsADirectory => "a file is in the way",
+        K::InvalidInput | K::InvalidFilename => "the name or path is not valid",
+        K::ResourceBusy | K::WouldBlock | K::TimedOut => "the file is in use by another program",
+        _ => "the file could not be used",
+    }
+}
+
+/// `"<what>: <english sentence>"` for the window; the system's text goes to the log.
+pub fn fail(what: &str, e: &std::io::Error) -> String {
+    log::warn!("history: {what}: {e}");
+    format!("{what}: {}", io_text(e))
 }
 
 pub struct Store {
@@ -189,10 +251,10 @@ fn lines(entries: &[Entry]) -> String {
 /// Replace the file with `entries`: write a temp file, then rename over it.
 fn rewrite(path: &Path, entries: &[Entry]) -> Result<(), String> {
     let tmp = path.with_extension("jsonl.tmp");
-    std::fs::write(&tmp, lines(entries)).map_err(|e| format!("history write: {e}"))?;
+    std::fs::write(&tmp, lines(entries)).map_err(|e| fail("history write", &e))?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        format!("history replace: {e}")
+        fail("history replace", &e)
     })
 }
 
@@ -205,7 +267,7 @@ impl Store {
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(format!("history read: {e}")),
+            Err(e) => return Err(fail("history read", &e)),
         };
         let mut loaded = parse(&bytes);
         let over = loaded.entries.len().saturating_sub(cap);
@@ -270,11 +332,11 @@ impl Store {
             .create(true)
             .append(true)
             .open(&self.path)
-            .map_err(|e| format!("history open: {e}"))?;
+            .map_err(|e| fail("history open", &e))?;
         if let Err(e) = f.write_all(buf.as_bytes()) {
             // Part of it may be on disk: the retry starts on a fresh line.
             self.needs_newline = true;
-            return Err(format!("history write: {e}"));
+            return Err(fail("history write", &e));
         }
         self.pending.clear();
         self.needs_newline = false;
@@ -380,6 +442,8 @@ mod tests {
             reason: reason.map(Into::into),
             ms: 400,
             model: None,
+            detail: None,
+            output: None,
         }
     }
 
@@ -609,8 +673,9 @@ mod tests {
         assert_eq!((all.len(), all[0].pasted, all[1].pasted), (2, true, false));
         assert_eq!(all[0].outcome, "");
         assert!(all[0].stages.is_empty() && all[0].cleaned.is_none());
-        assert_eq!(all[0].status(), ("plain", "Pasted".to_string()));
-        assert_eq!(all[1].status(), ("plain", "Not pasted".to_string()));
+        assert_eq!(all[0].status().full(), "Pasted");
+        assert_eq!(all[1].status().full(), "Not pasted");
+        assert!(all[0].stages.is_empty() && all[0].engine_restarts == 0);
         // new entries follow the old ones
         add(&mut s, 3, "drei");
         drop(s);
@@ -627,8 +692,11 @@ mod tests {
         e.cleaned = Some("Hallo äh Welt.".into());
         e.stages = vec![Stage {
             model: Some("qwen.gguf".into()),
-            ..stage("refinement", "changed", None)
+            detail: Some("Summary (rewrite)".into()),
+            output: Some("Eine Zusammenfassung.".into()),
+            ..stage("refinement", "rejected", Some("translation suspected"))
         }];
+        e.engine_restarts = 1;
         e.transcribe_ms = Some(310);
         e.refine_ms = Some(400);
         e.whisper_model = Some("ggml-large-v3-turbo.bin".into());
@@ -648,54 +716,103 @@ mod tests {
             stages,
             ..Entry::default()
         };
-        let st = |e: Entry| (e.status().0, e.status().1);
-        let s = |t: &'static str, l: &str| (t, l.to_string());
-        assert_eq!(st(with("pasted", None, vec![])), s("plain", "Raw only"));
+        // (tone, chip label, reason in full)
+        let st = |e: Entry| {
+            let s = e.status();
+            (s.tone, s.label, s.why.unwrap_or_default())
+        };
+        let s = |t: &'static str, l: &str, w: &str| (t, l.to_string(), w.to_string());
         let r = |o: &str, why: Option<&str>| {
             vec![stage("vocab", "changed", None), stage("refinement", o, why)]
         };
+        assert_eq!(st(with("pasted", None, vec![])), s("plain", "Raw only", ""));
         assert_eq!(
             st(with("pasted", None, r("changed", None))),
-            s("ok", "Refined")
+            s("ok", "Refined", "")
         );
         assert_eq!(
             st(with("pasted", None, r("unchanged", None))),
-            s("plain", "Refined, no change")
+            s("plain", "Refined, no change", "")
+        );
+        // the chip stays short, the reason is kept in full
+        let long = Some("translation suspected: too many English words");
+        assert_eq!(
+            st(with("pasted", None, r("rejected", long))),
+            s(
+                "alert",
+                "Refine rejected",
+                "translation suspected: too many English words"
+            )
         );
         assert_eq!(
-            st(with("pasted", None, r("rejected", Some("translation")))),
-            s("alert", "Refine rejected: translation")
+            with("pasted", None, r("rejected", long)).status().full(),
+            "Refine rejected: translation suspected: too many English words"
         );
         assert_eq!(
             st(with("pasted", None, r("failed", Some("x")))),
-            s("alert", "Refine failed")
+            s("alert", "Refine failed", "x")
         );
         assert_eq!(
             st(with("pasted", None, r("timeout", None))),
-            s("alert", "Timeout")
+            s("alert", "Timeout", "")
         );
         assert_eq!(
             st(with("pasted", None, r("skipped", Some("too short")))),
-            s("plain", "Raw only")
+            s("plain", "Raw only", "")
         );
         // only a vocabulary stage ran: still raw
         let only_vocab = vec![stage("vocab", "changed", None)];
-        assert_eq!(st(with("pasted", None, only_vocab)), s("plain", "Raw only"));
+        assert_eq!(
+            st(with("pasted", None, only_vocab)),
+            s("plain", "Raw only", "")
+        );
         assert_eq!(
             st(with("cancelled", None, vec![])),
-            s("plain", "Not pasted: cancelled")
+            s("plain", "Not pasted: cancelled", "")
         );
         assert_eq!(
             st(with("dropped", Some("hallucination"), vec![])),
-            s("plain", "Not pasted: hallucination")
+            s("plain", "Not pasted: hallucination", "")
         );
         assert_eq!(
             st(with("dropped", Some("too_short"), vec![])),
-            s("plain", "Not pasted: too short")
+            s("plain", "Not pasted: too short", "")
+        );
+        let failed = with(
+            "failed",
+            Some("paste: connection refused by the target"),
+            vec![],
         );
         assert_eq!(
-            st(with("failed", Some("paste: no target window"), vec![])),
-            s("alert", "Not pasted: no target window")
+            st(failed.clone()),
+            s("alert", "Not pasted", "connection refused by the target")
         );
+        assert_eq!(
+            failed.status().full(),
+            "Not pasted: connection refused by the target"
+        );
+    }
+
+    #[test]
+    fn a_file_error_becomes_an_english_sentence_by_its_kind() {
+        use std::io::{Error, ErrorKind as K};
+        for (kind, text) in [
+            (K::NotFound, "the folder or file does not exist"),
+            (K::PermissionDenied, "Windows does not allow it here"),
+            (K::StorageFull, "the disk is full"),
+            (K::AlreadyExists, "a file is in the way"),
+            (K::InvalidInput, "the name or path is not valid"),
+            (K::Other, "the file could not be used"),
+        ] {
+            assert_eq!(io_text(&Error::from(kind)), text, "{kind:?}");
+        }
+        // the system's own words (here German) stay out of the sentence
+        let e = Error::new(
+            K::NotFound,
+            "Das System kann den angegebenen Pfad nicht finden.",
+        );
+        let m = fail("history write", &e);
+        assert_eq!(m, "history write: the folder or file does not exist");
+        assert!(!m.contains("System"));
     }
 }
