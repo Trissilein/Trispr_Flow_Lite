@@ -34,6 +34,8 @@ Trispr Flow Lite is a Tauri 2 tray app. Rust does all the work; the frontend is 
 | `dictation.rs` | The protocol of one take (`Dictation`, `StageTrace`) and the running figures (`Stats`, last 20 dictations) |
 | `window.rs` | App windows on demand (settings, module windows): centred on the monitor under the pointer, `TFL_WINDOW_POS` |
 | `logging.rs` | File logger `<data>\logs\app.log` |
+| `errors.rs` | `io_reason`, `io_message`, `http_reason`: short English causes by error kind for what the user reads |
+| `paths.rs` | `normalize` (lexical, no `..`), `check_folder`, `check_file`, `check_settings` (changed engine paths) |
 | `platform/windows.rs` | All Win32 of the core: Job Object, hidden console, clipboard, SendInput, foreground window, cursor position (`GetCursorPos`), Documents folder, folder in Explorer, console for the self-test. Exception: the vocabulary learning window keeps its own hook and UI Automation code (see Modules) |
 | `platform/stats.rs` | `system_stats` on request: DXGI through its vtable (no `windows` crate in core), GPU memory counters by English name (PDH), process tree (Toolhelp) and private working set (`QueryWorkingSet`) |
 
@@ -52,6 +54,15 @@ Idle --PttDown/Toggle/ExternalStart--> Recording --PttUp/Toggle/ExternalStop/Tim
 - Text stages run in `stage_order` (lower first; equal keeps the `all()` order): vocabulary (-10) before refinement (0), so the refiner sees corrected words. `Refining` is entered only when at least one enabled stage is not a `silent_stage`; silent stages alone (a word replacement) run while the state stays `Transcribing`. The decision is fixed when the take starts.
 - The toggle key ends a take that a module started (hands-free), not only its own. The hands-free controller sees the state change and lets go of the take.
 - Short-take rules for module takes: a take started by a module has no key hold, and its length is the detector's (3 s of rustling made a 3.4 s take that Whisper turned into "You"). For these takes the hallucination rule uses the voiced time instead of the hold time: 30 ms windows louder than -40 dBFS that cross zero in under 20 % of samples (voiced speech) count, broadband noise does not. Push-to-talk and toggle keep the key-hold rule unchanged.
+
+## Error texts and paths (R3, 2026-11-23)
+
+- What the user reads (`error` events, `dictation_done.reason`, stage reasons, command errors) is our own English sentence chosen by the kind of error (`io::ErrorKind`, ureq error kind, own error types; `core::errors`). The text of Windows or a library goes only into the log: on this PC it is German ("Das System kann den angegebenen Pfad nicht finden", "os error 10054"). Dictated text still never goes into the log.
+- Reviewed in the core (2026-11-23): engine start and its log file (`io_message`), engine requests (`http_reason`; HTTP body, unreadable answer and the server's `error` field only to the log), settings file writes (`io_reason`), microphone open, build and play (cpal text only to the log; "not available" or "could not be opened"), unsupported sample format, `pause_hotkeys`. Already English before: paste and clipboard (own platform sentences), engine path checks, hotkey messages, pipeline thread failures, registry stage reasons. Module texts are the module's job (refinement maps its errors in `failure_reason`, history its file errors).
+- `update_settings` refuses a changed `engine_dir` that does not exist or has no `whisper-server.exe`, and a changed `model_path` that does not exist or is not a `.bin` file (`{field, message}`). Null or empty stays allowed (the default); an unchanged value is not checked, so a folder that went away does not block saving something else. Modules check their own fields through `Module::check_settings` (the field comes back as `modules.<name>.<field>`) with `core::paths::check_folder` / `check_file`.
+- Paths the core shows (`engine_info`, `get_status().data_dir`, `resolve_path` answers, the engine's chosen paths) are normalised lexically (`paths::normalize`): `…\src-tauri\..\spikes` becomes `…\spikes`. Not `canonicalize`: it needs the path to exist, resolves junctions (the AIHub folders are junctions) and returns the `\\?\` form.
+- `engine_info.modules[].state` (`running`, `starting`, `stopped`) comes from the reserved `info()` label `modules::INFO_STATE` ("state"); refinement reports its server.
+- Overlay, taskbar and Alt+Tab (checked in code, not on screen): the overlay is built with `skip_taskbar(true)` and `focusable(false)`. In tao 0.37.3 `skip_taskbar` only calls `ITaskbarList::DeleteTab` (no `WS_EX_TOOLWINDOW`); `focusable(false)` sets `WS_EX_NOACTIVATE`, which also keeps a window off the taskbar by default. Whether Alt+Tab lists it could not be checked without a desktop. Recommendation for the overlay module: set `WS_EX_TOOLWINDOW` on its window once (`SetWindowLongPtrW`), which keeps it out of the taskbar and Alt+Tab for good, also after an Explorer restart (a `DeleteTab` is lost then). Module windows (settings, history) are normal windows on purpose: taskbar and Alt+Tab.
 
 ## Engine failures and self-healing
 
@@ -182,6 +193,7 @@ pub trait Module: Send + Sync {
     fn model(&self, ctx: &ModuleContext) -> Option<String>;          // a text stage's model file, asked after each run: cheap
     fn stage_detail(&self, ctx: &ModuleContext) -> Option<String>;   // what the stage ran with (preset), after each run: cheap
     fn window(&self) -> Option<WindowSpec>;                          // own window { title, width, height }
+    fn check_settings(&self, before: &Value, after: &Value) -> Result<(), (String, String)>; // refuse bad module settings before saving
 }
 ```
 

@@ -37,6 +37,9 @@ All user-visible changes. Newest first.
 
 ### Fixed
 
+- Engine folder and model file: a path that does not exist, a folder without whisper-server.exe or a file that is not a .bin model is refused with a message instead of being saved and silently ignored.
+- Error messages from Windows and the network library no longer appear in German or as raw system text; the app shows a short English sentence and keeps the original in the log.
+- Engine and data paths are shown without "..".
 - The refinement runtime restarts at its next use after a broken answer (for example after a graphics driver update), not only after three failures; the dictation still gets the unrefined text.
 - The speech engine restarts itself when it stops answering, for example after a graphics driver update; the dictation is transcribed again instead of being lost.
 - A damaged components state file no longer deletes installed components; it is kept as `state.json.bad` and rebuilt.
