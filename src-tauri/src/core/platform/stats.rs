@@ -8,7 +8,7 @@
 //! it started (WebView2, whisper-server, llama-server).
 
 use super::windows::wide;
-use super::{descendants, gpu_luid, pdh_pid, private_bytes, ProcessStats, SystemStats};
+use super::{descendants, gpu_luid, pdh_pid, private_bytes, GpuAdapter, ProcessStats, SystemStats};
 use std::ffi::c_void;
 use std::time::Instant;
 use windows_sys::core::GUID;
@@ -99,11 +99,14 @@ struct AdapterDesc1 {
 }
 
 const IID_IDXGI_FACTORY1: GUID = GUID::from_u128(0x770aae78_f26f_4dba_a829_253c83d1b387);
+const IID_IDXGI_DEVICE: GUID = GUID::from_u128(0x54ec77fa_1377_44e6_8c32_88fd5f44c84c);
 const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
 // vtable slots: IUnknown 0..2, IDXGIObject 3..6, IDXGIFactory 7..11,
-// IDXGIFactory1::EnumAdapters1 12; IDXGIAdapter 7..9, IDXGIAdapter1::GetDesc1 10.
+// IDXGIFactory1::EnumAdapters1 12; IDXGIAdapter::CheckInterfaceSupport 9,
+// IDXGIAdapter1::GetDesc1 10.
 const RELEASE: usize = 2;
 const ENUM_ADAPTERS1: usize = 12;
+const CHECK_INTERFACE: usize = 9;
 const GET_DESC1: usize = 10;
 
 /// Function pointer `slot` of a COM object's vtable.
@@ -116,8 +119,8 @@ unsafe fn release(obj: *mut c_void) {
     f(obj);
 }
 
-/// Hardware adapters: (name, luid tag, dedicated video memory in bytes).
-fn adapters() -> Vec<(String, String, u64)> {
+/// Hardware graphics adapters (DXGI, software adapters left out).
+pub fn gpu_adapters() -> Vec<GpuAdapter> {
     let mut out = Vec::new();
     // SAFETY: documented DXGI entry point and vtable layout; every object
     // is released and the library freed afterwards.
@@ -142,14 +145,24 @@ fn adapters() -> Vec<(String, String, u64)> {
                     i += 1;
                     let get: unsafe extern "system" fn(*mut c_void, *mut AdapterDesc1) -> i32 =
                         std::mem::transmute(slot(a, GET_DESC1));
+                    let check: unsafe extern "system" fn(
+                        *mut c_void,
+                        *const GUID,
+                        *mut i64,
+                    ) -> i32 = std::mem::transmute(slot(a, CHECK_INTERFACE));
                     let mut d: AdapterDesc1 = std::mem::zeroed();
+                    let mut v = 0i64;
                     if get(a, &mut d) >= 0 && d.flags & DXGI_ADAPTER_FLAG_SOFTWARE == 0 {
                         let len = d.description.iter().position(|&c| c == 0).unwrap_or(128);
-                        out.push((
-                            String::from_utf16_lossy(&d.description[..len]),
-                            gpu_luid(d.luid_high as u32, d.luid_low),
-                            d.dedicated_video_memory as u64,
-                        ));
+                        let driver = (check(a, &IID_IDXGI_DEVICE, &mut v) >= 0)
+                            .then(|| [48, 32, 16, 0].map(|s| (v as u64 >> s) as u16));
+                        out.push(GpuAdapter {
+                            name: String::from_utf16_lossy(&d.description[..len]),
+                            vendor_id: d.vendor_id,
+                            luid: gpu_luid(d.luid_high as u32, d.luid_low),
+                            vram: d.dedicated_video_memory as u64,
+                            driver,
+                        });
                     }
                     release(a);
                 }
@@ -222,8 +235,8 @@ pub fn system_stats() -> SystemStats {
     let all = processes();
     let pairs: Vec<(u32, u32)> = all.iter().map(|(p, pp, _)| (*p, *pp)).collect();
     let ours = descendants(std::process::id(), &pairs);
-    let gpu = adapters().into_iter().max_by_key(|a| a.2);
-    let tag = gpu.as_ref().map(|g| g.1.clone());
+    let gpu = gpu_adapters().into_iter().max_by_key(|a| a.vram);
+    let tag = gpu.as_ref().map(|g| g.luid.clone());
     let on_gpu = |instance: &str| {
         tag.as_ref()
             .is_none_or(|t| instance.to_ascii_lowercase().contains(t))
@@ -261,8 +274,8 @@ pub fn system_stats() -> SystemStats {
         .collect();
     let ram: Vec<f64> = processes.iter().filter_map(|p| p.ram_mb).collect();
     SystemStats {
-        gpu: gpu.as_ref().map(|g| g.0.clone()),
-        vram_total_mb: gpu.as_ref().map(|g| (g.2 as f64 / MB).round() as u64),
+        gpu: gpu.as_ref().map(|g| g.name.clone()),
+        vram_total_mb: gpu.as_ref().map(|g| (g.vram as f64 / MB).round() as u64),
         vram_used_mb: vram_used.map(|v| (v as f64 / MB).round() as u64),
         vram_app_mb: processes.iter().map(|p| p.vram_mb).sum(),
         ram_app_mb: (!ram.is_empty()).then(|| (ram.iter().sum::<f64>() * 10.0).round() / 10.0),

@@ -5,7 +5,6 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_BYTES: u64 = 1024 * 1024;
 
@@ -43,10 +42,7 @@ impl log::Log for FileLogger {
 
 /// UTC wall clock `HH:MM:SS.mmm` plus the day number, enough to read a log.
 fn utc_time() -> String {
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+    let ms = super::unix_ms();
     let s = ms / 1000;
     format!(
         "d{} {:02}:{:02}:{:02}.{:03}Z",

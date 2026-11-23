@@ -67,12 +67,7 @@ struct Suggestion {
     last_ms: u64,
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+use crate::core::unix_ms as now_ms;
 
 fn pair_eq(a: (&str, &str), b: (&str, &str)) -> bool {
     same(a.0, b.0) && same(a.1, b.1)

@@ -37,7 +37,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const NAME: &str = "updater";
 const DAY_MS: u64 = 24 * 3600 * 1000;
@@ -86,12 +86,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.locked()
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
+use crate::core::unix_ms as now_ms;
 
 fn embedded() -> Manifest {
     manifest::parse(manifest::EMBEDDED, Source::Embedded).expect("tested in manifest::tests")

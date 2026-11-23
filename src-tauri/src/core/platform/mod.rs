@@ -9,7 +9,7 @@ pub use self::windows::*;
 #[cfg(windows)]
 mod stats;
 #[cfg(windows)]
-pub use self::stats::system_stats;
+pub use self::stats::{gpu_adapters, system_stats};
 
 use serde::Serialize;
 
@@ -30,6 +30,19 @@ pub struct SystemStats {
     pub processes: Vec<ProcessStats>,
     /// How long the reading took.
     pub ms: u64,
+}
+
+/// One hardware graphics adapter (`gpu_adapters`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GpuAdapter {
+    pub name: String,
+    pub vendor_id: u32,
+    /// `luid_0x…_0x…`, as in the GPU performance counter names.
+    pub luid: String,
+    /// Dedicated video memory in bytes.
+    pub vram: u64,
+    /// The driver version as Windows numbers it (4 parts), if it answered.
+    pub driver: Option<[u16; 4]>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]

@@ -86,7 +86,7 @@ pub fn meets(req: &Requires, gpu: &Gpu) -> Result<(), String> {
 /// Everything but the compute capability (that needs the CUDA driver loaded).
 pub fn detect() -> Gpu {
     Gpu {
-        adapters: sys::adapters(),
+        adapters: adapters(),
         vulkan: sys::vulkan_present(),
         compute_capability: None,
     }
@@ -98,55 +98,26 @@ pub fn compute_capability() -> Option<(i32, i32)> {
     sys::cuda_compute_capability()
 }
 
+/// Hardware adapters from the core's DXGI list; the driver in the vendor's numbering.
+fn adapters() -> Vec<Adapter> {
+    let adapters = crate::core::platform::gpu_adapters().into_iter();
+    adapters
+        .map(|a| Adapter {
+            driver: a.driver.map(|r| match a.vendor_id {
+                NVIDIA => nvidia_driver(r),
+                _ => format!("{}.{}.{}.{}", r[0], r[1], r[2], r[3]),
+            }),
+            vendor_id: a.vendor_id,
+            name: a.name,
+            vram_mb: a.vram / (1024 * 1024),
+        })
+        .collect()
+}
+
 #[cfg(windows)]
 mod sys {
-    use super::{nvidia_driver, Adapter, NVIDIA};
-    use windows::core::{s, Interface};
-    use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
-    };
+    use windows::core::s;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
-
-    pub fn adapters() -> Vec<Adapter> {
-        let mut out = Vec::new();
-        // SAFETY: plain DXGI enumeration; every out value is owned by `windows`.
-        unsafe {
-            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-                return out;
-            };
-            let mut i = 0;
-            while let Ok(a) = factory.EnumAdapters1(i) {
-                i += 1;
-                let Ok(d) = a.GetDesc1() else { continue };
-                if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-                    continue;
-                }
-                let len = d.Description.iter().position(|&c| c == 0).unwrap_or(128);
-                let raw = a.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| {
-                    let v = v as u64;
-                    [
-                        (v >> 48) as u16,
-                        (v >> 32) as u16,
-                        (v >> 16) as u16,
-                        v as u16,
-                    ]
-                });
-                out.push(Adapter {
-                    vendor_id: d.VendorId,
-                    name: String::from_utf16_lossy(&d.Description[..len]),
-                    driver: raw.map(|r| {
-                        if d.VendorId == NVIDIA {
-                            nvidia_driver(r)
-                        } else {
-                            format!("{}.{}.{}.{}", r[0], r[1], r[2], r[3])
-                        }
-                    }),
-                    vram_mb: d.DedicatedVideoMemory as u64 / (1024 * 1024),
-                });
-            }
-        }
-        out
-    }
 
     /// The loader file, not a device: a GPU without a Vulkan driver still
     /// fails at the engine self-test with the engine's own message.
@@ -189,9 +160,6 @@ mod sys {
 
 #[cfg(not(windows))]
 mod sys {
-    pub fn adapters() -> Vec<super::Adapter> {
-        Vec::new()
-    }
     pub fn vulkan_present() -> bool {
         false
     }

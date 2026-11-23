@@ -32,6 +32,12 @@ impl<T> Lock<T> for Mutex<T> {
     }
 }
 
+/// Unix time in milliseconds (0 before 1970).
+pub fn unix_ms() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |d| d.as_millis() as u64)
+}
+
 /// A named thread. `Err` when the OS refuses one; callers decide whether
 /// that matters (the pipeline turns it into an input).
 pub fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {

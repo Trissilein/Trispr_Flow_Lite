@@ -14,7 +14,7 @@ use crate::core::Lock;
 use serde::Serialize;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Presses shorter than this are accidents and are ignored.
 pub const MIN_HOLD_MS: u64 = 250;
@@ -150,13 +150,6 @@ pub trait TextStages: Send + Sync {
     fn resolve_path(&self, _key: &str) -> Option<std::path::PathBuf> {
         None
     }
-}
-
-fn unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 #[derive(Debug, Default)]
@@ -302,7 +295,7 @@ impl Machine {
         self.pressed_at = at_ms;
         self.stage = stage;
         self.take = Dictation {
-            at_ms: unix_ms(),
+            at_ms: crate::core::unix_ms(),
             ..Dictation::default()
         };
         // State first: the level meter started by StartCapture runs while Recording.
