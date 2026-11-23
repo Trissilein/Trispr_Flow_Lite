@@ -105,7 +105,7 @@ fn run(
         unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
             .map_err(|e| log::warn!("vocab: UI Automation unavailable: {e}"))
             .ok();
-    let hook = install_hook(hook_tx, target);
+    let hook = install_hook_within(hook_tx, target, READY_WAIT);
     let start = Instant::now();
     let (mut last, mut due, mut obs) = (start, None::<Instant>, Vec::new());
     let outcome = loop {
@@ -186,10 +186,6 @@ impl Drop for Installed {
 
 /// How long the watch thread waits for the hook thread to say it is ready.
 const READY_WAIT: Duration = Duration::from_secs(2);
-
-fn install_hook(tx: Sender<Signal>, target: isize) -> Option<HookThread> {
-    install_hook_within(tx, target, READY_WAIT)
-}
 
 /// Hook thread: installs the hook, pumps messages until WM_QUIT, removes it.
 /// When it is not ready within `wait` (a slow start under load), the caller

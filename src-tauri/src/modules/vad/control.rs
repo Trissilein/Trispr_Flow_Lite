@@ -45,7 +45,6 @@ pub struct Controller {
     own: Own,
     /// Speech is going on, but starting was not possible.
     pending: bool,
-    frames: u64,
 }
 
 impl Controller {
@@ -55,7 +54,6 @@ impl Controller {
             buf: Vec::with_capacity(2 * FRAME),
             own: Own::No,
             pending: false,
-            frames: 0,
         }
     }
 
@@ -81,8 +79,7 @@ impl Controller {
     }
 
     /// Feed any number of samples; each completed 10 ms frame may give an action.
-    /// The `u64` is the index of the frame that caused it.
-    pub fn feed(&mut self, samples: &[f32], env: Env) -> Vec<(u64, Act)> {
+    pub fn feed(&mut self, samples: &[f32], env: Env) -> Vec<Act> {
         let mut out = Vec::new();
         self.buf.extend_from_slice(samples);
         let mut used = 0;
@@ -90,9 +87,8 @@ impl Controller {
             let frame = &self.buf[used..used + FRAME];
             let edge = self.det.frame(frame);
             used += FRAME;
-            self.frames += 1;
             if let Some(act) = self.step(edge, env) {
-                out.push((self.frames - 1, act));
+                out.push(act);
             }
         }
         self.buf.drain(..used);
@@ -169,7 +165,7 @@ mod tests {
     }
 
     fn acts(c: &mut Controller, samples: &[f32], e: Env) -> Vec<Act> {
-        c.feed(samples, e).into_iter().map(|(_, a)| a).collect()
+        c.feed(samples, e)
     }
 
     fn ctl() -> Controller {

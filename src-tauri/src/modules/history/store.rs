@@ -263,10 +263,6 @@ impl Store {
         Ok(store)
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     pub fn set_cap(&mut self, cap: usize) {
         self.cap = cap.max(1);
         self.trim();
@@ -384,6 +380,12 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Store {
+        fn len(&self) -> usize {
+            self.entries.len()
+        }
+    }
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("tfl-history-{name}-{}", std::process::id()));

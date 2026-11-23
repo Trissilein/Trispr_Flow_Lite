@@ -93,9 +93,6 @@ struct Shared {
     lock_until_ms: AtomicU64,
     last_frame_ms: AtomicU64,
     hearing: AtomicBool,
-    level_db: AtomicU32,
-    floor_db: AtomicU32,
-    threshold_db: AtomicU32,
     /// Error for the wrong mic mode was published (once per switch).
     warned: AtomicBool,
 }
@@ -112,9 +109,6 @@ impl Shared {
             lock_until_ms: AtomicU64::new(0),
             last_frame_ms: AtomicU64::new(0),
             hearing: AtomicBool::new(false),
-            level_db: AtomicU32::new(0),
-            floor_db: AtomicU32::new(0),
-            threshold_db: AtomicU32::new(0),
             warned: AtomicBool::new(false),
         }
     }
@@ -138,14 +132,6 @@ impl Shared {
         self.preroll_ms.store(s.preroll_ms, Ordering::Relaxed);
         self.mode_a
             .store(s.mic_mode == MicMode::AlwaysOpen, Ordering::Relaxed);
-    }
-
-    fn put(slot: &AtomicU32, v: f32) {
-        slot.store(v.to_bits(), Ordering::Relaxed);
-    }
-
-    fn get(slot: &AtomicU32) -> f32 {
-        f32::from_bits(slot.load(Ordering::Relaxed))
     }
 }
 
@@ -219,14 +205,10 @@ fn run_worker(rx: Receiver<Arc<[f32]>>, host: impl Host, sh: Arc<Shared>, stop: 
             state: host.state(),
             lockout: sh.now_ms() < sh.lock_until_ms.load(Ordering::Relaxed),
         };
-        for (_, act) in ctl.feed(&frame, env) {
+        for act in ctl.feed(&frame, env) {
             apply(&host, act);
         }
-        let det = ctl.detector();
-        sh.hearing.store(det.speech(), Ordering::Relaxed);
-        Shared::put(&sh.level_db, det.level_db());
-        Shared::put(&sh.floor_db, det.floor_db());
-        Shared::put(&sh.threshold_db, det.on_threshold_db());
+        sh.hearing.store(ctl.detector().speech(), Ordering::Relaxed);
     }
     // Switched off in the middle of a take of ours: end it normally.
     if ctl.owns_take() {
@@ -339,18 +321,13 @@ impl Module for Vad {
                 } else {
                     None
                 };
-                let cfg: Config = s.module_config(NAME);
                 Ok(json!({
                     "paused": paused,
                     "problem": problem,
                     "hearing": sh.hearing.load(Ordering::Relaxed),
-                    "sensitivity": cfg.sensitivity.clamp(1, 5),
                     "preroll_ms": s.preroll_ms,
                     "preroll_needed_ms": NEEDED_PREROLL_MS,
                     "preroll_short": mode_a && s.preroll_ms < NEEDED_PREROLL_MS,
-                    "level_db": Shared::get(&sh.level_db),
-                    "floor_db": Shared::get(&sh.floor_db),
-                    "threshold_db": Shared::get(&sh.threshold_db),
                 }))
             }
             "pause" => {
@@ -582,7 +559,11 @@ mod tests {
         let c = ctx(json!({"sensitivity": 9}), MicMode::AlwaysOpen);
         Vad.init(&c).unwrap();
         let st = Vad.command(&c, "status", Value::Null).unwrap();
-        assert_eq!(st["sensitivity"], 5, "clamped");
+        assert_eq!(
+            state().shared.sensitivity.load(Ordering::Relaxed),
+            5,
+            "clamped"
+        );
         assert_eq!(st["preroll_short"], false);
         assert_eq!(st["preroll_needed_ms"], NEEDED_PREROLL_MS);
         let p = Vad.command(&c, "pause", json!({"on": true})).unwrap();

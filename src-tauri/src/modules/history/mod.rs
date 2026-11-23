@@ -233,7 +233,7 @@ impl Module for History {
             "delete" => {
                 let id = num(&args, "id").ok_or("delete: id missing")?;
                 let deleted = s.delete(id)?;
-                Ok(json!({ "deleted": deleted, "total": s.len() }))
+                Ok(json!({ "deleted": deleted }))
             }
             "clear" => Ok(json!({ "deleted": s.clear()? })),
             "export" => {
@@ -443,7 +443,7 @@ mod tests {
         let v = call(&c, "search", json!({"query": "HALLO"}));
         assert_eq!(v["total"], 1);
         let id = v["entries"][0]["id"].clone();
-        assert_eq!(call(&c, "delete", json!({"id": id}))["total"], 1);
+        assert_eq!(call(&c, "delete", json!({"id": id}))["deleted"], true);
         assert_eq!(call(&c, "clear", Value::Null)["deleted"], 1);
         assert_eq!(call(&c, "list", Value::Null)["total"], 0);
         History.shutdown(&c);

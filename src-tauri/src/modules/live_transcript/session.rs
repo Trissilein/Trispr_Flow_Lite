@@ -87,11 +87,6 @@ impl Session {
         }
     }
 
-    #[cfg(test)]
-    pub fn gave_up(&self) -> bool {
-        self.gave_up
-    }
-
     /// The preview was dropped because the engine answers too slowly (not
     /// because of errors): the module stays off until it is switched on again.
     pub fn too_slow(&self) -> bool {
@@ -328,7 +323,7 @@ mod tests {
             .on_result(t + 1, Err("engine not running".into()))
             .is_none());
         assert_eq!(s.stats.skipped, 1, "second call had no request in flight");
-        assert!(!s.gave_up());
+        assert!(!s.gave_up);
         let r = feed(&mut s, &mut t, 1500, true);
         assert!(!r.is_empty(), "asks again");
         s.on_result(t, Err("engine not running".into()));
@@ -344,7 +339,7 @@ mod tests {
             feed(&mut s, &mut t, 1500, true);
             s.on_result(t, Err("engine HTTP 500".into()));
         }
-        assert!(s.gave_up());
+        assert!(s.gave_up);
         assert!(!s.too_slow(), "errors are not slowness");
         assert!(feed(&mut s, &mut t, 3000, true).is_empty());
     }
@@ -356,11 +351,11 @@ mod tests {
         feed(&mut s, &mut t, 1000, true);
         t += 1500;
         s.on_result(t, Ok("one".into()));
-        assert!(!s.gave_up(), "one slow request can be a cold start");
+        assert!(!s.gave_up, "one slow request can be a cold start");
         feed(&mut s, &mut t, 6000, true);
         t += 1500;
         s.on_result(t, Ok("one two".into()));
-        assert!(s.gave_up() && s.too_slow());
+        assert!(s.gave_up && s.too_slow());
     }
 
     #[test]

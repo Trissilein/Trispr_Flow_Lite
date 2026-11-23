@@ -204,7 +204,7 @@ fn simulate(sig: &[f32], p: &Params) -> Run {
             state,
             lockout: lock_left > 0,
         };
-        for (_, act) in ctl.feed(frame, env) {
+        for act in ctl.feed(frame, env) {
             match act {
                 Act::Start if state == PipelineState::Idle => {
                     let pre = ring.ring_len();
@@ -656,37 +656,6 @@ fn end_to_end_through_the_engine() {
     assert!(low.contains("fellow americans"), "{text}");
     assert!(low.starts_with("and so"), "first words missing: {text}");
     assert!(low.contains("do for your country"), "{text}");
-}
-
-#[test]
-#[ignore = "diagnostic dump"]
-fn dump_levels() {
-    use super::detect::Detector;
-    let Some(clip) = jfk() else { return };
-    let noise: f32 = std::env::var("DUMP_NOISE")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(-80.0);
-    let mut sig = scene(&clip, 1000, 1000, room);
-    let n = sig.len();
-    if noise > -80.0 {
-        add(&mut sig, &white(n, noise, 11));
-    }
-    let mut d = Detector::new(Tuning::new(3, 300));
-    let mut line = String::new();
-    for (i, f) in sig.as_chunks::<F>().0.iter().enumerate() {
-        let e = d.frame(f);
-        if let Some(e) = e {
-            println!("{:>6} ms edge {e:?}", i * 10);
-        }
-        if i % 10 == 0 {
-            line.push_str(&format!("{:.0}/{:.0} ", d.level_db(), d.floor_db()));
-            if i % 100 == 90 {
-                println!("{:>6} ms: {line}", (i - 90) * 10);
-                line.clear();
-            }
-        }
-    }
 }
 
 /// Noise with a speech-like envelope (`hz` swings, always above zero), RMS in dBFS.

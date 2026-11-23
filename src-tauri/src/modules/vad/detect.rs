@@ -120,7 +120,6 @@ pub struct Detector {
     speech: bool,
     score: u32,
     quiet: u32,
-    last_db: f32,
     /// Levels since the onset, for the stuck guard.
     hist: VecDeque<f32>,
 }
@@ -135,7 +134,6 @@ impl Detector {
             speech: false,
             score: 0,
             quiet: 0,
-            last_db: FLOOR_MIN_DB,
             hist: VecDeque::with_capacity(STUCK_FRAMES),
         }
     }
@@ -146,14 +144,6 @@ impl Detector {
 
     pub fn speech(&self) -> bool {
         self.speech
-    }
-
-    pub fn level_db(&self) -> f32 {
-        self.last_db
-    }
-
-    pub fn floor_db(&self) -> f32 {
-        self.floor_db
     }
 
     pub fn on_threshold_db(&self) -> f32 {
@@ -173,7 +163,6 @@ impl Detector {
             sum += y * y;
         }
         let e = 10.0 * (sum / x.len().max(1) as f64 + 1e-12).log10() as f32;
-        self.last_db = e;
         if !self.have_floor {
             // The first frame sets the floor, so steady noise from the start never triggers.
             self.have_floor = true;

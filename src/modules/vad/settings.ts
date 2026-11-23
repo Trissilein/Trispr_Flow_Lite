@@ -10,7 +10,6 @@ interface Status {
   paused: boolean;
   problem: "mic_mode" | "no_audio" | null;
   hearing: boolean;
-  sensitivity: number;
   preroll_ms: number;
   preroll_needed_ms: number;
   preroll_short: boolean;

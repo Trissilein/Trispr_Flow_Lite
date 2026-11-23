@@ -44,12 +44,6 @@ pub struct Preview {
 }
 
 impl Preview {
-    /// Number of words that will not change any more.
-    #[cfg(test)]
-    pub fn committed_len(&self) -> usize {
-        self.committed.len()
-    }
-
     /// Index in `keys` just after the committed text, if it is found there.
     /// `from_start`: the answer covers the whole take, so the committed text
     /// must end near where it did before.
@@ -151,7 +145,7 @@ mod tests {
             p.update("And so my fellow", true).as_deref(),
             Some("And so my fellow")
         );
-        assert_eq!(p.committed_len(), 0, "one answer commits nothing");
+        assert_eq!(p.committed.len(), 0, "one answer commits nothing");
     }
 
     #[test]
@@ -160,7 +154,7 @@ mod tests {
         p.update("And so my fellow", true);
         let t = p.update("And so my fellow Americans, ask", true).unwrap();
         assert_eq!(t, "And so my fellow Americans, ask");
-        assert_eq!(p.committed_len(), 4);
+        assert_eq!(p.committed.len(), 4);
     }
 
     #[test]
@@ -201,8 +195,8 @@ mod tests {
         let mut prev_committed = 0;
         for a in answers {
             p.update(a, true);
-            assert!(p.committed_len() >= prev_committed);
-            prev_committed = p.committed_len();
+            assert!(p.committed.len() >= prev_committed);
+            prev_committed = p.committed.len();
         }
         assert!(prev_committed >= 6, "{prev_committed}");
     }
@@ -220,7 +214,7 @@ mod tests {
         let mut p = Preview::default();
         p.update("Hello, world", true);
         p.update("hello world and", true);
-        assert_eq!(p.committed_len(), 2);
+        assert_eq!(p.committed.len(), 2);
     }
 
     #[test]
@@ -247,7 +241,7 @@ mod tests {
             t,
             "one two three four five six seven eight nine ten eleven twelve"
         );
-        assert!(p.committed_len() >= 8);
+        assert!(p.committed.len() >= 8);
     }
 
     #[test]

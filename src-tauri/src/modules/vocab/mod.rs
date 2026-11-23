@@ -205,7 +205,6 @@ fn state(cfg: &Config) -> Value {
         "terms": cfg.terms,
         "rules": cfg.rules,
         "suggestions": suggestions,
-        "prompt": words::prompt(&cfg.terms, &targets(cfg)),
     })
 }
 
@@ -469,7 +468,6 @@ mod tests {
             "rule target becomes a term"
         );
         assert_eq!(st["learning"], true, "lists written, switch untouched");
-        assert_eq!(st["prompt"], "Trispr, WhatsUp.");
         call(&c, "remove_rule", json!({ "from": "WHATS APP" })).unwrap();
         call(&c, "remove_term", json!({ "term": "TRISPR" })).unwrap();
         let st = call(&c, "state", Value::Null).unwrap();

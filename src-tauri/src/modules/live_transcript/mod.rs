@@ -20,7 +20,7 @@
 //!   needs more than 1.2 s per request switches the preview off.
 //! - `tap_take` hands over the pre-roll too, so the preview has what the take has.
 //!
-//! `module_call` methods: `status` (stats of the last take).
+//! `module_call` methods: `status` (`too_slow`).
 
 #[cfg(test)]
 mod real;
@@ -238,26 +238,7 @@ impl Module for LiveTranscript {
 
     fn command(&self, _ctx: &ModuleContext, method: &str, _args: Value) -> Result<Value, String> {
         match method {
-            "status" => {
-                let take = CURRENT.locked().clone();
-                let (stats, interval) = match &take {
-                    Some(t) => {
-                        let s = t.session.locked();
-                        (Some(s.stats.clone()), s.interval_ms())
-                    }
-                    None => (None, 0),
-                };
-                Ok(json!({
-                    "too_slow": TOO_SLOW.load(Ordering::Relaxed),
-                    "last_take": stats.map(|s| json!({
-                        "requests": s.requests,
-                        "answers": s.answers,
-                        "skipped": s.skipped,
-                        "mean_ms": if s.answers > 0 { s.total_ms / s.answers as u64 } else { 0 },
-                        "interval_ms": interval,
-                    })),
-                }))
-            }
+            "status" => Ok(json!({"too_slow": TOO_SLOW.load(Ordering::Relaxed)})),
             _ => Err(format!("{NAME}: unknown method '{method}'")),
         }
     }
@@ -505,7 +486,8 @@ mod tests {
                 Value::Null,
             )
             .unwrap();
-        assert_eq!(st["last_take"]["skipped"], 1);
+        let take = CURRENT.locked().clone().unwrap();
+        assert_eq!(take.session.locked().stats.skipped, 1);
         assert_eq!(st["too_slow"], false);
     }
 
