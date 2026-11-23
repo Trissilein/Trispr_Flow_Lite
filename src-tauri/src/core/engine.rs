@@ -16,6 +16,7 @@
 //! stopped at once, without polling. Background requests never restart.
 
 use crate::core::audio::TARGET_RATE;
+use crate::core::errors;
 use crate::core::events::{Event, EventBus};
 use crate::core::pipeline::TextStages;
 use crate::core::platform;
@@ -87,7 +88,7 @@ fn pick(
     all.iter()
         .find(|p| exists(p))
         .or_else(|| all.first())
-        .cloned()
+        .map(|p| crate::core::paths::normalize(p))
         .unwrap_or_default()
 }
 
@@ -379,16 +380,18 @@ impl Engine {
         let port = free_port();
         let log_path = self.log_dir.join("whisper-server.log");
         let _ = std::fs::create_dir_all(&self.log_dir);
-        let log_file = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
+        let no_log =
+            |e: std::io::Error| errors::io_message("Speech engine log could not be written", &e);
+        let log_file = std::fs::File::create(&log_path).map_err(no_log)?;
         let mut cmd = (self.launcher)(&paths, port);
         cmd.stdin(Stdio::null())
-            .stdout(log_file.try_clone().map_err(|e| e.to_string())?)
+            .stdout(log_file.try_clone().map_err(no_log)?)
             .stderr(log_file);
         platform::hide_console(&mut cmd);
         let started = Instant::now();
         let child = cmd
             .spawn()
-            .map_err(|e| format!("Speech engine could not start: {e}"))?;
+            .map_err(|e| errors::io_message("Speech engine could not start", &e))?;
         platform::assign_to_job(&child);
         log::info!("engine: started pid {} on port {port}", child.id());
         g.generation += 1;
@@ -764,12 +767,13 @@ fn inference_body(wav: &[u8], language: &str, prompt: Option<&str>, boundary: &s
 
 fn parse_answer(value: &serde_json::Value) -> Result<Transcript, String> {
     if let Some(err) = value.get("error").and_then(|v| v.as_str()) {
-        return Err(format!("engine: {err}"));
+        log::warn!("engine: the server reported: {err}");
+        return Err("the speech engine reported an error".into());
     }
     let text = value
         .get("text")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "engine answer has no text".to_string())?;
+        .ok_or_else(|| "the speech engine answered without text".to_string())?;
     Ok(Transcript {
         text: text.to_string(),
         language: value
@@ -799,15 +803,20 @@ fn request(
             &format!("multipart/form-data; boundary={boundary}"),
         )
         .send_bytes(&body);
+    // Own English sentences for the user; the library and system text (German
+    // on a German Windows) only into the log.
     let value: serde_json::Value = match response {
-        Ok(r) => r.into_json().map_err(|e| format!("engine answer: {e}"))?,
-        Err(ureq::Error::Status(code, r)) => {
+        Ok(r) => r.into_json().map_err(|e| {
+            log::warn!("engine: unreadable answer: {e}");
+            "the speech engine sent an unreadable answer".to_string()
+        })?,
+        Err(e) => {
+            log::warn!("engine: request failed: {e}");
             return Err(format!(
-                "engine HTTP {code}: {}",
-                r.into_string().unwrap_or_default()
-            ))
+                "speech engine request failed: {}",
+                errors::http_reason(&e)
+            ));
         }
-        Err(e) => return Err(format!("engine request failed: {e}")),
     };
     let mut t = parse_answer(&value)?;
     if t.language.is_none() && language != "auto" {

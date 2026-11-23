@@ -161,7 +161,12 @@ export interface EngineReport {
     port: number | null;
   };
   /** Technical facts of enabled modules (`Module::info`), e.g. refinement: Runtime, Model. */
-  modules: { module: string; items: { label: string; value: string }[] }[];
+  modules: {
+    module: string;
+    /** Run state of what the module runs (refinement: its server); absent when it runs nothing. */
+    state?: "running" | "starting" | "stopped";
+    items: { label: string; value: string }[];
+  }[];
 }
 
 export type AppEvent =

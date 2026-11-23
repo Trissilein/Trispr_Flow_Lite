@@ -513,6 +513,12 @@ async fn update_settings(
     after.check_modules().map_err(|field| {
         FieldError::new(Some(&field), "This must be on or off (true or false).")
     })?;
+    // A changed engine folder or model file must exist; modules check theirs.
+    crate::core::paths::check_settings(&before, &after)
+        .map_err(|(field, m)| FieldError::new(Some(field), m))?;
+    core.registry
+        .check_settings(&before, &after)
+        .map_err(|(field, m)| FieldError::new(Some(&field), m))?;
     let hotkeys_changed =
         (&before.hotkey_ptt, &before.hotkey_toggle) != (&after.hotkey_ptt, &after.hotkey_toggle);
     let paused = core.hotkeys_paused.load(Ordering::Acquire);
@@ -558,7 +564,9 @@ fn get_status(core: State<'_, Arc<Core>>) -> Status {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone(),
-        data_dir: core.data_dir.display().to_string(),
+        data_dir: crate::core::paths::normalize(&core.data_dir)
+            .display()
+            .to_string(),
         modules: core.registry.infos(),
         microphone: core.capture.mic_info(),
         hotkeys_paused: core.hotkeys_paused.load(Ordering::Acquire),
@@ -648,9 +656,10 @@ async fn probe_hotkey(app: AppHandle, combo: String) -> Result<bool, String> {
 async fn pause_hotkeys(app: AppHandle, core: State<'_, Arc<Core>>) -> Result<(), String> {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
     if !core.hotkeys_paused.swap(true, Ordering::AcqRel) {
-        app.global_shortcut()
-            .unregister_all()
-            .map_err(|e| e.to_string())?;
+        app.global_shortcut().unregister_all().map_err(|e| {
+            log::warn!("hotkeys: pause failed: {e}");
+            "The hotkeys could not be paused. Close the settings window and try again.".to_string()
+        })?;
         log::info!("hotkeys: paused");
     }
     Ok(())

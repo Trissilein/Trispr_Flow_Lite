@@ -271,12 +271,17 @@ impl SettingsStore {
             return Ok(());
         }
         let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+        // The cause in English for the window; the system text only to the log.
+        let cause = |e: std::io::Error| {
+            log::warn!("settings: cannot write {}: {e}", self.path.display());
+            crate::core::errors::io_reason(&e).to_string()
+        };
         if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(dir).map_err(cause)?;
         }
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
+        std::fs::write(&tmp, text).map_err(cause)?;
+        std::fs::rename(&tmp, &self.path).map_err(cause)
     }
 }
 
@@ -325,6 +330,24 @@ fn migrate(mut value: Value) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A file that cannot be written gives an English cause, not the
+    /// system's (German) text, and changes nothing.
+    #[test]
+    fn write_failure_is_reported_in_english() {
+        let dir = std::env::temp_dir().join(format!("tfl-set-w-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("file");
+        std::fs::write(&blocker, b"x").unwrap();
+        // The parent "folder" is a file: Windows refuses to create it.
+        let store = SettingsStore::load(blocker.join("settings.json"));
+        let e = store
+            .update(&serde_json::json!({"grace_ms": 400}), |_| Ok(()))
+            .unwrap_err();
+        assert!(e.is_ascii() && e.len() < 40, "{e}");
+        assert_eq!(store.get().grace_ms, Settings::default().grace_ms);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn defaults_round_trip() {

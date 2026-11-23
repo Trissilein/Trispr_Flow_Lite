@@ -808,9 +808,10 @@ impl Worker {
         }
         let device = find_device(self.config.device.as_deref())?;
         let name = device.name().unwrap_or_default();
-        let supported = device
-            .default_input_config()
-            .map_err(|e| format!("microphone '{name}': {e}"))?;
+        let supported = device.default_input_config().map_err(|e| {
+            let gone = matches!(e, cpal::DefaultStreamConfigError::DeviceNotAvailable);
+            mic_error(&name, gone, e)
+        })?;
         let rate = supported.sample_rate().0;
         let config: cpal::StreamConfig = supported.config();
         // Rate and ring are set before the first callback can run.
@@ -832,12 +833,21 @@ impl Worker {
             cpal::SampleFormat::I16 => build::<i16>(&device, &config, shared),
             cpal::SampleFormat::U16 => build::<u16>(&device, &config, shared),
             cpal::SampleFormat::I32 => build::<i32>(&device, &config, shared),
-            other => return Err(format!("microphone '{name}': unsupported format {other}")),
+            other => {
+                log::warn!("audio: '{name}' delivers {other}");
+                return Err(format!(
+                    "The microphone '{name}' uses a sample format this app cannot read. Choose another microphone."
+                ));
+            }
         }
-        .map_err(|e| format!("microphone '{name}': {e}"))?;
-        stream
-            .play()
-            .map_err(|e| format!("microphone '{name}': {e}"))?;
+        .map_err(|e| {
+            let gone = matches!(e, cpal::BuildStreamError::DeviceNotAvailable);
+            mic_error(&name, gone, e)
+        })?;
+        stream.play().map_err(|e| {
+            let gone = matches!(e, cpal::PlayStreamError::DeviceNotAvailable);
+            mic_error(&name, gone, e)
+        })?;
         log::info!(
             "audio: opened '{name}' {rate} Hz {} ch, mode {:?}",
             config.channels,
@@ -889,6 +899,17 @@ where
     )
 }
 
+/// An English sentence for a microphone that could not be opened; the
+/// driver's own text (localized, e.g. from WASAPI) only goes to the log.
+fn mic_error(name: &str, gone: bool, raw: impl std::fmt::Display) -> String {
+    log::warn!("audio: '{name}': {raw}");
+    if gone {
+        format!("The microphone '{name}' is not available. Connect it or choose another one.")
+    } else {
+        format!("The microphone '{name}' could not be opened. Check that no other program holds it exclusively and try again.")
+    }
+}
+
 /// Device whose name contains `wanted` (case-insensitive), else the default.
 fn find_device(wanted: Option<&str>) -> Result<cpal::Device, String> {
     let host = cpal::default_host();
@@ -923,6 +944,15 @@ pub fn default_input_device_name() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn microphone_errors_are_english_sentences() {
+        let raw = "Das Gerät wird bereits verwendet. (0x8889000A)";
+        let e = mic_error("RODE NT-USB", false, raw);
+        assert!(e.starts_with("The microphone 'RODE NT-USB' could not be opened"));
+        assert!(!e.contains("Gerät"));
+        assert!(mic_error("X", true, raw).contains("is not available"));
+    }
 
     fn sine(freq: f32, rate: u32, secs: f32) -> Vec<f32> {
         (0..(rate as f32 * secs) as usize)

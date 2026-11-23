@@ -151,8 +151,17 @@ pub struct WindowSpec {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ModuleTech {
     pub module: &'static str,
+    /// `running`, `starting` or `stopped`: the module's `info()` item with
+    /// the reserved label `INFO_STATE`. `None` when it has nothing that runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
     pub items: Vec<TechItem>,
 }
+
+/// Reserved `info()` label: its value (`running`, `starting`, `stopped`) is
+/// the run state of what the module runs (refinement: its llama-server);
+/// `engine_info` shows it as `state` of the module, not as an item.
+pub const INFO_STATE: &str = "state";
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TechItem {
@@ -178,7 +187,7 @@ pub fn take_item(modules: &mut Vec<ModuleTech>, label: &str) -> Option<String> {
             !hit
         });
     }
-    modules.retain(|m| !m.items.is_empty());
+    modules.retain(|m| !m.items.is_empty() || m.state.is_some());
     found
 }
 
@@ -253,6 +262,14 @@ pub trait Module: Send + Sync {
     /// Settings and opens `modules/<name>/window.html`. Default: none.
     fn window(&self) -> Option<WindowSpec> {
         None
+    }
+    /// `update_settings`: check this module's new settings (`after`,
+    /// `Value::Null` when absent) against the old ones before anything is
+    /// saved, e.g. a path field with `core::paths::check_folder` /
+    /// `check_file`. `Err((field, sentence))`, the field relative to the
+    /// module ("server_dir"); called for every compiled module, on or off.
+    fn check_settings(&self, _before: &Value, _after: &Value) -> Result<(), (String, String)> {
+        Ok(())
     }
 }
 
@@ -502,16 +519,44 @@ impl Registry {
         self.modules
             .iter()
             .filter(|m| self.is_active(m.name()))
-            .map(|m| ModuleTech {
-                module: m.name(),
-                items: m
+            .map(|m| {
+                let mut state = None;
+                let items = m
                     .info(ctx)
                     .into_iter()
-                    .map(|(label, value)| TechItem { label, value })
-                    .collect(),
+                    .filter_map(|(label, value)| {
+                        if label == INFO_STATE {
+                            state = Some(value);
+                            return None;
+                        }
+                        Some(TechItem { label, value })
+                    })
+                    .collect();
+                ModuleTech {
+                    module: m.name(),
+                    state,
+                    items,
+                }
             })
-            .filter(|t| !t.items.is_empty())
+            .filter(|t| !t.items.is_empty() || t.state.is_some())
             .collect()
+    }
+
+    /// `update_settings`: `Module::check_settings` of every compiled module;
+    /// the field comes back as `modules.<name>.<field>`.
+    pub fn check_settings(
+        &self,
+        before: &crate::core::settings::Settings,
+        after: &crate::core::settings::Settings,
+    ) -> Result<(), (String, String)> {
+        for m in &self.modules {
+            let get = |s: &crate::core::settings::Settings| {
+                s.modules.get(m.name()).cloned().unwrap_or(Value::Null)
+            };
+            m.check_settings(&get(before), &get(after))
+                .map_err(|(field, msg)| (format!("modules.{}.{field}", m.name()), msg))?;
+        }
+        Ok(())
     }
 
     /// Windows of enabled modules, in `all()` order.
@@ -682,6 +727,7 @@ impl TextStages for Registry {
             .filter(|m| self.is_active(m.name()))
             .filter_map(|m| m.resolve_path(ctx, key))
             .find(|p| p.exists())
+            .map(|p| crate::core::paths::normalize(&p))
     }
 
     fn engine_prompt(&self) -> Option<String> {
@@ -1175,6 +1221,54 @@ mod tests {
         assert_eq!(settings.get().modules["writes"]["migrated"], true);
     }
 
+    /// A module that runs something reports its state through the reserved
+    /// label, and checks its path setting before anything is saved.
+    struct Runs;
+    impl Module for Runs {
+        fn name(&self) -> &'static str {
+            "runs"
+        }
+        fn default_enabled(&self) -> bool {
+            true
+        }
+        fn info(&self, _: &ModuleContext) -> Vec<(String, String)> {
+            vec![
+                (INFO_STATE.into(), "starting".into()),
+                ("Model".into(), "m.gguf".into()),
+            ]
+        }
+        fn check_settings(&self, before: &Value, after: &Value) -> Result<(), (String, String)> {
+            let dir = after.get("dir").and_then(Value::as_str);
+            if dir != before.get("dir").and_then(Value::as_str) {
+                if let Some(d) = dir {
+                    crate::core::paths::check_folder(d, None).map_err(|m| ("dir".into(), m))?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn module_state_and_settings_check() {
+        let r = tagged(vec![Arc::new(Runs)]);
+        let info = r.tech_info();
+        assert_eq!(info[0].state.as_deref(), Some("starting"));
+        assert_eq!(info[0].items.len(), 1, "the state is not an item");
+        let before = Settings::default();
+        let mut after = Settings::default();
+        after
+            .modules
+            .insert("runs".into(), json!({"enabled": true, "dir": r"Z:\gone"}));
+        let (field, msg) = r.check_settings(&before, &after).unwrap_err();
+        assert_eq!(field, "modules.runs.dir");
+        assert_eq!(msg, "This folder does not exist.");
+        after.modules.insert(
+            "runs".into(),
+            json!({"dir": std::env::temp_dir().display().to_string()}),
+        );
+        r.check_settings(&before, &after).unwrap();
+    }
+
     #[test]
     fn reserved_label_is_taken_out() {
         let item = |l: &str, v: &str| TechItem {
@@ -1184,10 +1278,12 @@ mod tests {
         let mut m = vec![
             ModuleTech {
                 module: "updater",
+                state: None,
                 items: vec![item(WHISPER_VERSION, "1.9.5")],
             },
             ModuleTech {
                 module: "refinement",
+                state: None,
                 items: vec![item("Runtime", "llama.cpp build 1")],
             },
         ];
