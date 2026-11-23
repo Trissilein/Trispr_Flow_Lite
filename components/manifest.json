@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "sequence": 1,
+  "sequence": 2,
   "components": [
     {
       "id": "whisper-model-large-v3-turbo",
@@ -18,7 +18,65 @@
         }
       ],
       "provides": [{ "setting": "model_path", "path": "ggml-large-v3-turbo.bin" }],
-      "selftest": { "kind": "file" }
+      "selftest": { "kind": "file" },
+      "choice": { "name": "Whisper large-v3 turbo", "note": "Default. Most accurate of the list." }
+    },
+    {
+      "id": "whisper-model-large-v3-turbo-q8",
+      "title": "Speech model (turbo q8)",
+      "version": "1",
+      "min_safe_version": "1",
+      "when": "always",
+      "files": [
+        {
+          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin",
+          "size": 874188075,
+          "sha256": "317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1",
+          "unpack": "copy",
+          "name": "ggml-large-v3-turbo-q8_0.bin"
+        }
+      ],
+      "provides": [{ "setting": "model_path", "path": "ggml-large-v3-turbo-q8_0.bin" }],
+      "selftest": { "kind": "file" },
+      "choice": { "name": "Whisper large-v3 turbo q8", "note": "Half the size of the default. Not measured here." }
+    },
+    {
+      "id": "whisper-model-small",
+      "title": "Speech model (small)",
+      "version": "1",
+      "min_safe_version": "1",
+      "when": "always",
+      "files": [
+        {
+          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
+          "size": 487601967,
+          "sha256": "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+          "unpack": "copy",
+          "name": "ggml-small.bin"
+        }
+      ],
+      "provides": [{ "setting": "model_path", "path": "ggml-small.bin" }],
+      "selftest": { "kind": "file" },
+      "choice": { "name": "Whisper small", "note": "For weak graphics cards. Less accurate." }
+    },
+    {
+      "id": "whisper-model-tiny",
+      "title": "Speech model (tiny)",
+      "version": "1",
+      "min_safe_version": "1",
+      "when": "always",
+      "files": [
+        {
+          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin",
+          "size": 77691713,
+          "sha256": "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",
+          "unpack": "copy",
+          "name": "ggml-tiny.bin"
+        }
+      ],
+      "provides": [{ "setting": "model_path", "path": "ggml-tiny.bin" }],
+      "selftest": { "kind": "file" },
+      "choice": { "name": "Whisper tiny", "note": "Smallest and fastest. Least accurate." }
     },
     {
       "id": "whisper-vulkan",
@@ -93,7 +151,46 @@
         }
       ],
       "provides": [{ "setting": "modules.refinement.model_path", "path": "Qwen3.5-4B-Q4_K_M.gguf" }],
-      "selftest": { "kind": "file" }
+      "selftest": { "kind": "file" },
+      "choice": { "name": "Qwen3.5 4B", "note": "Default. Tested with every preset." }
+    },
+    {
+      "id": "refine-model-qwen3.5-2b",
+      "title": "Refinement model (2B)",
+      "version": "1",
+      "min_safe_version": "1",
+      "when": "module:refinement",
+      "files": [
+        {
+          "url": "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+          "size": 1280835840,
+          "sha256": "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+          "unpack": "copy",
+          "name": "Qwen3.5-2B-Q4_K_M.gguf"
+        }
+      ],
+      "provides": [{ "setting": "modules.refinement.model_path", "path": "Qwen3.5-2B-Q4_K_M.gguf" }],
+      "selftest": { "kind": "file" },
+      "choice": { "name": "Qwen3.5 2B", "note": "Less video memory, clearly weaker. Untested here." }
+    },
+    {
+      "id": "refine-model-qwen3.5-9b",
+      "title": "Refinement model (9B)",
+      "version": "1",
+      "min_safe_version": "1",
+      "when": "module:refinement",
+      "files": [
+        {
+          "url": "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf",
+          "size": 5680522464,
+          "sha256": "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8",
+          "unpack": "copy",
+          "name": "Qwen3.5-9B-Q4_K_M.gguf"
+        }
+      ],
+      "provides": [{ "setting": "modules.refinement.model_path", "path": "Qwen3.5-9B-Q4_K_M.gguf" }],
+      "selftest": { "kind": "file" },
+      "choice": { "name": "Qwen3.5 9B", "note": "Best quality, about 6 GB video memory. Untested here." }
     },
     {
       "id": "llama-server-vulkan",

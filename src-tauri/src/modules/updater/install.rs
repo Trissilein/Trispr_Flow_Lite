@@ -55,6 +55,8 @@ pub struct State {
     /// Versions whose self-test failed (id -> version): not fetched again
     /// automatically, only when the user asks or the manifest moves on.
     pub failed: BTreeMap<String, String>,
+    /// The model the user picked per setting (setting -> id); none: the default.
+    pub chosen: BTreeMap<String, String>,
 }
 
 impl State {
@@ -69,6 +71,7 @@ impl State {
                 self.pending
                     .iter()
                     .chain(&self.failed)
+                    .chain(&self.chosen)
                     .flat_map(|(k, v)| [Some(k), Some(v)]),
             )
             .chain(self.opt_in.iter().map(Some))
@@ -456,7 +459,7 @@ pub fn get_path<'a>(v: &'a Value, dotted: &str) -> Option<&'a Value> {
         .filter(|v| !v.is_null())
 }
 
-fn patch_for(dotted: &str, value: Value) -> Value {
+pub fn patch_for(dotted: &str, value: Value) -> Value {
     dotted
         .rsplit('.')
         .fold(value, |inner, key| json!({ key: inner }))
@@ -464,11 +467,13 @@ fn patch_for(dotted: &str, value: Value) -> Value {
 
 /// Make `id` at `version` active: the settings it provides, then
 /// `state.json` (the commit point). A setting the user pointed somewhere else is left alone.
-/// Returns the settings that were kept as the user set them.
+/// Returns the settings that were kept as the user set them. `write` false:
+/// install only (a model that is downloaded but not picked fills nothing).
 pub fn activate(
     c: &Component,
     l: &Layout,
     settings: &SettingsStore,
+    write: bool,
 ) -> Result<Vec<String>, String> {
     let (mut st, rebuilt) = l.load_checked();
     let prev = st.active.get(&c.id).map(|a| a.version.clone());
@@ -487,10 +492,14 @@ pub fn activate(
     // Settings first: if they fail, state.json still names the old version
     // and the new one stays pending. If state.json then fails, the settings
     // go back to the old version.
-    let kept = apply_settings(c, &l.version_dir(&c.id, &c.version), l, settings)?;
+    let kept = match write {
+        true => apply_settings(c, &l.version_dir(&c.id, &c.version), l, settings)?,
+        false => Vec::new(),
+    };
     if let Err(e) = l.save(&st) {
         if let Some(old) = prev_active
             .as_deref()
+            .filter(|_| write)
             .and_then(|v| l.checked_dir(&c.id, v).map(|d| (v, d)))
         {
             let mut back = c.clone();
@@ -694,7 +703,7 @@ mod tests {
             let mut st = l.load();
             st.pending.insert("eng".into(), v.into());
             l.save(&st).unwrap();
-            assert!(activate(&c, &l, &s).unwrap().is_empty());
+            assert!(activate(&c, &l, &s, true).unwrap().is_empty());
             assert!(l.load().pending.is_empty(), "no longer pending once active");
             assert_eq!(
                 provided(&[&c], &l.load(), &l, "engine_dir"),
@@ -786,7 +795,7 @@ mod tests {
         let good = zip_component("eng", "1.0", &srv.url, &z);
         let dir = prepare(&good, &l, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
         test(&good, &dir, &s.get(), &data).unwrap();
-        activate(&good, &l, &s).unwrap();
+        activate(&good, &l, &s, true).unwrap();
 
         // 1.1 ships an engine that cannot start: its self-test fails.
         let z2 = zip_bytes(&[("whisper-server.exe", b"not a program")]);
@@ -904,7 +913,7 @@ mod tests {
         let (c1, _s1) = make("1.0");
         let d1 = prepare(&c1, &l, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
         test(&c1, &d1, &s.get(), &data).unwrap();
-        activate(&c1, &l, &s).unwrap();
+        activate(&c1, &l, &s, true).unwrap();
 
         let (c2, _s2) = make("1.1");
         let d2 = prepare(&c2, &l, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
@@ -918,7 +927,7 @@ mod tests {
         broken
             .update(&json!({"modules": {"x": {"server_dir": d1}}}), |_| Ok(()))
             .unwrap_err();
-        assert!(activate(&c2, &l, &broken).is_err());
+        assert!(activate(&c2, &l, &broken, true).is_err());
         let st = l.load();
         assert_eq!(
             st.active["llama"].version, "1.0",
@@ -932,7 +941,7 @@ mod tests {
         assert!(d1.is_dir() && d2.is_dir());
         // Settings written, state.json not: the settings go back to 1.0.
         std::fs::create_dir_all(l.root.join("state.json.tmp")).unwrap();
-        assert!(activate(&c2, &l, &s).is_err());
+        assert!(activate(&c2, &l, &s, true).is_err());
         assert_eq!(l.load().active["llama"].version, "1.0");
         let dir = get_path(
             &serde_json::to_value(s.get()).unwrap(),

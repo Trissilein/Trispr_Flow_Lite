@@ -52,6 +52,25 @@ pub struct Component {
     /// Weekly upstream check in CI (tools/ci/components-check.mjs).
     #[serde(default)]
     pub upstream: Option<serde_json::Value>,
+    /// One of several models for the setting it provides (the Engine
+    /// section's picker); the first one in the manifest is the default.
+    #[serde(default)]
+    pub choice: Option<Choice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Choice {
+    pub name: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+impl Component {
+    /// The setting a model choice fills; `None` for anything else.
+    pub fn group(&self) -> Option<&str> {
+        self.choice.as_ref()?;
+        self.provides.first().map(|p| p.setting.as_str())
+    }
 }
 
 fn yes() -> bool {
@@ -194,6 +213,9 @@ pub fn validate(m: &Manifest, source: Source) -> Result<(), String> {
                 return bad("self-test exe must be a file name inside the component");
             }
         }
+        if c.choice.is_some() && c.provides.len() != 1 {
+            return bad("a model choice must provide exactly one setting");
+        }
         for p in &c.provides {
             if p.setting.is_empty() || (!p.path.is_empty() && !safe_name(&p.path)) {
                 return bad("bad `provides` entry");
@@ -287,6 +309,7 @@ pub(crate) mod tests {
             selftest: SelfTest::File,
             offer: None,
             upstream: None,
+            choice: None,
         }
     }
 
@@ -382,6 +405,43 @@ pub(crate) mod tests {
         );
         let schema = json!({"schema": 2, "sequence": 1, "components": []});
         assert!(parse(&schema.to_string(), Source::Remote).is_err());
+    }
+
+    /// The model catalog is the manifest: every entry is pinned by size and
+    /// sha256 like any component, the defaults come first in their group.
+    #[test]
+    fn model_choices_are_pinned_and_grouped() {
+        let m = parse(EMBEDDED, Source::Embedded).unwrap();
+        let group = |key: &str| -> Vec<&str> {
+            let g = m.components.iter().filter(|c| c.group() == Some(key));
+            g.map(|c| c.id.as_str()).collect()
+        };
+        assert_eq!(group("model_path")[0], "whisper-model-large-v3-turbo");
+        assert_eq!(
+            group("modules.refinement.model_path")[0],
+            "refine-model-qwen3.5-4b"
+        );
+        assert!(group("model_path").len() >= 2);
+        let mut c = good();
+        c["choice"] = json!({"name": "M"});
+        c["provides"] = json!([{"setting": "model_path", "path": "model.bin"}]);
+        assert!(parse(&manifest_json(c.clone()), Source::Embedded).is_ok());
+        for sha in [json!(""), json!(null)] {
+            let mut bad = c.clone();
+            bad["files"][0]["sha256"] = sha;
+            assert!(parse(&manifest_json(bad), Source::Embedded).is_err());
+        }
+        let mut bad = c.clone();
+        bad["files"][0].as_object_mut().unwrap().remove("sha256");
+        assert!(
+            parse(&manifest_json(bad), Source::Embedded).is_err(),
+            "no hash"
+        );
+        c["provides"] = json!([]);
+        assert!(
+            parse(&manifest_json(c), Source::Embedded).is_err(),
+            "no setting"
+        );
     }
 
     #[test]

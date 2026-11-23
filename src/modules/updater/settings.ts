@@ -7,6 +7,7 @@ import { listen } from "@tauri-apps/api/event";
 import { moduleCall, openPath } from "../../core/ipc";
 import { button, h } from "../../ui/dom";
 import type { FrontendModule } from "../index";
+import { mountModels, type Model } from "./models";
 import "./updater.css";
 
 type ItemState =
@@ -38,6 +39,8 @@ export interface UpdaterStatus {
   /** Bytes of module components that wait for a Download click (over 200 MB each). */
   consent_size: number;
   components: Item[];
+  /** The model picker's entries (manifest components with `choice`). */
+  models: Model[];
   cuda_offer: { id: string; title: string; text: string; size: number; selected: boolean } | null;
   trust: string;
   last_check_ms: number;
@@ -61,9 +64,9 @@ const STATE_TEXT: Record<ItemState, string> = {
 const call = (method: string, args: unknown = null) => moduleCall<UpdaterStatus>("updater", method, args);
 
 /** Status pushes from Rust; `fn` gets every new status. */
-const onStatus = (fn: (s: UpdaterStatus) => void): void => void listen<UpdaterStatus>("tfl:updater", (e) => fn(e.payload));
+export const onStatus = (fn: (s: UpdaterStatus) => void): void => void listen<UpdaterStatus>("tfl:updater", (e) => fn(e.payload));
 
-const gb = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`);
+export const gb =(bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`);
 
 /** Progress bar plus text; hidden unless a download or test runs. */
 function progress(): { node: HTMLElement; show(s: UpdaterStatus): void } {
@@ -178,4 +181,5 @@ export const updater: FrontendModule = {
   description: "Installs the speech engine and models at tested versions.",
   mountSettings,
   mountSetup: mountSetupCard,
+  mountTop: mountModels,
 };

@@ -138,6 +138,13 @@ pub fn autostart_plan(want: bool, current: Option<&str>, exe: &str) -> Autostart
     }
 }
 
+/// `open_url` opens only this: https, no spaces or quotes (the shell would
+/// split them), nothing that could name a local program.
+pub fn is_web_page(url: &str) -> bool {
+    url.strip_prefix("https://")
+        .is_some_and(|r| !r.is_empty() && !r.contains(|c: char| c.is_whitespace() || c == '"'))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     VUp,
@@ -207,6 +214,21 @@ mod tests {
         assert!(s.ram_app_mb.is_some_and(|mb| mb > 0.0), "{s:?}");
         if s.gpu.is_some() {
             assert!(s.vram_total_mb.is_some_and(|mb| mb > 0));
+        }
+    }
+
+    #[test]
+    fn only_https_pages_are_opened() {
+        assert!(is_web_page("https://huggingface.co/a/b/blob/main/x.gguf"));
+        for bad in [
+            "http://x.org",
+            "file:///C:/x.exe",
+            "C:\\x.exe",
+            "https://",
+            "https://x.org/a b",
+            "https://x\"y",
+        ] {
+            assert!(!is_web_page(bad), "{bad}");
         }
     }
 

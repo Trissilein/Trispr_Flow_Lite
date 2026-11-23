@@ -11,6 +11,7 @@ All user-visible changes. Newest first.
 - Overlay: one opacity setting for card, dot and bar (20 to 100 %, default 90 %).
 - Overlay move mode: a centre line; near the middle it turns solid and the overlay snaps to the centre.
 - Refinement: "New preset" creates an own preset.
+- Engine: model picker for the speech model (Whisper large-v3 turbo, turbo q8, small, tiny) and the refinement model (Qwen3.5 4B, 2B, 9B). Each entry shows size, state, Use or Download and a link to its source page. Nothing downloads without the click; a pick takes effect with the next dictation; an own file under Advanced still wins.
 
 ### Changed
 

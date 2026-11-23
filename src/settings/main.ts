@@ -185,6 +185,8 @@ async function main(): Promise<void> {
   for (const { info, mod } of mods.filter((m) => m.mod?.section)) {
     const target = placed.find((p) => p.id === mod!.section);
     const block = await moduleBlock(info, mod, !!target);
+    const top = h("div", {});
+    if (target && (await mod!.mountTop?.(top).catch(() => false))) target.el.querySelector("h2")?.after(top);
     if (target) target.el.append(block);
     else placed.push({ id: info.name, title: mod?.title ?? titleCase(info.name), el: block, order: mod?.order ?? 500 });
   }

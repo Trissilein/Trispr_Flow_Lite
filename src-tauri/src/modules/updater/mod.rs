@@ -13,7 +13,8 @@
 //! (then the idle engine is stopped first).
 //!
 //! `module_call` methods: `status`, `check`, `install`, `cancel`,
-//! `opt_in {id, on}`, `rollback {id}`.
+//! `opt_in {id, on}`, `rollback {id}`; the model picker (docs/ARCHITECTURE.md):
+//! `download {id}`, `use {id}`, `source {id}`.
 //!
 //! Developer hooks (only with the `dev-paths` feature, never in the installer
 //! build): `TFL_MANIFEST` (path or URL of a dev manifest, may use `file://` and
@@ -160,7 +161,25 @@ struct Item {
     set_by: Option<String>,
 }
 
-fn needed(c: &Component, st: &State, s: &crate::core::settings::Settings) -> bool {
+/// For a model choice: is `c` the one in use for its setting? The user's pick
+/// (`state.chosen`), else the first of its group in the manifest.
+fn chosen(m: &Manifest, st: &State, c: &Component) -> bool {
+    let Some(key) = c.group() else { return true };
+    let group = || m.components.iter().filter(|o| o.group() == Some(key));
+    match st
+        .chosen
+        .get(key)
+        .filter(|id| group().any(|o| &o.id == *id))
+    {
+        Some(id) => *id == c.id,
+        None => group().next().is_some_and(|o| o.id == c.id),
+    }
+}
+
+fn needed(m: &Manifest, c: &Component, st: &State, s: &crate::core::settings::Settings) -> bool {
+    if !chosen(m, st, c) {
+        return false;
+    }
     match c.when.as_str() {
         "always" => true,
         "opt_in" => st.opt_in.contains(&c.id),
@@ -266,7 +285,7 @@ fn plan(
             let installed = l
                 .active_dir(st, &c.id)
                 .map(|_| st.active[&c.id].version.clone());
-            let need = needed(c, st, s);
+            let need = needed(m, c, st, s);
             let mut reason = None;
             let mut own = None;
             let state = if !need {
@@ -383,8 +402,10 @@ fn swap_allowed(ctx: &ModuleContext, interactive: bool) -> bool {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Job {
+    /// "Download" on one entry of the model picker: that model only.
+    Fetch(String),
     /// Startup, daily or settings change: updates and module components.
     Check,
     /// The user asked ("Check now"): the same, and an idle engine is stopped.
@@ -444,10 +465,10 @@ fn run(ctx: &ModuleContext, job: Job) {
         &gpu_now(job != Job::Activate),
         &|k| ctx.resolve_path(k),
     );
-    let todo = if job == Job::Activate {
-        Vec::new()
-    } else {
-        to_install(&items, job == Job::Install, job != Job::Check)
+    let todo = match &job {
+        Job::Activate => Vec::new(),
+        Job::Fetch(id) => vec![id.clone()],
+        _ => to_install(&items, job == Job::Install, job != Job::Check),
     };
     for c in m.components.iter().filter(|c| todo.contains(&c.id)) {
         set_live(
@@ -493,7 +514,9 @@ fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: 
         if st.pending.get(&c.id) != Some(&c.version) {
             continue;
         }
-        if !swap_allowed(ctx, interactive) {
+        // A downloaded model nobody picked touches nothing that runs: no wait.
+        let need = needed(m, c, &st, &ctx.settings.get());
+        if need && !swap_allowed(ctx, interactive) {
             log::info!(
                 "updater: {} {} waits until dictation is idle",
                 c.id,
@@ -531,7 +554,7 @@ fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: 
             continue;
         }
         // A failed switch keeps the version pending: tried again when idle.
-        match install::activate(c, l, &ctx.settings) {
+        match install::activate(c, l, &ctx.settings, need) {
             Ok(kept) if !kept.is_empty() => set_live(
                 ctx,
                 |x| {
@@ -564,7 +587,7 @@ fn reconcile(ctx: &ModuleContext) {
     let live: Vec<&Component> = m
         .components
         .iter()
-        .filter(|c| needed(c, &st, &s) && l.active_dir(&st, &c.id).is_some())
+        .filter(|c| needed(&m, c, &st, &s) && l.active_dir(&st, &c.id).is_some())
         .collect();
     for (i, c) in live.iter().enumerate() {
         let later = &live[i + 1..];
@@ -614,7 +637,7 @@ fn status(ctx: &ModuleContext) -> Value {
     let consent_size: u64 = consent.iter().map(|i| i.size).sum();
     let setup: Vec<&Item> = items
         .iter()
-        .filter(|i| i.when == "always" && i.state != "current" && i.state != "external")
+        .filter(|i| i.when == "always" && !matches!(i.state, "current" | "external" | "off"))
         .collect();
     let setup_size: u64 = setup
         .iter()
@@ -642,6 +665,7 @@ fn status(ctx: &ModuleContext) -> Value {
         "setup_ready": setup_needed && !setup.is_empty() && setup.iter().all(|i| i.state == "missing" || i.state == "pending"),
         "setup_size": setup_size,
         "consent_size": consent_size,
+        "models": models(&m, &st, &l, &s, &|k| ctx.resolve_path(k)),
         "components": items,
         "cuda_offer": cuda.map(|c| json!({
             "id": c.id, "title": c.title, "text": c.offer, "size": c.files.iter().map(|f| f.size).sum::<u64>(),
@@ -653,6 +677,95 @@ fn status(ctx: &ModuleContext) -> Value {
         "check_note": check_note(&m, src),
         "gpu": g,
     })
+}
+
+/// The model picker of the Engine section, one entry per choice. `here`:
+/// installed by us, or (the default only) a file of the user's or the
+/// development default serves it. `own`: the user's file in the setting
+/// (Advanced), which wins over any choice.
+fn models(
+    m: &Manifest,
+    st: &State,
+    l: &Layout,
+    s: &crate::core::settings::Settings,
+    ask: Ask,
+) -> Vec<Value> {
+    let v = serde_json::to_value(s).unwrap_or(Value::Null);
+    m.components
+        .iter()
+        .filter_map(|c| {
+            let (key, pick) = (c.group()?, c.choice.as_ref()?);
+            let first = m.components.iter().find(|o| o.group() == Some(key))?.id == c.id;
+            let own = install::get_path(&v, key)
+                .and_then(Value::as_str)
+                .map(|p| std::path::Path::new(p.trim()))
+                .filter(|p| p.is_file() && !l.owns(p))
+                .map(|p| p.display().to_string());
+            let installed = l.active_dir(st, &c.id).is_some();
+            Some(json!({
+                "id": c.id, "group": key, "name": pick.name, "note": pick.note, "title": c.title,
+                "size": c.files.iter().map(|f| f.size).sum::<u64>(), "url": c.files[0].url,
+                "page": source_page(&c.files[0].url), "when": c.when, "available": c.available, "default": first,
+                "installed": installed, "here": installed || (first && external_path(c, l, s, ask).is_some()),
+                "used": chosen(m, st, c), "own": own,
+            }))
+        })
+        .collect()
+}
+
+/// The page that shows a download (size, checksum): a Hugging Face `resolve`
+/// link becomes its `blob` page, so a click does not start a browser download.
+fn source_page(url: &str) -> String {
+    match url.strip_prefix("https://huggingface.co/") {
+        Some(rest) => format!(
+            "https://huggingface.co/{}",
+            rest.replacen("/resolve/", "/blob/", 1)
+        ),
+        None => url.to_string(),
+    }
+}
+
+/// "Use" in the model picker: remember the pick and fill the setting at once
+/// (the user's own file stays, `apply_settings`). The default may always be
+/// picked; another model only once it is installed. Nothing is downloaded.
+/// It takes effect with the next dictation: an idle engine is stopped now.
+fn pick_model(ctx: &ModuleContext, id: &str) -> Result<(), String> {
+    let l = Layout::new(&ctx.data_dir);
+    let mut st = l.load();
+    let (m, _) = current_manifest();
+    let c = m
+        .components
+        .iter()
+        .find(|c| c.id == id && c.group().is_some())
+        .ok_or("unknown model")?;
+    let key = c.group().unwrap_or_default();
+    let first = m
+        .components
+        .iter()
+        .find(|o| o.group() == Some(key))
+        .map(|o| o.id == id);
+    let dir = l.active_dir(&st, id);
+    if dir.is_none() && first != Some(true) {
+        return Err(format!("{} is not downloaded yet.", c.title));
+    }
+    st.chosen.insert(key.to_string(), id.to_string());
+    l.save(&st)?;
+    match dir {
+        Some(d) => drop(install::apply_settings(c, &d, &l, &ctx.settings)?),
+        // The default from elsewhere: a value that points into our folder goes.
+        None => {
+            let v = serde_json::to_value(ctx.settings.get()).unwrap_or(Value::Null);
+            let ours = install::get_path(&v, key).and_then(Value::as_str);
+            if ours.is_some_and(|p| l.owns(std::path::Path::new(p))) {
+                ctx.settings
+                    .update(&install::patch_for(key, Value::Null), |s| s.check_modules())?;
+            }
+        }
+    }
+    swap_allowed(ctx, true);
+    // Windows that show the model in use (Engine facts) read it again.
+    ctx.bus.publish(Event::SettingsChanged);
+    Ok(())
 }
 
 /// Why "Check now" cannot find anything new yet: one sentence, not an error.
@@ -830,16 +943,38 @@ impl Module for Updater {
 
     fn command(&self, ctx: &ModuleContext, method: &str, args: Value) -> Result<Value, String> {
         let l = Layout::new(&ctx.data_dir);
+        let id = || {
+            args.get("id")
+                .and_then(Value::as_str)
+                .ok_or(format!("{method} needs `id`"))
+        };
+        let (m, _) = current_manifest();
+        let model = |id: &str| {
+            m.components
+                .iter()
+                .find(|c| c.id == id && c.group().is_some())
+        };
         match method {
             "status" => {}
             "check" => spawn(ctx, Job::CheckNow),
             "install" => spawn(ctx, Job::Install),
             "cancel" => rt().cancel.store(true, Ordering::Relaxed),
+            // The model picker: only on a click, only a listed model that is not here yet.
+            "download" => {
+                let id = id()?;
+                let c = model(id).filter(|c| c.available && l.active_dir(&l.load(), id).is_none());
+                if c.is_none() || rt().busy.load(Ordering::Relaxed) {
+                    return Err("This model cannot be downloaded now.".into());
+                }
+                spawn(ctx, Job::Fetch(id.to_string()));
+            }
+            "use" => pick_model(ctx, id()?)?,
+            "source" => {
+                let c = model(id()?).ok_or("unknown model")?;
+                crate::core::platform::open_url(&source_page(&c.files[0].url))?;
+            }
             "opt_in" => {
-                let id = args
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .ok_or("opt_in needs `id`")?;
+                let id = id()?;
                 let on = args
                     .get("on")
                     .and_then(Value::as_bool)
@@ -858,11 +993,7 @@ impl Module for Updater {
                 }
             }
             "rollback" => {
-                let id = args
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .ok_or("rollback needs `id`")?;
-                let (m, _) = current_manifest();
+                let id = id()?;
                 let c = m
                     .components
                     .iter()
@@ -892,7 +1023,11 @@ impl Module for Updater {
         let st = l.load();
         let s = ctx.settings.get();
         let (m, _) = current_manifest();
-        let comps: Vec<&Component> = m.components.iter().filter(|c| needed(c, &st, &s)).collect();
+        let comps: Vec<&Component> = m
+            .components
+            .iter()
+            .filter(|c| needed(&m, c, &st, &s))
+            .collect();
         install::provided(&comps, &st, &l, key)
     }
 
@@ -1360,6 +1495,165 @@ one"
             "broken file kept for a look"
         );
         assert_eq!(l.load().active["whisper-vulkan"].version, "1.9.5");
+    }
+
+    /// A model as if downloaded and tested: version "1" with its file.
+    fn fake_model(l: &Layout, st: &mut State, id: &str) -> std::path::PathBuf {
+        let m = embedded();
+        let c = m.components.iter().find(|c| c.id == id).unwrap();
+        let dir = l.version_dir(id, "1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".tfl-tested"), b"ok").unwrap();
+        let file = dir.join(c.files[0].name.as_ref().unwrap());
+        std::fs::write(&file, b"model").unwrap();
+        let a = install::Active {
+            version: "1".into(),
+            previous: None,
+        };
+        st.active.insert(id.into(), a);
+        l.save(st).unwrap();
+        file
+    }
+
+    fn model_entry(c: &ModuleContext, id: &str) -> Value {
+        let s = Updater.command(c, "status", Value::Null).unwrap();
+        let all = s["models"].as_array().unwrap().clone();
+        all.into_iter().find(|e| e["id"] == id).unwrap()
+    }
+
+    /// Picking a model in the list never downloads: the other models are not
+    /// needed, the setup download leaves them out, "use" refuses a missing one.
+    #[test]
+    fn picking_a_model_downloads_nothing() {
+        let d = fetch::tests::tmp("pick-nodl");
+        let l = Layout::new(&d);
+        let m = embedded();
+        let mut s = Settings {
+            engine_dir: Some(r"Z:\none".into()),
+            model_path: Some(r"Z:\none.bin".into()),
+            ..Settings::default()
+        };
+        s.modules
+            .insert("refinement".into(), json!({"enabled": true}));
+        let g = gpu::Gpu {
+            vulkan: true,
+            ..gpu::Gpu::default()
+        };
+        let items = plan(&m, &State::default(), &l, &s, &g, &|_| None);
+        let todo = to_install(&items, true, true);
+        let others: Vec<&Component> = m
+            .components
+            .iter()
+            .filter(|c| c.group().is_some() && !chosen(&m, &State::default(), c))
+            .collect();
+        assert!(others.len() >= 3);
+        for c in others {
+            assert!(!todo.contains(&c.id), "{}", c.id);
+        }
+        let c = ctx(&d);
+        let e = Updater
+            .command(&c, "use", json!({"id": "whisper-model-tiny"}))
+            .unwrap_err();
+        assert!(e.contains("not downloaded"), "{e}");
+        assert!(!rt().busy.load(Ordering::Relaxed));
+        assert!(l.load().chosen.is_empty() && !l.root.join("whisper-model-tiny").exists());
+        assert_eq!(model_entry(&c, "whisper-model-tiny")["used"], false);
+    }
+
+    /// "Use" on an installed model: the engine's next start gets it; back to
+    /// the default works too. Refinement gets the file in its setting.
+    #[test]
+    fn a_picked_model_serves_the_next_dictation() {
+        let d = fetch::tests::tmp("pick-use");
+        let l = Layout::new(&d);
+        let mut st = State::default();
+        let big = fake_model(&l, &mut st, "whisper-model-large-v3-turbo");
+        let tiny = fake_model(&l, &mut st, "whisper-model-tiny");
+        let qwen2 = fake_model(&l, &mut st, "refine-model-qwen3.5-2b");
+        let c = ctx(&d);
+        assert_eq!(Updater.resolve_path(&c, "model_path"), Some(big.clone()));
+        Updater
+            .command(&c, "use", json!({"id": "whisper-model-tiny"}))
+            .unwrap();
+        assert_eq!(Updater.resolve_path(&c, "model_path"), Some(tiny));
+        assert_eq!(model_entry(&c, "whisper-model-tiny")["used"], true);
+        assert_eq!(
+            c.settings.get().model_path,
+            None,
+            "core keys stay unwritten"
+        );
+        Updater
+            .command(&c, "use", json!({"id": "whisper-model-large-v3-turbo"}))
+            .unwrap();
+        assert_eq!(Updater.resolve_path(&c, "model_path"), Some(big));
+        // Refinement: the setting points at the pick, the default takes it back.
+        let refine = |c: &ModuleContext| {
+            let v = serde_json::to_value(c.settings.get()).unwrap();
+            install::get_path(&v, "modules.refinement.model_path").cloned()
+        };
+        Updater
+            .command(&c, "use", json!({"id": "refine-model-qwen3.5-2b"}))
+            .unwrap();
+        assert_eq!(refine(&c), Some(json!(qwen2.display().to_string())));
+        Updater
+            .command(&c, "use", json!({"id": "refine-model-qwen3.5-4b"}))
+            .unwrap();
+        assert_eq!(
+            refine(&c),
+            None,
+            "default not installed here: our value goes"
+        );
+    }
+
+    /// A downloaded model nobody picked changes no setting; the user's own
+    /// file (Advanced) stays when another model is picked.
+    #[test]
+    fn own_file_wins_and_a_download_alone_changes_nothing() {
+        let d = fetch::tests::tmp("pick-own");
+        let l = Layout::new(&d);
+        let own = d.join("mine.gguf");
+        std::fs::write(&own, b"x").unwrap();
+        let mut s = Settings::default();
+        s.modules
+            .insert("refinement".into(), json!({"enabled": true}));
+        let c = ModuleContext {
+            settings: Arc::new(SettingsStore::in_memory(s)),
+            ..ctx(&d)
+        };
+        // 2B downloaded and unpacked, waiting for activation: installed, not used.
+        let mut st = State::default();
+        fake_model(&l, &mut st, "refine-model-qwen3.5-2b");
+        st.active.clear();
+        st.pending
+            .insert("refine-model-qwen3.5-2b".into(), "1".into());
+        l.save(&st).unwrap();
+        let m = embedded();
+        activate_pending(&c, &m, &l, true);
+        assert_eq!(l.load().active["refine-model-qwen3.5-2b"].version, "1");
+        let v = serde_json::to_value(c.settings.get()).unwrap();
+        assert_eq!(install::get_path(&v, "modules.refinement.model_path"), None);
+        // The user's own file, then "use" 2B: the own file stays and is reported.
+        c.settings
+            .update(
+                &json!({"modules": {"refinement": {"model_path": own}}}),
+                |_| Ok(()),
+            )
+            .unwrap();
+        Updater
+            .command(&c, "use", json!({"id": "refine-model-qwen3.5-2b"}))
+            .unwrap();
+        let v = serde_json::to_value(c.settings.get()).unwrap();
+        let set = install::get_path(&v, "modules.refinement.model_path").cloned();
+        assert_eq!(set, Some(json!(own.display().to_string())));
+        let e = model_entry(&c, "refine-model-qwen3.5-2b");
+        assert_eq!(
+            (e["used"].clone(), e["own"].clone()),
+            (json!(true), json!(own.display().to_string()))
+        );
+        assert_eq!(
+            source_page(e["url"].as_str().unwrap()),
+            "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/blob/main/Qwen3.5-2B-Q4_K_M.gguf"
+        );
     }
 
     static ENV: Mutex<()> = Mutex::new(());

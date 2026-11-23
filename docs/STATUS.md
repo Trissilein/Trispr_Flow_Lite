@@ -98,6 +98,8 @@ Not started. Open topics collected so far:
 
 The PLAN budget of 8,000 Rust lines was exceeded with the full scope. Decided 2026-11-23 (the owner): raised to 15,000 for now; the R4a target of 13,500 is not reached (15,383, still over 15,000). The core lost 530 lines while it took in theme, microphone boost, a meter fix and five shared helpers for the modules (`core::child`, `spawn`, `Lock`, `unix_ms`, `gpu_adapters`, `edit_module`). TypeScript 3382 of 4000 (before 3957), CSS 609 of 800 (before 693).
 
+R4b model picker (2026-11-23): Rust +185 (updater +166, core +19 for `open_url`), TypeScript +110, CSS +9. With the R4b overlay commit (356c402): Rust 15,595, TypeScript 3,552, CSS 608.
+
 ## Decisions
 
 - Vocabulary is personal and local. No sync.

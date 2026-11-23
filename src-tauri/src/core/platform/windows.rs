@@ -385,11 +385,27 @@ pub fn documents_dir() -> Option<std::path::PathBuf> {
 
 /// Show an existing folder in Explorer. Only folders: nothing is executed.
 pub fn open_folder(path: &std::path::Path) -> Result<(), String> {
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
     if !path.is_absolute() || !path.is_dir() {
         return Err(format!("Folder not found: {}", path.display()));
     }
-    let (verb, file) = (wide("open"), wide(&path.display().to_string()));
+    shell_open(&path.display().to_string())
+        .then_some(())
+        .ok_or_else(|| format!("Explorer could not open {}", path.display()))
+}
+
+/// Open an `https://` page in the default browser. Anything else is refused.
+pub fn open_url(url: &str) -> Result<(), String> {
+    if !super::is_web_page(url) {
+        return Err("Only https links are opened.".into());
+    }
+    shell_open(url)
+        .then_some(())
+        .ok_or_else(|| "The browser could not be started.".into())
+}
+
+fn shell_open(target: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let (verb, file) = (wide("open"), wide(target));
     // SW_SHOWNORMAL; a result above 32 means success.
     let r = unsafe {
         ShellExecuteW(
@@ -401,11 +417,7 @@ pub fn open_folder(path: &std::path::Path) -> Result<(), String> {
             1,
         )
     };
-    if r as usize > 32 {
-        Ok(())
-    } else {
-        Err(format!("Explorer could not open {}", path.display()))
-    }
+    r as usize > 32
 }
 
 // ------------------------------------------------------------------- autostart
