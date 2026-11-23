@@ -13,6 +13,7 @@ use super::{Module, ModuleContext, WindowSpec};
 use crate::core::dictation::Dictation;
 use crate::core::errors::io_message;
 use crate::core::events::Event;
+use crate::core::Lock;
 use export::Format;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -60,7 +61,7 @@ static STORE: Mutex<Option<Store>> = Mutex::new(None);
 static FAILING: AtomicBool = AtomicBool::new(false);
 
 fn store() -> MutexGuard<'static, Option<Store>> {
-    STORE.lock().unwrap_or_else(|e| e.into_inner())
+    STORE.locked()
 }
 
 pub struct History;
@@ -353,7 +354,7 @@ mod tests {
 
     #[test]
     fn each_end_of_a_take_is_stored_or_not() {
-        let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let _t = TURN.locked();
         let c = ctx("ends", json!({}));
         History.init(&c).unwrap();
         // pasted, refined
@@ -429,7 +430,7 @@ mod tests {
 
     #[test]
     fn list_search_delete_clear() {
-        let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let _t = TURN.locked();
         let c = ctx("flow", json!({}));
         History.init(&c).unwrap();
         feed(&c, done(1, "ähm hallo", "Hallo."));
@@ -449,7 +450,7 @@ mod tests {
 
     #[test]
     fn export_by_range_format_and_original() {
-        let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let _t = TURN.locked();
         let c = ctx("export", json!({"export_format": "txt"}));
         History.init(&c).unwrap();
         let now = now_ms();
@@ -527,7 +528,7 @@ mod tests {
 
     #[test]
     fn cap_comes_from_the_setting() {
-        let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let _t = TURN.locked();
         let c = ctx("cap", json!({"max_entries": 10}));
         History.init(&c).unwrap();
         for i in 1..=14 {
@@ -541,7 +542,7 @@ mod tests {
 
     #[test]
     fn a_failed_write_is_reported_once_and_made_up_for() {
-        let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let _t = TURN.locked();
         let c = ctx("unsaved", json!({}));
         let errors = Arc::new(Mutex::new(Vec::new()));
         let e2 = errors.clone();
@@ -597,7 +598,7 @@ mod tests {
 
     #[test]
     fn a_rejected_proposal_is_kept_with_its_preset_and_old_lines_still_read() {
-        let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let _t = TURN.locked();
         let c = ctx("rejected", json!({}));
         // a line of the first format and one of the second (no detail, no output)
         std::fs::write(
@@ -636,7 +637,7 @@ mod tests {
 
     #[test]
     fn the_export_folder_is_the_remembered_one_and_errors_speak_english() {
-        let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let _t = TURN.locked();
         let base = ctx("dir", json!({})).data_dir;
         let chosen = base.join("chosen");
         let c = ctx("dir", json!({"export_dir": chosen.to_string_lossy()}));

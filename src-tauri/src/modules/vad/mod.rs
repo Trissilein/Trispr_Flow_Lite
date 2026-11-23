@@ -20,6 +20,7 @@ use super::{Module, ModuleContext, TrayItem};
 use crate::core::events::Event;
 use crate::core::pipeline::{Pipeline, PipelineState};
 use crate::core::settings::{MicMode, Settings};
+use crate::core::Lock;
 use control::{Act, Controller, Env};
 use detect::Tuning;
 use serde::{Deserialize, Serialize};
@@ -251,7 +252,7 @@ fn check_mode(ctx: &ModuleContext, sh: &Shared) {
 /// take, or the switch back); none is started in B, so on/off cannot pile up.
 fn sync_worker(ctx: &ModuleContext) -> Result<(), String> {
     let st = state();
-    let mut slot = st.worker.lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = st.worker.locked();
     if !st.shared.mode_a.load(Ordering::Relaxed) {
         if let Some(stop) = slot.take() {
             stop.store(true, Ordering::Release);
@@ -377,7 +378,7 @@ impl Module for Vad {
         let st = state();
         // The worker leaves on its next frame (at once in mode A; in mode B
         // when the next take delivers one) and drops its tap subscription.
-        if let Some(stop) = st.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(stop) = st.worker.locked().take() {
             stop.store(true, Ordering::Release);
         }
         st.shared.hearing.store(false, Ordering::Relaxed);
@@ -396,7 +397,7 @@ mod tests {
     static SERIAL: Mutex<()> = Mutex::new(());
 
     fn serial() -> std::sync::MutexGuard<'static, ()> {
-        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+        SERIAL.locked()
     }
 
     fn ctx(extra: Value, mode: MicMode) -> ModuleContext {

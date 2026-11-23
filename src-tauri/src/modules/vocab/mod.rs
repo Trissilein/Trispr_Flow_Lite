@@ -23,6 +23,7 @@ mod words;
 use super::{Module, ModuleContext};
 use crate::core::events::Event;
 use crate::core::pipeline::PipelineState;
+use crate::core::Lock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -251,7 +252,7 @@ static WINDOW: Mutex<Option<watch::Window>> = Mutex::new(None);
 /// End the running window: `learn` false drops what it saw.
 fn end_window(learn: bool) {
     #[cfg(windows)]
-    if let Some(w) = WINDOW.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    if let Some(w) = WINDOW.locked().take() {
         w.end(learn);
     }
     let _ = learn;
@@ -275,7 +276,7 @@ fn start_window(ctx: &ModuleContext, pasted: String, target: Option<isize>) {
             log::warn!("vocab: suggestions not saved: {e}");
         }
     });
-    *WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = w;
+    *WINDOW.locked() = w;
 }
 #[cfg(not(windows))]
 fn start_window(_: &ModuleContext, _: String, _: Option<isize>) {}
@@ -300,10 +301,10 @@ impl Module for Vocab {
         match event {
             Event::TextReady { text, .. } => {
                 let keep = config(ctx).learning.then(|| text.clone());
-                *LAST_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = keep;
+                *LAST_TEXT.locked() = keep;
             }
             Event::Pasted { target, .. } => {
-                let text = LAST_TEXT.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let text = LAST_TEXT.locked().take();
                 if let Some(text) = text.filter(|_| config(ctx).learning) {
                     start_window(ctx, text, *target);
                 }
@@ -405,7 +406,7 @@ impl Module for Vocab {
     fn shutdown(&self, _ctx: &ModuleContext) {
         end_window(false);
         HAS_RULES.store(false, Ordering::Relaxed);
-        *LAST_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *LAST_TEXT.locked() = None;
     }
 }
 
@@ -442,7 +443,7 @@ mod tests {
 
     #[test]
     fn off_by_default_and_no_stage_without_pairs() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         assert!(!Vocab.default_enabled());
         let c = ctx(json!({ "terms": ["Codex"] }));
         let r = Registry::new(vec![Arc::new(Vocab)]);
@@ -462,7 +463,7 @@ mod tests {
 
     #[test]
     fn terms_and_rules_through_commands() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let c = ctx(json!({ "learning": true }));
         assert_eq!(
             call(&c, "add_term", json!({ "term": " Trispr " })).unwrap(),
@@ -517,7 +518,7 @@ mod tests {
 
     #[test]
     fn suggestions_accept_reject_and_caps() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let c = ctx(json!({}));
         let pairs = vec![
             ("Kodex".to_string(), "Codex".to_string()),
@@ -576,7 +577,7 @@ mod tests {
 
     #[test]
     fn learning_window_only_with_learning_on() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let ready = Event::TextReady {
             raw: "x".into(),
             text: "Hallo Kodex".into(),
@@ -600,7 +601,7 @@ mod tests {
 
     #[test]
     fn import_merges_without_duplicates() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let p = std::env::temp_dir().join(format!("tfl-vocab-merge-{}.json", std::process::id()));
         std::fs::write(&p, json!({ "vocab_terms": ["Codex", "MemPalace"], "postproc_custom_vocab": { "Kodex": "Codex", "Wispr": "Whisper" } }).to_string()).unwrap();
         let c = ctx(json!({ "terms": ["codex"], "rules": [{ "from": "kodex", "to": "Codex" }] }));

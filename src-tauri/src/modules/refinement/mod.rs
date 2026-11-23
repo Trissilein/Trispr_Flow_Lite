@@ -23,6 +23,7 @@ use super::{Module, ModuleContext};
 use crate::core::events::Event;
 use crate::core::paths::{check_file, check_folder};
 use crate::core::pipeline::PipelineState;
+use crate::core::Lock;
 use config::Config;
 use presets::Kind;
 use serde_json::{json, Value};
@@ -125,7 +126,7 @@ pub struct Refinement;
 fn llama_build(exe: &std::path::Path) -> String {
     static CACHE: std::sync::Mutex<Option<(std::path::PathBuf, String)>> =
         std::sync::Mutex::new(None);
-    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut c = CACHE.locked();
     if let Some((_, b)) = c.as_ref().filter(|(p, _)| p == exe) {
         return b.clone();
     }
@@ -563,7 +564,7 @@ mod tests {
 
     #[test]
     fn accepted_rejected_and_skipped() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let c = ctx(json!({}));
         let cfg = config(&c);
         let until = || Instant::now() + Duration::from_secs(3);
@@ -603,7 +604,7 @@ mod tests {
 
     #[test]
     fn registry_pastes_raw_when_the_model_is_too_slow() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let c = ctx(json!({"deadline_ms": 500}));
         let (conn, _) = fake_server(
             Duration::from_millis(1500),
@@ -624,7 +625,7 @@ mod tests {
 
     #[test]
     fn registry_uses_the_refined_text_in_time_and_keeps_raw_otherwise() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let c = ctx(json!({}));
         let r = registry(&c);
         let (conn, _) = fake_server(
@@ -650,7 +651,7 @@ mod tests {
 
     #[test]
     fn missing_runtime_gives_a_clear_error_and_one_event() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         if std::env::var_os("TFL_REFINE_DIR").is_some() {
             return;
         }
@@ -686,7 +687,7 @@ mod tests {
 
     #[test]
     fn test_call_reports_output_and_verdict() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let c = ctx(json!({}));
         let (conn, _) = fake_server(Duration::ZERO, "Ich wollte kurz sagen, dass wir das Update übernächste Woche veröffentlichen. Und das Meeting dazu verschieben wir auf Donnerstag.");
         set_override(Some(conn));
@@ -704,7 +705,7 @@ mod tests {
     #[test]
     #[ignore = "needs llama-server and the model; run by hand"]
     fn reference_texts_with_the_real_model() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let preset = std::env::var("TFL_REFINE_PRESET").unwrap_or_else(|_| "minimal".into());
         let c = ctx(json!({ "preset": preset }));
         let cfg = config(&c);
@@ -763,7 +764,7 @@ mod tests {
 
     #[test]
     fn state_lists_two_built_in_presets_and_the_old_ones_as_the_users() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let c = ctx(json!({}));
         let v = Refinement.command(&c, "state", Value::Null).unwrap();
         assert_eq!(v["active"], "minimal");
@@ -802,7 +803,7 @@ mod tests {
 
     #[test]
     fn the_old_presets_become_the_users_own_once_and_a_deleted_one_stays_deleted() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         // Settings of 0.2: the active preset was a built-in one that is not any more.
         let c = ctx(json!({"preset": "action_items"}));
         let active = stored(&c).active();
@@ -856,7 +857,7 @@ mod tests {
 
     #[test]
     fn create_makes_an_own_preset_the_active_one() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let c = ctx(json!({"legacy_seeded": true}));
         let call = |a: Value| Refinement.command(&c, "create", a);
         let v =
@@ -902,7 +903,7 @@ mod tests {
 
     #[test]
     fn changing_the_kind_changes_the_guard_and_the_deadline() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let c = ctx(json!({"deadline_ms": 900, "rewrite_deadline_ms": 4000, "preset": "summary"}));
         let call = |m: &str, a: Value| Refinement.command(&c, m, a).unwrap();
         let until = || Instant::now() + Duration::from_secs(3);
@@ -929,7 +930,7 @@ mod tests {
 
     #[test]
     fn presets_are_copied_changed_selected_and_deleted() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let c = ctx(json!({}));
         let changes = subscribe_changes(&c);
         let call = |m: &str, a: Value| Refinement.command(&c, m, a);
@@ -1016,7 +1017,7 @@ mod tests {
 
     #[test]
     fn a_rewrite_preset_sends_its_prompt_and_is_checked_by_the_basic_rules() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let until = || Instant::now() + Duration::from_secs(3);
         let summary = "- Update nächste Woche";
         let (conn, _) = fake_server(Duration::ZERO, summary);
@@ -1083,7 +1084,7 @@ mod tests {
 
     #[test]
     fn the_stage_waits_as_long_as_its_kind_allows() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let c = ctx(json!({"deadline_ms": 900, "rewrite_deadline_ms": 4000}));
         let r = registry(&c);
         let deadline = || Refinement.text_stage().unwrap().as_millis();
@@ -1114,7 +1115,7 @@ mod tests {
 
     #[test]
     fn the_stage_trace_gives_short_reasons_without_the_dictated_text() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let one = |c: &ModuleContext, text: &str| {
             let r = registry(c);
             let (_, traces) = r.run_traced(text);
@@ -1257,7 +1258,7 @@ mod tests {
 
     #[test]
     fn import_takes_the_old_presets_once_and_reports_counts() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let c = ctx(json!({"preset": "copy_words", "legacy_seeded": true}));
         let file = import::tests::write("command", &import::tests::old_file());
         let call = |a: Value| Refinement.command(&c, "import", a);
@@ -1309,7 +1310,7 @@ mod tests {
 
     #[test]
     fn the_test_call_names_the_preset_and_what_the_rules_made_of_it() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let c = ctx(json!({"preset": "summary"}));
         let (conn, _) = fake_server(
             Duration::ZERO,

@@ -6,15 +6,13 @@
 
 use super::config::{self, Config, Paths};
 use crate::core::events::Event;
-use crate::core::platform;
+use crate::core::{child, spawn, Lock};
 use crate::modules::ModuleContext;
 use serde_json::{json, Value};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::io::Read;
-use std::net::TcpListener;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -75,7 +73,7 @@ pub struct Server {
 
 impl Server {
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.locked()
     }
 
     pub fn state(&self) -> RunState {
@@ -119,15 +117,14 @@ impl Server {
             return Ok(c);
         }
         let paths = config::resolve_paths(cfg);
-        let _start = self.start.lock().unwrap_or_else(|e| e.into_inner());
+        let _start = self.start.locked();
         {
             let mut g = self.lock();
             g.last_used = Some(Instant::now());
             let alive = g
                 .child
                 .as_mut()
-                .map(|c| matches!(c.try_wait(), Ok(None)))
-                .unwrap_or(false);
+                .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
             if alive && g.ready && g.key.as_ref() == Some(&paths) {
                 if let Some(conn) = g.conn.clone() {
                     return Ok(conn);
@@ -140,13 +137,10 @@ impl Server {
         }
         config::check_paths(&paths).map_err(|e| self.fail(ctx, e))?;
         let conn = Conn {
-            port: free_port(),
+            port: child::free_port(PREFERRED_PORT),
             api_key: random_key(),
         };
-        let log_dir = ctx.data_dir.join("logs");
-        let log_path = log_dir.join("llama-server.log");
-        let _ = std::fs::create_dir_all(&log_dir);
-        let log_file = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
+        let log_path = ctx.data_dir.join("logs").join("llama-server.log");
         let mut cmd = Command::new(&paths.exe);
         cmd.arg("-m")
             .arg(&paths.model)
@@ -155,16 +149,10 @@ impl Server {
             // Same flags as the M10 measurement: one slot, all layers on the GPU, no thinking.
             .args(["-c", "4096", "--parallel", "1", "-ngl", "99"])
             .args(["--reasoning-budget", "0", "--no-webui"])
-            .current_dir(paths.exe.parent().unwrap_or(Path::new(".")))
-            .stdin(Stdio::null())
-            .stdout(log_file.try_clone().map_err(|e| e.to_string())?)
-            .stderr(log_file);
-        platform::hide_console(&mut cmd);
+            .current_dir(paths.exe.parent().unwrap_or(Path::new(".")));
         let started = Instant::now();
-        let child = cmd
-            .spawn()
-            .map_err(|e| self.fail(ctx, format!("Refinement runtime could not start: {e}")))?;
-        platform::assign_to_job(&child);
+        let child = child::spawn_logged(cmd, &log_path, "Refinement runtime")
+            .map_err(|e| self.fail(ctx, e))?;
         log::info!(
             "refinement: started pid {} on port {}",
             child.id(),
@@ -190,7 +178,7 @@ impl Server {
             if let Some(status) = exited {
                 let msg = format!(
                     "Refinement runtime stopped during start ({status}). Last log lines: {}",
-                    log_tail(&log_path)
+                    child::log_tail(&log_path)
                 );
                 Self::kill(&mut self.lock());
                 return Err(self.fail(ctx, msg));
@@ -279,7 +267,7 @@ impl Server {
     /// Wakes only at the idle deadline; ends with the server.
     fn spawn_idle_watch(&'static self, generation: u64, timeout_s: u32) {
         let timeout = Duration::from_secs(timeout_s as u64);
-        std::thread::spawn(move || {
+        let _ = spawn("refinement-idle", move || {
             let mut g = self.lock();
             loop {
                 if g.generation != generation || g.child.is_none() {
@@ -317,16 +305,6 @@ impl Server {
     }
 }
 
-fn free_port() -> u16 {
-    if TcpListener::bind(("127.0.0.1", PREFERRED_PORT)).is_ok() {
-        return PREFERRED_PORT;
-    }
-    TcpListener::bind(("127.0.0.1", 0))
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .unwrap_or(PREFERRED_PORT)
-}
-
 /// Per-start key: other programs on this PC cannot use our model server.
 fn random_key() -> String {
     let h = |salt: u64| {
@@ -347,15 +325,6 @@ fn health_ok(port: u16) -> bool {
             .call(),
         Ok(r) if r.status() == 200
     )
-}
-
-fn log_tail(path: &Path) -> String {
-    let mut s = String::new();
-    if let Ok(mut f) = std::fs::File::open(path) {
-        let _ = f.read_to_string(&mut s);
-    }
-    let lines: Vec<&str> = s.lines().filter(|l| !l.trim().is_empty()).collect();
-    lines[lines.len().saturating_sub(3)..].join(" | ")
 }
 
 fn timed_out(t: &ureq::Transport) -> bool {
@@ -418,7 +387,9 @@ pub fn chat(
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
+    use crate::core::platform;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -431,7 +402,7 @@ pub mod tests {
     static BODIES: Mutex<Vec<(u16, String)>> = Mutex::new(Vec::new());
 
     pub fn last_body(port: u16) -> String {
-        let all = BODIES.lock().unwrap_or_else(|e| e.into_inner());
+        let all = BODIES.locked();
         all.iter()
             .rev()
             .find(|(p, _)| *p == port)
@@ -440,11 +411,11 @@ pub mod tests {
     }
 
     pub fn override_conn() -> Option<Conn> {
-        OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        OVERRIDE.locked().clone()
     }
 
     pub fn set_override(c: Option<Conn>) {
-        *OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = c;
+        *OVERRIDE.locked() = c;
     }
 
     /// Minimal HTTP server: answers every POST with `content` as chat answer
@@ -476,8 +447,7 @@ pub mod tests {
                     let _ = reader.read_exact(&mut body);
                     let reply = if post {
                         BODIES
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
+                            .locked()
                             .push((port, String::from_utf8_lossy(&body).into_owned()));
                         h.fetch_add(1, Ordering::SeqCst);
                         std::thread::sleep(delay);
@@ -544,7 +514,7 @@ pub mod tests {
     fn keys_differ_and_ports_are_free() {
         assert_ne!(random_key(), random_key());
         assert_eq!(random_key().len(), 32);
-        let p = free_port();
+        let p = child::free_port(PREFERRED_PORT);
         assert!(TcpListener::bind(("127.0.0.1", p)).is_ok());
     }
 

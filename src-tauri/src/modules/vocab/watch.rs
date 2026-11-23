@@ -333,6 +333,7 @@ unsafe fn text_of(el: &IUIAutomationElement) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::Lock;
     use std::sync::mpsc::sync_channel;
     use std::sync::Mutex;
 
@@ -345,7 +346,7 @@ mod tests {
     /// it watches a made-up target and the final read is `None`.
     #[test]
     fn window_installs_and_removes_its_hook() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         assert_eq!(HOOKS.load(Ordering::SeqCst), 0, "nothing before");
         let (tx, rx) = sync_channel(1);
         let t = Instant::now();
@@ -374,7 +375,7 @@ mod tests {
 
     #[test]
     fn dropped_window_reports_nothing() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let (tx, rx) = sync_channel(1);
         let w = start_on(-8, Duration::from_secs(10), move |obs, reason| {
             let _ = tx.send((obs, reason));
@@ -392,7 +393,7 @@ mod tests {
     /// not leave its hook behind, however the race falls.
     #[test]
     fn a_late_hook_thread_removes_its_hook() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         for _ in 0..20 {
             let (tx, _rx) = channel();
             let late = install_hook_within(tx, -9, Duration::ZERO);
@@ -404,7 +405,7 @@ mod tests {
 
     #[test]
     fn the_hook_is_removed_when_its_thread_panics() {
-        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = SERIAL.locked();
         let r = std::thread::spawn(|| unsafe {
             let h = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), None, 0).unwrap();
             let _installed = Installed::new(h);

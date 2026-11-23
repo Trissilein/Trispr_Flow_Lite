@@ -9,9 +9,9 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-/// `preferred` when it is free, else any free port.
+/// `preferred` when it is free, else (and for 0) any free port.
 pub fn free_port(preferred: u16) -> u16 {
-    if TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
+    if preferred != 0 && TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
         return preferred;
     }
     TcpListener::bind(("127.0.0.1", 0))

@@ -235,7 +235,7 @@ impl Engine {
             log_dir,
             Arc::new(whisper_command),
             is_whisper_server,
-            Arc::new(request),
+            Arc::new(post_inference),
         )
     }
 
@@ -700,7 +700,8 @@ fn parse_answer(value: &serde_json::Value) -> Result<Transcript, String> {
     })
 }
 
-fn request(
+/// One `POST /inference` to a running whisper-server (also the updater's self-test).
+pub fn post_inference(
     port: u16,
     wav: &[u8],
     language: &str,
@@ -777,7 +778,7 @@ mod tests {
             dir.clone(),
             Arc::new(hanging),
             never,
-            Arc::new(request),
+            Arc::new(post_inference),
         );
         let (e1, s1) = (e.clone(), s.clone());
         let starter = std::thread::spawn(move || e1.ensure_running(&s1));
@@ -1135,7 +1136,7 @@ mod tests {
             drop(held);
         });
         let t = Instant::now();
-        let r = request(
+        let r = post_inference(
             port,
             &encode_wav(&[0.0; 16]),
             "en",

@@ -32,6 +32,7 @@ use crate::core::engine::Engine;
 use crate::core::events::{Event, EventBus};
 use crate::core::pipeline::PipelineState;
 use crate::core::settings::SettingsStore;
+use crate::core::Lock;
 use serde_json::{json, Value};
 use session::Session;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,7 +91,7 @@ impl Take {
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    m.locked()
 }
 
 /// The newest take; kept after it ended for `status`.
@@ -286,7 +287,7 @@ mod tests {
     static SERIAL: Mutex<()> = Mutex::new(());
 
     fn serial() -> MutexGuard<'static, ()> {
-        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+        SERIAL.locked()
     }
 
     fn reset() {

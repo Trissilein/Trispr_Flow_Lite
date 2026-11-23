@@ -30,6 +30,7 @@ use super::{Module, ModuleContext};
 use crate::core::events::Event;
 use crate::core::paths::normalize;
 use crate::core::pipeline::PipelineState;
+use crate::core::Lock;
 use install::{Layout, State};
 use manifest::{Component, Manifest, Source};
 use serde::Serialize;
@@ -82,7 +83,7 @@ fn rt() -> &'static Runtime {
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    m.locked()
 }
 
 fn now_ms() -> u64 {
@@ -1299,7 +1300,7 @@ one"
     #[test]
     #[cfg(feature = "dev-paths")]
     fn dev_manifest_and_replay() {
-        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV.locked();
         let d = fetch::tests::tmp("replay");
         let mut m = embedded();
         m.sequence = 0;
@@ -1323,7 +1324,7 @@ one"
     /// Release builds (no `dev-paths`) ignore the developer overrides.
     #[test]
     fn overrides_exist_only_in_dev_builds() {
-        let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = ENV.locked();
         let d = fetch::tests::tmp("overrides");
         let mut m = embedded();
         m.sequence = 999;

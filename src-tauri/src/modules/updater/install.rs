@@ -18,14 +18,14 @@
 
 use super::fetch;
 use super::manifest::{Component, SelfTest};
-use crate::core::platform;
 use crate::core::settings::{Settings, SettingsStore};
+use crate::core::{child, engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -375,26 +375,15 @@ impl Drop for Kid {
 }
 
 fn spawn(exe: &Path, args: &[&str], model: &Path, log: &Path) -> Result<(Kid, u16), String> {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .map_err(|e| e.to_string())?;
-    let log_file = std::fs::File::create(log).map_err(|e| e.to_string())?;
+    let port = child::free_port(0);
     let mut cmd = Command::new(exe);
     cmd.arg("-m")
         .arg(model)
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
         .args(args)
-        .current_dir(exe.parent().unwrap_or(Path::new(".")))
-        .stdin(Stdio::null())
-        .stdout(log_file.try_clone().map_err(|e| e.to_string())?)
-        .stderr(log_file);
-    platform::hide_console(&mut cmd);
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("{} does not start: {e}", exe.display()))?;
-    platform::assign_to_job(&child);
-    Ok((Kid(child), port))
+        .current_dir(exe.parent().unwrap_or(Path::new(".")));
+    let name = exe.display().to_string();
+    Ok((Kid(child::spawn_logged(cmd, log, &name)?), port))
 }
 
 /// Poll `ok` every 200 ms while the child lives, at most `limit`.
@@ -407,9 +396,10 @@ fn wait_for(
     let t = Instant::now();
     loop {
         if let Ok(Some(st)) = kid.0.try_wait() {
-            let tail = std::fs::read_to_string(log).unwrap_or_default();
-            let tail: Vec<_> = tail.lines().rev().take(3).collect();
-            return Err(format!("exited during start ({st}): {}", tail.join(" | ")));
+            return Err(format!(
+                "exited during start ({st}): {}",
+                child::log_tail(log)
+            ));
         }
         if ok() {
             return Ok(());
@@ -436,27 +426,8 @@ fn whisper_test(exe: &Path, model: &Path, log_dir: &Path) -> Result<(), String> 
             .is_some_and(|b| b.to_lowercase().contains("whisper.cpp server"))
     };
     wait_for(&mut kid, Duration::from_secs(90), &log, page)?;
-    let wav = crate::core::engine::encode_wav(&vec![0.0; 16_000]);
-    let b = "----tflupdater";
-    let mut body = format!("--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"s.wav\"\r\nContent-Type: audio/wav\r\n\r\n").into_bytes();
-    body.extend_from_slice(&wav);
-    body.extend_from_slice(
-        format!("\r\n--{b}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n--{b}--\r\n").as_bytes(),
-    );
-    let answer: Value = http
-        .post(&format!("http://127.0.0.1:{port}/inference"))
-        .set(
-            "Content-Type",
-            &format!("multipart/form-data; boundary={b}"),
-        )
-        .send_bytes(&body)
-        .map_err(|e| format!("inference request failed: {e}"))?
-        .into_json()
-        .map_err(|e| format!("inference answer: {e}"))?;
-    answer
-        .get("text")
-        .map(|_| ())
-        .ok_or_else(|| format!("inference answer without text: {answer}"))
+    let wav = engine::encode_wav(&vec![0.0; 16_000]);
+    engine::post_inference(port, &wav, "en", None, Duration::from_secs(60)).map(drop)
 }
 
 /// Start with the model, wait until `/health` says 200.
