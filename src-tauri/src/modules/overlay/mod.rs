@@ -12,9 +12,9 @@
 //! (a take starts, transcribing, a message) places the overlay on the monitor
 //! under the cursor first; that is the binding part. While a take records, the
 //! level events that arrive anyway trigger one more look, at most once per
-//! `CHECK_EVERY`, so a cursor that crosses to another monitor mid-dictation is
-//! followed. Nothing else asks: no timer, also not for "show when idle", where
-//! the marker moves with the next take.
+//! `CHECK_EVERY`, so a cursor that crosses to another monitor while you record
+//! is followed. Nothing else asks (not while transcribing or refining, no
+//! timer, also not for "show when idle"): the marker moves with the next take.
 //!
 //! All state lives on one worker thread that blocks on a channel; every window
 //! call is made there. Its only timeouts: a message showing and a drag being
@@ -46,7 +46,7 @@ const VIEW_EVENT: &str = "overlay:view";
 /// A drag is saved once the window has been still for this long.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
 /// The most often the overlay looks for the cursor on another monitor while a
-/// take records. A dictation takes seconds and the move is seen the moment
+/// take records. A take lasts seconds and the move is seen the moment
 /// the meter reappears, so one look a second is not noticed; it rides on the
 /// level events (20 a second) and costs a time comparison for the 19 others.
 const CHECK_EVERY: Duration = Duration::from_secs(1);
@@ -312,6 +312,7 @@ struct Worker {
 
 impl Worker {
     fn run(mut self, rx: Receiver<Msg>) {
+        keep_out_of_alt_tab(&self.window);
         self.refresh_monitors();
         self.migrate();
         self.refresh();
@@ -600,6 +601,33 @@ impl Worker {
     }
 }
 
+/// Extended window style that keeps a window out of Alt+Tab: a tool window, and not an app window.
+/// `skip_taskbar` (tao) only removes the taskbar button; Alt+Tab lists every visible window
+/// without an owner unless it is a tool window, and `WS_EX_NOACTIVATE` does not change that.
+fn without_alt_tab(ex_style: isize) -> isize {
+    const WS_EX_TOOLWINDOW: isize = 0x80;
+    const WS_EX_APPWINDOW: isize = 0x4_0000;
+    (ex_style | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW
+}
+
+/// Set that style on the (still hidden) overlay window; the other styles Tauri gave it stay.
+#[cfg(windows)]
+fn keep_out_of_alt_tab(window: &WebviewWindow) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE,
+    };
+    let Ok(hwnd) = window.hwnd() else { return };
+    let hwnd = hwnd.0 as _;
+    // SAFETY: a window handle of ours; the style calls only read and write its extended style.
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, without_alt_tab(ex));
+    }
+}
+
+#[cfg(not(windows))]
+fn keep_out_of_alt_tab(_: &WebviewWindow) {}
+
 /// True at most once per `every`: the first call, then again once `every` has passed.
 fn throttle(last: &mut Option<Instant>, now: Instant, every: Duration) -> bool {
     if last.is_some_and(|t| now.saturating_duration_since(t) < every) {
@@ -743,6 +771,23 @@ mod tests {
         assert!(migration(&both, &home()).unwrap().get("anchor").is_none());
         // junk in the old key does not panic
         assert!(migration(&json!({"position": 7}), &home()).is_some());
+    }
+
+    #[test]
+    fn alt_tab_style_changes_only_the_two_bits() {
+        let noactivate_transparent_topmost = 0x0800_0000 | 0x20 | 0x8 | 0x8_0000;
+        let with_app = noactivate_transparent_topmost | 0x4_0000;
+        for ex in [0, noactivate_transparent_topmost, with_app] {
+            let out = without_alt_tab(ex);
+            assert_eq!(out & 0x80, 0x80, "tool window");
+            assert_eq!(out & 0x4_0000, 0, "no app window");
+            assert_eq!(
+                out & !(0x80 | 0x4_0000),
+                ex & !(0x80 | 0x4_0000),
+                "the rest is kept"
+            );
+            assert_eq!(without_alt_tab(out), out, "again changes nothing");
+        }
     }
 
     #[test]

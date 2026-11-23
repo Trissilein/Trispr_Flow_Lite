@@ -30,7 +30,11 @@ const ERROR_MAX_LINES: usize = 2;
 /// The line under a meter: about 300 px of 11 px text.
 const NOTE_CHARS: usize = 44;
 const NOTE_W: f64 = 320.0;
-const NOTE_H: f64 = 24.0;
+/// The grey line is 24 px tall and sits 6 px under the meter itself (overlay.css), which
+/// may be as low as the bottom of the largest meter: the window has this much more room.
+const NOTE_LINE: f64 = 24.0;
+const NOTE_GAP: f64 = 6.0;
+const NOTE_H: f64 = NOTE_LINE + NOTE_GAP;
 
 pub const LIVE_MIN: u32 = 240;
 pub const LIVE_MAX: u32 = 640;
@@ -969,6 +973,19 @@ mod tests {
     }
 
     #[test]
+    fn the_grey_line_fits_under_the_largest_meter() {
+        // overlay.css puts it 6 px under the meter: centre + half the meter + gap
+        for (m, tall) in [(&DOT, DOT.max), (&BAR, 13.0)] {
+            let bottom = m.h / 2.0 + tall / 2.0 + NOTE_GAP + NOTE_LINE;
+            assert!(
+                bottom <= m.h + NOTE_H,
+                "{bottom} px for a window of {}",
+                m.h + NOTE_H
+            );
+        }
+    }
+
+    #[test]
     fn meter_is_centred_on_its_anchor_with_and_without_text() {
         let t0 = Instant::now();
         for (_, o) in meters() {
@@ -980,7 +997,7 @@ mod tests {
             let text = m.view();
             assert_eq!((text.preview.as_str(), text.lines), ("hello world", 1));
             assert_eq!(text.w, plain.w.max(320.0), "at least 320 wide for the line");
-            assert_eq!(text.h, plain.h + 24.0);
+            assert_eq!(text.h, plain.h + NOTE_H);
             // the meter itself does not move when the line appears
             assert_eq!(text.origin.1, plain.origin.1);
             assert_eq!(text.origin.0, text.w / 2.0);

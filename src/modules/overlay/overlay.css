@@ -162,13 +162,20 @@ body {
   display: block;
 }
 
-/* Dot and bar: no capsule, no background, 50 % opaque. Sizes and rings are the old app's HAL and KITT. Rust sizes the window; the meter is
-   --s px (set from the level) in the middle of .stage, the grey line sits under it. */
+/* Dot and bar: no capsule, no background, 50 % opaque. Sizes and rings are the old app's HAL and KITT.
+   Rust sizes the window; the meter is --s px (set from the level) in the middle of .stage (--bh tall, the
+   room for the largest meter). The grey line sits 6 px under the meter itself (--sh tall): a small dot
+   or the bar keeps it close, a loud dot pushes it down, the window never changes with the level. */
 .hal {
-  display: flex;
-  flex-direction: column;
+  --bh: 136px;
+  --sh: var(--s, 16px);
+  position: relative;
   height: 100%;
   font-size: 11px;
+}
+.hal[data-style="bar"] {
+  --bh: 40px;
+  --sh: 13px;
 }
 .hal[hidden] {
   display: none;
@@ -176,14 +183,14 @@ body {
 .stage {
   position: relative;
   display: grid;
-  flex: 1;
+  height: var(--bh);
   place-items: center;
   opacity: 0.5;
 }
 .hal[data-kind="error"] .stage {
   opacity: 0.85;
 }
-.hal[data-kind="move"] .stage {
+.hal[data-kind="move"] {
   outline: 1px dashed var(--muted);
   outline-offset: -1px;
 }
@@ -252,7 +259,11 @@ body {
 /* The grey line: live text, a short message, the move hint. */
 .note {
   display: none;
-  flex: none;
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(var(--bh) / 2 + var(--sh) / 2 + 6px);
+  transition: top 40ms linear;
   align-items: center;
   justify-content: center;
   gap: 8px;

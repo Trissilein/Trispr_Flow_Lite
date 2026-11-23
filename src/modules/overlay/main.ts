@@ -28,7 +28,6 @@ const label = byId("label");
 const meter = byId("meter");
 const preview = byId("preview");
 const hal = byId("hal");
-const core = byId("core");
 const note = byId("note");
 
 let view: View | null = null;
@@ -42,7 +41,7 @@ function draw(): void {
   if (view.style === "card") meter.style.transform = `scaleX(${level.toFixed(3)})`;
   else {
     const cap = capFor(view.style, screen.width, screen.height); // the monitor the window is on now
-    core.style.setProperty("--s", `${meterSize(view.kind, level, view.min, view.max, cap).toFixed(1)}px`);
+    hal.style.setProperty("--s", `${meterSize(view.kind, level, view.min, view.max, cap).toFixed(1)}px`);
   }
 }
 
