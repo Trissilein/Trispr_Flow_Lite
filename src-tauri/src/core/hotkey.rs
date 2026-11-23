@@ -197,6 +197,60 @@ mod tests {
         );
     }
 
+    /// German keyboard (the owner, 2026-11-23): a stored "Ctrl+Y" must fire on
+    /// the key labelled Y. `global-hotkey` 0.8.0 turns the text "Y" into
+    /// `Code::KeyY` and registers `VK_Y`; Windows assigns virtual keys by the
+    /// active layout, so `VK_Y` is the key that types "y" (QWERTZ: bottom
+    /// left, where QWERTY has Z). The frontend must store the character of
+    /// the layout (`event.key`), not the physical position (`event.code`).
+    #[cfg(windows)]
+    #[test]
+    fn letters_register_the_virtual_key_of_their_character() {
+        use tauri_plugin_global_shortcut::Code;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            RegisterHotKey, UnregisterHotKey, VkKeyScanW, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+            MOD_SHIFT,
+        };
+        // Text -> code, by letter.
+        assert_eq!(parse("Ctrl+Y").unwrap().key, Code::KeyY);
+        assert_eq!(parse("Ctrl+Z").unwrap().key, Code::KeyZ);
+        // Layout: the key that types a letter has the virtual key of that letter.
+        for c in 'a'..='z' {
+            let vk = unsafe { VkKeyScanW(c as u16) };
+            if vk != -1 {
+                assert_eq!(vk & 0xFF, c.to_ascii_uppercase() as i16, "{c}");
+            }
+        }
+        // Code -> registered virtual key, end to end: after the library
+        // registered "<mods>+Y", Windows refuses VK_Y with the same modifiers
+        // and still grants VK_Z. First combination no other program holds.
+        let manager = global_hotkey::GlobalHotKeyManager::new().unwrap();
+        let candidates = [
+            ("Ctrl+Alt+Shift+Y", MOD_CONTROL | MOD_ALT | MOD_SHIFT),
+            ("Ctrl+Alt+Y", MOD_CONTROL | MOD_ALT),
+            ("Alt+Shift+Y", MOD_ALT | MOD_SHIFT),
+        ];
+        let Some((y, mods)) = candidates.iter().find_map(|(text, mods)| {
+            let sc = parse(text).unwrap();
+            manager.register(sc).is_ok().then_some((sc, *mods))
+        }) else {
+            println!("every candidate is held by another program; mapping not checked");
+            return;
+        };
+        let mods = mods | MOD_NOREPEAT;
+        let try_vk = |vk: u8| {
+            let ok = unsafe { RegisterHotKey(std::ptr::null_mut(), 0x7F31, mods, vk as u32) } != 0;
+            if ok {
+                unsafe { UnregisterHotKey(std::ptr::null_mut(), 0x7F31) };
+            }
+            ok
+        };
+        let (y_free, z_free) = (try_vk(b'Y'), try_vk(b'Z'));
+        let _ = manager.unregister(y);
+        assert!(!y_free, "\"Y\" registered VK_Y");
+        println!("{y:?}: VK_Y taken by it, VK_Z free: {z_free}");
+    }
+
     /// Registers everything except the combinations in `taken`.
     struct Fake {
         taken: Vec<Shortcut>,
