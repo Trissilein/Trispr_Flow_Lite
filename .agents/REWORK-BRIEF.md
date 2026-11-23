@@ -140,3 +140,16 @@ R5-CORE (owner: `src-tauri/src/core/**`, `app.rs`, `modules/mod.rs`, `modules/re
 10. Find out why his dictations end "Raw" and "Refinement skipped" (screenshots: flow shows Refinement dimmed and Raw; later "Refinement skipped"). Cause unknown. Candidates: cold model, deadline, guard, the "repeated misses skip the stage" rule, the model switch to turbo q8. Evidence first.
 11. He saw the refinement "correct" an English word inside a German sentence. Check prompt and guard for mixed-language text; propose the smallest fix and measure it on the stored model answers.
 12. `free_memory()` as in item 6.
+
+## Iteration R6 (2026-11-23, the owner after using the R5 exe)
+
+Budgets: Rust 15,897 of 16,000 (net growth per agent at most +50; delete to make room), TypeScript 3,679 of 4,000, CSS 628 of 800. The owner's own instance may run from `out\`: never kill it, test only in an isolated instance (recipe above), windows on DISPLAY2 only, no model or GPU runs.
+
+R6-OVERLAY (owns `src-tauri/src/modules/overlay/**`, `src/modules/overlay/**`):
+1. The owner reports that snapping while dragging does not happen, at least for the card. The +-2 % snap from R4 exists in code; find out by running it why he does not see it (never reached during a real mouse drag? only applied on Done? threshold too small to feel?). The orchestrator's guess is a hypothesis; disproving it at the object fulfils the task. Wanted: while dragging, dot, bar and card visibly snap to the horizontal centre of the monitor (and whatever other snap lines exist), and it is felt.
+2. While moving, nobody can see where the centre of the overlay is (dot, bar and card alike). Show it in move mode: a centre mark on the overlay itself, and a visible cue when it sits on a snap line. Keep it small; no new setting.
+
+R6-UI (owns `src/modules/updater/**`, `src/settings/**`, `src/ui/**`, `src/core/base.css`):
+3. Model picker (speech and refinement): the dropdown rows cram name, note, size, state, Use, Download, Source into one text line, and delete is still missing or hidden. Rebuild it as a tidy table or list: fixed columns (name + note, size, state, one primary action, secondary actions), aligned across rows. Actions per state: not downloaded -> Download; installed -> Use, Delete; in use -> no Use, no Delete. If the backend has no delete command, say so in the report instead of adding one silently (Rust for it belongs to the updater module, at most +50 lines, confirm before deleting, never delete the model in use or a file outside the components folder).
+4. Footer looks like body text; numbers are hard to read. Make it read as an instrument strip: small muted labels, values in tabular monospace with stronger contrast, clear separation between Video memory, this app's share and App memory. No timer, same refresh rules as now.
+5. "History" in the navigation gets lost. Make it stand out as the one entry that opens a window; try an accent (the owner suggested yellow). Deliver two or three variants as screenshots so he can choose; build the one you recommend.
