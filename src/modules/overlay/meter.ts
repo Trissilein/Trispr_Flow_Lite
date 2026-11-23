@@ -26,9 +26,15 @@ export function smooth(prev: number, next: number, dtMs: number): number {
   return prev + (next - prev) * (1 - Math.exp(-Math.max(0, dtMs) / tau));
 }
 
-/** Width of the bar or diameter of the dot in px, always inside min..max.
+/** The old app's cap: a bar at most half the monitor's width, a dot half its smaller side. */
+export function capFor(style: string, width: number, height: number): number {
+  return (style === "bar" ? width : Math.min(width, height)) / 2;
+}
+
+/** Width of the bar or diameter of the dot in px, always inside min..max and below the cap.
  *  Transcribing is a calm ring at twice the minimum (the old app reset to the minimum and added a ring). */
-export function meterSize(kind: string, unit: number, min: number, max: number): number {
-  if (kind === "transcribing") return Math.min(max, min * 2);
-  return min + (max - min) * (kind === "recording" ? Math.min(1, Math.max(0, unit)) : 0);
+export function meterSize(kind: string, unit: number, min: number, max: number, cap = Infinity): number {
+  const top = Math.max(min, Math.min(max, cap));
+  if (kind === "transcribing") return Math.min(top, min * 2);
+  return min + (top - min) * (kind === "recording" ? Math.min(1, Math.max(0, unit)) : 0);
 }

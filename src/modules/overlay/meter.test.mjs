@@ -1,7 +1,7 @@
 // Run: node --test src/modules/overlay/meter.test.mjs (Node 24 runs the .ts file as it is).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { cardUnit, levelUnit, meterSize, smooth } from "./meter.ts";
+import { capFor, cardUnit, levelUnit, meterSize, smooth } from "./meter.ts";
 
 const db = (x) => 10 ** (x / 20);
 
@@ -68,4 +68,17 @@ test("every other state sits at the minimum, except the transcribing ring at twi
   }
   assert.equal(meterSize("transcribing", 1, 16, 128), 32);
   assert.equal(meterSize("transcribing", 0, 20, 700), 40, "and still");
+});
+
+test("cap: a bar at most half the monitor's width, a dot half its smaller side", () => {
+  assert.equal(capFor("bar", 1920, 1080), 960);
+  assert.equal(capFor("dot", 1920, 1080), 540);
+  // 700 px bar on a 1000 px wide monitor: the loudest word ends at 500, the quiet end is untouched
+  assert.equal(meterSize("recording", 1, 20, 700, capFor("bar", 1000, 800)), 500);
+  assert.equal(meterSize("recording", 0, 20, 700, capFor("bar", 1000, 800)), 20);
+  assert.equal(meterSize("recording", 1, 20, 700, capFor("bar", 2560, 1440)), 700, "wide monitor: no effect");
+  assert.equal(meterSize("recording", 0.5, 20, 700, 360), 190, "half of the capped range");
+  // absurdly small monitor: never below the minimum, the minimum wins
+  assert.equal(meterSize("recording", 1, 20, 700, capFor("bar", 20, 20)), 20);
+  assert.equal(meterSize("transcribing", 1, 20, 700, 30), 30, "the ring respects the cap too");
 });

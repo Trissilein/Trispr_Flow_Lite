@@ -7,7 +7,7 @@ import "./overlay.css";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getSettings, moduleCall, onAppEvent } from "../../core/ipc";
-import { cardUnit, levelUnit, meterSize, smooth } from "./meter";
+import { capFor, cardUnit, levelUnit, meterSize, smooth } from "./meter";
 
 /** Mirror of `view::View` in Rust. */
 interface View {
@@ -40,7 +40,10 @@ let lastLevelAt = 0;
 function draw(): void {
   if (!view) return;
   if (view.style === "card") meter.style.transform = `scaleX(${level.toFixed(3)})`;
-  else core.style.setProperty("--s", `${meterSize(view.kind, level, view.min, view.max).toFixed(1)}px`);
+  else {
+    const cap = capFor(view.style, screen.width, screen.height); // the monitor the window is on now
+    core.style.setProperty("--s", `${meterSize(view.kind, level, view.min, view.max, cap).toFixed(1)}px`);
+  }
 }
 
 function onLevel(rms: number): void {

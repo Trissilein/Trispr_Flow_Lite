@@ -6,15 +6,20 @@
 //! is click-through, except while it is the idle card dot or in move mode,
 //! when it can be dragged. Three styles (`card`, `dot`, `bar`, see `view.rs`).
 //!
-//! The overlay follows the mouse cursor to the monitor it is on. The position
-//! is one anchor, percent of that monitor's work area (`place.rs`), so it sits
-//! at the same spot on every monitor.
+//! The overlay follows the mouse cursor to the monitor it is on, lazily. The
+//! position is one anchor, percent of that monitor's work area (`place.rs`), so
+//! it sits at the same spot on every monitor. Every change of what is shown
+//! (a take starts, transcribing, a message) places the overlay on the monitor
+//! under the cursor first; that is the binding part. While a take records, the
+//! level events that arrive anyway trigger one more look, at most once per
+//! `CHECK_EVERY`, so a cursor that crosses to another monitor mid-dictation is
+//! followed. Nothing else asks: no timer, also not for "show when idle", where
+//! the marker moves with the next take.
 //!
 //! All state lives on one worker thread that blocks on a channel; every window
-//! call is made there. Its only timeouts: a message showing, a drag being
-//! saved, and the cursor check every `FOLLOW_EVERY` while the overlay is on
-//! screen. A hidden overlay has no timer at all. `view.rs` (what to show) and
-//! `place.rs` (where) are pure and tested; this file is the window glue.
+//! call is made there. Its only timeouts: a message showing and a drag being
+//! saved. `view.rs` (what to show) and `place.rs` (where) are pure and tested;
+//! this file is the window glue.
 
 mod place;
 mod view;
@@ -40,12 +45,11 @@ const NAME: &str = "overlay";
 const VIEW_EVENT: &str = "overlay:view";
 /// A drag is saved once the window has been still for this long.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
-/// How often the overlay looks for the cursor on another monitor while it is
-/// on screen. Crossing to another monitor and starting a dictation takes a
-/// moment, so a quarter of a second is not noticed; each check is one cursor
-/// read (a message to the main thread) and a comparison with the cached
-/// monitor rectangles. The old app used the same 250 ms.
-const FOLLOW_EVERY: Duration = Duration::from_millis(250);
+/// The most often the overlay looks for the cursor on another monitor while a
+/// take records. A dictation takes seconds and the move is seen the moment
+/// the meter reappears, so one look a second is not noticed; it rides on the
+/// level events (20 a second) and costs a time comparison for the 19 others.
+const CHECK_EVERY: Duration = Duration::from_secs(1);
 /// After a window move by the user, the overlay does not jump back for this long.
 const DRAG_HOLD: Duration = Duration::from_millis(1500);
 
@@ -78,6 +82,8 @@ enum Msg {
     Event(Event),
     /// Position or size of the window changed (by us or by the user).
     Changed,
+    /// Look where the cursor is (throttled, from level events).
+    Check,
     MoveMode(bool),
     Stop,
 }
@@ -86,6 +92,8 @@ enum Msg {
 // running worker is reachable through these.
 static WORKER: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
+/// When the cursor was last looked at for a recording take.
+static LAST_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
 /// Test hook (`TFL_OVERLAY_TEST`): where the worker believes the cursor is.
 static TEST_CURSOR: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 
@@ -133,7 +141,6 @@ impl Module for Overlay {
             save_at: None,
             mons: Vec::new(),
             cur_mon: None,
-            follow_at: None,
             changed_at: None,
         };
         std::thread::Builder::new()
@@ -144,8 +151,20 @@ impl Module for Overlay {
     }
 
     fn on_event(&self, _ctx: &ModuleContext, event: &Event) {
-        // Level (20 per second) goes to the webview on the shared event channel; the model does not need it.
+        // Level (20 per second) goes to the webview on the shared event channel; the
+        // model does not need it, but it paces the cursor look while recording.
         // Partial text (a few per second) is the live preview.
+        let now = Instant::now();
+        match event {
+            Event::StateChanged { state } if *state == PipelineState::Recording => {
+                // The take start places the overlay itself; the first look comes a second later.
+                *lock(&LAST_CHECK) = Some(now);
+            }
+            Event::Level { .. } if throttle(&mut lock(&LAST_CHECK), now, CHECK_EVERY) => {
+                send(Msg::Check);
+            }
+            _ => {}
+        }
         if matches!(
             event,
             Event::StateChanged { .. }
@@ -287,8 +306,6 @@ struct Worker {
     mons: Vec<Mon>,
     /// Name of the monitor the window is on.
     cur_mon: Option<String>,
-    /// Next cursor check; `Some` only while the overlay is on screen.
-    follow_at: Option<Instant>,
     /// Last move or resize event of the window.
     changed_at: Option<Instant>,
 }
@@ -299,7 +316,7 @@ impl Worker {
         self.migrate();
         self.refresh();
         loop {
-            let next = [self.model.deadline(), self.save_at, self.follow_at]
+            let next = [self.model.deadline(), self.save_at]
                 .into_iter()
                 .flatten()
                 .min();
@@ -326,10 +343,6 @@ impl Worker {
                 self.save_at = None;
                 self.persist_geometry();
             }
-            if self.follow_at.is_some_and(|t| t <= now) {
-                self.follow_tick(now);
-                self.follow_at = follow_due(self.shown.visible(), now);
-            }
             self.refresh();
         }
     }
@@ -348,6 +361,7 @@ impl Worker {
                     self.save_at = Some(now + SAVE_DELAY);
                 }
             }
+            Msg::Check => self.follow_tick(now),
             Msg::MoveMode(on) => self.model.set_move_mode(on),
             Msg::Stop => return false,
         }
@@ -390,7 +404,6 @@ impl Worker {
             if !was_visible {
                 // Screens may have changed while nothing was on show.
                 self.refresh_monitors();
-                self.follow_at = follow_due(true, Instant::now());
             }
             if v.interactive != self.shown.interactive || !was_visible {
                 let _ = self.window.set_ignore_cursor_events(!v.interactive);
@@ -408,7 +421,6 @@ impl Worker {
                 let _ = self.window.show();
             }
         } else {
-            self.follow_at = None;
             let _ = self.window.hide();
             self.set_resizable(false);
             let _ = self.app.emit_to(NAME, VIEW_EVENT, &v);
@@ -450,6 +462,10 @@ impl Worker {
     /// Size and position for `v`: the anchor on the monitor under the cursor.
     fn place(&mut self, v: &View) {
         let cursor = self.cursor();
+        // A cursor on no known monitor (screens changed while the overlay stayed on) means a stale list.
+        if cursor.is_some_and(|c| place::follow(c, None, &self.mons) == Follow::Refresh) {
+            self.refresh_monitors();
+        }
         let Some(t) = place::target(
             self.cfg.anchor,
             v.origin,
@@ -584,9 +600,13 @@ impl Worker {
     }
 }
 
-/// When the cursor check runs next: only while the overlay is on screen.
-fn follow_due(visible: bool, now: Instant) -> Option<Instant> {
-    visible.then(|| now + FOLLOW_EVERY)
+/// True at most once per `every`: the first call, then again once `every` has passed.
+fn throttle(last: &mut Option<Instant>, now: Instant, every: Duration) -> bool {
+    if last.is_some_and(|t| now.saturating_duration_since(t) < every) {
+        return false;
+    }
+    *last = Some(now);
+    true
 }
 
 /// Test hook input: `{"type": "...", ...}` in the shape of `Event`'s JSON.
@@ -726,95 +746,116 @@ mod tests {
     }
 
     #[test]
-    fn the_cursor_check_runs_only_while_visible() {
-        let now = Instant::now();
-        assert_eq!(follow_due(false, now), None, "hidden: no timer at all");
-        assert_eq!(follow_due(true, now), Some(now + FOLLOW_EVERY));
+    fn the_cursor_look_is_throttled() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut last = None;
+        assert!(throttle(&mut last, t0, CHECK_EVERY), "the first one goes");
+        assert!(!throttle(&mut last, ms(50), CHECK_EVERY));
+        assert!(!throttle(&mut last, ms(999), CHECK_EVERY));
+        assert!(throttle(&mut last, ms(1000), CHECK_EVERY));
+        assert!(
+            !throttle(&mut last, ms(1050), CHECK_EVERY),
+            "counts from the last look"
+        );
+        // a recording take: 20 level events a second for 15 s give 15 looks, not 300
+        let mut last = Some(t0);
+        let looks = (1..=300)
+            .filter(|i| throttle(&mut last, ms(i * 50), CHECK_EVERY))
+            .count();
+        assert_eq!(looks, 15);
     }
 
-    /// Cost of the cursor check, measured in a real Tauri event loop (no window,
-    /// no webview): process CPU cycles over 15 s with the overlay hidden (no
-    /// timer, nothing runs) and visible (one check every FOLLOW_EVERY, exactly
-    /// what `follow_tick` does). Run: cargo test follow_cost -- --ignored --nocapture
     #[test]
-    #[ignore = "measurement: 30 s, needs a desktop session"]
+    fn a_take_start_places_without_waiting_for_a_look() {
+        // The overlay sits on D1 (idle marker). A take starts while the cursor is on D2:
+        // the new view makes the worker place at once (refresh -> place reads the cursor),
+        // and the model asks for no timer.
+        let t0 = Instant::now();
+        let mut m = Model::new(Options::new(true, Style::Dot, false, LIVE_DEFAULT));
+        let idle = m.view();
+        m.on_event(
+            &Event::StateChanged {
+                state: PipelineState::Recording,
+            },
+            t0,
+        );
+        assert_ne!(m.view(), idle, "a changed view is what triggers placing");
+        assert_eq!(m.deadline(), None);
+        let mons = home();
+        let at = |c| {
+            place::target(
+                None,
+                (68.0, 68.0),
+                (136.0, 136.0),
+                Some(c),
+                Some("D1"),
+                &mons,
+            )
+        };
+        assert_eq!(at((4000.0, 10.0)).unwrap().monitor, "D2");
+        assert_eq!(at((100.0, 10.0)).unwrap().monitor, "D1");
+    }
+
+    /// What following costs, as CPU cycles of this process over 15 s, against the
+    /// same loop without the work (the wake-ups of the loop itself are not ours:
+    /// the level thread of a take exists anyway):
+    /// - old: a timer every 250 ms that reads the cursor (60 checks)
+    /// - new: 20 level events a second, `throttle` on each, a cursor look once a second
+    /// - hidden: nothing runs (no timer, the worker blocks)
+    ///
+    /// Run: cargo test follow_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "measurement: 75 s"]
     fn follow_cost() {
         #[link(name = "kernel32")]
         extern "system" {
             fn QueryProcessCycleTime(process: isize, cycles: *mut u64) -> i32;
-        }
-        #[link(name = "user32")]
-        extern "system" {
-            fn GetCursorPos(point: *mut [i32; 2]) -> i32;
         }
         let cycles = || {
             let mut c = 0u64;
             unsafe { QueryProcessCycleTime(-1, &mut c) };
             c
         };
-        let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            let app = tauri::Builder::default()
-                .any_thread()
-                .build(tauri::generate_context!())
-                .expect("app");
-            tx.send(app.handle().clone()).unwrap();
-            app.run(|_, _| {});
-        });
-        let app = rx.recv().unwrap();
-        std::thread::sleep(Duration::from_secs(3)); // loop settled
-        let mons: Vec<Mon> = app
-            .available_monitors()
-            .unwrap()
-            .iter()
-            .map(|m| Mon {
-                name: m.name().cloned().unwrap_or_default(),
-                bounds: Rect {
-                    x: m.position().x,
-                    y: m.position().y,
-                    w: m.size().width as i32,
-                    h: m.size().height as i32,
-                },
-                work: Rect {
-                    x: 0,
-                    y: 0,
-                    w: 0,
-                    h: 0,
-                },
-                scale: m.scale_factor(),
-                primary: false,
-            })
-            .collect();
-        let span = Duration::from_secs(15);
-        let hidden_from = cycles();
-        std::thread::sleep(span); // hidden: the worker blocks, there is nothing to run
-        let hidden = cycles() - hidden_from;
-        let (visible_from, start) = (cycles(), Instant::now());
-        let (mut checks, mut current) = (0u32, None::<String>);
-        while start.elapsed() < span {
-            std::thread::sleep(FOLLOW_EVERY);
-            // The path `cursor()` takes since R1: core's GetCursorPos.
+        let mons = home();
+        let look = |current: &Option<String>| {
             let (x, y) = crate::core::platform::cursor_position().unwrap();
             let c = (f64::from(x), f64::from(y));
             let _ = place::follow(c, current.as_deref(), &mons);
-            current = place::monitor_at(c, &mons).map(|m| m.name.clone());
-            checks += 1;
-        }
-        let visible = cycles() - visible_from;
-        // For comparison: the same check with a direct GetCursorPos, no main thread involved.
-        let direct_from = cycles();
-        for _ in 0..checks {
-            std::thread::sleep(FOLLOW_EVERY);
-            let mut p = [0; 2];
-            unsafe { GetCursorPos(&mut p) };
-            let _ = place::follow((f64::from(p[0]), f64::from(p[1])), None, &mons);
-        }
-        let direct = cycles() - direct_from;
-        println!("direct  15 s: {direct} cycles (GetCursorPos on the worker thread)");
-        println!("hidden  15 s: {hidden} cycles");
+            place::monitor_at(c, &mons).map(|m| m.name.clone())
+        };
+        let span = Duration::from_secs(15);
+        let run = |every: Duration, work: &mut dyn FnMut()| {
+            let (from, start) = (cycles(), Instant::now());
+            while start.elapsed() < span {
+                std::thread::sleep(every);
+                work();
+            }
+            cycles() - from
+        };
+        std::thread::sleep(Duration::from_secs(1));
+        let hidden_from = cycles();
+        std::thread::sleep(span);
+        let hidden = cycles() - hidden_from;
+        let mut cur = None;
+        let old_idle = run(Duration::from_millis(250), &mut || {});
+        let old = run(Duration::from_millis(250), &mut || cur = look(&cur));
+        let new_idle = run(Duration::from_millis(50), &mut || {});
+        let (mut last, mut looks) = (Some(Instant::now()), 0u32);
+        let new = run(Duration::from_millis(50), &mut || {
+            if throttle(&mut last, Instant::now(), CHECK_EVERY) {
+                cur = look(&cur);
+                looks += 1;
+            }
+        });
+        println!("hidden       15 s: {hidden} cycles");
         println!(
-            "visible 15 s: {visible} cycles, {checks} checks, {} per check",
-            visible.saturating_sub(hidden) / u64::from(checks)
+            "old timer    15 s: {old} cycles, loop alone {old_idle}, ours {}",
+            old.saturating_sub(old_idle)
+        );
+        println!(
+            "new on level 15 s: {new} cycles, {looks} looks, loop alone {new_idle}, ours {}",
+            new.saturating_sub(new_idle)
         );
     }
 
