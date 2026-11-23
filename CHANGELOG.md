@@ -2,6 +2,18 @@
 
 All user-visible changes. Newest first.
 
+## Unreleased
+
+### Changed
+
+- Overlay: it looks for the mouse cursor every 250 ms (was once a second) while a take records and while the idle marker is on screen, so it follows the cursor to another monitor without a noticeable delay. With the marker hidden and no take running there is still no timer.
+
+### Fixed
+
+- Overlay: it puts itself back on top of other always-on-top windows (a video player, a borderless game, another tool's overlay) every time it appears, is placed or looks at the cursor, without taking focus. Before, a topmost window that appeared later stayed above it.
+- Overlay: the interactive idle card and move mode lost the tool-window style when they appeared, so the card showed up in Alt+Tab. It is restored on every show.
+- Overlay: moving itself to another monitor no longer holds the next cursor look back for 1.5 s (the idle card counted its own move as a drag).
+
 ## 0.3.0 (2026-11-23)
 
 ### Added

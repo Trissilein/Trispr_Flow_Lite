@@ -98,7 +98,7 @@ These are targets. The technical check sets the final numbers.
 
 | Budget | Target |
 |---|---|
-| Rust | under 8,000 lines; raised to 15,000 on 2026-11-23 (the owner) until the review and reduction pass after the rework |
+| Rust | under 8,000 lines; raised to 15,000 on 2026-11-23 (the owner), to 16,000 the same day for R4; optimisation passes follow once everything is implemented |
 | TypeScript | under 4,000 lines, one stylesheet under 800 lines |
 | Commands | about 15 |
 | Idle CPU | 0 % with no timers running |

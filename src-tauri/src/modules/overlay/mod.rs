@@ -12,9 +12,10 @@
 //! (a take starts, transcribing, a message) places the overlay on the monitor
 //! under the cursor first; that is the binding part. While a take records, the
 //! level events that arrive anyway trigger one more look, at most once per
-//! `CHECK_EVERY`, so a cursor that crosses to another monitor while you record
-//! is followed. Nothing else asks (not while transcribing or refining, no
-//! timer, also not for "show when idle"): the marker moves with the next take.
+//! `LOOK_EVERY`, so a cursor that crosses to another monitor while you record
+//! is followed. The idle marker has its own timer of the same period, the only
+//! one (see `next_look`). Nothing else asks (not while transcribing or refining).
+//! Every look also puts the window back on top of the other topmost windows (`pin`).
 //!
 //! All state lives on one worker thread that blocks on a channel; every window
 //! call is made there. Its only timeouts: a message showing and a drag being
@@ -48,16 +49,13 @@ const NAME: &str = "overlay";
 const VIEW_EVENT: &str = "overlay:view";
 /// A drag is saved once the window has been still for this long.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
-/// The most often the overlay looks for the cursor on another monitor while a
-/// take records. A take lasts seconds and the move is seen the moment
-/// the meter reappears, so one look a second is not noticed; it rides on the
-/// level events (40 a second) and costs a time comparison for the 39 others.
-const CHECK_EVERY: Duration = Duration::from_secs(1);
+/// How often the overlay looks for the cursor on another monitor (and re-asserts
+/// topmost) while a take records or the idle marker is on screen: one look a
+/// second felt slow (the owner, 2026-11-23). While recording it rides on the level events
+/// (40 a second) and costs a time comparison for all but one of ten.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
 /// After a window move by the user, the overlay does not jump back for this long.
 const DRAG_HOLD: Duration = Duration::from_millis(1500);
-/// While the idle marker is on screen the cursor is looked at this often, so the marker follows it to
-/// another monitor. Nothing else runs at idle; without "show when idle" there is no timer.
-const IDLE_LOOK: Duration = Duration::from_secs(1);
 
 /// `modules.overlay` in settings.json, next to `enabled`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -162,10 +160,10 @@ impl Module for Overlay {
         let now = Instant::now();
         match event {
             Event::StateChanged { state } if *state == PipelineState::Recording => {
-                // The take start places the overlay itself; the first look comes a second later.
+                // The take start places the overlay itself; the first look comes a moment later.
                 *LAST_CHECK.locked() = Some(now);
             }
-            Event::Level { .. } if throttle(&mut LAST_CHECK.locked(), now, CHECK_EVERY) => {
+            Event::Level { .. } if throttle(&mut LAST_CHECK.locked(), now, LOOK_EVERY) => {
                 send(Msg::Check);
             }
             _ => {}
@@ -326,15 +324,15 @@ struct Worker {
     look_at: Option<Instant>,
 }
 
-/// When the idle marker next looks for the cursor: a second after it appeared or was last looked
-/// at; never when something else is shown.
+/// When the idle marker next looks for the cursor: `LOOK_EVERY` after it appeared or was last
+/// looked at; never when something else is shown.
 fn next_look(kind: Kind, due: Option<Instant>, now: Instant) -> Option<Instant> {
-    (kind == Kind::Idle).then(|| due.unwrap_or(now + IDLE_LOOK))
+    (kind == Kind::Idle).then(|| due.unwrap_or(now + LOOK_EVERY))
 }
 
 impl Worker {
     fn run(mut self, rx: Receiver<Msg>) {
-        keep_out_of_alt_tab(&self.window);
+        pin(&self.window);
         self.refresh_monitors();
         self.migrate();
         self.refresh();
@@ -384,7 +382,12 @@ impl Worker {
             }
             Msg::Event(e) => self.model.on_event(&e, now),
             Msg::Changed => {
-                self.changed_at = Some(now);
+                // A move by our own `place` is not the user dragging: counting it held the
+                // next look back for `DRAG_HOLD` (the interactive idle card).
+                let at = self.window.outer_position().ok().map(|p| (p.x, p.y));
+                if at.is_none_or(|p| moved_by_user(p, self.applied)) {
+                    self.changed_at = Some(now);
+                }
                 if self.shown.visible() {
                     self.save_at = Some(now + SAVE_DELAY);
                 }
@@ -468,6 +471,8 @@ impl Worker {
             if !was_visible {
                 let _ = self.window.show();
             }
+            // The window calls above may have rewritten the styles (tao keeps its own copy).
+            pin(&self.window);
         } else {
             let _ = self.window.hide();
             self.set_resizable(false);
@@ -492,7 +497,11 @@ impl Worker {
             && self
                 .changed_at
                 .is_some_and(|t| now.saturating_duration_since(t) < DRAG_HOLD);
-        if !self.shown.visible() || self.shown.kind == Kind::Move || dragged {
+        if !self.shown.visible() {
+            return;
+        }
+        pin(&self.window);
+        if self.shown.kind == Kind::Move || dragged {
             return;
         }
         let Some(c) = self.cursor() else { return };
@@ -549,6 +558,7 @@ impl Worker {
             .map(|p| (p.x, p.y))
             .or(Some((t.x, t.y)));
         self.cur_mon = Some(t.monitor);
+        pin(&self.window);
     }
 
     /// The sizing border exists only while it is needed.
@@ -622,10 +632,7 @@ impl Worker {
                 self.model.set_options(self.options());
             }
         }
-        if self
-            .applied
-            .is_some_and(|(x, y)| (x - pos.x).abs() <= 1 && (y - pos.y).abs() <= 1)
-        {
+        if !moved_by_user((pos.x, pos.y), self.applied) {
             return;
         }
         if let Some(a) = place::to_anchor(pos.x, pos.y, self.shown.origin, &self.mons) {
@@ -668,23 +675,50 @@ fn options(cfg: &Config, live: bool) -> Options {
     Options::new(cfg.show_idle, cfg.style, live, cfg.live_width).with_opacity(cfg.opacity)
 }
 
-/// Set that style on the (still hidden) overlay window; the other styles Tauri gave it stay.
+/// True when a window at `pos` was moved by the user: it is not where this worker last put it.
+fn moved_by_user(pos: (i32, i32), applied: Option<(i32, i32)>) -> bool {
+    !applied.is_some_and(|(x, y)| (x - pos.0).abs() <= 1 && (y - pos.1).abs() <= 1)
+}
+
+/// Out of Alt+Tab, and on top of every other window, topmost ones included, without taking
+/// focus. Called after every show and placement and on every look: tao rewrites the extended
+/// style when it shows the window or changes what clicks pass through (the tool window bit was
+/// lost for the interactive card), and a topmost window that was raised later (a video player,
+/// a borderless game, another tool's overlay) sits above ours until we ask again.
 #[cfg(windows)]
-fn keep_out_of_alt_tab(window: &WebviewWindow) {
+fn pin(window: &WebviewWindow) {
+    if let Ok(hwnd) = window.hwnd() {
+        pin_hwnd(hwnd.0 as isize);
+    }
+}
+
+#[cfg(windows)]
+fn pin_hwnd(hwnd: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE,
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     };
-    let Ok(hwnd) = window.hwnd() else { return };
-    let hwnd = hwnd.0 as _;
-    // SAFETY: a window handle of ours; the style calls only read and write its extended style.
+    let hwnd = hwnd as _;
+    // SAFETY: a window handle of ours; the calls read and write its extended style and Z order only.
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, without_alt_tab(ex));
+        if without_alt_tab(ex) != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, without_alt_tab(ex));
+        }
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
     }
 }
 
 #[cfg(not(windows))]
-fn keep_out_of_alt_tab(_: &WebviewWindow) {}
+fn pin(_: &WebviewWindow) {}
 
 /// True at most once per `every`: the first call, then again once `every` has passed.
 fn throttle(last: &mut Option<Instant>, now: Instant, every: Duration) -> bool {
@@ -733,7 +767,11 @@ mod tests {
     #[test]
     fn only_the_idle_marker_looks_for_the_cursor() {
         let now = Instant::now();
-        assert_eq!(next_look(Kind::Idle, None, now), Some(now + IDLE_LOOK));
+        assert_eq!(next_look(Kind::Idle, None, now), Some(now + LOOK_EVERY));
+        assert!(
+            LOOK_EVERY <= Duration::from_millis(250),
+            "a second felt slow"
+        );
         let due = now + Duration::from_millis(300);
         assert_eq!(
             next_look(Kind::Idle, Some(due), now),
@@ -885,20 +923,20 @@ mod tests {
         let t0 = Instant::now();
         let ms = |n| t0 + Duration::from_millis(n);
         let mut last = None;
-        assert!(throttle(&mut last, t0, CHECK_EVERY), "the first one goes");
-        assert!(!throttle(&mut last, ms(50), CHECK_EVERY));
-        assert!(!throttle(&mut last, ms(999), CHECK_EVERY));
-        assert!(throttle(&mut last, ms(1000), CHECK_EVERY));
+        assert!(throttle(&mut last, t0, LOOK_EVERY), "the first one goes");
+        assert!(!throttle(&mut last, ms(50), LOOK_EVERY));
+        assert!(!throttle(&mut last, ms(249), LOOK_EVERY));
+        assert!(throttle(&mut last, ms(250), LOOK_EVERY));
         assert!(
-            !throttle(&mut last, ms(1050), CHECK_EVERY),
+            !throttle(&mut last, ms(300), LOOK_EVERY),
             "counts from the last look"
         );
-        // a recording take: 20 level events a second for 15 s give 15 looks, not 300
+        // a recording take: 20 level events a second for 15 s give 60 looks, not 300
         let mut last = Some(t0);
         let looks = (1..=300)
-            .filter(|i| throttle(&mut last, ms(i * 50), CHECK_EVERY))
+            .filter(|i| throttle(&mut last, ms(i * 50), LOOK_EVERY))
             .count();
-        assert_eq!(looks, 15);
+        assert_eq!(looks, 60);
     }
 
     #[test]
@@ -978,7 +1016,7 @@ mod tests {
         let new_idle = run(Duration::from_millis(50), &mut || {});
         let (mut last, mut looks) = (Some(Instant::now()), 0u32);
         let new = run(Duration::from_millis(50), &mut || {
-            if throttle(&mut last, Instant::now(), CHECK_EVERY) {
+            if throttle(&mut last, Instant::now(), LOOK_EVERY) {
                 cur = look(&cur);
                 looks += 1;
             }
@@ -1024,5 +1062,73 @@ mod tests {
             None
         );
         assert_eq!(parse_event(&json!({"type": "nope"})), None);
+    }
+
+    #[test]
+    fn only_a_move_we_did_not_make_is_the_user() {
+        assert!(
+            !moved_by_user((10, 20), Some((10, 20))),
+            "our own placement"
+        );
+        assert!(
+            !moved_by_user((11, 19), Some((10, 20))),
+            "a pixel of rounding"
+        );
+        assert!(moved_by_user((40, 20), Some((10, 20))), "dragged");
+        assert!(moved_by_user((10, 20), None), "never placed by us");
+    }
+
+    /// Two bare topmost windows far off screen (nothing flashes): the one made first sits below.
+    /// `pin_hwnd` must lift it above the other, and give it the tool window style.
+    #[cfg(windows)]
+    #[test]
+    fn pin_lifts_a_window_above_other_topmost_windows() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindow, GetWindowLongPtrW, GWL_EXSTYLE, GW_HWNDPREV,
+            WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            WS_VISIBLE,
+        };
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let make = |ex| unsafe {
+            CreateWindowExW(
+                ex,
+                class.as_ptr(),
+                class.as_ptr(),
+                WS_POPUP | WS_VISIBLE,
+                20_000,
+                0,
+                1,
+                1,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        // Is `a` somewhere above `b`? (Windows of higher bands, e.g. UI access, may sit in between.)
+        let above = |a: *mut std::ffi::c_void, mut b: *mut std::ffi::c_void| unsafe {
+            while !b.is_null() {
+                b = GetWindow(b, GW_HWNDPREV);
+                if b == a {
+                    return true;
+                }
+            }
+            false
+        };
+        let low = make(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_APPWINDOW);
+        let high = make(WS_EX_TOPMOST | WS_EX_NOACTIVATE);
+        assert!(!low.is_null() && !high.is_null());
+        // SAFETY: windows made here; Z order and styles are only read.
+        unsafe {
+            assert!(above(high, low), "the later window is above");
+            pin_hwnd(low as isize);
+            assert!(above(low, high), "pinned: above the other");
+            let ex = GetWindowLongPtrW(low, GWL_EXSTYLE) as u32;
+            assert_eq!(ex & WS_EX_TOPMOST, WS_EX_TOPMOST);
+            assert_eq!(ex & WS_EX_TOOLWINDOW, WS_EX_TOOLWINDOW, "out of Alt+Tab");
+            assert_eq!(ex & WS_EX_APPWINDOW, 0);
+            DestroyWindow(low);
+            DestroyWindow(high);
+        }
     }
 }
