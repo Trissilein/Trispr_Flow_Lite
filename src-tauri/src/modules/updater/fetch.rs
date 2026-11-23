@@ -4,6 +4,7 @@
 //! sha256 is handed on. A mismatch deletes the part file.
 
 use super::manifest::FileRef;
+use crate::core::errors::io_message;
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -71,11 +72,8 @@ pub fn fetch_text(url: &str) -> Result<String, String> {
     if !(url_ok(url) || (path && dev_sources())) {
         return Err(format!("{url}: only HTTPS sources are allowed"));
     }
-    if let Some(p) = file_url_path(url) {
-        return std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()));
-    }
-    if !url.contains("://") {
-        return std::fs::read_to_string(url).map_err(|e| format!("{url}: {e}"));
+    if let Some(p) = file_url_path(url).or_else(|| path.then(|| PathBuf::from(url))) {
+        return std::fs::read_to_string(&p).map_err(|e| io_message(&p.display().to_string(), &e));
     }
     let r = get(url, 0).map_err(|e| format!("{url}: {e}"))?;
     let mut s = String::new();

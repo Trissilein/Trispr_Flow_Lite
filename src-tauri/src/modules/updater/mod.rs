@@ -34,6 +34,7 @@ mod manifest;
 
 use super::{Module, ModuleContext};
 use crate::core::events::Event;
+use crate::core::paths::normalize;
 use crate::core::pipeline::PipelineState;
 use install::{Layout, State};
 use manifest::{Component, Manifest, Source};
@@ -183,26 +184,6 @@ fn needed(c: &Component, st: &State, s: &crate::core::settings::Settings) -> boo
     }
 }
 
-/// A path for display: "." and ".." folded away and one kind of separator (the
-/// build PC's default path reads "src-tauri/../spikes/..."). Only looks at the
-/// text of the path, never at links on disk.
-fn tidy(p: &std::path::Path) -> std::path::PathBuf {
-    use std::path::Component;
-    let mut out = std::path::PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            c => out.push(c.as_os_str()),
-        }
-    }
-    out
-}
-
 /// Where an outside path serves a component.
 struct External {
     shown: std::path::PathBuf,
@@ -247,7 +228,7 @@ fn external_path(
         }
         .filter(|p| p.exists() && !l.owns(p))?;
         // An engine is shown by its folder, not by its exe.
-        let shown = tidy(&if p.setting == "engine_dir" {
+        let shown = normalize(&if p.setting == "engine_dir" {
             path.parent().map(std::path::Path::to_path_buf)?
         } else {
             path
@@ -256,7 +237,7 @@ fn external_path(
             // Set by the user: the setting itself names this path (not an env variable, not a default).
             let set = install::get_path(&v, &p.setting)
                 .and_then(Value::as_str)
-                .is_some_and(|t| tidy(std::path::Path::new(t.trim())) == shown);
+                .is_some_and(|t| normalize(std::path::Path::new(t.trim())) == shown);
             first = Some(External {
                 shown,
                 set_by: set.then(|| p.setting.clone()),
@@ -551,7 +532,8 @@ fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: 
             .as_deref()
             .is_some_and(|p| std::path::Path::new(p).is_file())
         {
-            s.model_path = installed(&m.components, &l.load(), l, "model_path")
+            let all: Vec<&Component> = m.components.iter().collect();
+            s.model_path = install::provided(&all, &l.load(), l, "model_path")
                 .map(|p| p.display().to_string());
         }
         if let Err(e) = install::test(c, &dir, &s, &ctx.data_dir.join("logs")) {
@@ -763,12 +745,6 @@ fn status_line(live: &Live, setup_needed: bool, setup: &[&Item], items: &[Item])
     } else {
         "Installed parts are current.".into()
     }
-}
-
-/// Core key (`engine_dir`, `model_path`) from the needed, active components.
-fn installed(comps: &[Component], st: &State, l: &Layout, key: &str) -> Option<std::path::PathBuf> {
-    let all: Vec<&Component> = comps.iter().collect();
-    install::provided(&all, st, l, key)
 }
 
 /// Which whisper.cpp the speech engine in use is. `None` when there is no engine exe.
@@ -1148,19 +1124,6 @@ mod tests {
             );
             assert_eq!(items[0].state, want, "installed {v}");
         }
-    }
-
-    #[test]
-    fn display_paths_lose_dots_and_mixed_separators() {
-        use std::path::{Path, PathBuf, MAIN_SEPARATOR};
-        let sep = MAIN_SEPARATOR.to_string();
-        let want = |parts: &[&str]| PathBuf::from(parts.join(&sep));
-        assert_eq!(
-            tidy(Path::new("D:/x/src-tauri/../spikes/rt195/vulkan")),
-            want(&["D:", "x", "spikes", "rt195", "vulkan"])
-        );
-        assert_eq!(tidy(Path::new("D:/a/./b/../c")), want(&["D:", "a", "c"]));
-        assert_eq!(tidy(Path::new("D:/a/b")), want(&["D:", "a", "b"]));
     }
 
     #[test]
