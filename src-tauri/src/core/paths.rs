@@ -29,6 +29,18 @@ pub fn check_settings(before: &Settings, after: &Settings) -> Result<(), (&'stat
     Ok(())
 }
 
+/// What every path check says to `\\host\share`, `\\?\C:\x` and `\\.\dev`.
+pub const NETWORK_REFUSED: &str =
+    "Network and device paths are not allowed; use a folder on this PC.";
+
+/// A UNC, `\\?\` or `\\.\` path (also with `/`): opening it makes Windows
+/// talk to another machine with the user's credentials, or reach a device.
+/// No path the user sets, the app opens or an export writes may be one.
+pub fn is_network(path: &str) -> bool {
+    let p = path.trim();
+    p.starts_with(r"\\") || p.starts_with("//")
+}
+
 /// `a\b\..\c` -> `a\c`, `.` dropped; nothing is read from disk. Lexical on
 /// purpose: `canonicalize` needs the path to exist, resolves junctions (the
 /// AIHub folders are junctions) and returns the `\\?\` form, which the
@@ -54,6 +66,9 @@ pub fn normalize(p: &Path) -> PathBuf {
 
 /// A folder that exists and, when `must_contain` is given, holds that file.
 pub fn check_folder(path: &str, must_contain: Option<&str>) -> Result<(), String> {
+    if is_network(path) {
+        return Err(NETWORK_REFUSED.into());
+    }
     let p = Path::new(path.trim());
     if !p.is_absolute() {
         return Err("Enter a full path, for example C:\\Tools\\engine.".into());
@@ -69,6 +84,9 @@ pub fn check_folder(path: &str, must_contain: Option<&str>) -> Result<(), String
 
 /// A file that exists and has one of `extensions` (lower case, without dot).
 pub fn check_file(path: &str, extensions: &[&str]) -> Result<(), String> {
+    if is_network(path) {
+        return Err(NETWORK_REFUSED.into());
+    }
     let p = Path::new(path.trim());
     if !p.is_absolute() {
         return Err("Enter a full path, for example C:\\Models\\model.bin.".into());
@@ -140,6 +158,24 @@ mod tests {
         );
         assert_eq!(normalize(Path::new(r"..\a\..\b")), PathBuf::from(r"..\b"));
         assert_eq!(normalize(Path::new(r"C:\..\a")), PathBuf::from(r"C:\a"));
+    }
+
+    #[test]
+    fn network_and_device_paths_are_refused() {
+        for p in [
+            r"\\host\share\engine",
+            r"\\?\C:\Tools",
+            r"\\.\PhysicalDrive0",
+            "//host/share/m.bin",
+            r"  \\host\share",
+        ] {
+            assert!(is_network(p), "{p}");
+            assert_eq!(check_folder(p, None).unwrap_err(), NETWORK_REFUSED, "{p}");
+            assert_eq!(check_file(p, &["bin"]).unwrap_err(), NETWORK_REFUSED, "{p}");
+        }
+        for p in [r"C:\Tools", r"D:\a\b.bin", "relative", ""] {
+            assert!(!is_network(p), "{p}");
+        }
     }
 
     #[test]

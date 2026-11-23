@@ -217,6 +217,15 @@ mod tests {
         }
     }
 
+    /// Refused before anything is touched: `is_dir` on a UNC path would
+    /// already connect to that machine.
+    #[cfg(windows)]
+    #[test]
+    fn a_network_folder_is_not_opened() {
+        let e = open_folder(std::path::Path::new(r"\\localhost\c$")).unwrap_err();
+        assert_eq!(e, crate::core::paths::NETWORK_REFUSED);
+    }
+
     #[test]
     fn only_https_pages_are_opened() {
         assert!(is_web_page("https://huggingface.co/a/b/blob/main/x.gguf"));

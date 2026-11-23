@@ -465,6 +465,10 @@ pub fn documents_dir() -> Option<std::path::PathBuf> {
 
 /// Show an existing folder in Explorer. Only folders: nothing is executed.
 pub fn open_folder(path: &std::path::Path) -> Result<(), String> {
+    // `is_dir` on a UNC path already opens a connection to that machine.
+    if crate::core::paths::is_network(&path.to_string_lossy()) {
+        return Err(crate::core::paths::NETWORK_REFUSED.into());
+    }
     if !path.is_absolute() || !path.is_dir() {
         return Err(format!("Folder not found: {}", path.display()));
     }

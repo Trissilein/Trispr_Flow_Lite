@@ -13,6 +13,7 @@ use super::{Module, ModuleContext, WindowSpec};
 use crate::core::dictation::Dictation;
 use crate::core::errors::io_message;
 use crate::core::events::Event;
+use crate::core::paths::{is_network, NETWORK_REFUSED};
 use crate::core::Lock;
 use export::Format;
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,12 @@ fn export_to(
     path: Option<PathBuf>,
     off_min: i32,
 ) -> Result<Value, String> {
+    if path
+        .as_ref()
+        .is_some_and(|p| is_network(&p.to_string_lossy()))
+    {
+        return Err(NETWORK_REFUSED.into());
+    }
     let target = match path {
         Some(p) if !p.is_dir() && p.extension().is_some() => p,
         other => other.unwrap_or_else(|| ctx.documents_dir()).join(format!(
@@ -656,6 +663,28 @@ mod tests {
             .unwrap_err();
         assert!(e.starts_with("Could not create "), "{e}");
         assert!(!e.contains("os error"), "{e}");
+        History.shutdown(&c);
+    }
+
+    /// A network or device path is refused, whether the window sends it or it
+    /// is the remembered folder; nothing is created or written there.
+    #[test]
+    fn an_export_never_goes_to_a_network_path() {
+        let _t = TURN.locked();
+        let c = ctx(
+            "net",
+            json!({"export_dir": r"\\localhost\no-such-share-tfl"}),
+        );
+        History.init(&c).unwrap();
+        feed(&c, done(1, "a", "b"));
+        for args in [
+            json!({"path": r"\\localhost\no-such-share-tfl\h.txt"}),
+            json!({"path": "//localhost/no-such-share-tfl"}),
+            json!({"format": "txt"}), // the remembered folder
+        ] {
+            let e = History.command(&c, "export", args).unwrap_err();
+            assert_eq!(e, NETWORK_REFUSED);
+        }
         History.shutdown(&c);
     }
 
