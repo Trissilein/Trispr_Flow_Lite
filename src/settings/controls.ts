@@ -138,5 +138,5 @@ export function pathField(key: "engine_dir" | "model_path", label: string, place
     if (!edited) input.value = stored();
     paint();
   });
-  return h("div", { class: "pathfield", id, role: "group" }, h("div", { class: "path-in" }, input, ok), browse);
+  return h("div", { class: "pathfield", id, role: "group", "data-key": key }, h("div", { class: "path-in" }, input, ok), browse);
 }

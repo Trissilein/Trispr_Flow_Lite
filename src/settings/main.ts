@@ -2,23 +2,17 @@
 import "../core/base.css";
 import "./settings.css";
 import { getStatus, onAppEvent, resumeHotkeys } from "../core/ipc";
-import type { AppEvent, MicMode, ModuleInfo, PipelineState, Status } from "../core/types";
+import type { AppEvent, MicMode, ModuleInfo, Status } from "../core/types";
 import { frontendModules, type FrontendModule } from "../modules";
-import { card, group, pathField, pickFile, pickFolder, row, select, slider, toggle, uid } from "./controls";
+import { mountHeader } from "../ui/header";
+import { card, group, row, select, slider, toggle, uid } from "./controls";
 import { errText, h, titleCase } from "./dom";
 import { firstRunCard } from "./firstrun";
 import { hotkeyRow } from "./hotkey";
-import { deviceRow, feedLevel, levelMeter, refreshMic } from "./mic";
+import { engineGroup, type Engine } from "./engine";
+import { deviceRow, feedLevel, refreshMic } from "./mic";
 import { buildShell, type Section, type Shell } from "./shell";
 import { bind, errorSlot, reload, save, setError } from "./store";
-
-const STATE_TEXT: Record<PipelineState, string> = {
-  idle: "Ready",
-  recording: "Listening",
-  transcribing: "Transcribing",
-  refining: "Refining",
-  pasting: "Pasting",
-};
 
 /** Whisper language codes. Names come from the browser, so there is no list of names to keep. */
 const LANGUAGES = "en de fr es it pt nl pl sv da no fi cs tr ru uk el hu ro ja ko zh ar hi he".split(" ");
@@ -26,15 +20,6 @@ const languageNames = new Intl.DisplayNames(["en"], { type: "language" });
 const languageOptions: [string, string][] = [
   ["auto", "Detect automatically"],
   ...LANGUAGES.map((c): [string, string] => [c, languageNames.of(c) ?? c]),
-];
-
-const IDLE_OPTIONS: [string, string][] = [
-  ["60", "1 minute"],
-  ["300", "5 minutes"],
-  ["900", "15 minutes"],
-  ["1800", "30 minutes"],
-  ["3600", "1 hour"],
-  ["14400", "4 hours"],
 ];
 
 const MODE_TEXT: Record<MicMode, [string, string]> = {
@@ -47,38 +32,6 @@ const MODE_TEXT: Record<MicMode, [string, string]> = {
     "Opens the microphone on key press and frees it for other apps. Everything said before the key press and about 50 ms after it is lost.",
   ],
 };
-
-const TAKE_OPTIONS: [string, string][] = [
-  ["60", "1 minute"],
-  ["120", "2 minutes"],
-  ["300", "5 minutes"],
-  ["600", "10 minutes"],
-  ["1800", "30 minutes"],
-  ["3600", "1 hour"],
-];
-
-// ---------------------------------------------------------------- header
-
-function buildHeader(): { el: HTMLElement; setState(s: PipelineState): void } {
-  const dot = h("span", { class: "dot", "data-state": "idle" });
-  const text = h("span", {}, STATE_TEXT.idle);
-  const el = h(
-    "header",
-    { class: "top" },
-    h("h1", {}, "Trispr Flow Lite"),
-    h("div", { class: "live" }, h("p", { class: "state", role: "status" }, dot, text), levelMeter()),
-    // Room for the key figures (transcription and refinement time, memory); the header strip fills it.
-    h("div", { id: "metrics", class: "metrics" }),
-  );
-  return {
-    el,
-    setState(s) {
-      dot.dataset.state = s;
-      text.textContent = STATE_TEXT[s];
-      if (s !== "recording") feedLevel(null);
-    },
-  };
-}
 
 // ---------------------------------------------------------------- sections
 
@@ -155,52 +108,6 @@ async function moduleBlock(info: ModuleInfo, mod: FrontendModule | undefined, ta
   return el;
 }
 
-/** A row whose field gets a line of its own under the text. */
-function pathRow(label: string, hint: string, field: HTMLElement, key: string): HTMLElement {
-  const r = row(label, hint, field, key).el;
-  r.classList.add("wide");
-  return r;
-}
-
-function engineGroup(initial: Status): { el: HTMLElement; setRunning(on: boolean): void } {
-  const dot = h("span", { class: "dot", "data-state": "idle" });
-  const text = h("span", {});
-  const stateEl = h("output", { class: "val engine-state", id: uid("engine") }, dot, text);
-  const setRunning = (on: boolean): void => {
-    dot.dataset.state = on ? "on" : "idle";
-    text.textContent = on ? "Running" : "Stopped";
-  };
-  setRunning(initial.engine_running);
-  const modelFilters = [{ name: "Whisper model", extensions: ["bin"] }];
-  const el = group(
-    "Engine",
-    null,
-    card(
-      row("Speech engine", "Starts with your first dictation and loads the model.", stateEl).el,
-      row(
-        "Stop after idle",
-        "The engine stops after this time without dictation and gives back graphics memory.",
-        select("engine_idle_timeout_s", IDLE_OPTIONS, String, Number, (v) => `${Math.round(Number(v) / 60)} minutes`),
-        "engine_idle_timeout_s",
-      ).el,
-      row(
-        "Longest recording",
-        "A recording ends by itself after this time, in case a toggle is left on.",
-        select("max_take_s", TAKE_OPTIONS, String, Number, (v) => `${v} seconds`),
-        "max_take_s",
-      ).el,
-      pathRow("Engine folder", "Folder with whisper-server. Empty uses the built-in location.", pathField("engine_dir", "engine folder", "Default", pickFolder), "engine_dir"),
-      pathRow(
-        "Model file",
-        "Whisper model (.bin). Empty uses the default model.",
-        pathField("model_path", "model file", "Default", pickFile && ((f) => () => f(modelFilters))(pickFile)),
-        "model_path",
-      ),
-    ),
-  );
-  return { el, setRunning };
-}
-
 function appearanceGroup(): HTMLElement {
   const input = h("input", { type: "color", class: "color", id: uid("accent") });
   input.addEventListener("input", () => {
@@ -231,24 +138,27 @@ function aboutGroup(status: Status): { el: HTMLElement; setError(msg: string | n
 async function main(): Promise<void> {
   const app = document.getElementById("app");
   if (!app) return;
-  const header = buildHeader();
-  app.append(header.el);
+  const header = h("header", {});
+  app.append(header);
+  mountHeader(header, { title: "Trispr Flow Lite" });
 
-  let engine: ReturnType<typeof engineGroup> | undefined;
+  let engine: Engine | undefined;
+  let shell: Shell | undefined;
   let about: ReturnType<typeof aboutGroup> | undefined;
   const onEvent = (e: AppEvent): void => {
     switch (e.type) {
       case "state_changed":
-        header.setState(e.state);
+        if (e.state !== "recording") feedLevel(null);
         return void refreshMic();
       case "level":
         return feedLevel(e.rms);
       case "pasted":
         return about?.setError(null);
       case "engine":
-        return engine?.setRunning(e.running);
+        return engine?.refresh();
       case "settings_changed":
         void reload();
+        engine?.refresh();
         return void refreshMic();
       case "error":
         about?.setError(`${e.stage}: ${e.message}`);
@@ -260,9 +170,8 @@ async function main(): Promise<void> {
   await onAppEvent(onEvent);
 
   const [status] = await Promise.all([getStatus(), reload()]);
-  header.setState(status.state);
   if (status.hotkeys_paused) void resumeHotkeys(); // left over from a window that died while recording a combination
-  engine = engineGroup(status);
+  engine = engineGroup();
   about = aboutGroup(status);
 
   // Everything is built before anything is shown, so the page does not jump.
@@ -290,7 +199,6 @@ async function main(): Promise<void> {
     const mount = known.get(info.name)?.mountSetup;
     if (mount && (await mount(setup).catch(() => false))) setupNeeded = true;
   }
-  let shell: Shell | undefined;
   const welcome = firstRunCard(status.modules.some((m) => m.name === "refinement"), () => {
     if (setupNeeded) shell?.rename("welcome", "Setup");
     else shell?.remove("welcome");
@@ -304,6 +212,12 @@ async function main(): Promise<void> {
   placed.sort((a, b) => a.order - b.order);
   shell = buildShell(placed, placed[0].id);
   app.append(shell.el);
+  // "Change..." in the Updates block: go to the section (and the field) of a setting.
+  window.addEventListener("tfl:goto", (e) => {
+    const { section, field } = (e as CustomEvent<{ section: string; field?: string }>).detail;
+    shell?.select(section);
+    if (field) engine?.reveal(field);
+  });
 }
 
 main().catch((e) => {
