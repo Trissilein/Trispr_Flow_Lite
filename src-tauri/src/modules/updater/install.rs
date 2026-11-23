@@ -638,6 +638,21 @@ mod tests {
     use crate::modules::updater::manifest::{FileRef, Provide};
     use std::io::Write;
 
+    /// The components' self-tests with the real servers: request path and
+    /// port-owner check against whisper-server and llama-server (build PC).
+    #[test]
+    #[ignore = "needs the engine pack, the refinement runtime and models in spikes/; run by hand"]
+    fn real_self_tests_pass_with_the_request_path_and_owner_check() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../spikes");
+        let logs = std::env::temp_dir().join(format!("tfl-selftest-{}", std::process::id()));
+        std::fs::create_dir_all(&logs).unwrap();
+        let tiny = Path::new(r"D:\GIT\whisper.cpp\models\ggml-tiny.bin");
+        whisper_test(&root.join("rt195/vulkan/whisper-server.exe"), tiny, &logs).unwrap();
+        let qwen = root.join("llama/models/Qwen3.5-4B-Q4_K_M.gguf");
+        llama_test(&root.join("llama/server/llama-server.exe"), &qwen, &logs).unwrap();
+        let _ = std::fs::remove_dir_all(logs);
+    }
+
     fn zip_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
