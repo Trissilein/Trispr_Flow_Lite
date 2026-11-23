@@ -124,6 +124,13 @@ pub fn rejected(reason: &str) -> String {
     format!("{REJECTED}{reason}")
 }
 
+/// Like `rejected`, with the discarded text, so the protocol can show what
+/// was refused (`StageTrace::output`; never logged).
+#[allow(dead_code)] // used by text stage modules
+pub fn rejected_with(reason: &str, output: &str) -> String {
+    format!("{REJECTED}{reason}\n{output}")
+}
+
 /// `transform_text` error for a text the module leaves alone on purpose.
 #[allow(dead_code)] // used by text stage modules
 pub fn skipped(reason: &str) -> String {
@@ -151,6 +158,28 @@ pub struct ModuleTech {
 pub struct TechItem {
     pub label: String,
     pub value: String,
+}
+
+/// Reserved `info()` label: its value is the whisper.cpp version that
+/// `engine_info` reports for the speech engine (the core cannot read it;
+/// the updater knows it from its components).
+pub const WHISPER_VERSION: &str = "whisper.cpp";
+
+/// Remove every item labelled `label` and return the first value; modules
+/// left without items are dropped.
+pub fn take_item(modules: &mut Vec<ModuleTech>, label: &str) -> Option<String> {
+    let mut found = None;
+    for m in modules.iter_mut() {
+        m.items.retain(|i| {
+            let hit = i.label == label;
+            if hit && found.is_none() {
+                found = Some(i.value.clone());
+            }
+            !hit
+        });
+    }
+    modules.retain(|m| !m.items.is_empty());
+    found
 }
 
 pub trait Module: Send + Sync {
@@ -210,6 +239,11 @@ pub trait Module: Send + Sync {
     fn info(&self, _ctx: &ModuleContext) -> Vec<(String, String)> {
         Vec::new()
     }
+    /// What a text stage runs with besides its model (a preset name), for
+    /// the dictation protocol. Asked after every run: must be cheap.
+    fn stage_detail(&self, _ctx: &ModuleContext) -> Option<String> {
+        None
+    }
     /// The model a text stage uses (file name), for the dictation protocol.
     /// Asked after every run of the stage: must be cheap. Default: none.
     fn model(&self, _ctx: &ModuleContext) -> Option<String> {
@@ -266,6 +300,8 @@ pub struct Registry {
     dropped: AtomicU64,
     stages: Mutex<HashMap<&'static str, StageState>>,
     ctx: OnceLock<ModuleContext>,
+    /// One `sync` at a time (two settings changes in quick succession).
+    syncing: Mutex<()>,
 }
 
 impl Registry {
@@ -277,6 +313,7 @@ impl Registry {
             dropped: AtomicU64::new(0),
             stages: Mutex::new(HashMap::new()),
             ctx: OnceLock::new(),
+            syncing: Mutex::new(()),
         })
     }
 
@@ -308,8 +345,10 @@ impl Registry {
     }
 
     /// Bring modules in line with their `enabled` settings.
+    /// Call it without holding the settings write lock: `init` may write settings.
     pub fn sync(&self) {
         let Some(ctx) = self.ctx.get() else { return };
+        let _one = self.syncing.lock().unwrap_or_else(|e| e.into_inner());
         let settings = ctx.settings.get();
         for m in &self.modules {
             let want = settings.module_enabled(m.name(), m.default_enabled());
@@ -561,6 +600,8 @@ impl TextStages for Registry {
                 reason,
                 ms: (t.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
                 model: None,
+                output: None,
+                detail: None,
                 silent: m.silent_stage(),
             };
             let running = match self.stage_begin(m.name()) {
@@ -600,9 +641,17 @@ impl TextStages for Registry {
                 Ok(Err(e)) => {
                     if let Some(why) = e.strip_prefix(SKIPPED) {
                         trace("skipped", Some(why.into()))
-                    } else if let Some(why) = e.strip_prefix(REJECTED) {
+                    } else if let Some(rest) = e.strip_prefix(REJECTED) {
+                        // The discarded text goes into the protocol, never the log.
+                        let (why, output) = match rest.split_once('\n') {
+                            Some((why, out)) => (why, Some(out.to_string())),
+                            None => (rest, None),
+                        };
                         log::info!("module {}: result rejected ({why}), keeping text", m.name());
-                        trace("rejected", Some(why.into()))
+                        StageTrace {
+                            output,
+                            ..trace("rejected", Some(why.into()))
+                        }
                     } else {
                         log::warn!("module {}: {e}, keeping text", m.name());
                         trace("failed", Some(e))
@@ -619,6 +668,7 @@ impl TextStages for Registry {
             };
             if tr.outcome != "skipped" {
                 tr.model = m.model(ctx);
+                tr.detail = m.stage_detail(ctx);
             }
             traces.push(tr);
         }
@@ -1007,6 +1057,9 @@ mod tests {
         fn model(&self, _: &ModuleContext) -> Option<String> {
             Some("m.gguf".into())
         }
+        fn stage_detail(&self, _: &ModuleContext) -> Option<String> {
+            Some("Minimal (clean)".into())
+        }
         fn window(&self) -> Option<WindowSpec> {
             (self.0 == "a").then_some(WindowSpec {
                 title: "A",
@@ -1028,11 +1081,20 @@ mod tests {
         let t = outcome(Ok("other"), 0);
         assert_eq!((t.outcome, t.reason.as_deref()), ("changed", None));
         assert_eq!(t.model.as_deref(), Some("m.gguf"));
+        assert_eq!(t.detail.as_deref(), Some("Minimal (clean)"));
         assert_eq!(outcome(Ok("same"), 0).outcome, "unchanged");
         let t = outcome(Err(rejected("translated")), 0);
         assert_eq!(
             (t.outcome, t.reason.as_deref()),
             ("rejected", Some("translated"))
+        );
+        assert_eq!(t.output, None);
+        let t = outcome(Err(rejected_with("translated", "Hello\nthere")), 0);
+        assert_eq!(t.reason.as_deref(), Some("translated"));
+        assert_eq!(
+            t.output.as_deref(),
+            Some("Hello\nthere"),
+            "the discarded text, whole"
         );
         let t = outcome(Err(skipped("text too short")), 0);
         assert_eq!(
@@ -1064,6 +1126,74 @@ mod tests {
             (t.outcome, t.reason.as_deref()),
             ("skipped", Some("previous run still busy"))
         );
+    }
+
+    /// A module that writes its own settings in `init` (refinement migrates
+    /// an old custom prompt): fine while no one holds the write lock, which
+    /// `update_settings` now releases before `sync`. Concurrent syncs start
+    /// a module once.
+    #[test]
+    fn init_may_write_settings_and_syncs_do_not_overlap() {
+        struct Writes(Arc<AtomicUsize>);
+        impl Module for Writes {
+            fn name(&self) -> &'static str {
+                "writes"
+            }
+            fn default_enabled(&self) -> bool {
+                false
+            }
+            fn init(&self, ctx: &ModuleContext) -> Result<(), String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(50));
+                ctx.settings
+                    .update(&json!({"modules": {"writes": {"migrated": true}}}), |_| {
+                        Ok(())
+                    })
+                    .map(|_| ())
+            }
+        }
+        let inits = Arc::new(AtomicUsize::new(0));
+        let settings = Arc::new(SettingsStore::in_memory(Settings::default()));
+        let r = Registry::new(vec![Arc::new(Writes(inits.clone()))]);
+        r.start(ModuleContext {
+            app: None,
+            settings: settings.clone(),
+            bus: Arc::new(EventBus::default()),
+            data_dir: std::env::temp_dir(),
+        });
+        settings
+            .update(&json!({"modules": {"writes": {"enabled": true}}}), |_| {
+                Ok(())
+            })
+            .unwrap();
+        let (r1, r2) = (r.clone(), r.clone());
+        let a = std::thread::spawn(move || r1.sync());
+        let b = std::thread::spawn(move || r2.sync());
+        a.join().unwrap();
+        b.join().unwrap();
+        assert_eq!(inits.load(Ordering::SeqCst), 1);
+        assert_eq!(settings.get().modules["writes"]["migrated"], true);
+    }
+
+    #[test]
+    fn reserved_label_is_taken_out() {
+        let item = |l: &str, v: &str| TechItem {
+            label: l.into(),
+            value: v.into(),
+        };
+        let mut m = vec![
+            ModuleTech {
+                module: "updater",
+                items: vec![item(WHISPER_VERSION, "1.9.5")],
+            },
+            ModuleTech {
+                module: "refinement",
+                items: vec![item("Runtime", "llama.cpp build 1")],
+            },
+        ];
+        assert_eq!(take_item(&mut m, WHISPER_VERSION).as_deref(), Some("1.9.5"));
+        assert_eq!(m.len(), 1, "the updater had nothing else");
+        assert_eq!(take_item(&mut m, WHISPER_VERSION), None);
     }
 
     #[test]

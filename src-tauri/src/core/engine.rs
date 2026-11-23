@@ -6,6 +6,14 @@
 //!
 //! The lock is never held while the server starts or answers: `stop` always
 //! returns at once. A generation counter tells a start that it was cancelled.
+//!
+//! Self-healing (a graphics driver update resets the GPU under a running
+//! Vulkan server): a dictation request that fails (connection error, time
+//! out, HTTP error, broken answer) stops the server, starts it again and
+//! sends the same audio once more. A second failure stops the server and
+//! gives one clear message; the next key press starts fresh. A thread that
+//! blocks on the child's exit marks a server that ended by itself as
+//! stopped at once, without polling. Background requests never restart.
 
 use crate::core::audio::TARGET_RATE;
 use crate::core::events::{Event, EventBus};
@@ -22,7 +30,22 @@ use std::time::{Duration, Instant};
 /// Preferred port. The old app uses 8178; both run side by side.
 pub const PREFERRED_PORT: u16 = 8231;
 const START_TIMEOUT: Duration = Duration::from_secs(90);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Request time limit: this much plus the audio length, at most
+/// `REQUEST_MAX`. Measured: 11 s of audio take 0.13 s on an RTX 5070 Ti and
+/// a cold shader cache costs 2.8 s once, so a GPU 50 times slower still
+/// fits; a hung server is noticed after 15 s plus the audio length instead
+/// of the former fixed 120 s.
+const REQUEST_BASE: Duration = Duration::from_secs(15);
+const REQUEST_MAX: Duration = Duration::from_secs(120);
+
+/// Time limit for one request with `samples` of 16 kHz audio.
+pub fn request_timeout(samples: usize) -> Duration {
+    let audio = Duration::from_millis(samples as u64 * 1000 / TARGET_RATE as u64);
+    (REQUEST_BASE + audio).min(REQUEST_MAX)
+}
+
+/// The message after the restart did not help either.
+pub const RESTART_FAILED: &str = "The speech engine stopped working and could not be restarted. Try again; if it keeps failing, quit and restart Trispr Flow Lite.";
 
 /// Paths of this development machine, only with the `dev-paths` feature.
 /// The feature is in `default` for now (the engine pack is not published
@@ -194,12 +217,19 @@ struct Inner {
     background: bool,
     /// Bumped by every start and stop; a start that sees a newer one gives up.
     generation: u64,
+    /// The server ended by itself (or was found dead) since the last
+    /// dictation; that dictation counts the start as a restart.
+    crashed: bool,
 }
 
 /// Builds the server command; replaced in tests.
-type Launcher = fn(&EnginePaths, u16) -> Command;
+type Launcher = Arc<dyn Fn(&EnginePaths, u16) -> Command + Send + Sync>;
 /// True when `port` answers as our server; replaced in tests.
 type Probe = fn(u16) -> bool;
+/// One `/inference` request (port, wav, language, prompt, time limit); replaced in tests.
+type Requester = Arc<
+    dyn Fn(u16, &[u8], &str, Option<&str>, Duration) -> Result<Transcript, String> + Send + Sync,
+>;
 
 pub struct Engine {
     inner: Mutex<Inner>,
@@ -208,6 +238,7 @@ pub struct Engine {
     log_dir: PathBuf,
     launcher: Launcher,
     probe: Probe,
+    request: Requester,
 }
 
 fn whisper_command(paths: &EnginePaths, port: u16) -> Command {
@@ -221,10 +252,22 @@ fn whisper_command(paths: &EnginePaths, port: u16) -> Command {
 
 impl Engine {
     pub fn new(bus: Arc<EventBus>, log_dir: PathBuf) -> Arc<Self> {
-        Self::with(bus, log_dir, whisper_command, is_whisper_server)
+        Self::with(
+            bus,
+            log_dir,
+            Arc::new(whisper_command),
+            is_whisper_server,
+            Arc::new(request),
+        )
     }
 
-    fn with(bus: Arc<EventBus>, log_dir: PathBuf, launcher: Launcher, probe: Probe) -> Arc<Self> {
+    fn with(
+        bus: Arc<EventBus>,
+        log_dir: PathBuf,
+        launcher: Launcher,
+        probe: Probe,
+        request: Requester,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner {
                 phase: Phase::Stopped,
@@ -235,12 +278,14 @@ impl Engine {
                 busy: 0,
                 background: false,
                 generation: 0,
+                crashed: false,
             }),
             wake: Condvar::new(),
             bus,
             log_dir,
             launcher,
             probe,
+            request,
         })
     }
 
@@ -318,7 +363,12 @@ impl Engine {
                         g.last_used = Instant::now();
                         return Ok(g.port);
                     }
-                    log::info!("engine: restarting (exited or paths changed)");
+                    if alive {
+                        log::info!("engine: restarting (paths changed)");
+                    } else {
+                        log::warn!("engine: the server is gone, starting it again");
+                        g.crashed = true;
+                    }
                     Self::kill(&mut g);
                 }
                 Phase::Stopped => {}
@@ -343,6 +393,7 @@ impl Engine {
         log::info!("engine: started pid {} on port {port}", child.id());
         g.generation += 1;
         let generation = g.generation;
+        self.spawn_exit_watch(&child, generation);
         g.child = Some(child);
         g.paths = Some(paths);
         g.port = port;
@@ -418,7 +469,8 @@ impl Engine {
         // shader cache). Pay it here, while the user is still speaking. A stop
         // kills the child, so this request then fails fast.
         let silence = vec![0.0f32; TARGET_RATE as usize];
-        if let Err(e) = request(port, &encode_wav(&silence), "en", None) {
+        let limit = request_timeout(silence.len());
+        if let Err(e) = (self.request)(port, &encode_wav(&silence), "en", None, limit) {
             log::warn!("engine: warm-up request failed: {e}");
         }
         Ok(())
@@ -457,6 +509,36 @@ impl Engine {
         }
     }
 
+    /// Blocks on the child's exit (no polling). A server that ends by itself
+    /// while it counts as running is marked stopped at once, so the status
+    /// never shows a dead engine as running. Ends with the process.
+    fn spawn_exit_watch(self: &Arc<Self>, child: &Child, generation: u64) {
+        let Some(exit) = platform::process_exit(child) else {
+            log::warn!("engine: cannot watch the server process; a crash shows at the next use");
+            return;
+        };
+        let me = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("engine-exit".into())
+            .spawn(move || {
+                exit.wait();
+                let mut g = me.lock();
+                // A stop, a restart or a start that is still checking the child: not ours.
+                if g.generation != generation || g.phase != Phase::Running {
+                    return;
+                }
+                log::warn!("engine: the server ended by itself");
+                Self::kill(&mut g);
+                g.crashed = true;
+                drop(g);
+                me.wake.notify_all();
+                me.bus.publish(Event::Engine { running: false });
+            });
+        if let Err(e) = spawned {
+            log::warn!("engine: no exit watcher ({e})");
+        }
+    }
+
     fn kill(g: &mut Inner) {
         if let Some(mut child) = g.child.take() {
             let _ = child.kill();
@@ -464,6 +546,14 @@ impl Engine {
         }
         g.paths = None;
         g.phase = Phase::Stopped;
+    }
+
+    /// Self-test `--kill-engine`: end the server process hard, as a crash
+    /// or a driver reset would, without telling the engine.
+    pub fn kill_child_for_test(&self) {
+        if let Some(c) = self.lock().child.as_mut() {
+            let _ = c.kill();
+        }
     }
 
     /// Stops a running or starting server. Never waits for a start to finish.
@@ -488,13 +578,21 @@ impl Engine {
         samples: &[f32],
         prompt: Option<&str>,
     ) -> Result<Transcript, String> {
+        self.transcribe_with(settings, samples, prompt, &|| {})
+    }
+
+    /// Like `transcribe`, healing a broken server: `on_restart` is called
+    /// for each restart this dictation needed (at most one after a failed
+    /// request, plus one when the server had ended by itself before).
+    pub fn transcribe_with(
+        self: &Arc<Self>,
+        settings: &Settings,
+        samples: &[f32],
+        prompt: Option<&str>,
+        on_restart: &dyn Fn(),
+    ) -> Result<Transcript, String> {
         self.lock().busy += 1;
-        let result = self.ensure_running(settings).and_then(|port| {
-            let t = Instant::now();
-            let mut r = request(port, &encode_wav(samples), &settings.language, prompt)?;
-            r.ms = t.elapsed().as_millis() as u64;
-            Ok(r)
-        });
+        let result = self.heal_request(settings, samples, prompt, on_restart);
         let mut g = self.lock();
         g.busy -= 1;
         g.last_used = Instant::now();
@@ -502,10 +600,48 @@ impl Engine {
         result.map(|t| Transcript { model, ..t })
     }
 
+    /// One request; on failure one restart and the same audio again. A start
+    /// that fails (setup missing, engine refuses to start) is not retried.
+    fn heal_request(
+        self: &Arc<Self>,
+        settings: &Settings,
+        samples: &[f32],
+        prompt: Option<&str>,
+        on_restart: &dyn Fn(),
+    ) -> Result<Transcript, String> {
+        let wav = encode_wav(samples);
+        let limit = request_timeout(samples.len());
+        let send = |port: u16| {
+            let t = Instant::now();
+            let mut r = (self.request)(port, &wav, &settings.language, prompt, limit)?;
+            r.ms = t.elapsed().as_millis() as u64;
+            Ok::<_, String>(r)
+        };
+        let port = self.ensure_running(settings)?;
+        if std::mem::take(&mut self.lock().crashed) {
+            on_restart();
+        }
+        let first = match send(port) {
+            Ok(t) => return Ok(t),
+            Err(e) => e,
+        };
+        log::warn!("engine: request failed ({first}); restarting the engine once");
+        on_restart();
+        self.stop();
+        let second = self.ensure_running(settings).and_then(send);
+        if let Err(e) = &second {
+            log::warn!("engine: failed again after the restart ({e})");
+            self.stop();
+        }
+        self.lock().crashed = false;
+        second.map_err(|e| format!("{RESTART_FAILED} ({e})"))
+    }
+
     /// For modules (live transcript). Never starts the engine, never queues:
     /// `Err("busy")` while a dictation request waits or runs, or while another
     /// background request is in flight. A dictation that arrives during a
-    /// background request waits for at most that one request.
+    /// background request waits for at most that one request. A failure is
+    /// returned as it is: it never restarts the engine.
     #[allow(dead_code)] // module API, used from wave 3 on
     pub fn transcribe_background(
         &self,
@@ -524,7 +660,14 @@ impl Engine {
             g.background = true;
             g.port
         };
-        let result = request(port, &encode_wav(samples), &settings.language, prompt);
+        let limit = request_timeout(samples.len());
+        let result = (self.request)(
+            port,
+            &encode_wav(samples),
+            &settings.language,
+            prompt,
+            limit,
+        );
         let mut g = self.lock();
         g.background = false;
         g.last_used = Instant::now();
@@ -643,11 +786,12 @@ fn request(
     wav: &[u8],
     language: &str,
     prompt: Option<&str>,
+    limit: Duration,
 ) -> Result<Transcript, String> {
     let boundary = "----tfl7d3c1b9a";
     let body = inference_body(wav, language, prompt, boundary);
     let response = ureq::AgentBuilder::new()
-        .timeout(REQUEST_TIMEOUT)
+        .timeout(limit)
         .build()
         .post(&format!("http://127.0.0.1:{port}/inference"))
         .set(
@@ -706,7 +850,13 @@ mod tests {
             model_path: Some(dir.join("model.bin").display().to_string()),
             ..Settings::default()
         };
-        let e = Engine::with(Arc::new(EventBus::default()), dir.clone(), hanging, never);
+        let e = Engine::with(
+            Arc::new(EventBus::default()),
+            dir.clone(),
+            Arc::new(hanging),
+            never,
+            Arc::new(request),
+        );
         let (e1, s1) = (e.clone(), s.clone());
         let starter = std::thread::spawn(move || e1.ensure_running(&s1));
         std::thread::sleep(Duration::from_millis(300));
@@ -940,5 +1090,269 @@ mod tests {
         assert_eq!(p.exe, dir.join("whisper-server.exe"));
         assert_eq!(p.model, dir.join("m.bin"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ------------------------------------------------ self-healing (R2)
+
+    /// What the fake server answers, call by call (warm-up requests excluded).
+    enum Answer {
+        Text(&'static str),
+        Fail(&'static str),
+    }
+
+    fn text(t: &str) -> Transcript {
+        Transcript {
+            text: t.into(),
+            language: None,
+            ms: 0,
+            model: None,
+        }
+    }
+
+    /// An engine whose child is `ping` (alive about `child_s` seconds), whose
+    /// port always counts as ready, and whose requests follow `plan`
+    /// (afterwards "ok"). Warm-up requests always succeed.
+    struct Rig {
+        engine: Arc<Engine>,
+        settings: Settings,
+        launches: Arc<AtomicUsize>,
+        limits: Arc<Mutex<Vec<Duration>>>,
+        dir: PathBuf,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            self.engine.stop();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Rig {
+        /// A dictation request; returns the result and the restarts reported.
+        fn dictate(&self) -> (Result<Transcript, String>, usize) {
+            let n = AtomicUsize::new(0);
+            let r = self
+                .engine
+                .transcribe_with(&self.settings, &[0.1; 16_000], None, &|| {
+                    n.fetch_add(1, Ordering::SeqCst);
+                });
+            (r, n.into_inner())
+        }
+
+        fn launches(&self) -> usize {
+            self.launches.load(Ordering::SeqCst)
+        }
+    }
+
+    /// 1 s of silence as WAV: the warm-up request.
+    fn is_warm_up(wav: &[u8]) -> bool {
+        wav.len() == 44 + 2 * TARGET_RATE as usize && wav[44..].iter().all(|b| *b == 0)
+    }
+
+    fn rig(name: &str, child_s: u32, plan: Vec<Answer>) -> Option<Rig> {
+        if std::env::var_os("TFL_ENGINE_DIR").is_some() || std::env::var_os("TFL_MODEL").is_some() {
+            return None;
+        }
+        let dir = std::env::temp_dir().join(format!("tfl-heal-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("whisper-server.exe"), b"").unwrap();
+        std::fs::write(dir.join("m.bin"), b"").unwrap();
+        let settings = Settings {
+            engine_dir: Some(dir.display().to_string()),
+            model_path: Some(dir.join("m.bin").display().to_string()),
+            ..Settings::default()
+        };
+        let launches = Arc::new(AtomicUsize::new(0));
+        let l2 = launches.clone();
+        let launcher: Launcher = Arc::new(move |_, _| {
+            l2.fetch_add(1, Ordering::SeqCst);
+            let mut c = Command::new("ping");
+            c.args(["-n", &(child_s + 1).to_string(), "127.0.0.1"]);
+            c
+        });
+        let plan = Mutex::new(std::collections::VecDeque::from(plan));
+        let limits = Arc::new(Mutex::new(Vec::new()));
+        let l3 = limits.clone();
+        let requester: Requester = Arc::new(move |_, wav, _, _, limit| {
+            if is_warm_up(wav) {
+                return Ok(text(""));
+            }
+            l3.lock().unwrap().push(limit);
+            let next = plan.lock().unwrap().pop_front();
+            match next.unwrap_or(Answer::Text("ok")) {
+                Answer::Fail(e) => Err(e.to_string()),
+                Answer::Text(t) => Ok(text(t)),
+            }
+        });
+        let engine = Engine::with(
+            Arc::new(EventBus::default()),
+            dir.clone(),
+            launcher,
+            |_| true,
+            requester,
+        );
+        Some(Rig {
+            engine,
+            settings,
+            launches,
+            limits,
+            dir,
+        })
+    }
+
+    #[test]
+    fn time_limit_follows_the_audio_length() {
+        assert_eq!(request_timeout(0), Duration::from_secs(15));
+        assert_eq!(request_timeout(16_000 * 10), Duration::from_secs(25));
+        assert_eq!(request_timeout(16_000 * 300), REQUEST_MAX, "capped");
+    }
+
+    /// (b)/(d): a server that accepts and never answers is given up after
+    /// the time limit, not after the former fixed 120 s.
+    #[test]
+    fn a_silent_server_times_out() {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hold = std::thread::spawn(move || {
+            let held: Vec<_> = l.incoming().take(1).flatten().collect();
+            std::thread::sleep(Duration::from_secs(3));
+            drop(held);
+        });
+        let t = Instant::now();
+        let r = request(
+            port,
+            &encode_wav(&[0.0; 16]),
+            "en",
+            None,
+            Duration::from_millis(400),
+        );
+        assert!(r.is_err());
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        hold.join().unwrap();
+    }
+
+    /// (c): HTTP error after a driver reset. The engine restarts once and
+    /// the same audio is transcribed: the dictation is not lost.
+    #[test]
+    fn a_failed_request_restarts_once_and_keeps_the_dictation() {
+        let Some(r) = rig(
+            "http",
+            30,
+            vec![
+                Answer::Fail("engine HTTP 500: ErrorDeviceLost"),
+                Answer::Text("hallo"),
+            ],
+        ) else {
+            return;
+        };
+        let (res, restarts) = r.dictate();
+        assert_eq!(res.unwrap().text, "hallo");
+        assert_eq!((restarts, r.launches()), (1, 2));
+        assert!(r.engine.is_running());
+        // The time limit came from the audio length: 1 s of audio.
+        assert!(r
+            .limits
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|l| *l == Duration::from_secs(16)));
+    }
+
+    /// (b) as the engine sees it: the request ran into its time limit.
+    #[test]
+    fn a_hanging_request_restarts_too() {
+        let Some(r) = rig(
+            "hang",
+            30,
+            vec![Answer::Fail(
+                "engine request failed: timed out reading response",
+            )],
+        ) else {
+            return;
+        };
+        let (res, restarts) = r.dictate();
+        assert_eq!(res.unwrap().text, "ok");
+        assert_eq!((restarts, r.launches()), (1, 2));
+    }
+
+    /// The restart did not help: one clear message, the engine is stopped,
+    /// and the next dictation starts fresh without a restart.
+    #[test]
+    fn a_second_failure_gives_a_message_and_the_next_take_starts_fresh() {
+        let Some(r) = rig(
+            "twice",
+            30,
+            vec![
+                Answer::Fail("engine HTTP 500"),
+                Answer::Fail("engine HTTP 500"),
+            ],
+        ) else {
+            return;
+        };
+        let (res, restarts) = r.dictate();
+        let e = res.unwrap_err();
+        assert!(e.starts_with(RESTART_FAILED), "{e}");
+        assert_eq!(
+            (restarts, r.launches()),
+            (1, 2),
+            "at most one restart per dictation"
+        );
+        assert!(!r.engine.is_running(), "stopped after the second failure");
+        let (res, restarts) = r.dictate();
+        assert_eq!(res.unwrap().text, "ok");
+        assert_eq!((restarts, r.launches()), (0, 3));
+    }
+
+    /// Live preview requests fail quietly and never restart the engine.
+    #[test]
+    fn a_background_failure_never_restarts() {
+        let Some(r) = rig("background", 30, vec![Answer::Fail("engine HTTP 500")]) else {
+            return;
+        };
+        r.engine.ensure_running(&r.settings).unwrap();
+        let res = r
+            .engine
+            .transcribe_background(&r.settings, &[0.1; 16_000], None);
+        assert_eq!(res.unwrap_err(), "engine HTTP 500");
+        assert_eq!(r.launches(), 1);
+        assert!(r.engine.is_running());
+        let (res, restarts) = r.dictate();
+        assert_eq!(
+            (res.unwrap().text.as_str(), restarts, r.launches()),
+            ("ok", 0, 1)
+        );
+    }
+
+    /// (a): the server ends by itself while nothing runs. Without any call
+    /// it is reported as stopped (no polling: a thread waits on the exit),
+    /// and the next dictation starts it again and counts the restart.
+    #[test]
+    fn a_dead_server_is_reported_stopped_and_restarted_on_the_next_take() {
+        let Some(r) = rig("dead", 1, vec![]) else {
+            return;
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        r.engine.bus.subscribe(move |e| {
+            if let Event::Engine { running } = e {
+                s2.lock().unwrap().push(*running);
+            }
+        });
+        r.engine.ensure_running(&r.settings).unwrap();
+        assert!(r.engine.is_running());
+        let until = Instant::now() + Duration::from_secs(6);
+        while r.engine.is_running() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            !r.engine.is_running(),
+            "a dead server must not count as running"
+        );
+        assert_eq!(*seen.lock().unwrap(), vec![true, false]);
+        let (res, restarts) = r.dictate();
+        assert_eq!(
+            (res.unwrap().text.as_str(), restarts, r.launches()),
+            ("ok", 1, 2)
+        );
     }
 }

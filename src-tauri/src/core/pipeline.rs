@@ -68,6 +68,8 @@ pub enum Input {
     CaptureFailed(String),
     Captured(Captured),
     Transcribed(Result<Transcript, String>),
+    /// The engine was restarted for this dictation (it failed or had ended).
+    EngineRestarted,
     /// The text after all stages, and what each stage did.
     Refined(String, Vec<StageTrace>),
     /// `Ok(target)`: the window the text went to, if known.
@@ -112,6 +114,7 @@ impl Input {
             Input::CaptureFailed(_) => "CaptureFailed",
             Input::Captured(_) => "Captured",
             Input::Transcribed(_) => "Transcribed",
+            Input::EngineRestarted => "EngineRestarted",
             Input::Refined(..) => "Refined",
             Input::Pasted(_) => "Pasted",
         }
@@ -270,6 +273,7 @@ impl Machine {
                 self.voiced_ms = c.voiced_ms;
                 out.push(Action::Transcribe(c.samples));
             }
+            (S::Transcribing, Input::EngineRestarted) => self.take.engine_restarts += 1,
             (S::Transcribing, Input::Transcribed(Err(msg))) => {
                 self.fail("transcription", msg, &mut out)
             }
@@ -560,7 +564,10 @@ fn execute(
             let (engine, tx2, settings) = (d.engine.clone(), tx.clone(), d.settings.get());
             let prompt = d.stages.engine_prompt();
             let f = move || {
-                let r = engine.transcribe(&settings, &samples, prompt.as_deref());
+                let restarted = || {
+                    let _ = tx2.send(Input::EngineRestarted);
+                };
+                let r = engine.transcribe_with(&settings, &samples, prompt.as_deref(), &restarted);
                 let _ = tx2.send(Input::Transcribed(r));
             };
             worker(
@@ -1051,6 +1058,8 @@ mod tests {
             reason: reason.map(str::to_string),
             ms,
             model: (module == "refinement").then(|| "Qwen.gguf".into()),
+            output: None,
+            detail: None,
             silent: module == "vocab",
         }
     }
@@ -1175,6 +1184,30 @@ mod tests {
             (d.outcome, d.reason.as_deref()),
             ("dropped", Some("too_short"))
         );
+    }
+
+    #[test]
+    fn protocol_counts_engine_restarts() {
+        let mut m = Machine::default();
+        m.on(Input::PttDown { at_ms: 0 }, false);
+        m.on(Input::PttUp { at_ms: 2000 }, false);
+        m.on(Input::Captured(loud(16)), false);
+        m.on(Input::EngineRestarted, false);
+        let mut a = m.on(Input::Transcribed(Ok(tr(JFK))), false);
+        a.extend(m.on(Input::Pasted(Ok(None)), false));
+        let d = done(&a);
+        assert_eq!((d.outcome, d.engine_restarts), ("pasted", 1));
+        assert_eq!(d.stats.engine_restarts, 1);
+        // A restart that did not help: failed, still counted.
+        m.on(Input::PttDown { at_ms: 3000 }, false);
+        m.on(Input::PttUp { at_ms: 5000 }, false);
+        m.on(Input::Captured(loud(16)), false);
+        m.on(Input::EngineRestarted, false);
+        let d = done(&m.on(Input::Transcribed(Err("engine gone".into())), false));
+        assert_eq!((d.outcome, d.engine_restarts), ("failed", 1));
+        assert_eq!(d.stats.engine_restarts, 2);
+        // Outside a transcription it means nothing.
+        assert!(m.on(Input::EngineRestarted, false).is_empty());
     }
 
     #[test]

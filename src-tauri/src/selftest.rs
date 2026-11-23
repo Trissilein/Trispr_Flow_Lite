@@ -55,13 +55,15 @@ pub fn read_wav(path: &str) -> Result<(Vec<f32>, u32, u16), String> {
     Ok((mono, spec.sample_rate, spec.channels))
 }
 
-pub fn run(path: Option<&str>, live: bool) -> i32 {
+/// `kill_engine` (`--kill-engine`): end the engine process hard after its
+/// warm-up, before the transcription; the text must still come (one restart).
+pub fn run(path: Option<&str>, live: bool, kill_engine: bool) -> i32 {
     platform::attach_parent_console();
     let out = match path {
         Some(p) if live => live_chain(p).unwrap_or_else(|e| json!({ "ok": false, "error": e })),
-        Some(p) => chain(p).unwrap_or_else(|e| json!({ "ok": false, "error": e })),
+        Some(p) => chain(p, kill_engine).unwrap_or_else(|e| json!({ "ok": false, "error": e })),
         None => {
-            json!({ "ok": false, "error": "usage: trispr-flow-lite --selftest <file.wav> [--live]" })
+            json!({ "ok": false, "error": "usage: trispr-flow-lite --selftest <file.wav> [--live | --kill-engine]" })
         }
     };
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
@@ -83,7 +85,7 @@ fn start_modules(
     registry
 }
 
-fn chain(path: &str) -> Result<Value, String> {
+fn chain(path: &str, kill_engine: bool) -> Result<Value, String> {
     let total = Instant::now();
     let dir = data_dir();
     logging::init(&dir.join("logs"), false);
@@ -107,9 +109,17 @@ fn chain(path: &str) -> Result<Value, String> {
     let engine_start_ms = ms(t);
     let port = started?;
 
+    if kill_engine {
+        engine.kill_child_for_test();
+    }
+    let restarts = std::sync::atomic::AtomicU32::new(0);
+    let count = || {
+        restarts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    };
     let t = Instant::now();
     let prompt = registry.engine_prompt();
-    let first = engine.transcribe(&s, &captured.samples, prompt.as_deref());
+    let first = engine.transcribe_with(&s, &captured.samples, prompt.as_deref(), &count);
+    let restarts = restarts.into_inner();
     let transcribe_ms = ms(t);
     let t = Instant::now();
     let second = engine.transcribe(&s, &captured.samples, prompt.as_deref());
@@ -141,6 +151,9 @@ fn chain(path: &str) -> Result<Value, String> {
         for action in machine.on(input, kind) {
             match action {
                 Action::Transcribe(_) => {
+                    for _ in 0..restarts {
+                        inputs.push_back(Input::EngineRestarted);
+                    }
                     inputs.push_back(Input::Transcribed(Ok(transcript.clone())))
                 }
                 Action::Refine(text) => {
@@ -189,6 +202,7 @@ fn chain(path: &str) -> Result<Value, String> {
             "stages": stages_ms,
             "total": ms(total),
         },
+        "engine_killed": kill_engine,
         "engine": { "exe": paths.exe, "model": paths.model, "port": port, "info": engine.info(&s) },
         "modules": modules,
         "tech": registry_tech,

@@ -356,6 +356,8 @@ mod tests {
             reason: reason.map(Into::into),
             ms: 412.4,
             model: Some("qwen.gguf".into()),
+            output: None,
+            detail: None,
             silent: false,
         }
     }

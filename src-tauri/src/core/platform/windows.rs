@@ -74,6 +74,46 @@ pub fn assign_to_job(child: &Child) {
     }
 }
 
+/// An own handle to a child process, to wait for its end on another thread
+/// while the `Child` stays where it is (closing the original handle under a
+/// waiting thread would be undefined).
+pub struct ProcessExit(usize);
+
+/// `None` when Windows refuses the duplicate.
+pub fn process_exit(child: &Child) -> Option<ProcessExit> {
+    use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut out: HANDLE = std::ptr::null_mut();
+    // SAFETY: duplicates a live process handle into this process.
+    let ok = unsafe {
+        let me = GetCurrentProcess();
+        DuplicateHandle(
+            me,
+            child.as_raw_handle() as HANDLE,
+            me,
+            &mut out,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    (ok != 0 && !out.is_null()).then_some(ProcessExit(out as usize))
+}
+
+impl ProcessExit {
+    /// Blocks until the process has ended. No timeout, no polling.
+    pub fn wait(&self) {
+        use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+        unsafe { WaitForSingleObject(self.0 as HANDLE, INFINITE) };
+    }
+}
+
+impl Drop for ProcessExit {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0 as HANDLE) };
+    }
+}
+
 // ------------------------------------------------------------------- clipboard
 
 const SNAPSHOT_LIMIT: usize = 64 * 1024 * 1024;

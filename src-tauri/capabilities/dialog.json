@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "dialog",
-  "description": "Folder and file pickers in the settings window. Only the open dialog; no save, no message boxes.",
-  "windows": ["settings"],
+  "description": "Folder and file pickers in the settings window and the history window (export target). Only the open dialog; no save, no message boxes.",
+  "windows": ["settings", "module-history"],
   "permissions": [
     "dialog:allow-open"
   ]

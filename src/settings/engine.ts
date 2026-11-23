@@ -83,9 +83,8 @@ export function engineGroup(): Engine {
 
   function paint(r: EngineReport): void {
     const w = r.whisper;
-    // The core cannot read the version; the updater module knows it from its components.
-    const updater = r.modules.find((m) => m.module === "updater")?.items.find((i) => i.label === "whisper.cpp");
-    const version = w.version !== "unknown" ? w.version : (updater?.value ?? "unknown");
+    // The core fills in the version a module reports under the label "whisper.cpp".
+    const version = w.version;
     const backend = BACKEND[w.backend];
     // "unknown (tested with 1.9.5)": a folder of the user's own; say so in the hint, keep the value short.
     const unknown = version.startsWith("unknown");
@@ -103,7 +102,7 @@ export function engineGroup(): Engine {
       model.el,
       ...r.modules.flatMap((m) => {
         const title = frontendModules.find((f) => f.name === m.module)?.title ?? titleCase(m.module);
-        return m.items.filter((i) => !(m.module === "updater" && i.label === "whisper.cpp")).map((i) => {
+        return m.items.map((i) => {
           const f = fact(`${title} ${i.label.toLowerCase()}`, "");
           f.set(i.value);
           return f.el;

@@ -537,6 +537,11 @@ async fn update_settings(
     if core.engine.paths(&before) != core.engine.paths(&after) {
         core.engine.stop();
     }
+    // The write lock only serialises writers of the file. A module may write
+    // its own settings in `init` (`SettingsStore::update` takes the same
+    // lock), so it is released before the modules are switched;
+    // `Registry::sync` serialises itself.
+    drop(_serial);
     core.registry.sync();
     core.bus.publish(Event::SettingsChanged);
     Ok(after)
@@ -570,10 +575,13 @@ async fn system_stats() -> platform::SystemStats {
 /// Speech engine and module technology (versions, backend, models).
 #[tauri::command]
 async fn engine_info(core: State<'_, Arc<Core>>) -> Result<EngineReport, String> {
-    Ok(EngineReport {
-        whisper: core.engine.info(&core.settings.get()),
-        modules: core.registry.tech_info(),
-    })
+    let mut whisper = core.engine.info(&core.settings.get());
+    let mut modules = core.registry.tech_info();
+    // A module that knows the version answers with the reserved label.
+    if let Some(v) = modules::take_item(&mut modules, modules::WHISPER_VERSION) {
+        whisper.version = v;
+    }
+    Ok(EngineReport { whisper, modules })
 }
 
 /// Show an existing folder in Explorer; files are never opened or run.

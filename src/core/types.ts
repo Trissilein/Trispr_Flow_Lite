@@ -76,6 +76,8 @@ export interface DictationStats {
   dropped: number;
   cancelled: number;
   failed: number;
+  /** Engine restarts since app start (self-healing after a failed request). */
+  engine_restarts: number;
   avg_transcribe_ms: number | null;
   avg_refine_ms: number | null;
   window: number;
@@ -92,6 +94,10 @@ export interface StageTrace {
   ms: number;
   /** The stage's model file, when it ran. */
   model?: string;
+  /** What it ran with, e.g. the refinement preset "Summary (rewrite)". */
+  detail?: string;
+  /** Only for rejected: the proposal the stage discarded. */
+  output?: string;
 }
 
 /** Protocol of one take (`dictation_done`), whatever its end. */
@@ -113,6 +119,8 @@ export interface Dictation {
   /** All text stages that ran, when one that is not silent ran. */
   refine_ms: number | null;
   whisper_model: string | null;
+  /** Engine restarts this take needed (failed request, or the engine had ended); 0 normally. */
+  engine_restarts: number;
   outcome: "pasted" | "cancelled" | "dropped" | "failed";
   /** dropped: too_short, silence, hallucination, empty; failed: "<stage>: <message>". */
   reason: string | null;

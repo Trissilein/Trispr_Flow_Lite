@@ -21,6 +21,13 @@ pub struct StageTrace {
     /// The module's model (its `info()` entry "Model"), when the stage ran.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// What the stage ran with, e.g. the refinement preset "Summary (rewrite)".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// For `rejected`: the text the stage proposed and discarded. Protocol
+    /// only, never logged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
     /// A quick stage (`Module::silent_stage`); its time is not refinement time.
     #[serde(skip)]
     pub silent: bool,
@@ -51,6 +58,8 @@ pub struct Dictation {
     pub refine_ms: Option<u64>,
     /// Whisper model file name.
     pub whisper_model: Option<String>,
+    /// Engine restarts this take needed (failed request, or the engine had ended).
+    pub engine_restarts: u32,
     /// `pasted`, `cancelled`, `dropped` or `failed`.
     pub outcome: &'static str,
     /// For `dropped` (`too_short`, `silence`, ...) and `failed` (`<stage>: <message>`).
@@ -67,6 +76,8 @@ pub struct Stats {
     pub dropped: u64,
     pub cancelled: u64,
     pub failed: u64,
+    /// Engine restarts since app start (self-healing, see `engine.rs`).
+    pub engine_restarts: u64,
     /// Mean over the last `window` transcriptions.
     pub avg_transcribe_ms: Option<u64>,
     /// Mean over the last `window` dictations with refinement.
@@ -102,6 +113,7 @@ impl RunningStats {
             "dropped" => s.dropped += 1,
             _ => s.failed += 1,
         }
+        s.engine_restarts += u64::from(d.engine_restarts);
         if let Some(ms) = d.transcribe_ms {
             s.avg_transcribe_ms = push(&mut self.transcribe, ms);
         }
