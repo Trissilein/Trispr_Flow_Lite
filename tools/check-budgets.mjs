@@ -46,7 +46,10 @@ for (const f of rustFiles) {
 function rustCount(f) {
   if (testOnly.has(f)) return { code: 0, dense: 0, test: lines(f).length };
   const l = lines(f);
-  const cut = l.findIndex((x) => /^#\[cfg\(test\)\]/.test(x));
+  // Only an inline test module (`#[cfg(test)]` + `mod x {`) starts the test
+  // part; a single `#[cfg(test)]` item above production code used to cut the
+  // rest of the file off the count (platform/windows.rs, updater/fetch.rs).
+  const cut = l.findIndex((x, i) => /^#\[cfg\(test\)\]/.test(x) && /^(pub\s+)?mod\s+\w+\s*\{/.test(l[i + 1] ?? ""));
   const code = cut < 0 ? l.length : cut;
   const dense = l.slice(0, code).filter((x) => x.trim() && !x.trim().startsWith("//")).length;
   return { code, dense, test: l.length - code };
@@ -62,6 +65,8 @@ const rust = new Map();
 for (const f of rustFiles) {
   const a = area(relative(join(root, "src-tauri", "src"), f));
   const c = rustCount(f);
+  // `npm run budget -- --files`: production lines per Rust file.
+  if (process.argv.includes("--files")) console.log(`${String(c.code).padStart(6)}  ${relative(root, f)}`);
   const cur = rust.get(a) ?? { code: 0, dense: 0, test: 0 };
   rust.set(a, { code: cur.code + c.code, dense: cur.dense + c.dense, test: cur.test + c.test });
 }
