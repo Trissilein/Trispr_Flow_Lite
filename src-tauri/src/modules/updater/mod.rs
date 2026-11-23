@@ -3,28 +3,22 @@
 //! Default ON: without it a fresh machine has no way to the engine. Off,
 //! or removed from the build, the manual paths in settings still work.
 //!
-//! When it works (no timer at idle):
-//! - App start: one check (manifest, GPU, installed versions).
-//! - Later checks only when the last one is a day old, decided on an event
-//!   that happens anyway (a dictation ending, the engine stopping, a
-//!   settings change). A PC that dictates daily is checked daily; one that
-//!   sits idle does nothing.
-//! - Switching a module on that needs components (refinement) installs them.
-//! - The first install of the speech engine and model waits for the user's
-//!   click on "Download" (setup card), because it is 1.6 GB.
-//!
-//! Downloaded versions are switched in only while the pipeline is idle and
-//! the engine is stopped: on the engine's own stop event, or at once when
-//! the user asked (then the idle engine is stopped first).
+//! No timer at idle: one check at app start; later checks only when the last
+//! one is a day old, decided on an event that happens anyway (a dictation
+//! ending, the engine stopping, a settings change). Switching on a module that
+//! needs components (refinement) installs them. The first install of the speech
+//! engine and model waits for the click on "Download" (setup card, 1.6 GB).
+//! Downloaded versions are switched in only while the pipeline is idle and the
+//! engine is stopped: on the engine's stop event, or at once when the user asked
+//! (then the idle engine is stopped first).
 //!
 //! `module_call` methods: `status`, `check`, `install`, `cancel`,
 //! `opt_in {id, on}`, `rollback {id}`.
 //!
-//! Developer hooks, read only in builds with the `dev-paths` feature (the
-//! installer build has none of them): `TFL_MANIFEST` (path or URL of a dev
-//! manifest that may use `file://` and http to 127.0.0.1),
-//! `TFL_UPDATER_AUTO=1` (start installs what setup needs, as if the user
-//! clicked Download). A release build follows only the manifest inside the
+//! Developer hooks (only with the `dev-paths` feature, never in the installer
+//! build): `TFL_MANIFEST` (path or URL of a dev manifest, may use `file://` and
+//! http to 127.0.0.1), `TFL_UPDATER_AUTO=1` (installs what setup needs, as if
+//! Download was clicked). A release build follows only the manifest inside the
 //! exe, or a remote one over HTTPS with a valid minisign signature.
 
 mod fetch;

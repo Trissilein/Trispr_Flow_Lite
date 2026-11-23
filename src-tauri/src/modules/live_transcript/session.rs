@@ -3,15 +3,14 @@
 //! (`now_ms`), so every timing rule is tested without sleeping.
 //!
 //! Window: the whole take until `WINDOW_S`, then the last `WINDOW_S` seconds.
-//! Whisper's encoder always works on a 30 s frame, so a request costs about
-//! the same for 3 s and 20 s of audio (measured, see the module docs); a
-//! window beyond 30 s would double it, so 20 s leaves room.
+//! Whisper's encoder always works on a 30 s frame, so a request costs about the
+//! same for 3 s and 20 s of audio; a window beyond 30 s would double it.
 //!
-//! Pace: the engine is never busy more than about one sixth of the time. The
-//! wait after a request is `INTERVAL_FACTOR` times its (smoothed) duration,
-//! never under `MIN_INTERVAL_MS`, never over `MAX_INTERVAL_MS`. A request that
-//! is slower than the limit ends the preview for good (`gave_up`), because the
-//! dictation that follows would have to wait for a request in flight.
+//! Pace: the engine is busy at most about one sixth of the time. The wait after
+//! a request is `INTERVAL_FACTOR` times its (smoothed) duration, between
+//! `MIN_INTERVAL_MS` and `MAX_INTERVAL_MS`. A request slower than the limit
+//! ends the preview for good (`gave_up`): the dictation that follows would have
+//! to wait for it.
 
 use super::window::Preview;
 use crate::core::cleanup::{self, AudioInfo, SILENCE_RMS};

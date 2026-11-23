@@ -2,16 +2,14 @@
 //!
 //! A language model asked to clean text sometimes translates, rewrites or
 //! answers instead (M10: Qwen translated English sentences of mixed texts).
-//! The rule of the old app's refinement health and paste arbiter: when in
-//! doubt, the raw text wins. So a result is discarded when it is clearly
-//! shorter or longer than the input, brings in words that were not spoken, or
-//! shifts the share of English function words. Very short texts are not sent
-//! to the model at all.
+//! The rule of the old app: when in doubt, the raw text wins. A result is
+//! discarded when it is clearly shorter or longer than the input, brings in
+//! words that were not spoken, or shifts the share of English function words.
+//! Very short texts are not sent to the model at all.
 //!
-//! Those counts miss a change that keeps the word count and the vocabulary:
-//! "lösche nicht die Datenbank" to "lösche die Datenbank". So `meaning` also
-//! checks, word for word, that what carries the sense is still there
-//! (negations, numbers, names and nouns), unless the speaker took it back.
+//! Those counts miss "lösche nicht die Datenbank" to "lösche die Datenbank", so
+//! `meaning` also checks word for word that what carries the sense (negations,
+//! numbers, names, nouns) is still there, unless the speaker took it back.
 
 use super::presets::Kind;
 use std::collections::{HashMap, HashSet};

@@ -9,14 +9,12 @@
 //! <data>\components\<id>\<version>\.tfl-active   last activated here
 //! ```
 //!
-//! A `state.json` that cannot be read goes to `state.json.bad`; the state
-//! is then rebuilt from the markers, and nothing is deleted in that run.
-//!
-//! A version becomes active only after its self-test passed. Activation
-//! writes the settings it provides, then `state.json` (tmp + rename) as the
-//! commit; until that it stays pending.
-//! A failed self-test deletes the new folder and leaves the active one: that
-//! is the rollback. One previous version is kept for `rollback`.
+//! A `state.json` that cannot be read goes to `state.json.bad`; the state is
+//! rebuilt from the markers and nothing is deleted in that run. A version
+//! becomes active only after its self-test passed: activation writes the
+//! settings it provides, then `state.json` (tmp + rename) as the commit; until
+//! then it stays pending. A failed self-test deletes the new folder and leaves
+//! the active one: that is the rollback. One previous version is kept.
 
 use super::fetch;
 use super::manifest::{Component, SelfTest};
