@@ -105,3 +105,14 @@ Wave R1 (2026-11-23):
 - The shared tree did not compile for a while because one agent's work in progress was uncommitted. Prove in a `git worktree` on HEAD when that happens, and keep your own work in progress short.
 - `python3` in the Bash tool hangs (Store stub). Use Node for scripts.
 - No agent could open a real window in R1: the owner's instance was running. Everything visual was checked in a browser against a mocked Tauri. The first real-window run is still owed.
+
+Wave R4a and overlay fix (2026-11-23):
+
+- Windows "Animation effects" is off on the owner's PC. Chromium then reports `prefers-reduced-motion` and `base.css` switches off every CSS transition and animation. Anything that shows data and must move (meter, pulse) is driven by `requestAnimationFrame`, only while it moves. Check your work with reduced motion on.
+- Isolated test instance (really separate, `--quit` included): build with `TAURI_CONFIG={"identifier":"com.trispr.flow.lite.<yourtag>"}` and your own `CARGO_TARGET_DIR`; run with `TFL_DATA_DIR`, `WEBVIEW2_USER_DATA_FOLDER`, a CDP port of your own, other hotkeys in its settings.json, window on DISPLAY2. End it by PID after checking the process name. Scripts to copy: scratchpad `r4-overlay\` (`start.ps1`, `drive.mjs`, `cap.ps1`).
+- Never `inject state_changed recording` in a test: the app then registers a global Esc hotkey and steals Esc from the owner's game. Emit `overlay:view` from the page instead.
+- Level events come 40 times a second while recording; the level is the loudest buffer since the last read.
+- Core helpers to use instead of own copies: `Lock::locked()`, `core::spawn`, `core::unix_ms`, `core::child::{free_port, spawn_logged, log_tail}`, `SettingsStore::edit_module`, `paths::old_app_settings`, `engine::post_inference`, `platform::gpu_adapters`.
+- Frontend: one `.btn`, `.tag`, card and `fold()` from `src/ui/dom.ts`; theme through `data-theme` (`src/ui/theme.ts`, `applyLook`); hints at most 70 characters, longer text behind `helpMark`. Refinement presets: only Minimal and Copy words are built in, `module_call refinement create`.
+- Budget after R4a (script corrected, it undercounted before): Rust 15,383 (limit 15,000), TypeScript 3,382, CSS 609. A worktree has no `spikes/`: self-tests need `TFL_ENGINE_DIR=D:\GIT\Trispr_Flow_Lite\spikes\rt195\vulkan`.
+- Write scripts and JSON with the Write tool: the Bash tool halves backslashes in heredocs and `node -e`.
