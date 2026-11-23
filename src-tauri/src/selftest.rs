@@ -93,8 +93,10 @@ fn chain(path: &str, kill_engine: bool) -> Result<Value, String> {
     let s = settings.get();
 
     let t = Instant::now();
-    let (mono, rate, channels) = read_wav(path)?;
+    let (mut mono, rate, channels) = read_wav(path)?;
     let load_ms = ms(t);
+    // The microphone boost, as the capture applies it.
+    crate::core::audio::apply_gain(&mut mono, s.mic_gain_db);
 
     let t = Instant::now();
     let captured = Captured::from_device(&mono, rate);
@@ -259,6 +261,7 @@ fn live_chain(path: &str) -> Result<Value, String> {
         fed,
         rate,
     );
+    capture.set_gain_db(s.mic_gain_db);
     let registry = Registry::new(modules::all());
     let pasted = Arc::new(Mutex::new(Vec::<String>::new()));
     let sink = pasted.clone();

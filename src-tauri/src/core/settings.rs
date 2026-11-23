@@ -21,6 +21,20 @@ pub enum MicMode {
     PushToTalk,
 }
 
+/// Colour scheme of the windows; the frontend applies it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    /// Follow the Windows setting.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// Microphone boost range in dB, whole steps.
+pub const MIC_GAIN_DB: std::ops::RangeInclusive<i32> = -12..=24;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -32,6 +46,8 @@ pub struct Settings {
     pub grace_ms: u32,
     /// Part of the device name; `None` = Windows default input.
     pub input_device: Option<String>,
+    /// Input boost in dB (`MIC_GAIN_DB`), applied before everything else.
+    pub mic_gain_db: i32,
     /// Whisper language code or "auto".
     pub language: String,
     /// `None` = development default (see `engine::resolve_paths`).
@@ -41,6 +57,7 @@ pub struct Settings {
     /// Longest take; a take that reaches it ends as if the key was released.
     pub max_take_s: u32,
     pub accent_color: String,
+    pub theme: Theme,
     /// Start with Windows (per-user Run entry).
     pub autostart: bool,
     /// The first-run card was finished. Until then the settings window opens
@@ -61,6 +78,7 @@ impl Default for Settings {
             preroll_ms: 1500,
             grace_ms: 300,
             input_device: None,
+            mic_gain_db: 0,
             language: "auto".into(),
             engine_dir: None,
             model_path: None,
@@ -70,6 +88,7 @@ impl Default for Settings {
             // of 48 kHz audio.
             max_take_s: 300,
             accent_color: "#17bedb".into(),
+            theme: Theme::System,
             autostart: false,
             first_run_done: false,
             modules: BTreeMap::new(),
@@ -85,6 +104,9 @@ impl Settings {
         self.grace_ms = self.grace_ms.min(2000);
         self.engine_idle_timeout_s = self.engine_idle_timeout_s.clamp(10, 86_400);
         self.max_take_s = self.max_take_s.clamp(10, 3600);
+        self.mic_gain_db = self
+            .mic_gain_db
+            .clamp(*MIC_GAIN_DB.start(), *MIC_GAIN_DB.end());
         if self.language.trim().is_empty() {
             self.language = "auto".into();
         }
@@ -389,6 +411,31 @@ mod tests {
         let s = parse_tolerant(r#"{"preroll_ms": 99999, "engine_idle_timeout_s": 1}"#).unwrap();
         assert_eq!(s.preroll_ms, 5000);
         assert_eq!(s.engine_idle_timeout_s, 10);
+    }
+
+    #[test]
+    fn theme_and_mic_gain_are_validated() {
+        let s = Settings::default();
+        assert_eq!((s.theme, s.mic_gain_db), (Theme::System, 0));
+        let store = SettingsStore::in_memory(s);
+        assert!(store.preview(&json!({"theme": "blue"})).is_err());
+        assert!(store.preview(&json!({"mic_gain_db": 3.5})).is_err());
+        let s = store
+            .preview(&json!({"theme": "dark", "mic_gain_db": 99}))
+            .unwrap();
+        assert_eq!((s.theme, s.mic_gain_db), (Theme::Dark, 24));
+        assert_eq!(
+            store
+                .preview(&json!({"mic_gain_db": -40}))
+                .unwrap()
+                .mic_gain_db,
+            -12
+        );
+        // A broken file value falls back to the default.
+        assert_eq!(
+            parse_tolerant(r#"{"theme": 3}"#).unwrap().theme,
+            Theme::System
+        );
     }
 
     #[test]

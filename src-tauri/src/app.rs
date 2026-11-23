@@ -102,6 +102,7 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> Result<(), Box<dyn std::error::E
     let registry = Registry::new(modules::all());
     let engine = Engine::new(bus.clone(), data_dir.join("logs"));
     let capture = Capture::spawn(audio_config(&settings.get()));
+    capture.set_gain_db(settings.get().mic_gain_db);
     let pipeline = Pipeline::spawn(Deps {
         capture: capture.clone(),
         engine: engine.clone(),
@@ -537,6 +538,7 @@ async fn update_settings(
     if audio_config(&before) != audio_config(&after) {
         core.capture.configure(audio_config(&after));
     }
+    core.capture.set_gain_db(after.mic_gain_db);
     if before.autostart != after.autostart {
         apply_autostart(after.autostart);
     }

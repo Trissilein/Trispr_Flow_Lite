@@ -4,6 +4,10 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+### Added
+
+- Microphone boost (`mic_gain_db`, -12 to +24 dB, default 0): raises or lowers the input before everything else, so the level meter, the microphone test and what Whisper hears all follow it. Samples that would go past full scale are clipped and counted in the log.
+
 ### Changed
 
 - History has its own window (tray: History, or "Open history" in Settings): list with status, the refined text next to Whisper's original, the words that changed, and the steps with times and models. Search, copy, delete, clear all.

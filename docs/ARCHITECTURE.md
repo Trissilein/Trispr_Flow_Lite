@@ -104,6 +104,7 @@ One JSON file `%LOCALAPPDATA%\TrisprFlowLite\settings.json` (`TFL_DATA_DIR` over
 | `preroll_ms` | 1500 | mode A only |
 | `grace_ms` | 300 | recording continues after release |
 | `input_device` | null | part of the device name; null = Windows default |
+| `mic_gain_db` | 0 | microphone boost, whole dB from -12 to +24 (clamped). `audio::apply_gain` on every buffer before ring, take, level and tap, so the meter, the microphone test and Whisper all get it; 0 dB leaves the samples bit for bit. Hard clipping at full scale, counted per take and logged as a warning (linear below full scale, and Whisper gets 16-bit PCM anyway). Changes apply from the next buffer, without reopening the stream |
 | `language` | `auto` | Whisper language code |
 | `engine_dir`, `model_path` | null | the user's own paths. Resolution (`engine::resolve_paths_with`): env `TFL_ENGINE_DIR`/`TFL_MODEL`, this setting, what an enabled module answers through `Module::resolve_path` (the updater's installed components), then the development default (only with the `dev-paths` feature). The first that exists wins; none at all gives "Setup needed" |
 | `engine_idle_timeout_s` | 300 | engine stops after this, VRAM returns |
@@ -111,6 +112,7 @@ One JSON file `%LOCALAPPDATA%\TrisprFlowLite\settings.json` (`TFL_DATA_DIR` over
 | `first_run_done` | false | until true the settings window opens by itself at start (first-run card); takes over the old `modules.settings_window.first_run_done` marker |
 | `max_take_s` | 300 | longest take, 10 to 3600; 5 minutes is far above a dictation and holds about 58 MB of 48 kHz audio |
 | `accent_color` | `#17bedb` | UI accent |
+| `theme` | `system` | `system` (follow Windows), `light`, `dark`; any other value is refused. Only the frontend reads it |
 | `modules.<name>` | `{ "enabled": … }` | owned by the module; read with `Settings::module_config::<T>(name)` |
 
 The old app uses `Ctrl+Shift+Space` and `Ctrl+Shift+M`. `Ctrl+Alt+Space` was the first choice but is held by another program on the home PC.

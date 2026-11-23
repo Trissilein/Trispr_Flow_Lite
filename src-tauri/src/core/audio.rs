@@ -13,7 +13,7 @@ use crate::core::settings::MicMode;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::Serialize;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -373,10 +373,36 @@ struct Shared {
     /// exactly where its backlog ends (`tap_take`).
     seq: AtomicU64,
     next_tap: AtomicU64,
+    /// Microphone boost (`mic_gain_db`) and the samples it clipped this take.
+    gain_db: AtomicI32,
+    clipped: AtomicU64,
+}
+
+/// Boost `samples` by `db` in place. Hard clipping at full scale, counted:
+/// below full scale the signal stays linear (+6 dB doubles it, 0 dB leaves
+/// it bit for bit), and Whisper gets 16-bit PCM, which cannot hold more.
+/// Returns the number of clipped samples.
+pub fn apply_gain(samples: &mut [f32], db: i32) -> u64 {
+    if db == 0 {
+        return 0;
+    }
+    let g = 10f32.powf(db as f32 / 20.0);
+    let mut clipped = 0;
+    for s in samples {
+        let v = *s * g;
+        clipped += u64::from(v.abs() > 1.0);
+        *s = v.clamp(-1.0, 1.0);
+    }
+    clipped
 }
 
 impl Shared {
-    fn push(&self, mono: &[f32], peak: f32) {
+    fn push(&self, mono: &mut [f32]) {
+        let clipped = apply_gain(mono, self.gain_db.load(Ordering::Relaxed));
+        if clipped > 0 {
+            self.clipped.fetch_add(clipped, Ordering::Relaxed);
+        }
+        let peak = mono.iter().fold(0f32, |m, v| m.max(v.abs()));
         let seq = {
             let mut r = self.recorder.lock().unwrap_or_else(|e| e.into_inner());
             r.push(mono);
@@ -486,8 +512,7 @@ impl Capture {
                     std::thread::sleep(wait);
                 }
                 if shared.open.load(Ordering::Relaxed) {
-                    let peak = c.iter().fold(0f32, |m, v| m.max(v.abs()));
-                    shared.push(c, peak);
+                    shared.push(&mut c.to_vec());
                 }
             }
             let _ = done.send(());
@@ -517,6 +542,8 @@ impl Capture {
             subscribers: Mutex::new(Vec::new()),
             seq: AtomicU64::new(0),
             next_tap: AtomicU64::new(1),
+            gain_db: AtomicI32::new(0),
+            clipped: AtomicU64::new(0),
         });
         let (tx, rx) = channel::<Cmd>();
         let s = shared.clone();
@@ -575,6 +602,12 @@ impl Capture {
     pub fn meter(&self, on: bool) {
         self.shared.metering.store(on, Ordering::Relaxed);
         self.send(Cmd::Meter(on));
+    }
+
+    /// Microphone boost for everything from the next buffer on (level,
+    /// microphone test, take, tap).
+    pub fn set_gain_db(&self, db: i32) {
+        self.shared.gain_db.store(db, Ordering::Relaxed);
     }
 
     pub fn metering(&self) -> bool {
@@ -713,6 +746,11 @@ impl Worker {
                 if !samples.is_empty() && captured.peak_rms == 0.0 {
                     log::warn!("audio: take holds only zeros (device delivers silence)");
                 }
+                let clipped = self.shared.clipped.load(Ordering::Relaxed);
+                if clipped > 0 {
+                    let db = self.shared.gain_db.load(Ordering::Relaxed);
+                    log::warn!("audio: the boost of {db:+} dB clipped {clipped} of {} samples; lower the microphone boost", samples.len());
+                }
                 let _ = reply.send(Ok(captured));
             }
             Cmd::Cancel => {
@@ -757,6 +795,7 @@ impl Worker {
             self.close();
         }
         self.shared.level.store(0, Ordering::Relaxed);
+        self.shared.clipped.store(0, Ordering::Relaxed);
         // The take starts before a mode B stream plays, so its first buffer counts.
         {
             let mut r = self.lock();
@@ -879,17 +918,14 @@ where
         config,
         move |data: &[T], _| {
             mono.clear();
-            let mut peak = 0f32;
-            for frame in data.chunks(channels) {
-                let sum: f32 = frame
+            mono.extend(data.chunks(channels).map(|frame| {
+                frame
                     .iter()
                     .map(|s| <f32 as cpal::FromSample<T>>::from_sample_(*s))
-                    .sum();
-                let v = sum / channels as f32;
-                peak = peak.max(v.abs());
-                mono.push(v);
-            }
-            shared.push(&mono, peak);
+                    .sum::<f32>()
+                    / channels as f32
+            }));
+            shared.push(&mut mono);
         },
         move |e| {
             log::warn!("audio: stream error: {e}");
@@ -1081,7 +1117,7 @@ mod tests {
     fn broken_stream_fails_the_take() {
         let mut w = worker(MicMode::AlwaysOpen);
         w.lock().start();
-        w.shared.push(&[0.5; 480], 0.5);
+        w.shared.push(&mut [0.5; 480]);
         w.shared.broken.store(true, Ordering::Relaxed);
         let (tx, rx) = channel();
         w.handle(Cmd::Finish(0, tx));
@@ -1105,16 +1141,16 @@ mod tests {
         let rx = cap.tap(2);
         assert!(cap.shared.tapping.load(Ordering::Relaxed));
         for _ in 0..20 {
-            cap.shared.push(&[0.25; 480], 0.25);
+            cap.shared.push(&mut [0.25; 480]);
         }
         std::thread::sleep(Duration::from_millis(200));
         let frames: Vec<_> = rx.try_iter().collect();
         assert_eq!(frames.len(), 2, "bounded to the capacity, rest dropped");
         assert!(frames.iter().all(|f| (100..=200).contains(&f.len())));
         drop(rx);
-        cap.shared.push(&[0.25; 480], 0.25);
+        cap.shared.push(&mut [0.25; 480]);
         std::thread::sleep(Duration::from_millis(200));
-        cap.shared.push(&[0.25; 480], 0.25);
+        cap.shared.push(&mut [0.25; 480]);
         std::thread::sleep(Duration::from_millis(200));
         assert!(
             !cap.shared.tapping.load(Ordering::Relaxed),
@@ -1132,10 +1168,10 @@ mod tests {
         cap.shared.rate.store(48_000, Ordering::Relaxed);
         cap.shared.open.store(true, Ordering::Relaxed);
         for _ in 0..30 {
-            cap.shared.push(&[0.0; 960], 0.0);
+            cap.shared.push(&mut [0.0; 960]);
         }
         assert!(cap.mic_info().silent);
-        cap.shared.push(&[0.1; 960], 0.1);
+        cap.shared.push(&mut [0.1; 960]);
         assert!(!cap.mic_info().silent);
     }
 
@@ -1189,11 +1225,11 @@ mod tests {
         // Ring of 0.5 s holding a ramp 0..800.
         cap.shared.recorder.lock().unwrap().set_ring_capacity(8_000);
         let ramp: Vec<f32> = (0..800).map(|i| i as f32 / 10_000.0).collect();
-        cap.shared.push(&ramp, 0.1);
+        cap.shared.push(&mut ramp.clone());
         let plain = cap.tap(100);
         let rx = cap.tap_take(100);
         let next: Vec<f32> = (800..960).map(|i| i as f32 / 10_000.0).collect();
-        cap.shared.push(&next, 0.1);
+        cap.shared.push(&mut next.clone());
         std::thread::sleep(Duration::from_millis(200));
         let frames: Vec<Arc<[f32]>> = rx.try_iter().collect();
         assert_eq!(frames[0].len(), 800, "backlog = ring");
@@ -1204,7 +1240,7 @@ mod tests {
         assert!(plain.try_iter().all(|f| f.len() <= 160));
         // Started take: the backlog is the take (ring 960 + 160 after the start).
         cap.shared.recorder.lock().unwrap().start();
-        cap.shared.push(&next, 0.1);
+        cap.shared.push(&mut next.clone());
         let rx2 = cap.tap_take(10);
         assert_eq!(rx2.recv().unwrap().len(), 1120);
     }
@@ -1288,5 +1324,49 @@ mod tests {
         s.extend(vec![0.5; 480]);
         assert!((peak_window_rms(&s, 480) - 0.5).abs() < 1e-6);
         assert!(rms(&s) < 0.1);
+    }
+
+    #[test]
+    fn gain_is_exact_doubles_and_clips() {
+        let input = sine(440.0, 16_000, 0.1);
+        let mut same = input.clone();
+        assert_eq!(apply_gain(&mut same, 0), 0);
+        assert!(same
+            .iter()
+            .zip(&input)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        let mut quiet: Vec<f32> = input.iter().map(|v| v * 0.2).collect();
+        assert_eq!(apply_gain(&mut quiet, 6), 0);
+        let ratio = rms(&quiet) / rms(&input) / 0.2;
+        assert!((ratio - 2.0).abs() < 0.01, "+6 dB: {ratio}");
+        // +12 dB on a full-scale sine: the tops clip, counted, never above 1.
+        let mut loud = input.clone();
+        let clipped = apply_gain(&mut loud, 12);
+        assert!(clipped > 0 && clipped < loud.len() as u64, "{clipped}");
+        assert!(loud.iter().all(|v| v.abs() <= 1.0));
+    }
+
+    #[test]
+    fn gain_reaches_level_take_and_tap() {
+        let (cap, fed) = Capture::spawn_fed(
+            AudioConfig {
+                mode: MicMode::PushToTalk,
+                device: None,
+                preroll_ms: 0,
+            },
+            vec![0.1; 16_000 / 2],
+            16_000,
+        );
+        cap.set_gain_db(6);
+        cap.start().unwrap();
+        let rx = cap.tap(100);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!((cap.level() - 0.2).abs() < 0.01, "{}", cap.level());
+        fed.recv().unwrap();
+        let take = cap.finish(0).unwrap();
+        assert!((take.samples[100] - 0.2).abs() < 0.01);
+        assert!(rx
+            .try_iter()
+            .all(|f| f.iter().all(|v| (v - 0.2).abs() < 0.01)));
     }
 }
