@@ -59,6 +59,8 @@ windows-sys = { version = "0.61", features = [
   "Win32_Security",
   # random_token: BCryptGenRandom
   "Win32_Security_Cryptography",
+  # tcp_listeners: who owns a listening port
+  "Win32_NetworkManagement_IpHelper",
   "Win32_System_Console",
   "Win32_System_DataExchange",
   "Win32_System_JobObjects",

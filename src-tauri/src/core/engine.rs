@@ -207,8 +207,8 @@ struct Inner {
 
 /// Builds the server command (paths, port, request path); replaced in tests.
 type Launcher = Arc<dyn Fn(&EnginePaths, u16, &str) -> Command + Send + Sync>;
-/// True when `base` answers as our server; replaced in tests.
-type Probe = fn(&str) -> bool;
+/// True when (base, port, child pid) answers as our server; replaced in tests.
+type Probe = fn(&str, u16, u32) -> bool;
 /// One `/inference` request (base, wav, language, prompt, time limit); replaced in tests.
 type Requester = Arc<
     dyn Fn(&str, &[u8], &str, Option<&str>, Duration) -> Result<Transcript, String> + Send + Sync,
@@ -241,7 +241,7 @@ impl Engine {
             bus,
             log_dir,
             Arc::new(whisper_command),
-            is_whisper_server,
+            is_our_server,
             Arc::new(post_inference),
         )
     }
@@ -369,7 +369,7 @@ impl Engine {
         g.phase = Phase::Starting;
         drop(g);
 
-        let ready = self.wait_ready(generation, &base, &log_path, started);
+        let ready = self.wait_ready(generation, (port, &base), &log_path, started);
 
         let mut g = self.lock();
         if g.generation != generation {
@@ -400,13 +400,13 @@ impl Engine {
     fn wait_ready(
         &self,
         generation: u64,
-        base: &str,
+        (port, base): (u16, &str),
         log_path: &Path,
         started: Instant,
     ) -> Result<(), String> {
         let stopped = || Err("Speech engine was stopped while it started.".to_string());
         loop {
-            {
+            let pid = {
                 let mut g = self.lock();
                 if g.generation != generation {
                     return stopped();
@@ -421,9 +421,10 @@ impl Engine {
                     }
                     _ => return stopped(),
                 }
-            }
+                g.child.as_ref().map_or(0, Child::id)
+            };
             // The server binds its port only after the model is loaded.
-            if (self.probe)(base) {
+            if (self.probe)(base, port, pid) {
                 break;
             }
             if started.elapsed() > START_TIMEOUT {
@@ -635,8 +636,14 @@ impl Engine {
     }
 }
 
-/// whisper-server's own page answers: another program on the port does not
-/// (and our child then exits on the failed bind, seen in `wait_ready`).
+/// Our child holds the port and whisper-server's own page answers. While the
+/// model loads the port is free: a program that binds it first (our child then
+/// exits on the failed bind, seen in `wait_ready`) must get no request at all.
+fn is_our_server(base: &str, port: u16, pid: u32) -> bool {
+    child::owns_port(pid, port) && is_whisper_server(base)
+}
+
+/// whisper-server's own page answers.
 pub fn is_whisper_server(base: &str) -> bool {
     ureq::AgentBuilder::new()
         .timeout(Duration::from_millis(500))
@@ -776,7 +783,7 @@ mod tests {
         c
     }
 
-    fn never(_: &str) -> bool {
+    fn never(_: &str, _: u16, _: u32) -> bool {
         false
     }
 
@@ -984,7 +991,7 @@ mod tests {
             Arc::new(EventBus::default()),
             dir.clone(),
             launcher,
-            |_| true,
+            |_, _, _| true,
             requester,
         );
         let b1 = e.ensure_running(&s).unwrap();
@@ -997,6 +1004,66 @@ mod tests {
         assert!(b1.ends_with(&format!("/{}", tokens[0])), "{b1}");
         assert!(b2.ends_with(&format!("/{}", tokens[1])), "{b2}");
         assert!(seen.lock().unwrap().contains(&b1), "the warm-up used it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Another program binds the port while the model still loads and answers
+    /// as whisper-server: it is not trusted and gets no request, not even the
+    /// probe's page request (our child then exits on the failed bind).
+    #[test]
+    fn a_program_that_took_the_port_first_is_not_trusted() {
+        if std::env::var_os("TFL_ENGINE_DIR").is_some() || std::env::var_os("TFL_MODEL").is_some() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("tfl-usurper-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("whisper-server.exe"), b"").unwrap();
+        std::fs::write(dir.join("m.bin"), b"").unwrap();
+        let s = Settings {
+            engine_dir: Some(dir.display().to_string()),
+            model_path: Some(dir.join("m.bin").display().to_string()),
+            ..Settings::default()
+        };
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let launcher: Launcher = Arc::new(move |_, port, _| {
+            let l = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let h = h.clone();
+            std::thread::spawn(move || {
+                for mut stream in l.incoming().flatten() {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let body = "<title>Whisper.cpp Server</title>";
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK
+Content-Length: {}
+Connection: close
+
+{body}",
+                        body.len()
+                    );
+                }
+            });
+            let mut c = Command::new("ping");
+            c.args(["-n", "3", "127.0.0.1"]);
+            c
+        });
+        let requester: Requester = Arc::new(|_, _, _, _, _| Ok(text("hijacked")));
+        let e = Engine::with(
+            Arc::new(EventBus::default()),
+            dir.clone(),
+            launcher,
+            is_our_server,
+            requester,
+        );
+        let err = e.ensure_running(&s).unwrap_err();
+        assert!(err.contains("stopped during start"), "{err}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "the other program got a request"
+        );
+        assert!(!e.is_running());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1241,7 +1308,7 @@ mod tests {
             Arc::new(EventBus::default()),
             dir.clone(),
             launcher,
-            |_| true,
+            |_, _, _| true,
             requester,
         );
         Some(Rig {

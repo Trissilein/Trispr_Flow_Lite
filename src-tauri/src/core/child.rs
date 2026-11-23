@@ -31,6 +31,13 @@ fn pick_port(preferred: u16, bind: impl Fn(u16) -> std::io::Result<u16>) -> Resu
     }
 }
 
+/// True when the only program that listens on `port` is `pid`: the child that
+/// bound it, not another program that was faster. Nothing listens yet: false.
+pub fn owns_port(pid: u32, port: u16) -> bool {
+    let owners = platform::tcp_listeners(port);
+    !owners.is_empty() && owners.iter().all(|&p| p == pid)
+}
+
 /// Start `cmd` without a console, stdin closed, stdout and stderr into the
 /// file `log` (folder created), tied to the app (it dies with it). Errors
 /// are "`<name>` log could not be written: …" or "`<name>` could not
@@ -65,6 +72,18 @@ pub fn log_tail(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listener_is_owned_by_the_process_that_bound_it() {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let me = std::process::id();
+        assert_eq!(platform::tcp_listeners(port), vec![me]);
+        assert!(owns_port(me, port));
+        assert!(!owns_port(me + 1, port), "another program's port");
+        drop(l);
+        assert!(!owns_port(me, port), "nothing listens any more");
+    }
 
     #[test]
     fn no_free_port_is_an_error_not_port_zero() {

@@ -424,8 +424,9 @@ fn whisper_test(exe: &Path, model: &Path, log_dir: &Path) -> Result<(), String> 
     let token = platform::random_token()?;
     let (mut kid, port) = spawn(exe, &["--request-path", &format!("/{token}")], model, &log)?;
     let base = format!("http://127.0.0.1:{port}/{token}");
+    let pid = kid.0.id();
     wait_for(&mut kid, Duration::from_secs(90), &log, || {
-        engine::is_whisper_server(&base)
+        child::owns_port(pid, port) && engine::is_whisper_server(&base)
     })?;
     let wav = engine::encode_wav(&vec![0.0; 16_000]);
     engine::post_inference(&base, &wav, "en", None, Duration::from_secs(60)).map(drop)
@@ -443,10 +444,13 @@ fn llama_test(exe: &Path, model: &Path, log_dir: &Path) -> Result<(), String> {
     let http = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(2))
         .build();
+    let pid = kid.0.id();
     wait_for(&mut kid, Duration::from_secs(120), &log, || {
-        http.get(&format!("http://127.0.0.1:{port}/health"))
-            .call()
-            .is_ok_and(|r| r.status() == 200)
+        child::owns_port(pid, port)
+            && http
+                .get(&format!("http://127.0.0.1:{port}/health"))
+                .call()
+                .is_ok_and(|r| r.status() == 200)
     })
 }
 

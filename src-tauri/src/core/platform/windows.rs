@@ -134,6 +134,51 @@ pub fn random_token() -> Result<String, String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Ids of the processes that listen on IPv4 `port`, on the loopback address
+/// or on every address (what a connection to 127.0.0.1:`port` can reach).
+pub fn tcp_listeners(port: u16) -> Vec<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    const AF_INET: u32 = 2;
+    const INSUFFICIENT_BUFFER: u32 = 122;
+    // A count, then rows of six DWORDs: state, local address, local port
+    // (network order), remote address, remote port, owning pid.
+    let mut table = vec![0u32; 1024];
+    for _ in 0..3 {
+        let mut bytes = (table.len() * 4) as u32;
+        let rc = unsafe {
+            GetExtendedTcpTable(
+                table.as_mut_ptr().cast(),
+                &mut bytes,
+                0,
+                AF_INET,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        match rc {
+            0 => {
+                let rows = table[0] as usize;
+                return table[1..]
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
+                    .take(rows)
+                    .filter(|r| {
+                        u16::from_be(r[2] as u16) == port && matches!(r[1], 0 | 0x0100_007F)
+                    })
+                    .map(|r| r[5])
+                    .collect();
+            }
+            // The table grew between the two calls.
+            INSUFFICIENT_BUFFER => table.resize((bytes as usize).div_ceil(4) + 64, 0),
+            _ => break,
+        }
+    }
+    Vec::new()
+}
+
 // ------------------------------------------------------------------- clipboard
 
 const SNAPSHOT_LIMIT: usize = 64 * 1024 * 1024;

@@ -156,11 +156,8 @@ impl Server {
         let started = Instant::now();
         let child = child::spawn_logged(cmd, &log_path, "Refinement runtime")
             .map_err(|e| self.fail(ctx, e))?;
-        log::info!(
-            "refinement: started pid {} on port {}",
-            child.id(),
-            conn.port
-        );
+        let pid = child.id();
+        log::info!("refinement: started pid {pid} on port {}", conn.port);
         {
             let mut g = self.lock();
             g.child = Some(child);
@@ -169,8 +166,11 @@ impl Server {
             g.ready = false;
         }
 
-        self.wait_started(&conn, &log_path, started, &health_ok)
-            .map_err(|e| self.fail(ctx, e))?;
+        // Our child must hold the port: a program that bound it first gets no request.
+        self.wait_started(&conn, &log_path, started, &|port| {
+            child::owns_port(pid, port) && health_ok(port)
+        })
+        .map_err(|e| self.fail(ctx, e))?;
         log::info!(
             "refinement: listening after {} ms",
             started.elapsed().as_millis()
