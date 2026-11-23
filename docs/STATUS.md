@@ -2,17 +2,33 @@
 
 This file is the handover between sessions and machines. Read it first. Update it and push before you stop.
 
-Last update: 2026-11-23, home PC (build 0.3.0, rework R4 finished: R4a, overlay, model picker, review fixes).
+Last update: 2026-11-23, home PC (build 0.4.0, feature freeze: from here on only fixes).
 
 ## Next step
 
-Version 0.3.0 is built on branch `build/mvp-1` (PLAN steps 1 to 10 in a first form; R4 done: reduction pass, design system and header, theme, microphone boost, overlay look and live text options, model picker, five review fixes). What the agents could not prove, because they have no interactive desktop and the installer never ran: a real monitor change of the overlay, dragging the card with the mouse in move mode, live text options on the real overlay, the installer (install and uninstall in both modes), hotkeys and paste in real apps. Next, in this order:
+Version 0.4.0 is built on branch `build/mvp-1` (PLAN steps 1 to 10 in a first form; R4 to R6 done).
 
-1. Manual checks by the owner on the home PC (the agents have no interactive desktop): hold `Ctrl+Alt+D`, speak, release into Notepad, a browser field and a terminal; toggle `Ctrl+Alt+Shift+D`; Esc during a take; overlay position and drag; settings window, first-run card, microphone bars without a key; refinement and hands-free on; tray menu; autostart on and off (check `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Trispr Flow Lite`; the uninstaller must remove it); install the 0.3.0 setup (`npm run bundle`, `out\Trispr Flow Lite_0.3.0_x64-setup.exe`; the file in `out\` is still 0.2.0 until it is rebuilt) once and uninstall it, in both modes (all users, only me; check the install folder, `uninstall.exe`, the start menu entry, autostart and that the uninstall removes them again).
-2. Publish the engine pack (`whisper-vulkan` in `components/manifest.json` is `available: false`) in the public releases repository, then take `dev-paths` out of the Cargo `default` features. Until then only `npm run app` (with `dev-paths`) reaches a dictation on this PC; the installer build reports "Setup needed".
-3. Line budget: Rust limit 16,000 lines (raised 2026-11-23 for R4; optimisation passes follow once everything is implemented). Real count at 0.3.0: 15,625.
-4. Open measurements: M2 (Vulkan on an AMD GPU), M3 (preview model on mixed German and English), M7 (hooks only after a paste), M8 (installer on clean virtual machines), M10 (refinement prompt and model on real dictations).
-5. Then step 11: one week of daily use by the group.
+What exists: dictation core (hold and toggle keys, Esc cancel, paste with clipboard restore), overlay (card, dot, bar; opacity preview; move mode with a 40 px grid, frame, toolbar, snap to the monitor centre, follows the cursor to another monitor, stays above other topmost windows), refinement with presets and a guard against swapped look-alike words, hands-free, live transcript, history window, vocabulary, component updater, model picker (Download, Use, Delete, "On this PC" with Open folder), footer with memory figures and "Free memory", theme and microphone boost, NSIS installer definition.
+
+What is proven how:
+- `npm run check` (build, lint, unit tests) passes. Headless `--selftest` runs (fed WAV through capture, pipeline, engine, refinement, `--free`) passed in earlier waves.
+- R5 and R6 changes (fold rule, model picker table and delete, footer, move mode grid, snap, opacity preview, topmost fix, "Unchanged" flow label, look-alike guard) were checked only in a browser mock or with driven or simulated input in isolated instances. Nobody has used them by hand in the real window.
+
+What is unproven:
+- Real mouse drag and snap of the overlay, a real monitor change, live text options on the real overlay.
+- Hotkeys and paste in real apps, a real microphone, hands-free on a real microphone.
+- GPU: no GPU self-test of the current exe (M2 Vulkan on AMD, M3, M7, M10 still open).
+- Installer: the file in `out\` is still 0.2.0 and was never run; install and uninstall in both modes, autostart removal, and the 0.4.0 setup (`npm run bundle`) are untested.
+- The engine pack is not published (`whisper-vulkan` in `components/manifest.json` is `available: false`), so no real component download ran. Until then only `npm run app` (with `dev-paths`) reaches a dictation on this PC; the installer build reports "Setup needed".
+
+Next, in this order:
+
+1. User acceptance test by the owner: [TEST-0.4.0.md](TEST-0.4.0.md), about 15 minutes.
+2. Codex code review in three parts: core, overlay, updater and refinement.
+3. Line reduction. Rust is 16,048 lines (limit 16,200); realistic target about 14,500. TypeScript 3,717 of 4,000, CSS 681 of 800.
+4. Full security check.
+5. GPU runs: M2, M3, M7, M10 and a self-test of the current exe.
+6. Installer and release decisions (the owner): engine pack and where it is published, the public releases repository, signing key, taking `dev-paths` out of the Cargo `default` features, licence. Then M8 (installer on clean virtual machines) and step 11, one week of daily use by the group.
 
 Local leftovers on the home PC, not in git: `spikes/` (about 1.1 GB: `rt195` engine packs and `m1` raw results).
 
@@ -20,6 +36,7 @@ Local leftovers on the office PC, not in git: `spikes/` (11 GB: llama-server, tw
 
 ## Done
 
+- 2026-11-23: Built version 0.4.0 (R5 and R6, feature freeze): fold rule, model picker table with Delete and "On this PC", footer strip and "Free memory", flow label "Unchanged", look-alike guard, overlay move mode (grid, frame, toolbar, snap, own drag with content, click on grid ends it), opacity preview, topmost and Alt+Tab fixes, 250 ms cursor look. `npm run check` passes; no real-window use by the agents.
 - 2026-11-23: R5-CORE: why dictations ended "Raw" (the model ran and changed nothing: `unchanged`, shown as Raw by the flow line; "skipped" was a take under 6 words; see TECH-CHECK "R5"), guard rule against a spoken word swapped for a look-alike (English words in German sentences), command `free_memory` with the hook `Module::free_memory` and `--selftest <wav> --free`.
 - 2026-11-23: Built version 0.3.0 (rework R4): reduction pass, design system, header strip, theme, microphone boost, overlay look (live text size, width and colour, pulse colour, centred card, idle marker), model picker, five fixes from the Codex review (pick during a dictation, one lock for the component state, no port 0, pre-roll clipping, active old preset with 40 own presets). `npm run check` passes; nothing was run on a real desktop by the agents.
 - 2026-11-21: Built version 0.2.0: core loop, overlay, refinement, hands-free, history, vocabulary, live transcript, component updater, settings window with first run, NSIS installer (not run). Proof per wave in the commit messages and `.agents/BUILD-BRIEF.md` findings.
@@ -98,7 +115,7 @@ Not started. Open topics collected so far:
 | vocab | 1307 | 1280 | 1039 |
 | total | 16001 | 15383 | 12614 |
 
-State at the end of R4 (0.3.0, `npm run budget`, same counting): Rust **15,625** of 16,000 (dense 12,800; limit raised from 15,000 on 2026-11-23 for R4, optimisation passes follow once everything is implemented), TypeScript 3,552 of 4,000, CSS 608 of 800. Per area: core 6,036, history 840, live_transcript 625, overlay 1,558, refinement 2,042, updater 2,468, vad 776, vocab 1,280. Since R4a: +242, of which overlay +27 (live text options, idle look), updater +201 (model picker and the one-lock state writes), refinement +7, core +7. The limit is now 16,000 (the owner, 2026-11-23: raised for R4; optimisation passes follow once everything is implemented).
+State at the end of R4 (0.3.0; at 0.4.0 Rust is 16,048, TypeScript 3,717, CSS 681 of 800, limit Rust 16,200 after the R6 move grid; `npm run budget`, same counting): Rust **15,625** of 16,000 (dense 12,800; limit raised from 15,000 on 2026-11-23 for R4, optimisation passes follow once everything is implemented), TypeScript 3,552 of 4,000, CSS 608 of 800. Per area: core 6,036, history 840, live_transcript 625, overlay 1,558, refinement 2,042, updater 2,468, vad 776, vocab 1,280. Since R4a: +242, of which overlay +27 (live text options, idle look), updater +201 (model picker and the one-lock state writes), refinement +7, core +7. The limit is now 16,000 (the owner, 2026-11-23: raised for R4; optimisation passes follow once everything is implemented).
 
 The PLAN budget of 8,000 Rust lines was exceeded with the full scope. Decided 2026-11-23 (the owner): raised to 15,000 for now; the R4a target of 13,500 is not reached (15,383, still over 15,000). The core lost 530 lines while it took in theme, microphone boost, a meter fix and five shared helpers for the modules (`core::child`, `spawn`, `Lock`, `unix_ms`, `gpu_adapters`, `edit_module`). TypeScript 3382 of 4000 (before 3957), CSS 609 of 800 (before 693).
 

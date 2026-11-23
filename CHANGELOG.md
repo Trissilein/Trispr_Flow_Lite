@@ -4,9 +4,11 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.4.0 (2026-11-23)
+
 ### Added
 
-- Model picker list is anchored under its dropdown (right edges aligned, grows leftwards, flips or scrolls when short of room, follows scroll and resize, closes on outside click and Esc); popovers get their own lighter surface token `--pop` with shadow.
+- Model picker: the list is anchored under its dropdown (right edges aligned, grows leftwards, flips or scrolls when short of room, follows scroll and resize, closes on outside click and Esc). Popovers get their own lighter surface token `--pop` with shadow.
 - Model picker: "Delete" for a downloaded model that is not in use (asks for a second click; only files the app downloaded; command `delete`).
 - Model picker: a model served by a file of your own now reads "On this PC" and offers "Open folder" (Explorer shows its folder, you delete it yourself; the app never deletes outside its components folder; command `reveal`).
 - "Free memory" (command `free_memory`): stops the speech engine and the refinement runtime between dictations so their graphics memory is free; the next dictation starts them again. Refused while a dictation runs. Returns the same figures as `system_stats`.
@@ -14,7 +16,7 @@ All user-visible changes. Newest first.
 
 ### Changed
 
-- Model picker (speech and refinement): the list is a table with fixed columns (name and note, size, state, one action, Source and Delete). Download for models not on the PC, Use for installed ones, nothing for the one in use.
+- Model picker (speech and refinement): the rows are a table with fixed columns (name and note, size, state, one action, Source and Delete). Download for models not on the PC, Use for installed ones, nothing for the one in use.
 - Footer: an instrument strip with three separated readings (video memory, this app's video memory, app memory), muted labels and monospace values.
 - "History" in the navigation is an amber outlined button with an arrow, so it reads as the entry that opens a window.
 - Folds with a switch in their title (Hands-free, Live transcript, Updates) always show their options; switched off they are greyed out and disabled instead of empty.
