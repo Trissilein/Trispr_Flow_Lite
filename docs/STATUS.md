@@ -26,13 +26,31 @@ Next, in this order:
 1. User acceptance test by the owner: [TEST-0.4.0.md](TEST-0.4.0.md), about 15 minutes.
 2. Codex code review in three parts: core, overlay, updater and refinement.
 3. Line reduction. Rust is 16,048 lines (limit 16,200); realistic target about 14,500. TypeScript 3,717 of 4,000, CSS 681 of 800.
-4. Full security check.
+4. Full security check: done as a read-only review (SEC-FULL) and the fixes SEC-FIX (see "Security notes for a release"); what is left there needs the owner.
 5. GPU runs: M2, M3, M7, M10 and a self-test of the current exe.
 6. Installer and release decisions (the owner): engine pack and where it is published, the public releases repository, signing key, taking `dev-paths` out of the Cargo `default` features, licence. Then M8 (installer on clean virtual machines) and step 11, one week of daily use by the group.
 
 Local leftovers on the home PC, not in git: `spikes/` (about 1.1 GB: `rt195` engine packs and `m1` raw results).
 
 Local leftovers on the office PC, not in git: `spikes/` (11 GB: llama-server, two models, the overlay spike with its build folder). Safe to delete; the README in `tools/measure` rebuilds what is needed.
+
+## Security notes for a release
+
+Fixed on 2026-11-23 (SEC-FIX, each its own commit): whisper-server answers only below a random request path per start (it had no authentication, `/load` could swap its model); a server child is trusted only when it owns its port (a program that bound the port first got the first dictation); dictated text on the clipboard carries the "do not record" formats (Win+V history, Cloud Clipboard); network and device paths are refused; no relative `llama-server.exe` fallback; `TFL_OVERLAY_TEST` is a developer variable; `dxgi.dll` from System32 only; `cookie` 0.18.3 (RUSTSEC-2026-0594); every window may call only the commands it uses (capability per window, no `core:default`).
+
+Accepted risks, to say in the release notes (wording as the review proposed it):
+
+- A program that runs under your Windows account is trusted: it can read your dictations, change what is pasted and make the app start other programs. Run the app only on a PC you trust.
+- History keeps your dictations as plain text in `%LOCALAPPDATA%\TrisprFlowLite\history.jsonl`, readable by you and administrators. Deleting an entry removes it from that file; earlier copies in backups or on the disk are not erased. Turning History off stops new entries but keeps the file.
+- Hands-free types whatever it hears, including loudspeakers, videos and calls, into the window that has the focus.
+- The text goes to the window that has the focus when it is ready, which can be a few seconds after the key release when refinement runs.
+- Vocabulary learning, when switched on, reads the text field you pasted into for up to two minutes after each dictation to spot your corrections. Password fields are never read. Only accepted word pairs are written anywhere.
+- Components (speech engine, models, refinement runtime) are checked against checksums inside the app; newer components or security fixes need a newer app version (no self-update yet).
+- If a window crashes, WebView2 may keep a crash report that contains the text the window showed.
+- Install for all users only into Program Files; another folder may be writable by other users, who could replace the program.
+- `npm run app` builds (`dev-paths`, developer variables) are for development and must never be given to others.
+
+Still open, owner decisions or installer phase: the uninstaller leaves `%LOCALAPPDATA%\TrisprFlowLite` (history, settings, models) behind (F8, an NSIS hook); the model URLs point to a branch, not a commit (F10); code signing; `dev-paths` out of `default`; rebuilding whisper-server without `/load` and the open CORS header (the request path already closes both for other programs); install mode and folder choice; encryption of the history file and the default export folder (Documents may sync to OneDrive); `THIRD_PARTY_NOTICES.md` not reviewed. Smaller leftovers of the review, not done: the multipart fields `language` and `prompt` are not stripped of CR/LF (I1), `app.log` has no size limit (I2), IPv6 listeners are not looked at by the port-owner check, `module_call` is not narrowed to the caller's own module.
 
 ## Done
 
