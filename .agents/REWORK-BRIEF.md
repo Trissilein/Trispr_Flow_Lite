@@ -1,0 +1,48 @@
+# Rework brief (Trispr Flow Lite 0.3)
+
+Read `.agents/BUILD-BRIEF.md` first: its working rules, proof rules, report format and every finding still apply. This file adds what the owner decided after his first real test of 0.2.0 (2026-11-23). Where the two differ, this file wins.
+
+## What the owner said
+
+He uses the tool and likes it: dictation works, Vulkan feels as fast as CUDA. His criticism is the interface:
+
+- No endless scroll. The settings window is too long.
+- Settings are settings. Anything you work with gets its own window, reached from the tray icon. History is the first one.
+- He misses three things from the old app (`D:\GIT\Trispr_Flow`, read-only reference): the history panel with refined text against original and a word diff, the flow line from transcript over refinement to output with bypass states, and seeing which technology runs.
+- As few options as possible. The tool must be usable without configuring it. Offer a choice only where people really differ.
+- Finished programs lie in `out\` at the repo root, never deep in build folders.
+
+## Decisions
+
+- Settings window: navigation on the left, one section visible at a time, no page-long scroll. No auto-expanding sections.
+- History: own window. Per entry: refined text, original, word diff with added and removed chips, status (raw only, refined, no change, failed, bypassed with reason), time, duration. Search, copy, delete, clear all, export with a range. Old app as model: `src/history.ts`, `src/refinement-inspector.ts` (`buildRefinementWordDiff`).
+- Tray menu: Settings, History, module items, Quit.
+- Overlay follows the mouse cursor to the monitor it is on, live, also during a dictation. One anchor stored relative to the monitor (percent of its work area), so the overlay sits at the same spot on every monitor. No option for this.
+- Overlay styles: `card` (today's pill and live card), `dot` and `bar`. `dot` and `bar` are the old app's HAL and KITT: no capsule, no background, only the meter in a transparent window, 50 % opaque, and shrunk to a minimum of 10 to 20 px while inactive. They follow the level while recording. Refinement shows as a pulse without text. Optional grey line of live transcript under the meter. Options: style and accent colour only. No sliders for smoothing, speed or opacity.
+- "Live transcript" is one switch. The overlay picks its layout from it.
+- Folders are chosen with the Windows folder dialog. A path typed by hand is confirmed with a button inside the field or with Enter, and the button shows that it was saved.
+- Header strip in the windows: state, level, average transcription time, average refinement time, VRAM, RAM, each with a tick box. Nothing is polled while no window is open; per-dictation numbers come from events.
+- Flow line: record, Whisper, rules, refinement, output, with bypass and raw or refined. The slim form, not the old 455-line graph.
+- Technology is visible in an "Engine" section: whisper.cpp version, backend, model, llama.cpp build, refinement model, running or not.
+- Refinement presets: more than two, plus an import of presets from the old app. A preset is either "clean" (guard rules on) or "rewrite" (guard rules off, labelled as such), because a summary preset would fail every guard.
+- Hotkey capture reads the key by keyboard layout, not by physical position (German keyboard: Y was shown and registered as Z).
+- Line budget: raised to 15,000 Rust lines for now. A review and reduction pass follows the rework.
+- The microphone "SteelSeries Sonar" is fine. It has a noise gate and delivers silence until someone speaks. Silence from it in an agent run is not an error.
+
+## Waves
+
+- R1 (parallel): core additions; overlay styles and cursor following; settings window restructure with the small fixes.
+- R2 (parallel): history window; header strip, flow line and engine section; refinement presets and import.
+- R3: integration, review, reduction.
+
+## Rules for this rework
+
+- One agent owns `src-tauri/src/core/**`, `app.rs`, `modules/mod.rs`, `Cargo.toml`, `tauri.conf.json`, capabilities, `package.json`, `src/core/**`, `src/modules/index.ts` and the docs. Everyone else stays in their own folders and reports wishes.
+- The owner may run the app from `out\trispr-flow-lite-dev.exe` while you work. The app is single instance: your test start would land in his instance. Check for a running `trispr-flow-lite` first; if one runs that you did not start, do not start another, do not end it, prove with tests and say so.
+- Never overwrite `out\trispr-flow-lite-dev.exe` or `src-tauri/target/release/`. Build with your own `CARGO_TARGET_DIR` and delete it when you are done (each costs about 4 GB).
+- Windows only on DISPLAY2, unfocused. He may be playing or working on DISPLAY1.
+- A change the user can see gets a line in `CHANGELOG.md` under "Unreleased" (report the line; the core agent writes it).
+
+## Findings (append after each wave)
+
+- (none yet)
