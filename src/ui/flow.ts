@@ -8,7 +8,7 @@ export interface Step {
   id: string;
   label: string;
   state: StepState;
-  /** Short word shown next to the label ("unchanged", "skipped", "rejected"). */
+  /** Short word shown next to the label, only where the step went differently ("skipped", "rejected"). */
   note?: string;
   /** Duration of the step in ms, when known. */
   ms?: number;
@@ -23,7 +23,7 @@ export type ResultKind = "raw" | "refined" | "cancelled" | "dropped" | "failed";
 export interface Flow {
   steps: Step[];
   /** How the last dictation ended; null until one ended. It stays until the next one starts. */
-  result: { kind: ResultKind; why?: string } | null;
+  result: { kind: ResultKind; why?: string; short?: string } | null;
 }
 
 /** What `dictation_done` gives the flow. */
@@ -137,7 +137,7 @@ export function onDone(flow: Flow, d: Done): Flow {
       }
       case "rules":
         if (atStop) return { ...base, state: "stopped", note: d.reason === "silence" ? "silence" : "filtered", why: reasonText };
-        return d.raw !== d.cleaned ? { ...base, state: "ok", note: "edited" } : { ...base, state: "unchanged", note: "unchanged" };
+        return { ...base, state: d.raw !== d.cleaned ? "ok" : "unchanged" };
       case "output":
         return d.outcome === "failed" ? { ...base, state: "failed", note: "failed", why: reasonText } : { ...base, state: "ok" };
       default:
@@ -149,8 +149,8 @@ export function onDone(flow: Flow, d: Done): Flow {
   const bad = d.stages.find((t) => t.outcome === "rejected" || t.outcome === "failed" || t.outcome === "timeout");
   const result: Flow["result"] =
     d.outcome === "pasted"
-      ? { kind: refined ? "refined" : "raw", why: bad ? `Raw text was pasted: ${titleCase(bad.module)} ${bad.outcome === "rejected" ? "was rejected" : bad.outcome === "timeout" ? "took too long" : "failed"}.` : undefined }
-      : { kind: d.outcome, why: reasonText };
+      ? { kind: refined ? "refined" : "raw", why: bad ? `Raw text was pasted: ${titleCase(bad.module)} ${bad.outcome === "rejected" ? "was rejected" : bad.outcome === "timeout" ? "took too long" : "failed"}.` : undefined, short: bad && SHORT[bad.outcome] }
+      : { kind: d.outcome, why: reasonText, short: d.outcome === "failed" ? (d.reason ?? "").split(":")[0] || undefined : SHORT[d.reason ?? ""] };
   return { steps, result };
 }
 
@@ -161,7 +161,7 @@ function stageStep(base: Step, t: Done["stages"][number] | undefined): Step {
     case "changed":
       return { ...base, state: "ok", ms: t.ms };
     case "unchanged":
-      return { ...base, state: "unchanged", note: "unchanged", ms: t.ms };
+      return { ...base, state: "unchanged", ms: t.ms };
     case "skipped":
       return { ...base, state: "bypassed", note: "skipped", why: why ? `Skipped: ${why}.` : "Skipped." };
     case "rejected":
@@ -174,6 +174,12 @@ function stageStep(base: Step, t: Done["stages"][number] | undefined): Step {
 }
 
 export const RESULT_LABEL: Record<ResultKind, string> = { raw: "Raw", refined: "Refined", cancelled: "Cancelled", dropped: "Dropped", failed: "Failed" };
+
+/** Short reasons for the result tag ("Raw · guard"). */
+const SHORT: Record<string, string> = { rejected: "guard", timeout: "timeout", failed: "failed", too_short: "too short", silence: "silence", hallucination: "filtered", empty: "no text" };
+
+/** Text of the result tag: the kind and, where it went differently, a short reason. */
+export const resultText = (r: NonNullable<Flow["result"]>): string => (r.short ? `${RESULT_LABEL[r.kind]} · ${r.short}` : RESULT_LABEL[r.kind]);
 
 const STATE_WORD: Record<StepState, string> = {
   idle: "waiting",

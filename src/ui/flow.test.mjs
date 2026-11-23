@@ -1,7 +1,7 @@
 // Run: node --test src/ui (Node 24 runs the .ts file as it is).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { idleFlow, onDone, onState, retarget, stepText } from "./flow.ts";
+import { idleFlow, onDone, onState, resultText, retarget, stepText } from "./flow.ts";
 
 const trace = (module, outcome, extra = {}) => ({ module, outcome, ms: 300, ...extra });
 const done = (o = {}) => ({
@@ -62,13 +62,15 @@ test("refined: refinement changed the text", () => {
   assert.deepEqual(states(f), { record: "ok", whisper: "ok", rules: "ok", vocab: "ok", refinement: "ok", output: "ok" });
   assert.equal(f.steps.find((s) => s.id === "refinement").ms, 900);
   assert.equal(f.steps.find((s) => s.id === "whisper").ms, 410);
-  assert.deepEqual(f.result, { kind: "refined", why: undefined });
+  assert.deepEqual(f.result, { kind: "refined", why: undefined, short: undefined });
+  assert.equal(resultText(f.result), "Refined");
 });
 
 test("unchanged: the refinement kept the text, the result is raw", () => {
   const f = onDone(idleFlow(both), done({ raw: "Same.", cleaned: "Same.", stages: [trace("vocab", "unchanged"), trace("refinement", "unchanged")] }));
   assert.equal(f.steps.find((s) => s.id === "refinement").state, "unchanged");
   assert.equal(f.steps.find((s) => s.id === "rules").state, "unchanged", "rules had nothing to do");
+  assert.ok(f.steps.every((s) => s.note === undefined), "a step that went normally has no note");
   assert.equal(f.result.kind, "raw");
   assert.equal(f.result.why, undefined, "nothing went wrong");
 });
@@ -157,4 +159,16 @@ test("an engine restart during the take is marked at the Whisper step", () => {
   const gone = onDone(idleFlow(both), done({ engine_restarts: 1, outcome: "failed", reason: "transcription: still broken", raw: null, cleaned: null, transcribe_ms: null }));
   assert.equal(gone.steps[1].state, "failed");
   assert.match(stepText(gone.steps[1]), /restarted once. still broken|restarted once..*still broken/, "restart and cause both stay");
+});
+
+test("the result tag names a short reason where the take went differently", () => {
+  const tag = (o) => resultText(onDone(idleFlow(both), done(o)).result);
+  assert.equal(tag({ stages: [trace("refinement", "rejected")] }), "Raw · guard");
+  assert.equal(tag({ stages: [trace("refinement", "timeout")] }), "Raw · timeout");
+  assert.equal(tag({ stages: [trace("refinement", "failed")] }), "Raw · failed");
+  assert.equal(tag({ stages: [trace("refinement", "unchanged")] }), "Raw");
+  assert.equal(tag({ outcome: "dropped", reason: "too_short", raw: null, cleaned: null }), "Dropped · too short");
+  assert.equal(tag({ outcome: "dropped", reason: "hallucination" }), "Dropped · filtered");
+  assert.equal(tag({ outcome: "failed", reason: "paste: clipboard busy" }), "Failed · paste");
+  assert.equal(tag({ outcome: "cancelled", raw: null, cleaned: null }), "Cancelled");
 });
