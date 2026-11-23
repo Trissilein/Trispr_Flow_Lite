@@ -143,7 +143,7 @@ Rust `core::events::Event`, sent to every enabled module (on its own thread, que
 |---|---|---|
 | `get_settings` | | `Settings` |
 | `update_settings` | `patch` (merge patch) | saved `Settings`; re-registers hotkeys, reconfigures audio, restarts the engine on path change, switches modules. Error: `{ field, message }` (`field` null when no single field is to blame). Every `modules.<name>` must be an object and its `enabled` a boolean (`field` names the path) |
-| `get_status` | | `{ version, state, engine_running, last_error, data_dir, modules: [{name, enabled}], microphone: { device, rate, open, silent }, hotkeys_paused, stats: { dictations, pasted, dropped, cancelled, failed, engine_restarts, avg_transcribe_ms, avg_refine_ms, window } }`; averages over the last `window` (20) dictations, null before the first |
+| `get_status` | | `{ version, state, engine_running, last_error, data_dir, modules: [{name, enabled}], microphone: { device, rate, open, silent }, hotkeys_paused, stats: { dictations, pasted, dropped, cancelled, failed, engine_restarts, avg_transcribe_ms, avg_refine_ms, window }, last }`; `last` is the last `dictation_done` without texts (`raw`/`cleaned` only "same or not", no stage `output`), null before the first take: a window opened later draws the same header; averages over the last `window` (20) dictations, null before the first |
 | `list_input_devices_detailed` | | `[{ name, is_default }]` |
 | `open_settings` | | opens or focuses the settings window (880 x 640, between 720 x 480 and 1280 x 960), centred on the monitor under the mouse pointer |
 | `open_module_window` | `module` | opens or focuses the window of an enabled module (`Module::window`) |

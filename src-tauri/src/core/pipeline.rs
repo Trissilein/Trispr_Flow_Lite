@@ -338,6 +338,8 @@ pub struct Pipeline {
     state: Arc<Mutex<PipelineState>>,
     /// Figures of the last `dictation_done`, for `get_status`.
     stats: Arc<Mutex<Stats>>,
+    /// The last `dictation_done` without its texts, for `get_status`: a window opened later draws the same header.
+    last: Arc<Mutex<Option<Dictation>>>,
     epoch: Instant,
 }
 
@@ -355,10 +357,12 @@ impl Pipeline {
         let (tx, rx) = channel::<Input>();
         let state = Arc::new(Mutex::new(PipelineState::Idle));
         let stats = Arc::new(Mutex::new(Stats::default()));
+        let last = Arc::new(Mutex::new(None));
         let pipeline = Arc::new(Self {
             tx: Mutex::new(tx.clone()),
             state: state.clone(),
             stats: stats.clone(),
+            last: last.clone(),
             epoch: Instant::now(),
         });
         let epoch = pipeline.epoch;
@@ -374,6 +378,7 @@ impl Pipeline {
                     for action in machine.on(input, with_stage) {
                         if let Action::Publish(Event::DictationDone(d)) = &action {
                             *stats.locked() = d.stats.clone();
+                            *last.locked() = Some(d.without_texts());
                         }
                         execute(action, &deps, &tx, &state, epoch);
                     }
@@ -400,6 +405,10 @@ impl Pipeline {
     /// Counters and running averages of this app run.
     pub fn stats(&self) -> Stats {
         self.stats.locked().clone()
+    }
+
+    pub fn last(&self) -> Option<Dictation> {
+        self.last.locked().clone()
     }
 
     /// For modules (VAD): like the toggle key; ignored unless idle.

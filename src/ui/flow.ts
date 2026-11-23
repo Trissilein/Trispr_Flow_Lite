@@ -89,6 +89,9 @@ export function onState(flow: Flow, state: PipelineState): Flow {
   }
 }
 
+/** A window opened later: `get_status().last` is the last take (without its texts), shown while nothing runs. */
+export const restore = (flow: Flow, state: PipelineState, last: Done | null): Flow => (last && state === "idle" ? onDone(flow, last) : flow);
+
 /** Where a take that did not reach the end stopped. */
 function stopStep(d: Done): string | null {
   if (d.outcome === "cancelled") return "record";

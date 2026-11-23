@@ -54,6 +54,23 @@ pub struct Dictation {
     pub stats: Stats,
 }
 
+impl Dictation {
+    /// Enough for the header flow, no dictated text: `raw` and `cleaned` shrink to "same or not".
+    pub fn without_texts(&self) -> Self {
+        let mut c = self.clone();
+        let same = c.raw == c.cleaned;
+        (c.raw, c.cleaned, c.text) = if same {
+            (None, None, None)
+        } else {
+            (Some(String::new()), Some("*".into()), None)
+        };
+        for s in &mut c.stages {
+            s.output = None;
+        }
+        c
+    }
+}
+
 /// Counters and averages, as `get_status` and `dictation_done` report them.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Stats {
@@ -170,5 +187,30 @@ mod tests {
             serde_json::to_value(&t).unwrap(),
             serde_json::json!({"module": "refinement", "outcome": "timeout", "ms": 2500.0})
         );
+    }
+
+    #[test]
+    fn header_copy_has_no_text() {
+        let mut d = Dictation {
+            raw: Some("a b".into()),
+            cleaned: Some("A b.".into()),
+            text: Some("A b.".into()),
+            ..Dictation::default()
+        };
+        d.stages.push(StageTrace {
+            module: "refinement",
+            output: Some("secret".into()),
+            ..StageTrace::default()
+        });
+        let c = d.without_texts();
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains("a b") && !json.contains("A b.") && !json.contains("secret"));
+        assert_ne!(c.raw, c.cleaned, "the cleanup still counts as a change");
+        let same = Dictation {
+            raw: Some("x".into()),
+            cleaned: Some("x".into()),
+            ..Dictation::default()
+        };
+        assert_eq!(same.without_texts().raw, same.without_texts().cleaned);
     }
 }

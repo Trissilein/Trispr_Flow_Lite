@@ -469,6 +469,7 @@ fn get_status(core: State<'_, Arc<Core>>) -> Value {
         "data_dir": paths::normalize(&core.data_dir).display().to_string(),
         "modules": core.registry.infos(),
         "microphone": core.capture.mic_info(), "stats": core.pipeline.stats(),
+        "last": core.pipeline.last(),
         "hotkeys_paused": core.hotkeys_paused.load(Ordering::Acquire),
     })
 }

@@ -1,7 +1,7 @@
 // Run: node --test src/ui (Node 24 runs the .ts file as it is).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { idleFlow, onDone, onState, resultText, retarget, stepText } from "./flow.ts";
+import { idleFlow, onDone, onState, restore, resultText, retarget, stepText } from "./flow.ts";
 
 const trace = (module, outcome, extra = {}) => ({ module, outcome, ms: 300, ...extra });
 const done = (o = {}) => ({
@@ -183,4 +183,16 @@ test("the result tag names a short reason where the take went differently", () =
   assert.equal(tag({ outcome: "dropped", reason: "hallucination" }), "Dropped · filtered");
   assert.equal(tag({ outcome: "failed", reason: "paste: clipboard busy" }), "Failed · paste");
   assert.equal(tag({ outcome: "cancelled", raw: null, cleaned: null }), "Cancelled");
+});
+
+test("a window opened after a take shows that take, not an empty flow", () => {
+  const fresh = idleFlow(both);
+  assert.equal(restore(fresh, "idle", null).result, null, "before the first take: empty");
+  // what get_status().last holds: texts reduced to "same or not"
+  const last = done({ raw: "", cleaned: "*", stages: [{ module: "refinement", outcome: "unchanged", ms: 300 }] });
+  const f = restore(fresh, "idle", last);
+  assert.equal(f.result?.kind, "unchanged");
+  assert.equal(states(f).rules, "ok");
+  assert.deepEqual(f, onDone(fresh, last), "the same flow as a window that saw the event");
+  assert.equal(restore(fresh, "recording", last).result, null, "a running take wins");
 });

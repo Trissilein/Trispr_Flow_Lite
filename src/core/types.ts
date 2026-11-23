@@ -71,6 +71,8 @@ export interface Status {
   hotkeys_paused: boolean;
   /** Counters and running averages of this app run. */
   stats: DictationStats;
+  /** The last take, `raw`/`cleaned` only as "same or not" and without stage outputs; null before the first. */
+  last: Dictation | null;
 }
 
 /** Counters since app start; averages over the last `window` dictations. */

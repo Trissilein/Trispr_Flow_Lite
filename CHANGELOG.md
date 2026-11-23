@@ -4,6 +4,7 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- Fix: a window opened later (History) shows the last dictation's flow and result in its header at once, like the settings window, instead of "No dictation yet".
 - Overlay fix: the dot grows around its centre, which is the overlay's anchor, instead of upwards from a fixed bottom edge (the live text line sits under the largest dot as before); the working ring is centred on the same point.
 - Fixes: Esc no longer stays registered system-wide after a take that ended within milliseconds; an unclosed `*` or `[` in dictation ("the * operator") no longer deletes the rest of the text; a refinement or vocabulary stage that crashes no longer stays skipped until restart; "Free memory" shows the refinement runtime stopped at once; the error under "Free memory" clears on the next reading; the microphone test no longer doubles its level loop after quick blur and focus, and a new take no longer inherits the previous take's time limit; a changed idle time reaches a running speech engine; `--selftest` no longer writes settings or History; the result tag no longer says "Unchanged" when another stage changed the text or failed; recording a new hotkey no longer risks leaving the hotkeys off.
 - Security: developer overrides (`TFL_ENGINE_DIR`, `TFL_MODEL`, `TFL_REFINE_DIR`, `TFL_REFINE_MODEL`, `TFL_WINDOW_POS`, `TFL_DATA_DIR`) now work only in debug builds and builds with the `dev-paths` feature, like the updater's.

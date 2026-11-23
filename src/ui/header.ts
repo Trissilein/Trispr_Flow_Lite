@@ -1,11 +1,11 @@
 // The header strip of every window, one row of 40 px (UI review, variant A): dot and state, the level only
 // while listening; the flow of the last dictation; the average times, muted, on the right. Everything comes
-// from events and one `get_status` at start. Nothing polls; memory figures live in the Engine section.
+// from events and one `get_status` at start (it carries the last take, so a window opened later shows it too). Nothing polls; memory figures live in the Engine section.
 import "./header.css";
 import { getStatus, onAppEvent } from "../core/ipc";
 import type { AppEvent, PipelineState } from "../core/types";
 import { h, meter } from "./dom";
-import { idleFlow, onDone, onState, resultText, retarget, stepText, type Flow } from "./flow";
+import { idleFlow, onDone, onState, restore, resultText, retarget, stepText, type Flow } from "./flow";
 import { averages } from "./metrics";
 
 const STATE_TEXT: Record<PipelineState, string> = {
@@ -72,13 +72,15 @@ export function mountHeader(host: HTMLElement): () => void {
   async function refresh(first = false): Promise<void> {
     const st = await getStatus();
     paintAvg(st.stats);
+    if (first && st.state === "idle" && st.last?.outcome === "failed") failure = st.last.reason ?? "The dictation failed.";
     if (first) setState(st.state);
     const names = st.modules.filter((m) => m.enabled).map((m) => m.name).join();
     if (names !== modules) {
       modules = names;
       flow = retarget(flow, names.split(","));
-      paintFlow();
     }
+    if (first) flow = restore(flow, st.state, st.last);
+    paintFlow();
   }
 
   const onEvent = (e: AppEvent): void => {
