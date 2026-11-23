@@ -242,10 +242,44 @@ mod tests {
         assert_eq!(text(&p), "user");
     }
 
+    /// The clipboard is shared: its tests run one at a time, or one restores
+    /// what the other just put there.
+    static CLIPBOARD: Mutex<()> = Mutex::new(());
+
+    /// The text we put on the clipboard must stay out of Win+V history, Cloud
+    /// Clipboard and clipboard managers (their "do not record" formats), and
+    /// the user's own content must come back. Skips when the current clipboard
+    /// cannot be restored completely.
+    #[test]
+    #[ignore]
+    fn clipboard_text_carries_the_do_not_record_formats() {
+        let _one_at_a_time = CLIPBOARD.locked();
+        let original = platform::clipboard_snapshot().unwrap();
+        if !original.complete {
+            println!("skipped: the clipboard holds formats that cannot be restored");
+            return;
+        }
+        platform::clipboard_set_text("dictated").unwrap();
+        let get = platform::test_clipboard::get_named;
+        let text = platform::test_clipboard::get_text();
+        let monitor = get("ExcludeClipboardContentFromMonitorProcessing");
+        let history = get("CanIncludeInClipboardHistory");
+        let cloud = get("CanUploadToCloudClipboard");
+        platform::clipboard_restore(original.clone()).unwrap();
+        assert_eq!(text.as_deref(), Some("dictated"));
+        assert!(monitor.is_some(), "monitor exclusion missing");
+        assert_eq!(history.as_deref(), Some(&[0u8, 0, 0, 0][..]), "history");
+        assert_eq!(cloud.as_deref(), Some(&[0u8, 0, 0, 0][..]), "cloud");
+        // The restore is exact: the user's formats and nothing of ours.
+        let back = platform::clipboard_snapshot().unwrap();
+        assert_eq!(back.formats, original.formats);
+    }
+
     /// Needs a desktop session with a clipboard: `cargo test -- --ignored clipboard`.
     #[test]
     #[ignore]
     fn clipboard_round_trip() {
+        let _one_at_a_time = CLIPBOARD.locked();
         let original = platform::clipboard_snapshot().unwrap();
         platform::clipboard_set_text("before äöü").unwrap();
         let snap = platform::clipboard_snapshot().unwrap();

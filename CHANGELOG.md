@@ -4,6 +4,7 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- Privacy: the dictated text, while it sits on the clipboard for the paste, is marked "do not record" (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory` 0, `CanUploadToCloudClipboard` 0). Windows clipboard history (Win+V), Cloud Clipboard and clipboard managers no longer keep your dictations. Your own clipboard content comes back after the paste as before.
 - Security: the speech engine answers only below a random request path that is new at every start (`--request-path`, 128 bits from the Windows generator). Before, any program on this PC could reach it on a fixed port, make it load another model through `/load` or use it for its own audio; the old URLs now answer 404. Dictation speed is unchanged.
 - Refinement fix: a clean preset also discards a respelled spoken word when the model moved other words in the same step ("gestern den Kollegen" became "dem Kollegen gestern" and was accepted); the spelling rule now compares the words, not their places.
 - Fix: a window opened later (History) shows the last dictation's flow and result in its header at once, like the settings window, instead of "No dictation yet".

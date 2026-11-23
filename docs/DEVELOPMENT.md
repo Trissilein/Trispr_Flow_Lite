@@ -38,7 +38,7 @@ Release builds have no console. Logs go to `%LOCALAPPDATA%\TrisprFlowLite\logs\a
 | Lint only | `npm run lint`: `tsc --noEmit`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` with default features and with `--no-default-features` |
 | Rust tests | `npm run test` (both feature sets) |
 | Line budgets (report only, never fails) | `npm run budget`: Rust code and test lines per area (core, each module), TypeScript per folder, every stylesheet, against the PLAN budgets |
-| Clipboard test (needs a desktop session, restores your clipboard) | `cargo test --manifest-path src-tauri/Cargo.toml -- --ignored clipboard` |
+| Clipboard test (needs a desktop session, restores your clipboard, runs the tests one at a time) | `cargo test --manifest-path src-tauri/Cargo.toml -- --ignored clipboard` |
 
 ## CI
 

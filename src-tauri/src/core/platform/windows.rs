@@ -271,10 +271,25 @@ pub fn clipboard_restore(snapshot: ClipboardSnapshot) -> Result<(), String> {
     write_formats(&snapshot.formats)
 }
 
+/// The dictated text, marked "do not record": Win+V history, Cloud Clipboard
+/// and clipboard managers skip content that carries these three formats.
 pub fn clipboard_set_text(text: &str) -> Result<(), String> {
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes: Vec<u8> = wide.iter().flat_map(|w| w.to_le_bytes()).collect();
-    write_formats(&[(CF_UNICODETEXT as u32, bytes)])
+    use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
+    let bytes: Vec<u8> = (text.encode_utf16().chain(std::iter::once(0)))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut formats = vec![(CF_UNICODETEXT as u32, bytes)];
+    for name in [
+        "ExcludeClipboardContentFromMonitorProcessing",
+        "CanIncludeInClipboardHistory",
+        "CanUploadToCloudClipboard",
+    ] {
+        match unsafe { RegisterClipboardFormatW(wide(name).as_ptr()) } {
+            0 => log::warn!("platform: clipboard format {name} not registered"),
+            id => formats.push((id, vec![0; 4])),
+        }
+    }
+    write_formats(&formats)
 }
 
 // ---------------------------------------------------------------------- input
@@ -539,6 +554,23 @@ pub mod test_clipboard {
             let s = String::from_utf16_lossy(&slice[..end]);
             GlobalUnlock(h);
             Some(s)
+        }
+    }
+
+    /// The bytes of a registered format (`None`: not on the clipboard).
+    pub fn get_named(name: &str) -> Option<Vec<u8>> {
+        use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
+        let _guard = OpenGuard::open().ok()?;
+        unsafe {
+            let h = GetClipboardData(RegisterClipboardFormatW(wide(name).as_ptr())) as HGLOBAL;
+            if h.is_null() {
+                return None;
+            }
+            let p = GlobalLock(h) as *const u8;
+            let bytes =
+                (!p.is_null()).then(|| std::slice::from_raw_parts(p, GlobalSize(h)).to_vec());
+            GlobalUnlock(h);
+            bytes
         }
     }
 }
