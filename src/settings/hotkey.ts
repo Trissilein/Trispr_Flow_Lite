@@ -2,7 +2,7 @@
 // Strings follow the Rust side (`global-hotkey` names): "Ctrl+Alt+Shift+Super+<Key>". The key is read by keyboard layout (keymap.ts).
 import { pauseHotkeys, probeHotkey, resumeHotkeys } from "../core/ipc";
 import { row, type Row, uid } from "./controls";
-import { h } from "./dom";
+import { h } from "../ui/dom";
 import { captureKey, type Layout, MODIFIER_KEYS, modifierNames } from "./keymap";
 import { bind, save, setError, settings } from "./store";
 

@@ -1,6 +1,6 @@
 // Building blocks of the settings page: rows, switches, selects, sliders, text fields.
 import type { Settings } from "../core/types";
-import { errText, h } from "./dom";
+import { errText, h, helpMark } from "../ui/dom";
 import { bind, errorSlot, save, setError, settings } from "./store";
 
 let counter = 0;
@@ -11,8 +11,8 @@ export interface Row {
   error(msg: string | null): void;
 }
 
-/** A labelled row: name and one-line explanation on the left, control on the right, error below. */
-export function row(label: string, hint: string, control: HTMLElement, errKey?: string): Row {
+/** A labelled row: name and one-line explanation (more in a "?" tooltip) on the left, control on the right, error below. */
+export function row(label: string, hint: string, control: HTMLElement, errKey?: string, help?: string): Row {
   if (!control.id) control.id = uid("c");
   const hintId = `${control.id}-hint`;
   control.setAttribute("aria-describedby", hintId);
@@ -23,7 +23,7 @@ export function row(label: string, hint: string, control: HTMLElement, errKey?: 
   const el = h(
     "div",
     { class: "row" },
-    h("div", { class: "row-text" }, lab, h("p", { class: "hint", id: hintId }, hint)),
+    h("div", { class: "row-text" }, lab, h("p", { class: "hint", id: hintId }, hint, help && helpMark(help))),
     h("div", { class: "row-control" }, control),
     err,
   );
@@ -38,9 +38,7 @@ export function row(label: string, hint: string, control: HTMLElement, errKey?: 
 
 export const card = (...rows: HTMLElement[]): HTMLElement => h("div", { class: "card" }, ...rows);
 
-export function group(title: string, lede: string | null, ...body: HTMLElement[]): HTMLElement {
-  return h("section", { class: "group" }, h("h2", {}, title), lede && h("p", { class: "lede" }, lede), ...body);
-}
+export const group = (title: string, ...body: HTMLElement[]): HTMLElement => h("section", { class: "group" }, h("h2", {}, title), ...body);
 
 /** Replace the options of a select, keeping an unknown stored value visible instead of dropping it. */
 export function fillSelect(sel: HTMLSelectElement, options: [string, string][], value: string, unknown: (v: string) => string): void {
@@ -63,16 +61,17 @@ export function select<K extends keyof Settings>(
   return el;
 }
 
-export function slider(key: "preroll_ms" | "grace_ms", max: number, step: number): HTMLElement {
-  const input = h("input", { type: "range", class: "range", min: "0", max: String(max), step: String(step) });
+/** Slider bound to a number setting; the value shows with its unit, joined by a no-break space. */
+export function slider(key: "preroll_ms" | "grace_ms" | "mic_gain_db", min: number, max: number, step: number, unit = "ms"): HTMLElement {
+  const input = h("input", { type: "range", class: "range", min: String(min), max: String(max), step: String(step) });
   const out = h("output", { class: "val" });
   const show = (): void => {
-    out.textContent = `${input.value} ms`;
+    out.textContent = `${Number(input.value) > 0 && unit === "dB" ? "+" : ""}${input.value} ${unit}`;
   };
   input.addEventListener("input", show);
   input.addEventListener("change", () => void save({ [key]: Number(input.value) }, key));
   bind((s) => {
-    input.value = String(s[key]);
+    input.value = String(s[key] ?? 0);
     show();
   });
   input.id = uid("range");
@@ -93,8 +92,6 @@ export function toggle(read: (s: Settings) => boolean, patch: (on: boolean) => R
   return el;
 }
 
-export { pickFolder, pickFile } from "../core/ipc";
-
 /**
  * Path field for an optional string setting (empty = use the default). Saves only on the Save button or Enter,
  * never while typing; Browse opens the Windows dialog and saves what was chosen. `row()` needs the id of the wrapper for its label.
@@ -102,7 +99,7 @@ export { pickFolder, pickFile } from "../core/ipc";
 export function pathField(key: "engine_dir" | "model_path", label: string, placeholder: string, pick: (() => Promise<string | null>) | undefined): HTMLElement {
   const id = uid("path");
   const input = h("input", { type: "text", class: "text", placeholder, spellcheck: false, autocomplete: "off", "aria-labelledby": `${id}-label`, "aria-describedby": `${id}-hint` });
-  const ok = h("button", { type: "button", class: "path-ok", "aria-label": `Save ${label}` }, "Save");
+  const ok = h("button", { type: "button", class: "btn sub sm", "aria-label": `Save ${label}` }, "Save");
   const browse = h("button", { type: "button", class: "btn sub" }, "Browse…");
   let edited = false;
   let flash: ReturnType<typeof setTimeout> | undefined;

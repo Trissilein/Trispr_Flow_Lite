@@ -20,6 +20,10 @@ export interface Settings {
   /** Longest take in seconds; reaching it ends the take like a key release. */
   max_take_s: number;
   accent_color: string;
+  /** "system" (default) follows Windows. */
+  theme: "system" | "light" | "dark";
+  /** Microphone boost in whole dB, -12 to +24, default 0; applies from the next buffer. */
+  mic_gain_db: number;
   /** Start with Windows (per-user Run entry in the registry). */
   autostart: boolean;
   /** The first-run card was finished; until then the window opens at app start. */

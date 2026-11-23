@@ -2,7 +2,8 @@
 // show them, and the one save path (merge patch, errors shown at the field).
 import { getSettings, updateSettings } from "../core/ipc";
 import type { FieldError, Settings } from "../core/types";
-import { errText } from "./dom";
+import { errText } from "../ui/dom";
+import { applyLook } from "../ui/theme";
 
 type Sync = (s: Settings) => void;
 
@@ -27,18 +28,14 @@ export function setError(key: string, msg: string | null): void {
   errSlots.get(key)?.forEach((show) => show(msg));
 }
 
-/**
- * First-run marker. The core has no such field yet, so it lives where the
- * core keeps arbitrary per-name objects: `modules.settings_window`.
- */
+/** First-run marker (`first_run_done`). */
 export const firstRunDone = (s: Settings): boolean => s.first_run_done === true;
 export const markFirstRunDone = (): Promise<void> => save({ first_run_done: true }, "first_run");
 
 /** Show stored settings in every control. Controls skip the field the user is typing in. */
 export function apply(s: Settings): void {
   current = s;
-  document.documentElement.style.setProperty("--accent", s.accent_color);
-  document.documentElement.style.setProperty("--on-accent", isLight(s.accent_color) ? "#0b0d12" : "#ffffff");
+  applyLook(s);
   syncs.forEach((f) => f(s));
 }
 
@@ -65,13 +62,3 @@ export async function save(patch: Record<string, unknown>, key: string): Promise
   }
 }
 
-/** Dark text on light accents and the other way round (equal-contrast point at relative luminance 0.18). */
-function isLight(hex: string): boolean {
-  const m = /^#([0-9a-f]{6})$/i.exec(hex);
-  if (!m) return true;
-  const [r, g, b] = [0, 2, 4].map((i) => {
-    const c = parseInt(m[1].slice(i, i + 2), 16) / 255;
-    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-  });
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.18;
-}
