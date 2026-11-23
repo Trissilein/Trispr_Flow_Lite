@@ -183,6 +183,26 @@ fn needed(c: &Component, st: &State, s: &crate::core::settings::Settings) -> boo
     }
 }
 
+/// A path for display: "." and ".." folded away and one kind of separator (the
+/// build PC's default path reads "src-tauri/../spikes/..."). Only looks at the
+/// text of the path, never at links on disk.
+fn tidy(p: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            c => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Where an outside path serves a component.
 struct External {
     shown: std::path::PathBuf,
@@ -227,16 +247,16 @@ fn external_path(
         }
         .filter(|p| p.exists() && !l.owns(p))?;
         // An engine is shown by its folder, not by its exe.
-        let shown = if p.setting == "engine_dir" {
+        let shown = tidy(&if p.setting == "engine_dir" {
             path.parent().map(std::path::Path::to_path_buf)?
         } else {
             path
-        };
+        });
         if first.is_none() {
             // Set by the user: the setting itself names this path (not an env variable, not a default).
             let set = install::get_path(&v, &p.setting)
                 .and_then(Value::as_str)
-                .is_some_and(|t| std::path::Path::new(t.trim()) == shown);
+                .is_some_and(|t| tidy(std::path::Path::new(t.trim())) == shown);
             first = Some(External {
                 shown,
                 set_by: set.then(|| p.setting.clone()),
@@ -730,7 +750,19 @@ fn status_line(live: &Live, setup_needed: bool, setup: &[&Item], items: &[Item])
     if let Some(i) = items.iter().find(|i| i.state == "blocked") {
         return format!("{}: {}", i.title, i.reason.clone().unwrap_or_default());
     }
-    "Everything is current.".into()
+    // Nothing is claimed that was not looked at: the list this app ships with is the only list there is
+    // (check_note says so), and parts from the user's own folders are not ours to update.
+    let wanted: Vec<&Item> = items.iter().filter(|i| i.state != "off").collect();
+    let own = wanted.iter().filter(|i| i.state == "external").count();
+    if wanted.is_empty() {
+        "Nothing to update.".into()
+    } else if own == wanted.len() {
+        "Using your own folders. Nothing to update.".into()
+    } else if own > 0 {
+        "Installed parts are current. The rest uses your own folders.".into()
+    } else {
+        "Installed parts are current.".into()
+    }
 }
 
 /// Core key (`engine_dir`, `model_path`) from the needed, active components.
@@ -1119,6 +1151,19 @@ mod tests {
     }
 
     #[test]
+    fn display_paths_lose_dots_and_mixed_separators() {
+        use std::path::{Path, PathBuf, MAIN_SEPARATOR};
+        let sep = MAIN_SEPARATOR.to_string();
+        let want = |parts: &[&str]| PathBuf::from(parts.join(&sep));
+        assert_eq!(
+            tidy(Path::new("D:/x/src-tauri/../spikes/rt195/vulkan")),
+            want(&["D:", "x", "spikes", "rt195", "vulkan"])
+        );
+        assert_eq!(tidy(Path::new("D:/a/./b/../c")), want(&["D:", "a", "c"]));
+        assert_eq!(tidy(Path::new("D:/a/b")), want(&["D:", "a", "b"]));
+    }
+
+    #[test]
     fn check_note_says_why_nothing_new_comes() {
         let m = embedded();
         let note = check_note(&m, Source::Embedded).unwrap();
@@ -1258,9 +1303,21 @@ one"
     #[test]
     fn status_line_texts() {
         let live = Live::default();
+        assert_eq!(status_line(&live, false, &[], &[]), "Nothing to update.");
+        let own = item("Speech model", "external", "always");
+        let cur = item("Refinement runtime", "current", "module:refinement");
+        let off = item("CUDA", "off", "opt_in");
         assert_eq!(
-            status_line(&live, false, &[], &[]),
-            "Everything is current."
+            status_line(&live, false, &[], &[own.clone(), off.clone()]),
+            "Using your own folders. Nothing to update."
+        );
+        assert_eq!(
+            status_line(&live, false, &[], &[own, cur.clone(), off.clone()]),
+            "Installed parts are current. The rest uses your own folders."
+        );
+        assert_eq!(
+            status_line(&live, false, &[], &[cur, off]),
+            "Installed parts are current."
         );
         let u = item("Speech model", "update", "always");
         assert!(status_line(&live, false, &[], std::slice::from_ref(&u))
