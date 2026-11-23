@@ -19,7 +19,7 @@
 use super::fetch;
 use super::manifest::{Component, SelfTest};
 use crate::core::settings::SettingsStore;
-use crate::core::{child, engine};
+use crate::core::{child, engine, platform};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -421,20 +421,14 @@ fn wait_for(
 /// Start, wait for the server page, transcribe 1 s of silence.
 fn whisper_test(exe: &Path, model: &Path, log_dir: &Path) -> Result<(), String> {
     let log = log_dir.join("selftest-whisper.log");
-    let (mut kid, port) = spawn(exe, &[], model, &log)?;
-    let http = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(60))
-        .build();
-    let page = || {
-        http.get(&format!("http://127.0.0.1:{port}/"))
-            .call()
-            .ok()
-            .and_then(|r| r.into_string().ok())
-            .is_some_and(|b| b.to_lowercase().contains("whisper.cpp server"))
-    };
-    wait_for(&mut kid, Duration::from_secs(90), &log, page)?;
+    let token = platform::random_token()?;
+    let (mut kid, port) = spawn(exe, &["--request-path", &format!("/{token}")], model, &log)?;
+    let base = format!("http://127.0.0.1:{port}/{token}");
+    wait_for(&mut kid, Duration::from_secs(90), &log, || {
+        engine::is_whisper_server(&base)
+    })?;
     let wav = engine::encode_wav(&vec![0.0; 16_000]);
-    engine::post_inference(port, &wav, "en", None, Duration::from_secs(60)).map(drop)
+    engine::post_inference(&base, &wav, "en", None, Duration::from_secs(60)).map(drop)
 }
 
 /// Start with the model, wait until `/health` says 200.

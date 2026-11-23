@@ -114,6 +114,26 @@ impl Drop for ProcessExit {
     }
 }
 
+/// 128 random bits as 32 hex characters, from the system generator.
+pub fn random_token() -> Result<String, String> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    };
+    let mut bytes = [0u8; 16];
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            16,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err("Windows gave no random numbers".into());
+    }
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 // ------------------------------------------------------------------- clipboard
 
 const SNAPSHOT_LIMIT: usize = 64 * 1024 * 1024;

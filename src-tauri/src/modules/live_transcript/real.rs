@@ -91,11 +91,8 @@ fn real_engine() {
     let bus = Arc::new(EventBus::default());
     let engine = Engine::new(bus.clone(), dir.join("logs"));
     let settings = Settings::default();
-    let port = engine.ensure_running(&settings).expect("engine");
-    println!(
-        "engine on port {port}, jfk.wav {:.2} s",
-        wav.len() as f64 / 16000.0
-    );
+    engine.ensure_running(&settings).expect("engine");
+    println!("engine up, jfk.wav {:.2} s", wav.len() as f64 / 16000.0);
 
     // Cold-cache effects: two untimed requests first.
     for _ in 0..2 {

@@ -188,6 +188,9 @@ struct Inner {
     child: Option<Child>,
     paths: Option<EnginePaths>,
     port: u16,
+    /// `http://127.0.0.1:<port>/<random path>`: the server answers only below
+    /// this path, so a program that cannot read our command line cannot use it.
+    base: String,
     last_used: Option<Instant>,
     /// Seconds without a request until the idle watcher stops the server.
     idle_s: u32,
@@ -202,13 +205,13 @@ struct Inner {
     crashed: bool,
 }
 
-/// Builds the server command; replaced in tests.
-type Launcher = Arc<dyn Fn(&EnginePaths, u16) -> Command + Send + Sync>;
-/// True when `port` answers as our server; replaced in tests.
-type Probe = fn(u16) -> bool;
-/// One `/inference` request (port, wav, language, prompt, time limit); replaced in tests.
+/// Builds the server command (paths, port, request path); replaced in tests.
+type Launcher = Arc<dyn Fn(&EnginePaths, u16, &str) -> Command + Send + Sync>;
+/// True when `base` answers as our server; replaced in tests.
+type Probe = fn(&str) -> bool;
+/// One `/inference` request (base, wav, language, prompt, time limit); replaced in tests.
 type Requester = Arc<
-    dyn Fn(u16, &[u8], &str, Option<&str>, Duration) -> Result<Transcript, String> + Send + Sync,
+    dyn Fn(&str, &[u8], &str, Option<&str>, Duration) -> Result<Transcript, String> + Send + Sync,
 >;
 
 pub struct Engine {
@@ -221,11 +224,13 @@ pub struct Engine {
     request: Requester,
 }
 
-fn whisper_command(paths: &EnginePaths, port: u16) -> Command {
+fn whisper_command(paths: &EnginePaths, port: u16, token: &str) -> Command {
     let mut cmd = Command::new(&paths.exe);
     cmd.arg("-m")
         .arg(&paths.model)
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+        // Moves `/inference`, `/load` and the page below a path only we know.
+        .args(["--request-path", &format!("/{token}")])
         .current_dir(paths.exe.parent().unwrap_or(Path::new(".")));
     cmd
 }
@@ -310,9 +315,9 @@ impl Engine {
         }
     }
 
-    /// Returns the port of a running, healthy server. Blocks while it starts,
-    /// without holding the lock.
-    pub fn ensure_running(self: &Arc<Self>, settings: &Settings) -> Result<u16, String> {
+    /// Returns the base URL of a running, healthy server. Blocks while it
+    /// starts, without holding the lock.
+    pub fn ensure_running(self: &Arc<Self>, settings: &Settings) -> Result<String, String> {
         let paths = self.paths(settings);
         let mut g = self.lock();
         loop {
@@ -328,7 +333,7 @@ impl Engine {
                         .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
                     if alive && g.paths.as_ref() == Some(&paths) {
                         g.last_used = Some(Instant::now());
-                        return Ok(g.port);
+                        return Ok(g.base.clone());
                     }
                     if alive {
                         log::info!("engine: restarting (paths changed)");
@@ -344,9 +349,15 @@ impl Engine {
         }
         check_paths(&paths)?;
         let port = child::free_port(PREFERRED_PORT)?;
+        let token = platform::random_token()?;
+        let base = format!("http://127.0.0.1:{port}/{token}");
         let log_path = self.log_dir.join("whisper-server.log");
         let started = Instant::now();
-        let child = child::spawn_logged((self.launcher)(&paths, port), &log_path, "Speech engine")?;
+        let child = child::spawn_logged(
+            (self.launcher)(&paths, port, &token),
+            &log_path,
+            "Speech engine",
+        )?;
         log::info!("engine: started pid {} on port {port}", child.id());
         g.generation += 1;
         let generation = g.generation;
@@ -354,10 +365,11 @@ impl Engine {
         g.child = Some(child);
         g.paths = Some(paths);
         g.port = port;
+        g.base = base.clone();
         g.phase = Phase::Starting;
         drop(g);
 
-        let ready = self.wait_ready(generation, port, &log_path, started);
+        let ready = self.wait_ready(generation, &base, &log_path, started);
 
         let mut g = self.lock();
         if g.generation != generation {
@@ -373,7 +385,7 @@ impl Engine {
                 log::info!("engine: ready after {} ms", started.elapsed().as_millis());
                 self.bus.publish(Event::Engine { running: true });
                 self.spawn_idle_watch(generation);
-                Ok(port)
+                Ok(base)
             }
             Err(e) => {
                 Self::kill(&mut g);
@@ -388,7 +400,7 @@ impl Engine {
     fn wait_ready(
         &self,
         generation: u64,
-        port: u16,
+        base: &str,
         log_path: &Path,
         started: Instant,
     ) -> Result<(), String> {
@@ -411,7 +423,7 @@ impl Engine {
                 }
             }
             // The server binds its port only after the model is loaded.
-            if (self.probe)(port) {
+            if (self.probe)(base) {
                 break;
             }
             if started.elapsed() > START_TIMEOUT {
@@ -427,7 +439,7 @@ impl Engine {
         // cache): paid here, while the user still speaks. A stop fails it fast.
         let silence = vec![0.0f32; TARGET_RATE as usize];
         let limit = request_timeout(silence.len());
-        if let Err(e) = (self.request)(port, &encode_wav(&silence), "en", None, limit) {
+        if let Err(e) = (self.request)(base, &encode_wav(&silence), "en", None, limit) {
             log::warn!("engine: warm-up request failed: {e}");
         }
         Ok(())
@@ -568,17 +580,17 @@ impl Engine {
     ) -> Result<Transcript, String> {
         let wav = encode_wav(samples);
         let limit = request_timeout(samples.len());
-        let send = |port: u16| {
+        let send = |base: String| {
             let t = Instant::now();
-            let mut r = (self.request)(port, &wav, &settings.language, prompt, limit)?;
+            let mut r = (self.request)(&base, &wav, &settings.language, prompt, limit)?;
             r.ms = t.elapsed().as_millis() as u64;
             Ok::<_, String>(r)
         };
-        let port = self.ensure_running(settings)?;
+        let base = self.ensure_running(settings)?;
         if std::mem::take(&mut self.lock().crashed) {
             on_restart();
         }
-        let first = match send(port) {
+        let first = match send(base) {
             Ok(t) => return Ok(t),
             Err(e) => e,
         };
@@ -603,7 +615,7 @@ impl Engine {
         samples: &[f32],
         prompt: Option<&str>,
     ) -> Result<Transcript, String> {
-        let port = {
+        let base = {
             let mut g = self.lock();
             if g.phase != Phase::Running {
                 return Err("engine not running".into());
@@ -612,10 +624,10 @@ impl Engine {
                 return Err("busy".into());
             }
             g.background = true;
-            g.port
+            g.base.clone()
         };
         let (wav, limit) = (encode_wav(samples), request_timeout(samples.len()));
-        let result = (self.request)(port, &wav, &settings.language, prompt, limit);
+        let result = (self.request)(&base, &wav, &settings.language, prompt, limit);
         let mut g = self.lock();
         g.background = false;
         g.last_used = Some(Instant::now());
@@ -625,11 +637,11 @@ impl Engine {
 
 /// whisper-server's own page answers: another program on the port does not
 /// (and our child then exits on the failed bind, seen in `wait_ready`).
-fn is_whisper_server(port: u16) -> bool {
+pub fn is_whisper_server(base: &str) -> bool {
     ureq::AgentBuilder::new()
         .timeout(Duration::from_millis(500))
         .build()
-        .get(&format!("http://127.0.0.1:{port}/"))
+        .get(&format!("{base}/"))
         .call()
         .ok()
         .and_then(|r| r.into_string().ok())
@@ -711,7 +723,7 @@ fn parse_answer(value: &serde_json::Value) -> Result<Transcript, String> {
 
 /// One `POST /inference` to a running whisper-server (also the updater's self-test).
 pub fn post_inference(
-    port: u16,
+    base: &str,
     wav: &[u8],
     language: &str,
     prompt: Option<&str>,
@@ -722,7 +734,7 @@ pub fn post_inference(
     let response = ureq::AgentBuilder::new()
         .timeout(limit)
         .build()
-        .post(&format!("http://127.0.0.1:{port}/inference"))
+        .post(&format!("{base}/inference"))
         .set(
             "Content-Type",
             &format!("multipart/form-data; boundary={boundary}"),
@@ -757,14 +769,14 @@ mod tests {
     static LAUNCHES: AtomicUsize = AtomicUsize::new(0);
 
     /// A child that lives 30 s and never answers: an engine stuck in start.
-    fn hanging(_: &EnginePaths, _: u16) -> Command {
+    fn hanging(_: &EnginePaths, _: u16, _: &str) -> Command {
         LAUNCHES.fetch_add(1, Ordering::SeqCst);
         let mut c = Command::new("ping");
         c.args(["-n", "30", "127.0.0.1"]);
         c
     }
 
-    fn never(_: u16) -> bool {
+    fn never(_: &str) -> bool {
         false
     }
 
@@ -844,8 +856,8 @@ mod tests {
         assert!(e.is_idle());
     }
 
-    /// Minimal HTTP server answering every request with `body`.
-    fn fake_http(body: &'static str) -> u16 {
+    /// Minimal HTTP server answering every request with `body`; its base URL.
+    fn fake_http(body: &'static str) -> String {
         let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = l.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -862,15 +874,130 @@ mod tests {
                 );
             }
         });
-        port
+        format!("http://127.0.0.1:{port}/token")
     }
 
     #[test]
     fn health_check_rejects_a_foreign_server() {
-        assert!(!is_whisper_server(fake_http("hello from something else")));
-        assert!(is_whisper_server(fake_http(
+        assert!(!is_whisper_server(&fake_http("hello from something else")));
+        assert!(is_whisper_server(&fake_http(
             "<html><head><title>Whisper.cpp Server</title></head></html>"
         )));
+    }
+
+    /// Real server (build PC paths, GPU): the guessable URLs are gone; `/load`
+    /// is how another program could have swapped the model.
+    #[test]
+    #[ignore = "needs the engine pack, a model and a GPU; run by hand"]
+    fn real_server_answers_nothing_outside_its_random_path() {
+        let dir = std::env::temp_dir().join(format!("tfl-real-{}", std::process::id()));
+        let e = Engine::new(Arc::new(EventBus::default()), dir.clone());
+        let s = Settings::default();
+        let base = e.ensure_running(&s).unwrap();
+        let (port, model) = (e.info(&s).port.unwrap(), e.paths(&s).model);
+        let http = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(60))
+            .build();
+        let code = |r: Result<ureq::Response, ureq::Error>| match r {
+            Ok(r) => r.status(),
+            Err(ureq::Error::Status(c, _)) => c,
+            Err(e) => panic!("{e}"),
+        };
+        let at = |p: &str| format!("http://127.0.0.1:{port}{p}");
+        let load = format!(
+            "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{}\r\n--B--\r\n",
+            model.display()
+        );
+        let post = |p: &str, body: &[u8]| {
+            let r = http
+                .post(&at(p))
+                .set("Content-Type", "multipart/form-data; boundary=B")
+                .send_bytes(body);
+            code(r)
+        };
+        assert_eq!(code(http.get(&at("/")).call()), 404, "page");
+        assert_eq!(code(http.get(&at("/health")).call()), 404, "health");
+        assert_eq!(post("/load", load.as_bytes()), 404, "/load swaps the model");
+        let wav = encode_wav(&[0.0; 1600]);
+        assert_eq!(
+            post("/inference", &inference_body(&wav, "en", None, "B")),
+            404
+        );
+        // Below the random path everything works, `/load` included.
+        assert_eq!(code(http.get(&format!("{base}/")).call()), 200);
+        assert!(post_inference(&base, &wav, "en", None, Duration::from_secs(30)).is_ok());
+        let url = format!("{base}/load");
+        let r = http
+            .post(&url)
+            .set("Content-Type", "multipart/form-data; boundary=B")
+            .send_bytes(load.as_bytes());
+        assert_eq!(code(r), 200, "below the path /load answers");
+        e.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every start gets its own unguessable request path, on the command line
+    /// and in the base URL that the probe and the requests use.
+    #[test]
+    fn each_start_gets_a_random_request_path() {
+        let a = platform::random_token().unwrap();
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(a, platform::random_token().unwrap());
+        let paths = EnginePaths {
+            exe: "whisper-server.exe".into(),
+            model: "m.bin".into(),
+        };
+        let args: Vec<_> = whisper_command(&paths, 8231, &a)
+            .get_args()
+            .map(|x| x.to_string_lossy().into_owned())
+            .collect();
+        let at = args.iter().position(|x| x == "--request-path").unwrap();
+        assert_eq!(args[at + 1], format!("/{a}"));
+
+        if std::env::var_os("TFL_ENGINE_DIR").is_some() || std::env::var_os("TFL_MODEL").is_some() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("tfl-token-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("whisper-server.exe"), b"").unwrap();
+        std::fs::write(dir.join("m.bin"), b"").unwrap();
+        let s = Settings {
+            engine_dir: Some(dir.display().to_string()),
+            model_path: Some(dir.join("m.bin").display().to_string()),
+            ..Settings::default()
+        };
+        let tokens = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (t2, s2) = (tokens.clone(), seen.clone());
+        let launcher: Launcher = Arc::new(move |_, _, token| {
+            t2.lock().unwrap().push(token.to_string());
+            let mut c = Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        });
+        let requester: Requester = Arc::new(move |base, _, _, _, _| {
+            s2.lock().unwrap().push(base.to_string());
+            Ok(text(""))
+        });
+        let e = Engine::with(
+            Arc::new(EventBus::default()),
+            dir.clone(),
+            launcher,
+            |_| true,
+            requester,
+        );
+        let b1 = e.ensure_running(&s).unwrap();
+        e.stop();
+        let b2 = e.ensure_running(&s).unwrap();
+        e.stop();
+        let tokens = tokens.lock().unwrap().clone();
+        assert_eq!(tokens.len(), 2);
+        assert_ne!(tokens[0], tokens[1], "a new path at every start");
+        assert!(b1.ends_with(&format!("/{}", tokens[0])), "{b1}");
+        assert!(b2.ends_with(&format!("/{}", tokens[1])), "{b2}");
+        assert!(seen.lock().unwrap().contains(&b1), "the warm-up used it");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1090,7 +1217,7 @@ mod tests {
         };
         let launches = Arc::new(AtomicUsize::new(0));
         let l2 = launches.clone();
-        let launcher: Launcher = Arc::new(move |_, _| {
+        let launcher: Launcher = Arc::new(move |_, _, _| {
             l2.fetch_add(1, Ordering::SeqCst);
             let mut c = Command::new("ping");
             c.args(["-n", &(child_s + 1).to_string(), "127.0.0.1"]);
@@ -1146,7 +1273,7 @@ mod tests {
         });
         let t = Instant::now();
         let r = post_inference(
-            port,
+            &format!("http://127.0.0.1:{port}"),
             &encode_wav(&[0.0; 16]),
             "en",
             None,

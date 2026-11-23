@@ -4,6 +4,7 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- Security: the speech engine answers only below a random request path that is new at every start (`--request-path`, 128 bits from the Windows generator). Before, any program on this PC could reach it on a fixed port, make it load another model through `/load` or use it for its own audio; the old URLs now answer 404. Dictation speed is unchanged.
 - Refinement fix: a clean preset also discards a respelled spoken word when the model moved other words in the same step ("gestern den Kollegen" became "dem Kollegen gestern" and was accepted); the spelling rule now compares the words, not their places.
 - Fix: a window opened later (History) shows the last dictation's flow and result in its header at once, like the settings window, instead of "No dictation yet".
 - Overlay fix: the dot grows around its centre, which is the overlay's anchor, instead of upwards from a fixed bottom edge (the live text line sits under the largest dot as before); the working ring is centred on the same point.

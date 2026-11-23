@@ -57,6 +57,8 @@ native-tls = { version = "0.2", optional = true }
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Security",
+  # random_token: BCryptGenRandom
+  "Win32_Security_Cryptography",
   "Win32_System_Console",
   "Win32_System_DataExchange",
   "Win32_System_JobObjects",
