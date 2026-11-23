@@ -32,12 +32,12 @@ use crate::core::engine::Engine;
 use crate::core::events::{Event, EventBus};
 use crate::core::pipeline::PipelineState;
 use crate::core::settings::SettingsStore;
-use crate::core::Lock;
+use crate::core::{spawn, Lock};
 use serde_json::{json, Value};
 use session::Session;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const NAME: &str = "live_transcript";
@@ -90,10 +90,6 @@ impl Take {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.locked()
-}
-
 /// The newest take; kept after it ended for `status`.
 static CURRENT: Mutex<Option<Arc<Take>>> = Mutex::new(None);
 /// The engine answered too slowly: no preview until the module is switched on again.
@@ -109,7 +105,7 @@ fn collect(take: Arc<Take>, rx: Frames) {
                 if take.stopped() {
                     break;
                 }
-                let due = lock(&take.session).on_frame(take.now_ms(), &frame);
+                let due = take.session.locked().on_frame(take.now_ms(), &frame);
                 if let Some(window) = due {
                     request(&take, window);
                 }
@@ -123,12 +119,10 @@ fn collect(take: Arc<Take>, rx: Frames) {
 /// The request runs on its own thread so the collector can stop at once.
 fn request(take: &Arc<Take>, window: Vec<f32>) {
     let t = take.clone();
-    let spawned = std::thread::Builder::new()
-        .name("live-request".into())
-        .spawn(move || {
-            let res = t.backend.transcribe(&window);
-            finish(&t, res);
-        });
+    let spawned = spawn("live-request", move || {
+        let res = t.backend.transcribe(&window);
+        finish(&t, res);
+    });
     if spawned.is_err() {
         finish(take, Err("no thread for the request".into()));
     }
@@ -136,7 +130,7 @@ fn request(take: &Arc<Take>, window: Vec<f32>) {
 
 fn finish(take: &Take, res: Result<String, String>) {
     let (text, slow) = {
-        let mut s = lock(&take.session);
+        let mut s = take.session.locked();
         (s.on_result(take.now_ms(), res), s.too_slow())
     };
     if slow && !TOO_SLOW.swap(true, Ordering::Relaxed) {
@@ -145,7 +139,7 @@ fn finish(take: &Take, res: Result<String, String>) {
     // An answer that arrives after the take ended is dropped. Check and
     // publish under the gate: `end()` cannot slip in between.
     if let Some(text) = text {
-        let _gate = lock(&take.gate);
+        let _gate = take.gate.locked();
         if !take.stopped() {
             PUBLISHED.store(true, Ordering::Relaxed);
             take.bus.publish(Event::Partial { text });
@@ -156,9 +150,9 @@ fn finish(take: &Take, res: Result<String, String>) {
 /// Stop the running take, if any. Idempotent. Returns when a partial that is
 /// being published has been delivered; none follows.
 fn end() {
-    let take = lock(&CURRENT).clone();
+    let take = CURRENT.locked().clone();
     if let Some(t) = take {
-        let _gate = lock(&t.gate);
+        let _gate = t.gate.locked();
         t.stop.store(true, Ordering::Release);
     }
 }
@@ -197,11 +191,9 @@ fn on_state(
         bus: bus.clone(),
         epoch,
     });
-    *lock(&CURRENT) = Some(take.clone());
+    *CURRENT.locked() = Some(take.clone());
     let t = take.clone();
-    let spawned = std::thread::Builder::new()
-        .name("live-tap".into())
-        .spawn(move || collect(t, rx));
+    let spawned = spawn("live-tap", move || collect(t, rx));
     if let Err(e) = spawned {
         log::warn!("live transcript: cannot start the collector: {e}");
         take.stop.store(true, Ordering::Release);
@@ -247,10 +239,10 @@ impl Module for LiveTranscript {
     fn command(&self, _ctx: &ModuleContext, method: &str, _args: Value) -> Result<Value, String> {
         match method {
             "status" => {
-                let take = lock(&CURRENT).clone();
+                let take = CURRENT.locked().clone();
                 let (stats, interval) = match &take {
                     Some(t) => {
-                        let s = lock(&t.session);
+                        let s = t.session.locked();
                         (Some(s.stats.clone()), s.interval_ms())
                     }
                     None => (None, 0),
@@ -282,6 +274,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::{sync_channel, SyncSender};
+    use std::sync::MutexGuard;
 
     /// Tests share the module's statics: one at a time.
     static SERIAL: Mutex<()> = Mutex::new(());
@@ -322,10 +315,10 @@ mod tests {
     impl Backend for Fake {
         fn transcribe(&self, _samples: &[f32]) -> Result<String, String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            if let Some(gate) = lock(&self.gate).take() {
+            if let Some(gate) = self.gate.locked().take() {
                 let _ = gate.recv();
             }
-            lock(&self.answers).pop().unwrap_or(Err("busy".into()))
+            self.answers.locked().pop().unwrap_or(Err("busy".into()))
         }
     }
 
@@ -333,12 +326,12 @@ mod tests {
         let bus = Arc::new(EventBus::default());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s2 = seen.clone();
-        bus.subscribe(move |e| lock(&s2).push(e.clone()));
+        bus.subscribe(move |e| s2.locked().push(e.clone()));
         (bus, seen)
     }
 
     fn partials(seen: &Mutex<Vec<Event>>) -> Vec<String> {
-        lock(seen)
+        seen.locked()
             .iter()
             .filter_map(|e| match e {
                 Event::Partial { text } => Some(text.clone()),
@@ -452,7 +445,7 @@ mod tests {
         assert_eq!(partials(&seen), ["Hello there friend"]);
         // Nothing of the take is left running: the collector and the request
         // thread are gone, only the status slot holds the take.
-        let take = lock(&CURRENT).clone().unwrap();
+        let take = CURRENT.locked().clone().unwrap();
         wait("no thread holds the take", || Arc::strong_count(&take) == 2);
     }
 
@@ -463,7 +456,7 @@ mod tests {
         let (bus, seen) = bus_log();
         let fake = Fake::new(&[Ok("late text")]);
         let (release, gate) = sync_channel(1);
-        *lock(&fake.gate) = Some(gate);
+        *fake.gate.locked() = Some(gate);
         let tx = start(&bus, fake.clone());
         for f in loud(1100) {
             tx.send(f).unwrap();
@@ -496,7 +489,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         on_state(PipelineState::Idle, &bus, || None);
         assert!(partials(&seen).is_empty());
-        assert!(!lock(&seen).iter().any(|e| matches!(e, Event::Error { .. })));
+        assert!(!seen
+            .locked()
+            .iter()
+            .any(|e| matches!(e, Event::Error { .. })));
         let st = LiveTranscript
             .command(
                 &ModuleContext {

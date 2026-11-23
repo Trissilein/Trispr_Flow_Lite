@@ -82,10 +82,6 @@ fn rt() -> &'static Runtime {
     R.get_or_init(Runtime::default)
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.locked()
-}
-
 use crate::core::unix_ms as now_ms;
 
 fn embedded() -> Manifest {
@@ -138,7 +134,7 @@ fn dev_env(name: &str) -> Option<String> {
 }
 
 fn current_manifest() -> (Manifest, Source) {
-    lock(&rt().manifest).clone().unwrap_or_else(|| {
+    rt().manifest.locked().clone().unwrap_or_else(|| {
         let (m, s, _) = load_manifest(&mut State::default(), false);
         (m, s)
     })
@@ -346,7 +342,7 @@ fn to_install(items: &[Item], install: bool, asked: bool) -> Vec<String> {
 }
 
 fn gpu_now(refresh: bool) -> gpu::Gpu {
-    let mut g = lock(&rt().gpu);
+    let mut g = rt().gpu.locked();
     if refresh || g.is_none() {
         *g = Some(gpu::detect());
     }
@@ -354,8 +350,8 @@ fn gpu_now(refresh: bool) -> gpu::Gpu {
 }
 
 fn set_live(ctx: &ModuleContext, f: impl FnOnce(&mut Live), force: bool) {
-    f(&mut lock(&rt().live));
-    let mut last = lock(&rt().last_emit);
+    f(&mut rt().live.locked());
+    let mut last = rt().last_emit.locked();
     if force || last.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
         *last = Some(Instant::now());
         drop(last);
@@ -432,7 +428,7 @@ fn run(ctx: &ModuleContext, job: Job) {
             true,
         );
         let (m, src, note) = load_manifest(&mut st, true);
-        *lock(&rt().manifest) = Some((m, src));
+        *rt().manifest.locked() = Some((m, src));
         st.last_check_ms = now_ms();
         rt().last_check_ms
             .store(st.last_check_ms, Ordering::Relaxed);
@@ -603,7 +599,7 @@ fn status(ctx: &ModuleContext) -> Value {
     let (m, src) = current_manifest();
     let g = gpu_now(false);
     let items = plan(&m, &st, &l, &s, &g, &|k| ctx.resolve_path(k));
-    let live = lock(&rt().live).clone();
+    let live = rt().live.locked().clone();
     let setup_needed = crate::core::engine::check_paths(&crate::core::engine::resolve_paths_with(
         &s,
         ctx.bus.stages(),

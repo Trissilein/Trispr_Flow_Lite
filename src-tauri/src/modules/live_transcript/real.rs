@@ -54,7 +54,7 @@ impl Gpu {
                     .split(',')
                     .map(|v| v.trim().parse::<u32>().unwrap_or(0));
                 if let (Some(u), Some(m)) = (p.next(), p.next()) {
-                    lock(&r2).push((u, m));
+                    r2.locked().push((u, m));
                 }
             }
         });
@@ -64,7 +64,7 @@ impl Gpu {
     /// (mean util, max util, min MiB, max MiB, samples)
     fn finish(mut self) -> (f32, u32, u32, u32, usize) {
         let _ = self.child.kill();
-        let rows = lock(&self.rows).clone();
+        let rows = self.rows.locked().clone();
         let n = rows.len().max(1);
         (
             rows.iter().map(|r| r.0).sum::<u32>() as f32 / n as f32,
@@ -115,7 +115,7 @@ fn real_engine() {
     let s2 = seen.clone();
     bus.subscribe(move |e| {
         if let Event::Partial { text } = e {
-            lock(&s2).push((Instant::now(), text.clone()));
+            s2.locked().push((Instant::now(), text.clone()));
         }
     });
     let backend: Arc<dyn Backend> = Arc::new(EngineBackend {
@@ -132,7 +132,7 @@ fn real_engine() {
         let base = final_ms(&engine, &settings, take);
 
         // With the module: the take streams in real time.
-        lock(&seen).clear();
+        seen.locked().clear();
         PUBLISHED.store(false, Ordering::Relaxed);
         TOO_SLOW.store(false, Ordering::Relaxed);
         let (tx, rx) = sync_channel::<Arc<[f32]>>(256);
@@ -154,8 +154,8 @@ fn real_engine() {
         on_state(PipelineState::Transcribing, &bus, || None);
         std::thread::sleep(Duration::from_millis(300));
         let with = final_ms(&engine, &settings, take);
-        let stats = lock(&CURRENT).as_ref().map(|t| {
-            let s = lock(&t.session);
+        let stats = CURRENT.locked().as_ref().map(|t| {
+            let s = t.session.locked();
             (s.stats.clone(), s.interval_ms())
         });
         let (st, interval) = stats.unwrap();
@@ -180,7 +180,7 @@ fn real_engine() {
             g.3
         );
         println!("      final text: {:?}", with.1);
-        for (at, text) in lock(&seen).iter() {
+        for (at, text) in seen.locked().iter() {
             println!(
                 "      partial +{:5} ms: {text:?}",
                 at.duration_since(t0).as_millis()
@@ -297,7 +297,7 @@ fn pipeline_end_to_end() {
         let l2 = log.clone();
         bus.subscribe(move |e| {
             if matches!(e, Event::Partial { .. } | Event::TextReady { .. }) {
-                lock(&l2).push((Instant::now(), e.clone()));
+                l2.locked().push((Instant::now(), e.clone()));
             }
         });
         registry.start(ModuleContext {
@@ -324,13 +324,14 @@ fn pipeline_end_to_end() {
         pipeline.stop_take();
         let until = Instant::now() + Duration::from_secs(20);
         while Instant::now() < until
-            && !lock(&log)
+            && !log
+                .locked()
                 .iter()
                 .any(|(_, e)| matches!(e, Event::TextReady { .. }))
         {
             std::thread::sleep(Duration::from_millis(10));
         }
-        let log = lock(&log).clone();
+        let log = log.locked().clone();
         let (text, take_ms, text_at) = log
             .iter()
             .find_map(|(at, e)| match e {
@@ -340,9 +341,9 @@ fn pipeline_end_to_end() {
                 _ => None,
             })
             .expect("no final text");
-        let (saw, requests) = match lock(&CURRENT).as_ref() {
+        let (saw, requests) = match CURRENT.locked().as_ref() {
             Some(t) if on => {
-                let s = lock(&t.session);
+                let s = t.session.locked();
                 (s.audio_ms(), s.stats.requests)
             }
             _ => (0, 0),
@@ -389,7 +390,7 @@ fn long_take_slides() {
     let s2 = seen.clone();
     bus.subscribe(move |e| {
         if let Event::Partial { text } = e {
-            lock(&s2).push((Instant::now(), text.clone()));
+            s2.locked().push((Instant::now(), text.clone()));
         }
     });
     let backend: Arc<dyn Backend> = Arc::new(EngineBackend {
@@ -414,8 +415,8 @@ fn long_take_slides() {
     std::thread::sleep(Duration::from_millis(1500));
     on_state(PipelineState::Transcribing, &bus, || None);
     let (st, interval) = {
-        let t = lock(&CURRENT).clone().unwrap();
-        let s = lock(&t.session);
+        let t = CURRENT.locked().clone().unwrap();
+        let s = t.session.locked();
         (s.stats.clone(), s.interval_ms())
     };
     println!(
@@ -427,7 +428,7 @@ fn long_take_slides() {
         st.total_ms / st.answers.max(1) as u64,
         st.last_ms
     );
-    for (at, text) in lock(&seen).iter() {
+    for (at, text) in seen.locked().iter() {
         println!("  +{:5} ms: {text:?}", at.duration_since(t0).as_millis());
     }
     let whole = engine.transcribe(&settings, &take, None).unwrap().text;

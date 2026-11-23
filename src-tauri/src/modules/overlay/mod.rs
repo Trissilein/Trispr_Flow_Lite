@@ -28,11 +28,12 @@ use super::{Module, ModuleContext};
 use crate::core::events::Event;
 use crate::core::pipeline::PipelineState;
 use crate::core::settings::SettingsStore;
+use crate::core::{spawn, Lock};
 use place::{Anchor, Follow, Mon, Rect, Saved};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewUrl,
@@ -104,12 +105,9 @@ static LAST_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
 /// Test hook (`TFL_OVERLAY_TEST`): where the worker believes the cursor is.
 static TEST_CURSOR: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 fn send(msg: Msg) -> bool {
-    lock(&WORKER)
+    WORKER
+        .locked()
         .as_ref()
         .is_some_and(|tx| tx.send(msg).is_ok())
 }
@@ -134,7 +132,7 @@ impl Module for Overlay {
         let settings = ctx.settings.clone();
         let (cfg, live) = read_config(&settings);
         let (tx, rx) = channel();
-        *lock(&WORKER) = Some(tx);
+        *WORKER.locked() = Some(tx);
         let worker = Worker {
             app,
             window,
@@ -150,11 +148,7 @@ impl Module for Overlay {
             cur_mon: None,
             changed_at: None,
         };
-        std::thread::Builder::new()
-            .name("overlay".into())
-            .spawn(move || worker.run(rx))
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        spawn("overlay", move || worker.run(rx)).map_err(|e| e.to_string())
     }
 
     fn on_event(&self, _ctx: &ModuleContext, event: &Event) {
@@ -165,9 +159,9 @@ impl Module for Overlay {
         match event {
             Event::StateChanged { state } if *state == PipelineState::Recording => {
                 // The take start places the overlay itself; the first look comes a second later.
-                *lock(&LAST_CHECK) = Some(now);
+                *LAST_CHECK.locked() = Some(now);
             }
-            Event::Level { .. } if throttle(&mut lock(&LAST_CHECK), now, CHECK_EVERY) => {
+            Event::Level { .. } if throttle(&mut LAST_CHECK.locked(), now, CHECK_EVERY) => {
                 send(Msg::Check);
             }
             _ => {}
@@ -187,7 +181,7 @@ impl Module for Overlay {
     fn command(&self, ctx: &ModuleContext, method: &str, args: Value) -> Result<Value, String> {
         match method {
             "get_view" => Ok(serde_json::to_value(
-                lock(&VIEW).clone().unwrap_or_else(View::hidden),
+                VIEW.locked().clone().unwrap_or_else(View::hidden),
             )
             .unwrap_or(Value::Null)),
             "move_mode" => {
@@ -214,7 +208,7 @@ impl Module for Overlay {
             }
             "cursor" if test_hooks() => {
                 let at = |k: &str| args.get(k).and_then(Value::as_f64);
-                *lock(&TEST_CURSOR) = at("x").zip(at("y"));
+                *TEST_CURSOR.locked() = at("x").zip(at("y"));
                 Ok(Value::Null)
             }
             _ => Err(format!("overlay: unknown method '{method}'")),
@@ -222,11 +216,11 @@ impl Module for Overlay {
     }
 
     fn shutdown(&self, _ctx: &ModuleContext) {
-        if let Some(tx) = lock(&WORKER).take() {
+        if let Some(tx) = WORKER.locked().take() {
             let _ = tx.send(Msg::Stop);
         }
-        *lock(&VIEW) = None;
-        *lock(&TEST_CURSOR) = None;
+        *VIEW.locked() = None;
+        *TEST_CURSOR.locked() = None;
     }
 }
 
@@ -462,13 +456,13 @@ impl Worker {
             self.set_resizable(false);
             let _ = self.app.emit_to(NAME, VIEW_EVENT, &v);
         }
-        *lock(&VIEW) = Some(v.clone());
+        *VIEW.locked() = Some(v.clone());
         self.shown = v;
     }
 
     /// Where the mouse cursor is, physical px.
     fn cursor(&self) -> Option<(f64, f64)> {
-        if let Some(c) = *lock(&TEST_CURSOR) {
+        if let Some(c) = *TEST_CURSOR.locked() {
             return Some(c);
         }
         crate::core::platform::cursor_position().map(|(x, y)| (x as f64, y as f64))
