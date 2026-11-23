@@ -4,6 +4,8 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- Windows: settings and History get a size range (settings 720 x 480 to 1280 x 960, History 480 x 400 to 1280 x 960; no maximise button). The settings content now fills the width with an even margin instead of sticking left at 640 px.
+
 ## 0.4.0 (2026-11-23)
 
 ### Added

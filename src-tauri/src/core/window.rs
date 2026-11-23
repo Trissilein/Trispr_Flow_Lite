@@ -58,7 +58,9 @@ pub fn open(
     let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
         .title(title)
         .inner_size(size.0, size.1)
-        .min_inner_size(min.0, min.1);
+        .min_inner_size(min.0, min.1)
+        .max_inner_size(1280.0, 960.0)
+        .maximizable(false);
     builder = match test {
         Some((x, y)) => builder.position(x as f64, y as f64).focused(false),
         None => builder.visible(false),

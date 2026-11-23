@@ -18,8 +18,9 @@ h3 { font-size: 16px; font-weight: 500; }
 .tabs { display: contents; }
 .side .ext { display: flex; justify-content: space-between; margin-top: auto; border: 1px solid var(--ext); color: var(--ext); font-weight: 500; }
 .side .ext:hover { background: color-mix(in srgb, var(--ext) 14%, transparent); color: var(--ext); }
-.pane { flex: 1; min-width: 0; padding: var(--s5) var(--s6) var(--s6); overflow-y: auto; scrollbar-gutter: stable; }
-.group { display: flex; flex-direction: column; gap: var(--s3); max-width: 640px; }
+/* Thin scrollbar and a gutter on both edges: the margin is the same left and right whether or not the bar shows. */
+.pane { flex: 1; min-width: 0; padding: var(--s5) var(--s4); overflow-y: auto; scrollbar-width: thin; scrollbar-gutter: stable both-edges; }
+.group { display: flex; flex-direction: column; gap: var(--s3); }
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
 .card > * + *, .module-body > * + *, .fold-body > * + * { border-top: 1px solid var(--line); }
 
@@ -112,7 +113,6 @@ fieldset.module-body:disabled :disabled { opacity: 1; }
   .row:not(:has(> .row-control > .switch)) > .row-control { justify-content: flex-start; }
   .modes { grid-template-columns: 1fr; }
   .select, .text { width: 100%; }
-  .pane { padding: var(--s4); }
 }
 @media (max-width: 560px) {
   .shell { flex-direction: column; }

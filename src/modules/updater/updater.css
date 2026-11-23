@@ -12,7 +12,7 @@
 .md { position: relative; width: 320px; max-width: 100%; }
 .md-btn { width: 100%; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .md-btn::after { content: "▾"; float: right; color: var(--muted); }
-.md-list { position: fixed; inset: auto; position-area: bottom span-left; position-try-fallbacks: flip-block; position-try-order: most-block-size; width: min(660px, calc(100% - var(--md-min, calc(176px + var(--s4))))); max-height: 100%; margin: var(--s1) 0; padding: 0; overflow: auto; list-style: none; container-type: inline-size; }
+.md-list { position: fixed; inset: auto; position-area: bottom span-left; position-try-fallbacks: flip-block; position-try-order: most-block-size; width: min(660px, calc(100% - var(--md-min, calc(176px + var(--s6))))); max-height: 100%; margin: var(--s1) 0; padding: 0; overflow: auto; list-style: none; container-type: inline-size; }
 .md-list > * + * { border-top: 1px solid var(--pop-line); }
 .md-item { display: grid; grid-template-columns: minmax(0, 1fr) 64px 116px 84px 128px; align-items: center; gap: var(--s3); padding: var(--s3) var(--s4); }
 .md-head { padding-block: var(--s2); color: var(--muted); font-size: 12px; }
