@@ -1,6 +1,6 @@
 // Vocabulary in the settings window. Visible: adding a term (the host draws the switch). Closed folds with
 // counts: Terms, Corrections, Learn from my corrections (switch in the title, the explanation inside),
-// Suggestions (open while there are some), Import from Trispr Flow. Lists change only through calls and
+// Suggestions (open while there are some). Lists change only through calls and
 // learning windows; both publish settings_changed. No timer.
 import { moduleCall, onAppEvent, updateSettings } from "../../core/ipc";
 import { row } from "../../settings/controls";
@@ -21,15 +21,7 @@ interface State {
   terms: string[];
   rules: Pair[];
   suggestions: Suggestion[];
-  old_path: string | null;
 }
-interface ImportResult {
-  path: string;
-  terms: number;
-  rules: number;
-  rules_off: number;
-}
-
 const input = (placeholder: string, label: string): HTMLInputElement => h("input", { type: "text", class: "text", placeholder, "aria-label": label, spellcheck: false });
 
 async function mountSettings(host: HTMLElement): Promise<void> {
@@ -68,16 +60,6 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   learning.addEventListener("change", () => void act(() => updateSettings({ modules: { vocab: { learning: learning.checked } } })));
   const suggestions = h("ul", { class: "vc-list vc-suggest pad" });
 
-  const path = input("Path to the old settings.json", "Old settings file");
-  const imported = h("p", { class: "hint", hidden: true });
-  const runImport = () =>
-    act(async () => {
-      const r = await call<ImportResult>("import", { path: path.value || null });
-      const off = r.rules_off ? ` ${r.rules_off} corrections were off there and not taken.` : "";
-      imported.textContent = `Imported ${r.terms} terms and ${r.rules} corrections from ${r.path}.${off}`;
-      imported.hidden = false;
-    });
-
   const chip = (text: string, label: string, remove: () => Promise<unknown>): HTMLLIElement =>
     h("li", {}, h("span", {}, text), h("button", { type: "button", "aria-label": `Remove ${label}`, onclick: () => void act(remove) }, "×"));
 
@@ -101,7 +83,6 @@ async function mountSettings(host: HTMLElement): Promise<void> {
       return; // module switched off: nothing to show
     }
     learning.checked = s.learning;
-    if (!path.value && s.old_path) path.value = s.old_path;
     terms.replaceChildren(...s.terms.map((t) => chip(t, t, () => call("remove_term", { term: t }))));
     termsFold.setNote(`${s.terms.length} · names spelled your way, about 40 fit`);
     rules.replaceChildren(...s.rules.map((r) => chip(`${r.from} → ${r.to}`, r.from, () => call("remove_rule", { from: r.from }))));
@@ -129,11 +110,6 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     rulesFold.el,
     learnFold.el,
     suggestFold.el,
-    fold(
-      { key: "vocab.import", title: "Import from Trispr Flow", note: "Terms and corrections of the old app" },
-      h("div", { class: "pad vc-add" }, path, button("Import", runImport)),
-      h("div", { class: "pad" }, imported),
-    ).el,
     msg,
   );
   await refresh();

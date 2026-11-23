@@ -147,7 +147,7 @@ Each step ends in a build that runs. Estimates assume phase 1 confirmed the hypo
 | 5 | Refinement, slim | One switch installs runtime and model; raw text is pasted if refinement misses the deadline | 3 days |
 | 6 | VAD mode | Hands-free dictation with one sensitivity setting | 1 to 2 days |
 | 7 | History, search, export in the chosen format | Entries survive restart; export writes one file | 1 day |
-| 8 | Vocabulary: custom terms, learning, one-time import of old terms | A corrected word is recognised on the next dictation | 2 days |
+| 8 | Vocabulary: custom terms, learning | A corrected word is recognised on the next dictation | 2 days |
 | 9 | Settings window and first-run flow | All 20 settings reachable on one page | 2 days |
 | 10 | Installer, app updater, component updater, model swap | One exe; app and components update from inside the app; a failed component update rolls back | 3 days |
 | 11 | Polish and soak | One week of daily use by the group with no blocker | 1 week elapsed |

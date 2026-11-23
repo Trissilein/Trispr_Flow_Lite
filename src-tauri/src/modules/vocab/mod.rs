@@ -12,9 +12,8 @@
 //! at least one pair.
 //!
 //! `module_call` methods: `state`, `add_term`, `remove_term`, `add_rule`,
-//! `remove_rule`, `accept`, `reject`, `import`.
+//! `remove_rule`, `accept`, `reject`.
 
-mod import;
 mod learn;
 #[cfg(windows)]
 mod watch;
@@ -206,31 +205,12 @@ fn state(cfg: &Config) -> Value {
         "terms": cfg.terms,
         "rules": cfg.rules,
         "suggestions": suggestions,
-        "old_path": import::old_path(),
         "prompt": words::prompt(&cfg.terms, &targets(cfg)),
     })
 }
 
 fn targets(cfg: &Config) -> Vec<&str> {
     cfg.rules.iter().map(|r| r.to.as_str()).collect()
-}
-
-fn import_from(ctx: &ModuleContext, path: Option<&str>) -> Result<Value, String> {
-    let path = match path.map(str::trim).filter(|p| !p.is_empty()) {
-        Some(p) => std::path::PathBuf::from(p),
-        None => import::old_path()
-            .ok_or("No Trispr Flow settings found. Enter the path of its settings.json.")?,
-    };
-    let old = import::read(&path)?;
-    edit(ctx, |cfg| {
-        let terms = old.terms.iter().filter(|t| cfg.add_term(t)).count();
-        let rules = old
-            .rules
-            .iter()
-            .filter(|r| cfg.add_rule(&r.from, &r.to) == Ok(true))
-            .count();
-        Ok(json!({ "path": path, "terms": terms, "rules": rules, "rules_off": old.rules_off }))
-    })
 }
 
 /// The window after a paste. Only one at a time.
@@ -386,7 +366,6 @@ impl Module for Vocab {
                     Ok(Value::Null)
                 })
             }
-            "import" => import_from(ctx, args.get("path").and_then(Value::as_str)),
             _ => Err(format!("{NAME}: unknown method '{method}'")),
         }
     }
@@ -588,25 +567,27 @@ mod tests {
     }
 
     #[test]
-    fn import_merges_without_duplicates() {
+    fn terms_imported_by_an_older_version_load_unchanged() {
         let _g = SERIAL.locked();
-        let p = std::env::temp_dir().join(format!("tfl-vocab-merge-{}.json", std::process::id()));
-        std::fs::write(&p, json!({ "vocab_terms": ["Codex", "MemPalace"], "postproc_custom_vocab": { "Kodex": "Codex", "Wispr": "Whisper" } }).to_string()).unwrap();
-        let c = ctx(json!({ "terms": ["codex"], "rules": [{ "from": "kodex", "to": "Codex" }] }));
-        let r = call(&c, "import", json!({ "path": p })).unwrap();
+        // What the removed import left behind: entries in the lists plus a marker the
+        // module no longer knows. Nothing is dropped, changed or taken over again.
+        let c = ctx(json!({
+            "imported": true, "origin": "imported",
+            "terms": ["Codex", "MemPalace"],
+            "rules": [{ "from": "Kodex", "to": "Codex", "origin": "imported" }],
+        }));
+        assert!(call(&c, "import", json!({})).is_err(), "no import any more");
+        let s = call(&c, "state", Value::Null).unwrap();
+        assert_eq!(s["terms"], json!(["Codex", "MemPalace"]));
+        assert_eq!(s["rules"], json!([{ "from": "Kodex", "to": "Codex" }]));
+        assert!(s.get("old_path").is_none());
+        call(&c, "add_term", json!({ "term": "Whisper" })).unwrap();
+        let m = c.settings.get().modules[NAME].clone();
+        assert_eq!(m["terms"], json!(["Codex", "MemPalace", "Whisper"]));
+        assert_eq!(m["rules"], json!([{ "from": "Kodex", "to": "Codex" }]));
         assert_eq!(
-            (r["terms"].clone(), r["rules"].clone()),
-            (json!(1), json!(1))
+            (m["imported"].clone(), m["origin"].clone()),
+            (json!(true), json!("imported"))
         );
-        let again = call(&c, "import", json!({ "path": p })).unwrap();
-        assert_eq!(
-            (again["terms"].clone(), again["rules"].clone()),
-            (json!(0), json!(0)),
-            "idempotent"
-        );
-        let cfg = config(&c);
-        assert_eq!(cfg.terms, vec!["codex", "MemPalace", "Whisper"]);
-        let _ = std::fs::remove_file(p);
-        assert!(call(&c, "import", json!({ "path": "Z:\\nope\\settings.json" })).is_err());
     }
 }
