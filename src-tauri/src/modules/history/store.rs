@@ -1,20 +1,19 @@
 //! The history file: append-only JSONL, one dictation per line.
 //!
-//! Two kinds of line: an entry (has `text`) and, in files of the first format,
-//! a marker `{"id":N,"pasted":true}` (read and folded in, never written any
-//! more). An entry is the protocol of one dictation (`dictation_done`), also
-//! of one that was not pasted; entries of the first format lack the newer
-//! fields and read as empty ones. Loading skips any line that does not parse
-//! (a crash can tear the last one). The file is rewritten
-//! (temp file, then rename) only when it is opened and dirty, and on delete or
-//! clear: never on a timer, never per dictation.
+//! Two kinds of line: an entry (has `text`, the protocol of one dictation, also
+//! of one that was not pasted) and, in files of the first format, a marker
+//! `{"id":N,"pasted":true}` (read and folded in, never written any more).
+//! Entries of the first format lack the newer fields and read as empty ones.
+//! Loading skips any line that does not parse (a crash can tear the last one).
+//! The file is rewritten (temp file, then rename) only when it is opened and
+//! dirty, and on delete or clear: never on a timer, never per dictation.
 //!
-//! A line that cannot be appended (disk full, file locked, no rights) is not
-//! lost and not rolled back: the entry stays in memory, where the user can see
-//! and copy it, and its line waits in `pending`. The next append writes the
-//! waiting lines first, in order, so the file catches up; a delete or clear
-//! rewrites the whole file and ends the wait. `unsaved()` tells the UI.
+//! A line that cannot be appended (disk full, file locked) is not lost: the
+//! entry stays in memory, where the user can see and copy it, and its line
+//! waits in `pending`. The next append writes the waiting lines first; a
+//! delete or clear rewrites the file and ends the wait. `unsaved()` tells the UI.
 
+use crate::core::errors::io_message;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Write;
@@ -152,28 +151,6 @@ impl Entry {
     }
 }
 
-/// An English sentence for a failed file operation, by the kind of error. The
-/// system's own text is in the user's language and goes to the log only.
-pub fn io_text(e: &std::io::Error) -> &'static str {
-    use std::io::ErrorKind as K;
-    match e.kind() {
-        K::NotFound => "the folder or file does not exist",
-        K::PermissionDenied => "Windows does not allow it here",
-        K::StorageFull | K::QuotaExceeded => "the disk is full",
-        K::ReadOnlyFilesystem => "the disk is read-only",
-        K::AlreadyExists | K::NotADirectory | K::IsADirectory => "a file is in the way",
-        K::InvalidInput | K::InvalidFilename => "the name or path is not valid",
-        K::ResourceBusy | K::WouldBlock | K::TimedOut => "the file is in use by another program",
-        _ => "the file could not be used",
-    }
-}
-
-/// `"<what>: <english sentence>"` for the window; the system's text goes to the log.
-pub fn fail(what: &str, e: &std::io::Error) -> String {
-    log::warn!("history: {what}: {e}");
-    format!("{what}: {}", io_text(e))
-}
-
 pub struct Store {
     path: PathBuf,
     /// Oldest first.
@@ -257,10 +234,10 @@ fn lines(entries: &[Entry]) -> String {
 /// Replace the file with `entries`: write a temp file, then rename over it.
 fn rewrite(path: &Path, entries: &[Entry]) -> Result<(), String> {
     let tmp = path.with_extension("jsonl.tmp");
-    std::fs::write(&tmp, lines(entries)).map_err(|e| fail("history write", &e))?;
+    std::fs::write(&tmp, lines(entries)).map_err(|e| io_message("history write", &e))?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        fail("history replace", &e)
+        io_message("history replace", &e)
     })
 }
 
@@ -273,7 +250,7 @@ impl Store {
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(fail("history read", &e)),
+            Err(e) => return Err(io_message("history read", &e)),
         };
         let mut loaded = parse(&bytes);
         let over = loaded.entries.len().saturating_sub(cap);
@@ -338,11 +315,11 @@ impl Store {
             .create(true)
             .append(true)
             .open(&self.path)
-            .map_err(|e| fail("history open", &e))?;
+            .map_err(|e| io_message("history open", &e))?;
         if let Err(e) = f.write_all(buf.as_bytes()) {
             // Part of it may be on disk: the retry starts on a fresh line.
             self.needs_newline = true;
-            return Err(fail("history write", &e));
+            return Err(io_message("history write", &e));
         }
         self.pending.clear();
         self.needs_newline = false;
@@ -797,28 +774,5 @@ mod tests {
             failed.status().full(),
             "Not pasted: connection refused by the target"
         );
-    }
-
-    #[test]
-    fn a_file_error_becomes_an_english_sentence_by_its_kind() {
-        use std::io::{Error, ErrorKind as K};
-        for (kind, text) in [
-            (K::NotFound, "the folder or file does not exist"),
-            (K::PermissionDenied, "Windows does not allow it here"),
-            (K::StorageFull, "the disk is full"),
-            (K::AlreadyExists, "a file is in the way"),
-            (K::InvalidInput, "the name or path is not valid"),
-            (K::Other, "the file could not be used"),
-        ] {
-            assert_eq!(io_text(&Error::from(kind)), text, "{kind:?}");
-        }
-        // the system's own words (here German) stay out of the sentence
-        let e = Error::new(
-            K::NotFound,
-            "Das System kann den angegebenen Pfad nicht finden.",
-        );
-        let m = fail("history write", &e);
-        assert_eq!(m, "history write: the folder or file does not exist");
-        assert!(!m.contains("System"));
     }
 }

@@ -11,6 +11,7 @@ mod store;
 
 use super::{Module, ModuleContext, WindowSpec};
 use crate::core::dictation::Dictation;
+use crate::core::errors::io_message;
 use crate::core::events::Event;
 use export::Format;
 use serde::{Deserialize, Serialize};
@@ -79,24 +80,13 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// What the window asks for.
-struct Export {
-    entries: Vec<store::Entry>,
-    format: Format,
-    with_original: bool,
+/// Write the export. `path` may be a directory or a file; none = Documents.
+fn export_to(
+    ctx: &ModuleContext,
+    (entries, format, with_original): (Vec<store::Entry>, Format, bool),
     path: Option<PathBuf>,
     off_min: i32,
-}
-
-/// Write the export. `path` may be a directory or a file; none = Documents.
-fn export_to(ctx: &ModuleContext, x: Export) -> Result<Value, String> {
-    let Export {
-        entries,
-        format,
-        with_original,
-        path,
-        off_min,
-    } = x;
+) -> Result<Value, String> {
     let target = match path {
         Some(p) if !p.is_dir() && p.extension().is_some() => p,
         other => other.unwrap_or_else(|| ctx.documents_dir()).join(format!(
@@ -107,13 +97,13 @@ fn export_to(ctx: &ModuleContext, x: Export) -> Result<Value, String> {
     };
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir)
-            .map_err(|e| store::fail(&format!("Could not create {}", dir.display()), &e))?;
+            .map_err(|e| io_message(&format!("Could not create {}", dir.display()), &e))?;
     }
     std::fs::write(
         &target,
         export::render(&entries, format, off_min, with_original),
     )
-    .map_err(|e| store::fail(&format!("Could not write {}", target.display()), &e))?;
+    .map_err(|e| io_message(&format!("Could not write {}", target.display()), &e))?;
     Ok(json!({ "path": target.to_string_lossy(), "count": entries.len(), "format": format.ext() }))
 }
 
@@ -274,16 +264,7 @@ impl Module for History {
                     .get("with_original")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                export_to(
-                    ctx,
-                    Export {
-                        entries,
-                        format,
-                        with_original,
-                        path,
-                        off_min,
-                    },
-                )
+                export_to(ctx, (entries, format, with_original), path, off_min)
             }
             _ => Err(format!("{NAME}: unknown method '{method}'")),
         }
