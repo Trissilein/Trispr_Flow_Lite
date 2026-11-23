@@ -183,15 +183,15 @@ html[data-grid] body {
 }
 
 /* Dot and bar: no capsule, no background. Sizes and rings are the old app's HAL and KITT. Rust sizes the
-   window to a fixed box (view.rs `DOT`, `BAR`; keep the numbers in step). The meter's bottom edge sits
-   --bot above the box's bottom and never moves: the dot grows upwards, the bar sideways, so the grey
-   line (--ny from the top) stays put at every level. While recording, .live is drawn at its largest
+   window to a fixed box (view.rs `DOT`, `BAR`; keep the numbers in step). Dot and bar grow around their
+   centre, --cy above the box's bottom: that point is the anchor. The largest meter ends --bot above the box's
+   bottom, so the grey line (--ny from the top) clears it and stays put at every level. While recording, .live is drawn at its largest
    size and scaled per frame (main.ts): a transform, no layout, no repaint. .core is the still meter of
    every other state, sized once per state through --s. */
 .hal {
   --bh: 158px;
   --bot: 30px;
-  --cy: 38px; /* centre of the smallest meter, from the bottom: the anchor */
+  --cy: 94px; /* centre of the meter at every size, from the bottom: the anchor */
   --ny: 134px;
   position: relative;
   height: 100%;
@@ -260,9 +260,11 @@ html[data-grid] body {
   width: var(--s, 16px);
   height: var(--s, 16px);
   margin-left: calc(var(--s, 16px) / -2);
+  bottom: calc(var(--cy) - var(--s, 16px) / 2);
   border-radius: 50%;
 }
 .hal[data-style="bar"] .core {
+  bottom: var(--bot);
   height: 13px;
   border-radius: 4px;
 }
@@ -275,13 +277,14 @@ html[data-grid] body {
   width: var(--max);
   height: var(--max);
   margin-left: calc(var(--max) / -2);
+  bottom: calc(var(--cy) - var(--max) / 2);
   border-radius: 50%;
-  transform-origin: 50% 100%;
+  transform-origin: 50% 50%;
 }
 .hal[data-style="bar"] .live {
+  bottom: var(--bot);
   height: 13px;
   border-radius: 0;
-  transform-origin: 50% 50%;
 }
 /* The bar's rounded ends, moved instead of scaled so the radius stays round. */
 .cap {

@@ -30,7 +30,7 @@ const ERROR_MAX_LINES: usize = 2;
 /// Short messages under a meter (dropped take, error). Live text is cut by the page, to the width.
 const NOTE_CHARS: usize = 44;
 /// The grey line is 24 px tall and sits 6 px under the meter's bottom edge, which never moves
-/// with the level (overlay.css): the dot grows upwards, the bar sideways.
+/// with the level (overlay.css): the dot and the bar grow around their centre.
 const NOTE_LINE: f64 = 24.0;
 const NOTE_GAP: f64 = 6.0;
 /// In move mode the anchor snaps to the horizontal centre within this many percent.
@@ -81,16 +81,16 @@ pub enum Style {
 /// their size, see overlay.css). It is click-through: the whole window ignores
 /// the mouse, however wide it is.
 ///
-/// `bottom` is the meter's bottom edge, measured from the top of the box. It stays put
-/// at every level (the dot grows upwards from it), so the grey line under it never moves.
-/// The anchor is the centre of the smallest meter: the idle marker sits where it always sat.
+/// `bottom` is the bottom edge of the largest meter, measured from the top of the box, so the grey line
+/// under it never moves and never touches the meter. The dot grows around its centre, the bar around its
+/// middle: the anchor is that centre at every level, and the idle marker sits on it.
 struct Meter {
     w: f64,
     h: f64,
     min: f64,
     max: f64,
     bottom: f64,
-    /// Centre of the smallest meter, from the top of the box.
+    /// Centre of the meter at every size, from the top of the box.
     rest_y: f64,
 }
 
@@ -102,7 +102,7 @@ const DOT: Meter = Meter {
     min: 16.0,
     max: 128.0,
     bottom: 128.0,
-    rest_y: 120.0,
+    rest_y: 64.0,
 };
 /// The bar is 13 px tall (CSS), centred in its box; `min` and `max` are its width.
 const BAR: Meter = Meter {
@@ -113,8 +113,8 @@ const BAR: Meter = Meter {
     bottom: 26.5,
     rest_y: 20.0,
 };
-// The largest dot fits above its bottom edge, and the anchor is the resting dot's centre.
-const _: () = assert!(DOT.bottom >= DOT.max && DOT.rest_y == DOT.bottom - DOT.min / 2.0);
+// The largest dot fits above its bottom edge, and the anchor is the centre every dot size shares.
+const _: () = assert!(DOT.bottom >= DOT.max && DOT.rest_y == DOT.bottom - DOT.max / 2.0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -1052,9 +1052,14 @@ mod tests {
         let d = View::build(Style::Dot, Kind::Refining, "", "", 0, LIVE_DEFAULT);
         assert_eq!(d.size(), (136.0, 158.0));
         assert!(d.max <= d.w && 56.0 * 1.2 <= d.w);
-        // the dot grows upwards from its bottom edge; the rings sit around the resting dot
+        // the dot grows around its centre (the anchor), and the rings sit around the same point
         assert!(DOT.rest_y + 56.0 * 1.14 / 2.0 <= d.h, "rings fit below");
-        assert_eq!(DOT.rest_y, DOT.bottom - DOT.min / 2.0);
+        assert_eq!(
+            DOT.rest_y,
+            DOT.max / 2.0,
+            "the largest dot touches the top of the box"
+        );
+        assert_eq!(DOT.rest_y, DOT.bottom - DOT.max / 2.0);
         let b = View::build(Style::Bar, Kind::Refining, "", "", 0, LIVE_DEFAULT);
         assert_eq!(b.size(), (708.0, 40.0));
         assert!(b.max <= b.w && 132.0 * 1.2 <= b.w && 30.0 * 1.2 <= b.h);
@@ -1229,10 +1234,10 @@ mod tests {
         assert_eq!(idle.origin, (idle.w / 2.0, 16.0));
         let live = View::card(Kind::Recording, "Recording", "text", 2, 360);
         assert_eq!(live.origin.0, 180.0, "the card grows to both sides");
-        // the resting dot: its centre, 8 px over the bottom edge the dot grows up from
+        // the dot: its centre at every size, the middle of the 128 px region it grows in
         assert_eq!(
             View::build(Style::Dot, Kind::Recording, "", "", 0, 360).origin,
-            (68.0, 120.0)
+            (68.0, 64.0)
         );
         assert_eq!(
             View::build(Style::Bar, Kind::Idle, "", "", 0, 360).origin,
