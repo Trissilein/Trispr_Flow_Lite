@@ -1,12 +1,11 @@
-//! Typed event bus. Core publishes, modules and the frontend listen.
-//! The frontend receives every event on one channel, `FRONTEND_EVENT`.
+//! Typed event bus: core publishes, modules and the frontend (one channel,
+//! `FRONTEND_EVENT`) listen. Fields: docs/ARCHITECTURE.md, "Events".
 
 use crate::core::dictation::Dictation;
-use crate::core::pipeline::PipelineState;
-use crate::core::pipeline::TextStages;
-use crate::core::CoreHandles;
+use crate::core::pipeline::{PipelineState, TextStages};
+use crate::core::{CoreHandles, Lock};
 use serde::Serialize;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const FRONTEND_EVENT: &str = "tfl:event";
 
@@ -24,13 +23,9 @@ pub enum Event {
     TextReady {
         raw: String,
         text: String,
-        /// Counts up from 1 per app run.
         id: u64,
-        /// Key held (or toggle on), without pre-roll and grace.
         duration_ms: u64,
-        /// Language code from settings ("de", "en"); `None` when set to auto.
         language: Option<String>,
-        /// Unix time in ms when the take started.
         at_ms: u64,
     },
     /// Preview text while recording (live transcript module).
@@ -39,12 +34,10 @@ pub enum Event {
     },
     Pasted {
         chars: usize,
-        /// `id` of the `text_ready` this paste belongs to.
         id: u64,
         /// Window the text went to (HWND as a number), if known.
         target: Option<isize>,
     },
-    /// The dictation ended without text (too short, silence, hallucination).
     Dropped {
         reason: String,
     },
@@ -53,14 +46,12 @@ pub enum Event {
         message: String,
     },
     SettingsChanged,
-    /// A module's tray items changed; the tray menu is rebuilt.
+    /// A module's tray items changed.
     TrayChanged,
     Engine {
         running: bool,
     },
-    /// The whole protocol of one take, at its end (pasted, cancelled,
-    /// dropped or failed), before `state_changed(idle)`. Fields flat next to
-    /// `type`.
+    /// The protocol of every take, before `state_changed(idle)`.
     DictationDone(Box<Dictation>),
 }
 
@@ -68,13 +59,9 @@ type Listener = Arc<dyn Fn(&Event) + Send + Sync>;
 
 #[derive(Default)]
 pub struct EventBus {
-    listeners: RwLock<Vec<Listener>>,
-    /// The app's core services, reachable from every module through the bus
-    /// (`ModuleContext::pipeline()` and friends). Unset in tests and the
-    /// self-test.
+    listeners: Mutex<Vec<Listener>>,
+    /// Core services and the registry, for `ModuleContext`; unset in tests.
     handles: OnceLock<CoreHandles>,
-    /// The module hooks (registry), so a module can ask for the joined
-    /// engine prompt (`ModuleContext::engine_prompt`).
     stages: OnceLock<Arc<dyn TextStages>>,
 }
 
@@ -96,20 +83,13 @@ impl EventBus {
     }
 
     pub fn subscribe(&self, f: impl Fn(&Event) + Send + Sync + 'static) {
-        self.listeners
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(Arc::new(f));
+        self.listeners.locked().push(Arc::new(f));
     }
 
-    /// Calls every listener on the caller's thread. Listeners must be quick;
-    /// they may publish again (the list is copied before the calls).
+    /// Every listener on the caller's thread; they must be quick and may
+    /// publish again (the list is copied first).
     pub fn publish(&self, event: Event) {
-        let listeners = self
-            .listeners
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let listeners = self.listeners.locked().clone();
         for l in listeners {
             l(&event);
         }

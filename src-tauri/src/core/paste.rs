@@ -1,16 +1,11 @@
-//! One paste path: snapshot the clipboard, put the text, Ctrl+V, restore.
-//!
-//! Rules (Codex review W1):
-//! - Restore waits 350 ms because the target app reads the clipboard
-//!   asynchronously (old app, `lib.rs`).
-//! - The user's original survives back-to-back dictations: while a restore
-//!   is pending, the next paste reuses that original instead of
-//!   snapshotting our own text.
-//! - A failed or incomplete snapshot is never restored (a restore empties the
-//!   clipboard first). The dictated text then stays on the clipboard.
+//! One paste path: snapshot the clipboard, put the text, Ctrl+V, restore
+//! after 350 ms (the target reads the clipboard asynchronously). While a
+//! restore is pending, the next paste reuses that original instead of
+//! snapshotting our text. An incomplete snapshot is never restored (a
+//! restore empties the clipboard first); the dictated text then stays.
 
 use crate::core::platform::{self, ClipboardSnapshot};
-use crate::core::Lock;
+use crate::core::{spawn, Lock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -72,17 +67,13 @@ impl<C: Clip> Paster<C> {
         })
     }
 
-    fn pending(&self) -> std::sync::MutexGuard<'_, Option<(u64, ClipboardSnapshot)>> {
-        self.pending.locked()
-    }
-
     /// Returns the window the text went to, if known.
     pub fn paste(self: &Arc<Self>, text: &str) -> Result<Option<isize>, String> {
         if !self.clip.wait_modifiers_released() {
             log::warn!("paste: modifier keys still held after 1 s, pasting anyway");
         }
         // Held across set and send so a pending restore cannot run in between.
-        let mut pending = self.pending();
+        let mut pending = self.pending.locked();
         let original = match pending.take() {
             Some((_, snapshot)) => Some(snapshot),
             None => match self.clip.snapshot() {
@@ -121,7 +112,7 @@ impl<C: Clip> Paster<C> {
         let me = self.clone();
         let restore = move || {
             std::thread::sleep(me.delay);
-            let mut pending = me.pending();
+            let mut pending = me.pending.locked();
             if pending.as_ref().is_some_and(|(g, _)| *g == generation) {
                 let (_, snapshot) = pending.take().expect("checked");
                 if let Err(e) = me.clip.restore(snapshot) {
@@ -129,10 +120,7 @@ impl<C: Clip> Paster<C> {
                 }
             }
         };
-        if let Err(e) = std::thread::Builder::new()
-            .name("clipboard-restore".into())
-            .spawn(restore)
-        {
+        if let Err(e) = spawn("clipboard-restore", restore) {
             log::warn!("paste: cannot spawn restore thread ({e}); the next paste restores");
         }
         Ok(target)
@@ -263,10 +251,13 @@ mod tests {
         let snap = platform::clipboard_snapshot().unwrap();
         assert!(snap.complete);
         platform::clipboard_set_text("dictated").unwrap();
-        assert_eq!(platform::clipboard_get_text().as_deref(), Some("dictated"));
+        assert_eq!(
+            platform::test_clipboard::get_text().as_deref(),
+            Some("dictated")
+        );
         platform::clipboard_restore(snap).unwrap();
         assert_eq!(
-            platform::clipboard_get_text().as_deref(),
+            platform::test_clipboard::get_text().as_deref(),
             Some("before äöü")
         );
         if original.complete {

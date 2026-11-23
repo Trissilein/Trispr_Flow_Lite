@@ -1,16 +1,11 @@
-//! Microphone capture (cpal 0.15, WASAPI shared mode), ring-buffer pre-roll,
-//! grace time and resampling to 16 kHz mono.
-//!
-//! Mode A (always open): the stream runs all the time and fills a ring of
-//! `preroll_ms`; a key press turns the ring into the start of the take.
-//! Mode B (push-to-talk): the stream opens on the key press, no pre-roll.
-//! Both: after release the stream keeps recording for `grace_ms`.
-//!
-//! A cpal stream is not `Send`, so one audio thread owns it and takes
-//! commands over a channel. It blocks on the channel: no timer at idle.
+//! Microphone capture (cpal, WASAPI shared), resampled to 16 kHz mono.
+//! Mode A (always open) keeps a ring of `preroll_ms` that starts the take;
+//! mode B opens the stream on the key press. Both record `grace_ms` after
+//! the release. One audio thread owns the (not `Send`) stream and blocks
+//! on its command channel: no timer at idle.
 
 use crate::core::settings::MicMode;
-use crate::core::Lock;
+use crate::core::{spawn, Lock};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -20,8 +15,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const TARGET_RATE: u32 = 16_000;
-
-// ---------------------------------------------------------------- ring buffer
 
 /// Pre-roll ring plus the running take. Pure, tested without a device.
 #[derive(Debug, Default)]
@@ -97,8 +90,6 @@ impl Recorder {
         self.ring.len()
     }
 }
-
-// ----------------------------------------------------------------- resampling
 
 fn gcd(a: u32, b: u32) -> u32 {
     if b == 0 {
@@ -192,8 +183,9 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     (0..out_len).map(|i| bank.out(i, input, 0)).collect()
 }
 
-/// The same filter for a running stream (capture tap): outputs are produced
-/// once their input is complete, so chunk borders leave no seams.
+/// The same filter for a running stream (capture tap): an output is made
+/// once its input is complete, so chunk borders leave no seams.
+#[derive(Default)]
 pub struct StreamResampler {
     bank: Option<Bank>,
     buf: Vec<f32>,
@@ -206,10 +198,7 @@ impl StreamResampler {
     pub fn new(from: u32, to: u32) -> Self {
         Self {
             bank: (from != to && from > 0 && to > 0).then(|| Bank::new(from, to)),
-            buf: Vec::new(),
-            offset: 0,
-            received: 0,
-            next: 0,
+            ..Self::default()
         }
     }
 
@@ -239,15 +228,12 @@ pub fn rms(samples: &[f32]) -> f32 {
     (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
 }
 
-/// A 30 ms window counts as voiced when it is louder than -40 dBFS and
-/// crosses zero rarely: voiced speech (vowels, nasals) crosses at its
-/// pitch and formants, under 20 % of samples at 16 kHz; rustling, breath
-/// and other broadband noise crosses at 30 to 50 %.
+/// A voiced 30 ms window: louder than -40 dBFS and crossing zero in under
+/// 20 % of samples (vowels, nasals); rustling and breath cross at 30-50 %.
 pub const VOICED_RMS: f32 = 0.01;
 pub const VOICED_MAX_ZCR: f32 = 0.2;
 
-/// Milliseconds of voice-like sound in 16 kHz audio. Used where no key hold
-/// tells how long someone spoke (takes started by a module).
+/// Milliseconds of voice-like sound in 16 kHz audio (module takes have no key hold).
 pub fn voiced_ms(samples: &[f32]) -> u64 {
     let window = TARGET_RATE as usize * 30 / 1000;
     let voiced = samples
@@ -267,8 +253,6 @@ pub fn voiced_ms(samples: &[f32]) -> u64 {
 pub fn peak_window_rms(samples: &[f32], window: usize) -> f32 {
     samples.chunks(window.max(1)).map(rms).fold(0.0, f32::max)
 }
-
-// -------------------------------------------------------------------- capture
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioConfig {
@@ -304,15 +288,13 @@ impl Captured {
     }
 }
 
-/// What `get_status` shows about the microphone.
+/// `get_status().microphone`: the open (or last) device; `silent` when it
+/// has been open over half a second and every sample was 0.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct MicInfo {
-    /// Name of the open (or last opened) device.
     pub device: Option<String>,
     pub rate: u32,
-    /// Stream open right now (mode A always, mode B only while recording).
     pub open: bool,
-    /// Open for more than half a second and every sample so far was 0.
     pub silent: bool,
 }
 
@@ -333,18 +315,16 @@ struct Shared {
     broken: AtomicBool,
     open: AtomicBool,
     device: Mutex<Option<String>>,
-    /// Loudest absolute sample since the stream opened (f32 bits; positive
-    /// floats order like their bits).
+    /// Loudest sample since the stream opened (f32 bits order like floats).
     peak: AtomicU32,
     frames: AtomicU64,
     /// Fast path: false means no tap subscriber, the callback skips the tap.
     tapping: AtomicBool,
-    /// Microphone test: level without a take (settings window open).
+    /// Microphone test: level without a take.
     metering: AtomicBool,
     tap_tx: Mutex<Option<SyncSender<RateChunk>>>,
     subscribers: Mutex<Vec<Subscriber>>,
-    /// Counts chunks under the recorder lock, so a subscriber can start
-    /// exactly where its backlog ends (`tap_take`).
+    /// Chunks counted under the recorder lock: a `tap_take` backlog ends exactly here.
     seq: AtomicU64,
     /// Microphone boost (`mic_gain_db`) and the samples it clipped this take.
     gain_db: AtomicI32,
@@ -459,11 +439,9 @@ impl Capture {
         Self::spawn_with(config, None)
     }
 
-    /// Test and self-test source instead of a microphone: `samples` (mono,
-    /// `rate`) are delivered in real time, 10 ms per chunk, through the same
-    /// path as the device callback (ring, take, level, tap). Like a device in
-    /// mode B, nothing arrives while the "stream" is closed. The feed ends
-    /// after the last sample; returns when it is done via `fed`.
+    /// Test source instead of a microphone: `samples` (mono, `rate`) arrive
+    /// in real time, 10 ms per chunk, through the device path, only while the
+    /// "stream" is open. `fed` gets a message after the last sample.
     pub fn spawn_fed(
         config: AudioConfig,
         samples: Vec<f32>,
@@ -486,10 +464,7 @@ impl Capture {
             }
             let _ = done.send(());
         };
-        if let Err(e) = std::thread::Builder::new()
-            .name("audio-feed".into())
-            .spawn(feeder)
-        {
+        if let Err(e) = spawn("audio-feed", feeder) {
             log::error!("audio: cannot spawn the test feed: {e}");
         }
         (cap, fed)
@@ -500,21 +475,19 @@ impl Capture {
         shared.rate.store(fed_rate.unwrap_or(0), Ordering::Relaxed);
         let (tx, rx) = channel::<Cmd>();
         let s = shared.clone();
-        let spawned = std::thread::Builder::new()
-            .name("audio".into())
-            .spawn(move || {
-                let mut worker = Worker {
-                    shared: s,
-                    config,
-                    stream: None,
-                    pending: None,
-                    fed: fed_rate.is_some(),
-                };
-                worker.apply_mode();
-                while let Ok(cmd) = rx.recv() {
-                    worker.handle(cmd);
-                }
-            });
+        let spawned = spawn("audio", move || {
+            let mut worker = Worker {
+                shared: s,
+                config,
+                stream: None,
+                pending: None,
+                fed: fed_rate.is_some(),
+            };
+            worker.apply_mode();
+            while let Ok(cmd) = rx.recv() {
+                worker.handle(cmd);
+            }
+        });
         if let Err(e) = spawned {
             // Every later call then answers "audio thread gone".
             log::error!("audio: cannot spawn the audio thread: {e}");
@@ -576,20 +549,16 @@ impl Capture {
         self.shared.mic_info()
     }
 
-    /// Live 16 kHz mono frames (about 10 ms each) for VAD or a live transcript.
-    /// Frames flow while the stream is open: always in mode A, only during a
-    /// take in mode B. The channel holds `capacity` frames; when the receiver
-    /// falls behind, new frames are dropped. Dropping the receiver ends the
-    /// subscription; without subscribers the callback does no extra work.
+    /// Live 16 kHz mono frames of about 10 ms while the stream is open (mode
+    /// B: only during a take). Bounded: new frames are dropped while full.
+    /// Dropping the receiver ends it; without one the callback does no work.
     pub fn tap(&self, capacity: usize) -> Receiver<Arc<[f32]>> {
         self.subscribe(capacity, false)
     }
 
-    /// Like `tap`, but the first frame is what the take already holds, in
-    /// mode A including the pre-roll (16 kHz, one larger frame), and the live
-    /// frames follow without a gap or overlap. Called before the take starts
-    /// (the `Recording` event comes first), the first frame is the ring: the
-    /// part the take will start with. For a live transcript.
+    /// Like `tap`, but the first frame is what the take holds so far (with
+    /// the pre-roll; before the take starts: the ring), and the live frames
+    /// follow without gap or overlap. For a live transcript.
     pub fn tap_take(&self, capacity: usize) -> Receiver<Arc<[f32]>> {
         self.subscribe(capacity, true)
     }
@@ -601,11 +570,8 @@ impl Capture {
             if tap_tx.is_none() {
                 let (ctx, crx) = sync_channel(TAP_QUEUE);
                 let shared = self.shared.clone();
-                match std::thread::Builder::new()
-                    .name("audio-tap".into())
-                    .spawn(move || tap_thread(shared, crx))
-                {
-                    Ok(_) => *tap_tx = Some(ctx),
+                match spawn("audio-tap", move || tap_thread(shared, crx)) {
+                    Ok(()) => *tap_tx = Some(ctx),
                     Err(e) => log::error!("audio: cannot spawn the tap thread: {e}"),
                 }
             }
@@ -818,9 +784,8 @@ impl Worker {
     }
 }
 
-/// The callback mixes to mono into a buffer reserved up front and takes the
-/// recorder lock once per buffer (M5: 2 us median, 0 dropouts). The take
-/// itself is reserved for 30 s at `start`, so it rarely grows in here.
+/// Mono into a buffer reserved up front, one recorder lock per buffer (M5:
+/// 2 us median, 0 dropouts); the take is reserved for 30 s at `start`.
 fn build<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,

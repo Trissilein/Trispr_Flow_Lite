@@ -10,7 +10,7 @@ use crate::core::audio::TARGET_RATE;
 use crate::core::events::{Event, EventBus};
 use crate::core::pipeline::TextStages;
 use crate::core::settings::Settings;
-use crate::core::{child, errors, platform, Lock};
+use crate::core::{child, errors, platform, spawn, Lock};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -297,13 +297,11 @@ impl Engine {
     /// Start in the background so model loading overlaps with speaking.
     pub fn warm_async(self: &Arc<Self>, settings: Settings) {
         let me = self.clone();
-        let spawned = std::thread::Builder::new()
-            .name("engine-warm".into())
-            .spawn(move || {
-                if let Err(e) = me.ensure_running(&settings) {
-                    log::warn!("engine: warm-up failed: {e}");
-                }
-            });
+        let spawned = spawn("engine-warm", move || {
+            if let Err(e) = me.ensure_running(&settings) {
+                log::warn!("engine: warm-up failed: {e}");
+            }
+        });
         if let Err(e) = spawned {
             // Not fatal: the transcription starts the engine itself.
             log::warn!("engine: cannot spawn warm-up thread: {e}");
@@ -422,9 +420,8 @@ impl Engine {
             "engine: listening after {} ms",
             started.elapsed().as_millis()
         );
-        // The first inference compiles GPU kernels (2.8 s with a cold driver
-        // shader cache). Pay it here, while the user is still speaking. A stop
-        // kills the child, so this request then fails fast.
+        // The first inference compiles GPU kernels (2.8 s with a cold shader
+        // cache): paid here, while the user still speaks. A stop fails it fast.
         let silence = vec![0.0f32; TARGET_RATE as usize];
         let limit = request_timeout(silence.len());
         if let Err(e) = (self.request)(port, &encode_wav(&silence), "en", None, limit) {
@@ -437,60 +434,55 @@ impl Engine {
     fn spawn_idle_watch(self: &Arc<Self>, generation: u64, timeout_s: u32) {
         let me = self.clone();
         let timeout = Duration::from_secs(timeout_s as u64);
-        let spawned = std::thread::Builder::new()
-            .name("engine-idle".into())
-            .spawn(move || {
-                let mut g = me.lock();
-                loop {
-                    if g.generation != generation || g.phase != Phase::Running {
-                        return;
-                    }
-                    let idle = g.last_used.map_or(Duration::ZERO, |t| t.elapsed());
-                    if g.busy == 0 && !g.background && idle >= timeout {
-                        log::info!("engine: idle for {} s, stopping", idle.as_secs());
-                        Self::kill(&mut g);
-                        drop(g);
-                        me.bus.publish(Event::Engine { running: false });
-                        return;
-                    }
-                    let wait = timeout.saturating_sub(idle).max(Duration::from_secs(1));
-                    g = me
-                        .wake
-                        .wait_timeout(g, wait)
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0;
+        let spawned = spawn("engine-idle", move || {
+            let mut g = me.lock();
+            loop {
+                if g.generation != generation || g.phase != Phase::Running {
+                    return;
                 }
-            });
+                let idle = g.last_used.map_or(Duration::ZERO, |t| t.elapsed());
+                if g.busy == 0 && !g.background && idle >= timeout {
+                    log::info!("engine: idle for {} s, stopping", idle.as_secs());
+                    Self::kill(&mut g);
+                    drop(g);
+                    me.bus.publish(Event::Engine { running: false });
+                    return;
+                }
+                let wait = timeout.saturating_sub(idle).max(Duration::from_secs(1));
+                g = me
+                    .wake
+                    .wait_timeout(g, wait)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        });
         if let Err(e) = spawned {
             log::warn!("engine: no idle watcher ({e}); the engine stays loaded until exit");
         }
     }
 
-    /// Blocks on the child's exit (no polling). A server that ends by itself
-    /// while it counts as running is marked stopped at once, so the status
-    /// never shows a dead engine as running. Ends with the process.
+    /// Blocks on the child's exit (no polling): a server that ends by itself
+    /// while it counts as running is marked stopped at once.
     fn spawn_exit_watch(self: &Arc<Self>, child: &Child, generation: u64) {
         let Some(exit) = platform::process_exit(child) else {
             log::warn!("engine: cannot watch the server process; a crash shows at the next use");
             return;
         };
         let me = self.clone();
-        let spawned = std::thread::Builder::new()
-            .name("engine-exit".into())
-            .spawn(move || {
-                exit.wait();
-                let mut g = me.lock();
-                // A stop, a restart or a start that is still checking the child: not ours.
-                if g.generation != generation || g.phase != Phase::Running {
-                    return;
-                }
-                log::warn!("engine: the server ended by itself");
-                Self::kill(&mut g);
-                g.crashed = true;
-                drop(g);
-                me.wake.notify_all();
-                me.bus.publish(Event::Engine { running: false });
-            });
+        let spawned = spawn("engine-exit", move || {
+            exit.wait();
+            let mut g = me.lock();
+            // A stop, a restart or a start that is still checking the child: not ours.
+            if g.generation != generation || g.phase != Phase::Running {
+                return;
+            }
+            log::warn!("engine: the server ended by itself");
+            Self::kill(&mut g);
+            g.crashed = true;
+            drop(g);
+            me.wake.notify_all();
+            me.bus.publish(Event::Engine { running: false });
+        });
         if let Err(e) = spawned {
             log::warn!("engine: no exit watcher ({e})");
         }
@@ -538,9 +530,8 @@ impl Engine {
         self.transcribe_with(settings, samples, prompt, &|| {})
     }
 
-    /// Like `transcribe`, healing a broken server: `on_restart` is called
-    /// for each restart this dictation needed (at most one after a failed
-    /// request, plus one when the server had ended by itself before).
+    /// Like `transcribe`, healing a broken server; `on_restart` for each
+    /// restart (one after a failed request, one for a server that had ended).
     pub fn transcribe_with(
         self: &Arc<Self>,
         settings: &Settings,
@@ -594,11 +585,9 @@ impl Engine {
         second.map_err(|e| format!("{RESTART_FAILED} ({e})"))
     }
 
-    /// For modules (live transcript). Never starts the engine, never queues:
-    /// `Err("busy")` while a dictation request waits or runs, or while another
-    /// background request is in flight. A dictation that arrives during a
-    /// background request waits for at most that one request. A failure is
-    /// returned as it is: it never restarts the engine.
+    /// For modules (live transcript): never starts, queues or restarts the
+    /// engine; `Err("busy")` while a dictation request or another background
+    /// request runs. A dictation waits for at most one background request.
     pub fn transcribe_background(
         &self,
         settings: &Settings,
@@ -616,14 +605,8 @@ impl Engine {
             g.background = true;
             g.port
         };
-        let limit = request_timeout(samples.len());
-        let result = (self.request)(
-            port,
-            &encode_wav(samples),
-            &settings.language,
-            prompt,
-            limit,
-        );
+        let (wav, limit) = (encode_wav(samples), request_timeout(samples.len()));
+        let result = (self.request)(port, &wav, &settings.language, prompt, limit);
         let mut g = self.lock();
         g.background = false;
         g.last_used = Some(Instant::now());
@@ -631,9 +614,8 @@ impl Engine {
     }
 }
 
-/// The port answers with whisper-server's own page. A program that took the
-/// port in the meantime answers differently, and our child then exits on the
-/// failed bind (checked in `wait_ready`).
+/// whisper-server's own page answers: another program on the port does not
+/// (and our child then exits on the failed bind, seen in `wait_ready`).
 fn is_whisper_server(port: u16) -> bool {
     ureq::AgentBuilder::new()
         .timeout(Duration::from_millis(500))
@@ -677,9 +659,8 @@ fn inference_body(wav: &[u8], language: &str, prompt: Option<&str>, boundary: &s
     body.extend_from_slice(wav);
     body.extend_from_slice(b"\r\n");
     let prompt = prompt.map(str::trim).filter(|p| !p.is_empty());
-    // Deterministic, no timestamps, no fallback loops: lowest latency for short
-    // takes. Not verbose_json: it would name the detected language but costs
-    // 35 to 45 ms more per request (measured with jfk.wav, 2026-11-21).
+    // Deterministic, no timestamps, no fallback loops. Not verbose_json: it
+    // names the language but costs 35 to 45 ms per request (jfk.wav).
     let fields = [
         ("response_format", "json"),
         ("language", language),
@@ -737,8 +718,7 @@ fn request(
             &format!("multipart/form-data; boundary={boundary}"),
         )
         .send_bytes(&body);
-    // Own English sentences for the user; the library and system text (German
-    // on a German Windows) only into the log.
+    // English sentences for the user; library and system text only to the log.
     let value: serde_json::Value = match response {
         Ok(r) => r.into_json().map_err(|e| {
             log::warn!("engine: unreadable answer: {e}");
@@ -746,10 +726,8 @@ fn request(
         })?,
         Err(e) => {
             log::warn!("engine: request failed: {e}");
-            return Err(format!(
-                "speech engine request failed: {}",
-                errors::http_reason(&e)
-            ));
+            let why = errors::http_reason(&e);
+            return Err(format!("speech engine request failed: {why}"));
         }
     };
     let mut t = parse_answer(&value)?;

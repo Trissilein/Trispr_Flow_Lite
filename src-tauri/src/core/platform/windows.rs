@@ -257,27 +257,6 @@ pub fn clipboard_set_text(text: &str) -> Result<(), String> {
     write_formats(&[(CF_UNICODETEXT as u32, bytes)])
 }
 
-#[cfg(test)]
-pub fn clipboard_get_text() -> Option<String> {
-    let _guard = OpenGuard::open().ok()?;
-    unsafe {
-        let h = GetClipboardData(CF_UNICODETEXT as u32) as HGLOBAL;
-        if h.is_null() {
-            return None;
-        }
-        let p = GlobalLock(h) as *const u16;
-        if p.is_null() {
-            return None;
-        }
-        let len = GlobalSize(h) / 2;
-        let slice = std::slice::from_raw_parts(p, len);
-        let end = slice.iter().position(|&c| c == 0).unwrap_or(len);
-        let s = String::from_utf16_lossy(&slice[..end]);
-        GlobalUnlock(h);
-        Some(s)
-    }
-}
-
 // ---------------------------------------------------------------------- input
 
 fn key_down(vk: u16) -> bool {
@@ -504,4 +483,30 @@ pub fn autostart_set(command: Option<&str>) -> Result<(), String> {
 pub fn attach_parent_console() {
     use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
+/// Test helper: the clipboard text.
+#[cfg(test)]
+pub mod test_clipboard {
+    use super::*;
+
+    pub fn get_text() -> Option<String> {
+        let _guard = OpenGuard::open().ok()?;
+        unsafe {
+            let h = GetClipboardData(CF_UNICODETEXT as u32) as HGLOBAL;
+            if h.is_null() {
+                return None;
+            }
+            let p = GlobalLock(h) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let len = GlobalSize(h) / 2;
+            let slice = std::slice::from_raw_parts(p, len);
+            let end = slice.iter().position(|&c| c == 0).unwrap_or(len);
+            let s = String::from_utf16_lossy(&slice[..end]);
+            GlobalUnlock(h);
+            Some(s)
+        }
+    }
 }

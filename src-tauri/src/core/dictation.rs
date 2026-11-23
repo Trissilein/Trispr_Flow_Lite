@@ -1,6 +1,6 @@
-//! The protocol of one dictation (`dictation_done` event) and the running
-//! figures over the last dictations. Pure data, built by `pipeline::Machine`;
-//! no clock, no timer. Text fields never go into the log.
+//! The protocol of one take (`dictation_done`) and the running figures.
+//! Pure data built by `pipeline::Machine`. Texts never go into the log.
+//! Field meanings: docs/ARCHITECTURE.md, "Events".
 
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -14,21 +14,18 @@ pub struct StageTrace {
     pub module: &'static str,
     /// `changed`, `unchanged`, `rejected`, `failed`, `timeout`, `skipped`.
     pub outcome: &'static str,
-    /// Why, for `rejected`, `failed` and `skipped`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub ms: f64,
-    /// The module's model (its `info()` entry "Model"), when the stage ran.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// What the stage ran with, e.g. the refinement preset "Summary (rewrite)".
+    /// What the stage ran with, e.g. the preset "Summary (rewrite)".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// For `rejected`: the text the stage proposed and discarded. Protocol
-    /// only, never logged.
+    /// For `rejected`: the discarded proposal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
-    /// A quick stage (`Module::silent_stage`); its time is not refinement time.
+    /// `Module::silent_stage`: its time is not refinement time.
     #[serde(skip)]
     pub silent: bool,
 }
@@ -36,33 +33,22 @@ pub struct StageTrace {
 /// One take from key press to its end, whatever the end was.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Dictation {
-    /// `id` of the `text_ready` (and `pasted`) of this take; `None` when the
-    /// take ended before a text was ready.
+    /// `id` of its `text_ready` and `pasted`; `None` without a text.
     pub id: Option<u64>,
-    /// Unix time in ms when the take started.
     pub at_ms: u64,
-    /// Key held (or toggle on; voiced time is not used here), without pre-roll and grace.
+    /// Key held (or toggle on), without pre-roll and grace.
     pub take_ms: u64,
-    /// Language code from settings; `None` for auto.
     pub language: Option<String>,
-    /// Whisper's text as it came back.
     pub raw: Option<String>,
-    /// After the rule-based cleanup.
     pub cleaned: Option<String>,
-    /// What was pasted (or would have been).
     pub text: Option<String>,
     pub stages: Vec<StageTrace>,
-    /// The `/inference` request alone, without an engine start.
     pub transcribe_ms: Option<u64>,
-    /// All text stages together, when one that is not silent ran.
     pub refine_ms: Option<u64>,
-    /// Whisper model file name.
     pub whisper_model: Option<String>,
-    /// Engine restarts this take needed (failed request, or the engine had ended).
     pub engine_restarts: u32,
     /// `pasted`, `cancelled`, `dropped` or `failed`.
     pub outcome: &'static str,
-    /// For `dropped` (`too_short`, `silence`, ...) and `failed` (`<stage>: <message>`).
     pub reason: Option<String>,
     /// Running figures including this dictation.
     pub stats: Stats,
@@ -76,11 +62,9 @@ pub struct Stats {
     pub dropped: u64,
     pub cancelled: u64,
     pub failed: u64,
-    /// Engine restarts since app start (self-healing, see `engine.rs`).
     pub engine_restarts: u64,
-    /// Mean over the last `window` transcriptions.
+    /// Means over the last `window` transcriptions and refinements.
     pub avg_transcribe_ms: Option<u64>,
-    /// Mean over the last `window` dictations with refinement.
     pub avg_refine_ms: Option<u64>,
     pub window: usize,
 }

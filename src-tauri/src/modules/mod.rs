@@ -24,7 +24,7 @@ use crate::core::engine::Engine;
 use crate::core::events::{Event, EventBus};
 use crate::core::pipeline::{Pipeline, TextStages};
 use crate::core::settings::SettingsStore;
-use crate::core::Lock;
+use crate::core::{spawn, Lock};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -340,18 +340,14 @@ impl Registry {
         let (m2, ctx2) = (m.clone(), ctx.clone());
         let pending = Arc::new(AtomicUsize::new(0));
         let left = pending.clone();
-        let spawned = std::thread::Builder::new()
-            .name(format!("module-{}", m.name()))
-            .spawn(move || {
-                while let Ok(e) = rx.recv() {
-                    m2.on_event(&ctx2, &e);
-                    left.fetch_sub(1, Ordering::AcqRel);
-                }
-            });
-        match spawned {
-            Ok(_) => {
-                self.queues.locked().insert(m.name(), (tx, pending));
+        let spawned = spawn(&format!("module-{}", m.name()), move || {
+            while let Ok(e) = rx.recv() {
+                m2.on_event(&ctx2, &e);
+                left.fetch_sub(1, Ordering::AcqRel);
             }
+        });
+        match spawned {
+            Ok(()) => drop(self.queues.locked().insert(m.name(), (tx, pending))),
             Err(e) => log::error!("module {}: no event thread ({e}), events off", m.name()),
         }
     }
@@ -565,10 +561,8 @@ impl TextStages for Registry {
                 outcome,
                 reason,
                 ms: (t.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
-                model: None,
-                output: None,
-                detail: None,
                 silent: m.silent_stage(),
+                ..StageTrace::default()
             };
             let running = match self.stage_begin(m.name()) {
                 Ok(r) => r,
@@ -580,12 +574,10 @@ impl TextStages for Registry {
             let (tx, rx) = channel();
             let (m2, ctx2, input) = (m.clone(), ctx.clone(), current.clone());
             let flag = running.clone();
-            let spawned = std::thread::Builder::new()
-                .name(format!("stage-{}", m.name()))
-                .spawn(move || {
-                    let _ = tx.send(m2.transform_text(&ctx2, &input));
-                    flag.store(false, Ordering::Release);
-                });
+            let spawned = spawn(&format!("stage-{}", m.name()), move || {
+                let _ = tx.send(m2.transform_text(&ctx2, &input));
+                flag.store(false, Ordering::Release);
+            });
             if let Err(e) = spawned {
                 running.store(false, Ordering::Release);
                 log::error!("module {}: cannot spawn the stage ({e})", m.name());
@@ -604,30 +596,29 @@ impl TextStages for Registry {
                     log::warn!("module {}: empty result, keeping text", m.name());
                     trace("failed", Some("empty result".into()))
                 }
-                Ok(Err(e)) => {
-                    if let Some(why) = e.strip_prefix(SKIPPED) {
-                        trace("skipped", Some(why.into()))
-                    } else if let Some(rest) = e.strip_prefix(REJECTED) {
-                        // The discarded text goes into the protocol, never the log.
-                        let (why, output) = match rest.split_once('\n') {
-                            Some((why, out)) => (why, Some(out.to_string())),
-                            None => (rest, None),
-                        };
-                        log::info!("module {}: result rejected ({why}), keeping text", m.name());
-                        StageTrace {
-                            output,
-                            ..trace("rejected", Some(why.into()))
-                        }
-                    } else {
-                        log::warn!("module {}: {e}, keeping text", m.name());
-                        trace("failed", Some(e))
+                Ok(Err(e)) if e.starts_with(SKIPPED) => {
+                    trace("skipped", Some(e[SKIPPED.len()..].into()))
+                }
+                Ok(Err(e)) if e.starts_with(REJECTED) => {
+                    // The discarded text goes into the protocol, never the log.
+                    let rest = &e[REJECTED.len()..];
+                    let (why, output) = rest.split_once('\n').unzip();
+                    let why = why.unwrap_or(rest);
+                    log::info!("module {}: result rejected ({why}), keeping text", m.name());
+                    StageTrace {
+                        output: output.map(str::to_string),
+                        ..trace("rejected", Some(why.into()))
                     }
                 }
+                Ok(Err(e)) => {
+                    log::warn!("module {}: {e}, keeping text", m.name());
+                    trace("failed", Some(e))
+                }
                 Err(_) => {
+                    let ms = deadline.as_millis();
                     log::warn!(
-                        "module {}: missed its {} ms deadline, keeping text",
-                        m.name(),
-                        deadline.as_millis()
+                        "module {}: missed its {ms} ms deadline, keeping text",
+                        m.name()
                     );
                     trace("timeout", None)
                 }
