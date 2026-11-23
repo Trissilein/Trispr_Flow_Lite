@@ -37,7 +37,7 @@ const LONGEST: Duration = Duration::from_secs(120);
 const SMALL_FIELD: i32 = 4_000;
 const MAX_FIELD_CHARS: usize = 20_000;
 
-/// Hooks installed right now (0 outside a window). Shown by `state`.
+/// Hooks installed right now (0 outside a window); the tests check that none leaks.
 pub static HOOKS: AtomicUsize = AtomicUsize::new(0);
 
 enum Signal {

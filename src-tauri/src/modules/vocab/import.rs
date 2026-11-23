@@ -6,6 +6,7 @@
 //! learned pairs (`edit_substitutions`) are left behind: mostly one-offs.
 
 use super::words::{clean, Rule};
+use crate::core::errors::io_message;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -28,7 +29,8 @@ pub struct Old {
 }
 
 pub fn read(path: &Path) -> Result<Old, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).map_err(|e| io_message(&path.display().to_string(), &e))?;
     let v: Value = serde_json::from_str(&text)
         .map_err(|_| format!("{} is not a settings file (no JSON)", path.display()))?;
     let (terms, rules) = (v.get("vocab_terms"), v.get("postproc_custom_vocab"));

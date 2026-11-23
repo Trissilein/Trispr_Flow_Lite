@@ -218,7 +218,6 @@ fn state(cfg: &Config) -> Value {
         "rules": cfg.rules,
         "suggestions": suggestions,
         "old_path": import::old_path(),
-        "hooks_installed": hooks_installed(),
         "prompt": words::prompt(&cfg.terms, &targets(cfg)),
     })
 }
@@ -243,15 +242,6 @@ fn import_from(ctx: &ModuleContext, path: Option<&str>) -> Result<Value, String>
             .count();
         Ok(json!({ "path": path, "terms": terms, "rules": rules, "rules_off": old.rules_off }))
     })
-}
-
-#[cfg(windows)]
-fn hooks_installed() -> usize {
-    watch::HOOKS.load(Ordering::SeqCst)
-}
-#[cfg(not(windows))]
-fn hooks_installed() -> usize {
-    0
 }
 
 /// The window after a paste. Only one at a time.
