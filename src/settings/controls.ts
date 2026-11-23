@@ -1,5 +1,4 @@
 // Building blocks of the settings page: rows, switches, selects, sliders, text fields.
-import * as ipc from "../core/ipc";
 import type { Settings } from "../core/types";
 import { errText, h } from "./dom";
 import { bind, errorSlot, save, setError, settings } from "./store";
@@ -94,11 +93,7 @@ export function toggle(read: (s: Settings) => boolean, patch: (on: boolean) => R
   return el;
 }
 
-// TRANSITION: the core agent adds pickFolder()/pickFile() to ipc.ts (tauri-plugin-dialog). Until they exist the
-// Browse button says so; then import them directly and delete this cast.
-const dialogs = ipc as unknown as { pickFolder?: () => Promise<string | null>; pickFile?: (filters?: { name: string; extensions: string[] }[]) => Promise<string | null> };
-export const pickFolder = dialogs.pickFolder;
-export const pickFile = dialogs.pickFile;
+export { pickFolder, pickFile } from "../core/ipc";
 
 /**
  * Path field for an optional string setting (empty = use the default). Saves only on the Save button or Enter,

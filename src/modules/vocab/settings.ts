@@ -79,6 +79,7 @@ async function act(msg: HTMLElement, f: () => Promise<unknown>): Promise<boolean
 
 export const vocab: FrontendModule = {
   name: "vocab",
+  order: 120,
   title: "Vocabulary",
   description: "Your terms help the recognizer spell names right; corrections fix words it keeps getting wrong.",
 

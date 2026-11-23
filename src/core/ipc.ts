@@ -2,7 +2,8 @@
 // `#[tauri::command]` functions in src-tauri/src/app.rs.
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { AppEvent, InputDevice, Settings, Status } from "./types";
+import { open } from "@tauri-apps/plugin-dialog";
+import type { AppEvent, EngineReport, InputDevice, Settings, Status, SystemStats } from "./types";
 
 /** Event channel name, same as `events::FRONTEND_EVENT` in Rust. */
 export const APP_EVENT = "tfl:event";
@@ -37,6 +38,28 @@ export const micTestStart = () => invoke<void>("mic_test_start");
 export const micTestStop = () => invoke<void>("mic_test_stop");
 
 export const openSettings = () => invoke<void>("open_settings");
+
+/** Open (or focus) the window of an enabled module (`Module::window` in Rust). */
+export const openModuleWindow = (module: string) => invoke<void>("open_module_window", { module });
+
+/** VRAM and RAM, read once per call (about 15 ms, the first call about 0.5 s).
+ * Nothing polls by itself: call it only while a window shows the figures. */
+export const systemStats = () => invoke<SystemStats>("system_stats");
+
+/** Speech engine and module technology (versions, backend, models, running). */
+export const engineInfo = () => invoke<EngineReport>("engine_info");
+
+/** Show an existing folder in Explorer. Rejects anything that is not a folder. */
+export const openPath = (path: string) => invoke<void>("open_path", { path });
+
+/** Windows folder dialog (settings window only). Null when cancelled. */
+export const pickFolder = async (title?: string) =>
+  (await open({ directory: true, multiple: false, title })) as string | null;
+
+/** Windows file dialog (settings window only), e.g. filters
+ * `[{ name: "Models", extensions: ["bin", "gguf"] }]`. Null when cancelled. */
+export const pickFile = async (filters: { name: string; extensions: string[] }[] = [], title?: string) =>
+  (await open({ directory: false, multiple: false, filters, title })) as string | null;
 
 /** Generic entry point into a module (`Module::command` in Rust). */
 export const moduleCall = <T = unknown>(module: string, method: string, args: unknown = null) =>

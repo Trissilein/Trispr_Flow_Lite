@@ -30,12 +30,13 @@ export interface FrontendModule {
    * so the group can refresh without being mounted again. Optional.
    */
   onEnabledChange?(enabled: boolean): void;
+  /** Position in the settings navigation; lower comes first (default 500). */
+  order?: number;
   /**
-   * Where the settings window puts the module's settings: inside the
-   * Modules card (default) or as a group of its own (long content), with
-   * its switch staying in the Modules card.
+   * ID of a settings section (e.g. "engine") that takes this module inside
+   * it instead of giving it a section of its own.
    */
-  placement?: "card" | "group";
+  section?: string;
   /**
    * A card above all groups when something must be done first (the
    * updater's "setup needed" card). Resolves true when the card is shown.

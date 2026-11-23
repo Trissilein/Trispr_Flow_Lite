@@ -172,6 +172,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
 
 export const vad: FrontendModule = {
   name: "vad",
+  order: 130,
   title: "Hands-free mode",
   description: "Starts a dictation when you speak and ends it after a pause, without holding a key. Needs the microphone mode Always open.",
   mountSettings,

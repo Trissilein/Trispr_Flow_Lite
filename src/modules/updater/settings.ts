@@ -205,6 +205,7 @@ export async function mountSetupCard(host: HTMLElement): Promise<boolean> {
 
 export const updater: FrontendModule = {
   name: "updater",
+  order: 900, section: "engine",
   title: "Updates",
   description: "Installs the speech engine and models and keeps them at the tested versions.",
   mountSettings,

@@ -182,6 +182,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
 
 export const refinement: FrontendModule = {
   name: "refinement",
+  order: 110,
   title: "Refinement",
   description: "Tidies the text with a local language model before it is pasted. Results that translate or rewrite are discarded.",
   mountSettings,

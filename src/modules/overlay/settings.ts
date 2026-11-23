@@ -45,6 +45,7 @@ function button(text: string, onClick: () => Promise<unknown>): HTMLButtonElemen
 
 export const overlay: FrontendModule = {
   name: "overlay",
+  order: 100,
   title: "Overlay",
   description: "A small indicator that stays on top while you dictate. It never takes focus and lets clicks through.",
 

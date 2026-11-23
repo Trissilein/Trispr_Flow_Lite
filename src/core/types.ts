@@ -65,6 +65,95 @@ export interface Status {
   microphone: MicInfo;
   /** True while the settings window records a new hotkey. */
   hotkeys_paused: boolean;
+  /** Counters and running averages of this app run. */
+  stats: DictationStats;
+}
+
+/** Counters since app start; averages over the last `window` dictations. */
+export interface DictationStats {
+  dictations: number;
+  pasted: number;
+  dropped: number;
+  cancelled: number;
+  failed: number;
+  avg_transcribe_ms: number | null;
+  avg_refine_ms: number | null;
+  window: number;
+}
+
+export type StageOutcome = "changed" | "unchanged" | "rejected" | "failed" | "timeout" | "skipped";
+
+/** What one text stage (vocabulary, refinement) did in one dictation. */
+export interface StageTrace {
+  module: string;
+  outcome: StageOutcome;
+  /** Why, for rejected, failed and skipped. */
+  reason?: string;
+  ms: number;
+  /** The stage's model file, when it ran. */
+  model?: string;
+}
+
+/** Protocol of one take (`dictation_done`), whatever its end. */
+export interface Dictation {
+  /** `id` of the text_ready / pasted of this take; null when no text was ready. */
+  id: number | null;
+  /** Unix time in ms when the take started. */
+  at_ms: number;
+  /** Key held (or toggle on), without pre-roll and grace. */
+  take_ms: number;
+  language: string | null;
+  /** Whisper's text, after the rule-based cleanup, and the final text. */
+  raw: string | null;
+  cleaned: string | null;
+  text: string | null;
+  stages: StageTrace[];
+  /** The engine request alone, without an engine start. */
+  transcribe_ms: number | null;
+  /** All text stages that ran, when one that is not silent ran. */
+  refine_ms: number | null;
+  whisper_model: string | null;
+  outcome: "pasted" | "cancelled" | "dropped" | "failed";
+  /** dropped: too_short, silence, hallucination, empty; failed: "<stage>: <message>". */
+  reason: string | null;
+  stats: DictationStats;
+}
+
+export interface ProcessStats {
+  pid: number;
+  name: string;
+  ram_mb: number | null;
+  vram_mb: number;
+}
+
+/** `system_stats`: null where Windows did not say. */
+export interface SystemStats {
+  /** GPU with the most dedicated memory. */
+  gpu: string | null;
+  vram_total_mb: number | null;
+  /** Used on that GPU by all programs. */
+  vram_used_mb: number | null;
+  /** Used on that GPU by this app and its child processes (engine, refinement, WebView2). */
+  vram_app_mb: number;
+  /** Private working set of this app and its child processes. */
+  ram_app_mb: number | null;
+  processes: ProcessStats[];
+  ms: number;
+}
+
+/** `engine_info`. */
+export interface EngineReport {
+  whisper: {
+    /** "unknown" when nothing names it. */
+    version: string;
+    backend: "vulkan" | "cuda" | "cpu" | "unknown";
+    engine_dir: string | null;
+    model: string | null;
+    running: boolean;
+    port: number | null;
+  };
+  /** Technical facts of enabled modules (`Module::info`), e.g. refinement: Runtime, Model. */
+  modules: { module: string; items: { label: string; value: string }[] }[];
 }
 
 export type AppEvent =
@@ -96,4 +185,5 @@ export type AppEvent =
   | { type: "error"; stage: string; message: string }
   | { type: "settings_changed" }
   | { type: "tray_changed" }
-  | { type: "engine"; running: boolean };
+  | { type: "engine"; running: boolean }
+  | ({ type: "dictation_done" } & Dictation);

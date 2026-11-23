@@ -127,24 +127,9 @@ function micGroup(): HTMLElement {
   );
 }
 
-/**
- * TRANSITION: where a module sits comes from `order` and `section` on its FrontendModule (wish to the core agent).
- * Until they exist the values come from here, the only place in the settings window that names modules.
- * `section` puts the module inside that section instead of giving it one of its own.
- */
-const PLACED: Record<string, { order: number; section?: string }> = {
-  overlay: { order: 100 },
-  refinement: { order: 110 },
-  vocab: { order: 120 },
-  vad: { order: 130 },
-  live_transcript: { order: 140 },
-  history: { order: 150 },
-  updater: { order: 900, section: "engine" },
-};
-type Placed = FrontendModule & { order?: number; section?: string };
 
 /** One module: its switch on top, its own settings below (hidden while it is off). `tag` is h2 for a section, h3 inside another. */
-async function moduleBlock(info: ModuleInfo, mod: Placed | undefined, tag: "h2" | "h3"): Promise<HTMLElement> {
+async function moduleBlock(info: ModuleInfo, mod: FrontendModule | undefined, tag: "h2" | "h3"): Promise<HTMLElement> {
   const title = mod?.title ?? titleCase(info.name);
   const host = h("div", { class: "module-body" });
   let was: boolean | undefined;
@@ -288,10 +273,10 @@ async function main(): Promise<void> {
     { id: "appearance", title: "Appearance", el: appearanceGroup(), order: 910 },
     { id: "about", title: "About", el: about.el, order: 920 },
   ];
-  const known = new Map(frontendModules.map((m) => [m.name, m as Placed]));
+  const known = new Map(frontendModules.map((m) => [m.name, m]));
   for (const info of status.modules) {
     const mod = known.get(info.name);
-    const at = { ...PLACED[info.name], ...(mod?.order !== undefined && { order: mod.order }), ...(mod?.section && { section: mod.section }) };
+    const at = { order: mod?.order, section: mod?.section };
     const target = at.section ? placed.find((p) => p.id === at.section) : undefined;
     const block = await moduleBlock(info, mod, target ? "h3" : "h2");
     if (target) target.el.append(block);

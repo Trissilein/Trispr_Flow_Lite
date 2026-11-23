@@ -79,6 +79,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
 
 export const liveTranscript: FrontendModule = {
   name: "live_transcript",
+  order: 140,
   title: "Live transcript",
   description: "Shows the recognized text in the overlay while you are still speaking.",
   mountSettings,
