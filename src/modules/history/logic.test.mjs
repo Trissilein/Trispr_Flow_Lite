@@ -1,7 +1,7 @@
 // Run: node --test src/modules/history   (Node 24 strips the types of logic.ts itself)
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DIFF_CHIPS, DIFF_WORDS, differs, seconds, splitMatches, stageLine, whisperLine, wordDiff } from "./logic.ts";
+import { DIFF_CHIPS, DIFF_WORDS, differs, seconds, splitMatches, stageLine, statusFull, whisperLine, wordDiff } from "./logic.ts";
 
 const chips = (a, b) => wordDiff(a, b).chips.map((c) => (c.kind === "added" ? "+" : "-") + c.word);
 
@@ -94,4 +94,14 @@ test("stage and whisper lines", () => {
   assert.equal(whisperLine({ transcribe_ms: 310, whisper_model: "m.bin", language: "de" }), "Whisper · 310 ms · m.bin · de");
   assert.equal(whisperLine({ transcribe_ms: null, whisper_model: null, language: "de" }), null);
   assert.equal(seconds(3250), "3.3 s");
+  // preset next to the model, an engine restart in the Whisper line, the chip's long form
+  assert.equal(
+    stageLine({ module: "refinement", outcome: "rejected", reason: "translation", ms: 5, detail: "Summary (rewrite)", model: "q.gguf" }),
+    "Refinement · rejected: translation · 5 ms · Summary (rewrite) · q.gguf",
+  );
+  assert.equal(whisperLine({ transcribe_ms: 310, whisper_model: "m.bin", language: "de", engine_restarts: 1 }), "Whisper · 310 ms · m.bin · de · engine restarted once");
+  assert.equal(whisperLine({ transcribe_ms: 310, whisper_model: null, language: null, engine_restarts: 3 }), "Whisper · 310 ms · engine restarted 3 times");
+  assert.equal(whisperLine({ transcribe_ms: null, whisper_model: null, language: null, engine_restarts: 1 }), "Whisper · engine restarted once");
+  assert.equal(statusFull({ label: "Refine rejected", why: "translation suspected" }), "Refine rejected: translation suspected");
+  assert.equal(statusFull({ label: "Raw only", why: null }), "Raw only");
 });

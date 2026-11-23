@@ -5,11 +5,11 @@
 import "../../core/base.css";
 import "../../settings/settings.css";
 import "./history.css";
-import { getSettings, moduleCall, onAppEvent, openPath, updateSettings } from "../../core/ipc";
+import { getSettings, moduleCall, onAppEvent, openPath, pickFolder, updateSettings } from "../../core/ipc";
 import type { AppEvent } from "../../core/types";
 import { errText, h } from "../../settings/dom";
 import { mountHeader } from "../../ui/header";
-import { differs, seconds, splitMatches, stageLine, whisperLine, wordDiff, type StageTrace } from "./logic";
+import { differs, seconds, splitMatches, stageLine, statusFull, whisperLine, wordDiff, type StageTrace } from "./logic";
 
 interface Entry {
   id: number;
@@ -22,7 +22,9 @@ interface Entry {
   stages: StageTrace[];
   transcribe_ms: number | null;
   whisper_model: string | null;
-  status: { tone: "ok" | "plain" | "alert"; label: string };
+  engine_restarts: number;
+  /** `label` fits a chip; `why` is the reason in full. */
+  status: { tone: "ok" | "plain" | "alert"; label: string; why: string | null };
 }
 interface Page {
   total: number;
@@ -106,6 +108,16 @@ async function main(app: HTMLElement): Promise<void> {
   const result = h("p", { class: "hint", role: "status" });
   const out = h("div", { class: "h-result", hidden: true }, folder, result);
   let exportDir = "";
+  /** The folder chosen for exports; null = Documents. Kept in `modules.history.export_dir`. */
+  let saveDir = typeof settings.modules["history"]?.["export_dir"] === "string" ? String(settings.modules["history"]["export_dir"]) : null;
+  const dest = h("span", { class: "hint" });
+  const choose = h("button", { type: "button", class: "btn sub" }, "Choose folder…");
+  const reset = h("button", { type: "button", class: "btn sub" }, "Use Documents");
+  const showDest = (): void => {
+    dest.textContent = saveDir ?? "Your Documents folder";
+    reset.hidden = !saveDir;
+  };
+  showDest();
   const field = (label: string, id: string, control: HTMLElement) => h("div", { class: "h-field" }, h("label", { htmlFor: id }, label), control);
   const panel = h(
     "form",
@@ -114,6 +126,7 @@ async function main(app: HTMLElement): Promise<void> {
     field("Format", "h-format", format),
     h("label", { class: "h-field" }, original, "Include original text"),
     doExport,
+    h("div", { class: "h-field h-dest" }, h("span", {}, "Save to"), dest, choose, reset),
     out,
   );
   format.addEventListener("change", () => {
@@ -122,6 +135,26 @@ async function main(app: HTMLElement): Promise<void> {
     void updateSettings({ modules: { history: { export_format: format.value } } }).catch(() => {});
   });
   original.disabled = format.value === "json";
+  const saveFolder = async (dir: string | null): Promise<void> => {
+    try {
+      await updateSettings({ modules: { history: { export_dir: dir } } });
+      saveDir = dir;
+      showDest();
+    } catch (e) {
+      out.hidden = false;
+      result.textContent = errText(e);
+    }
+  };
+  choose.addEventListener("click", async () => {
+    try {
+      const dir = await pickFolder("Folder for the export");
+      if (dir) await saveFolder(dir);
+    } catch (e) {
+      out.hidden = false;
+      result.textContent = `The folder dialog did not open: ${errText(e)}`;
+    }
+  });
+  reset.addEventListener("click", () => void saveFolder(null));
   exportBtn.addEventListener("click", () => {
     panel.hidden = !panel.hidden;
     exportBtn.setAttribute("aria-expanded", String(!panel.hidden));
@@ -163,7 +196,7 @@ async function main(app: HTMLElement): Promise<void> {
       "button",
       { type: "button", class: "h-row", role: "option", id: `h-${e.id}`, "aria-selected": String(e.id === selected), tabindex: e.id === selected ? 0 : -1 },
       h("span", { class: "h-meta" }, `${when(e.at_ms)} · ${seconds(e.duration_ms)}`),
-      h("span", { class: "h-chip", "data-tone": e.status.tone, title: e.status.label }, e.status.label),
+      h("span", { class: "h-chip", "data-tone": e.status.tone, title: statusFull(e.status), "aria-label": statusFull(e.status) }, e.status.label),
       h("span", { class: "h-snip" }, ...marked(e.text, query)),
     );
     row.addEventListener("click", () => select(e.id, false));
@@ -172,6 +205,17 @@ async function main(app: HTMLElement): Promise<void> {
 
   function block(label: string, text: string): HTMLElement {
     return h("div", { class: "h-block" }, h("p", { class: "h-label" }, label), h("p", { class: "h-text" }, ...marked(text, query)));
+  }
+
+  /** The words that differ between two texts, as chips (or a calm sentence when there are none). */
+  function chipsOf(a: string, b: string): HTMLElement {
+    const d = wordDiff(a, b);
+    const chips = h("div", { class: "h-diff", "aria-label": "Words that differ" });
+    for (const c of d.chips) chips.append(h("span", { class: c.kind === "added" ? "add" : "del" }, `${c.kind === "added" ? "+" : "−"}${c.word}`));
+    if (d.more) chips.append(h("span", {}, `${d.more} more`));
+    if (!d.chips.length) chips.append(h("span", { class: "none" }, "No words added or removed; only punctuation and capitals differ."));
+    if (d.capped) chips.append(h("span", { class: "none" }, "Long text: only the beginning is compared."));
+    return chips;
   }
 
   function renderDetail(): void {
@@ -199,19 +243,20 @@ async function main(app: HTMLElement): Promise<void> {
     if (showOriginal) acts.append(act("Copy original", (b) => void flash(b, e.raw)()));
     acts.append(act("Delete", () => void remove(e.id), "btn sub h-del"));
     detail.append(
-      h("div", { class: "h-head" }, h("h3", {}, whenLong(e.at_ms)), h("span", { class: "h-chip", "data-tone": e.status.tone }, e.status.label), acts),
+      h("div", { class: "h-head" }, h("h3", {}, whenLong(e.at_ms)), h("span", { class: "h-chip", "data-tone": e.status.tone }, statusFull(e.status)), acts),
       block(refined ? "Refined" : "Text", e.text),
     );
-    if (showOriginal) {
-      detail.append(block("Original", e.raw));
-      const d = wordDiff(e.raw, e.text);
-      const chips = h("div", { class: "h-diff", "aria-label": "Words that differ" });
-      for (const c of d.chips) chips.append(h("span", { class: c.kind === "added" ? "add" : "del" }, `${c.kind === "added" ? "+" : "−"}${c.word}`));
-      if (d.more) chips.append(h("span", {}, `${d.more} more`));
-      if (!d.chips.length) chips.append(h("span", { class: "none" }, "No words added or removed; only punctuation and capitals differ."));
-      if (d.capped) chips.append(h("span", { class: "none" }, "Long text: only the beginning is compared."));
-      detail.append(h("div", { class: "h-block" }, h("p", { class: "h-label" }, "Changed words"), chips));
+    if (showOriginal) detail.append(block("Original", e.raw));
+    // What the refinement proposed and the guard threw away, against what Whisper said.
+    for (const s of e.stages) {
+      if (!s.output) continue;
+      const against = e.raw.trim() || e.text;
+      detail.append(
+        block("Rejected suggestion", s.output),
+        h("div", { class: "h-block" }, h("p", { class: "h-label" }, "Suggestion against the original"), chipsOf(against, s.output)),
+      );
     }
+    if (showOriginal) detail.append(h("div", { class: "h-block" }, h("p", { class: "h-label" }, "Changed words"), chipsOf(e.raw, e.text)));
     const lines = [whisperLine(e), ...e.stages.map(stageLine), `Take ${seconds(e.duration_ms)}`].filter((l): l is string => !!l);
     detail.append(h("div", { class: "h-block" }, h("p", { class: "h-label" }, "Steps"), ...lines.map((l) => h("p", { class: "hint h-step" }, l))));
   }
