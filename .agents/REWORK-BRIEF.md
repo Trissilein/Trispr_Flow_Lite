@@ -68,6 +68,9 @@ Added by the owner the same evening:
 - Overlay dot and bar run at one or two frames per second in real use ("fürchterlich"). The card runs fine. Top priority; hardware acceleration if needed.
 - One opacity slider for all three overlay styles (card, dot, bar).
 - Microphone boost (input gain) under Microphone, as the old app had it.
+- With the dot style the live text line jumps up and down because it hangs on the dot's lower edge. The text must not move with the level.
+- Refinement: a way to add a new preset is missing. Presets stay a list; hovering a row shows its actions, delete included.
+- Expanders everywhere, not only in Refinement. Vocabulary is cluttered: only the daily things visible, the rest in closed sections.
 
 Engine
 - More choice here: dropdowns for speech model and refinement model, each entry with the download link behind it. A minimal model manager in the spirit of the old app's, not its 25,000 lines.
