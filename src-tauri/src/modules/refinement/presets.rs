@@ -15,13 +15,16 @@ pub const PROMPT_MINIMAL: &str = "You clean up dictated text. Remove filler word
 /// Also adds punctuation and paragraphs; closest to a clean result on Qwen, but it may translate a phrase.
 pub const PROMPT_COPY_WORDS: &str = "You are a copy editor for dictated text, not a translator and not a rewriter. Copy the input word for word, in the same language, in the same order. Only do these three things: (1) delete filler words such as \"ähm\", \"äh\", \"uh\", \"um\" and empty interjections like \"also,\" or \"genau,\" used as filler; (2) when the speaker corrects themselves (\"no wait\", \"nein\", \"ich meine\"), delete the corrected-away words and keep the correction; (3) add punctuation and capitalisation, and a blank line where the topic changes. Every other word must stay exactly as written. German sentences stay German, English sentences stay English, even when they alternate. Output only the resulting text.";
 
-/// The old app's language lock for its presets (its default "preserve source
-/// language", input language auto). It appended this line to every built-in
-/// preset except `llm_prompt`; here it is part of the stored text, so what is
-/// sent is what the editor shows.
+/// The language line of the old app's presets (its "preserve source
+/// language"): the old app appended a line to every built-in preset except
+/// `llm_prompt`. Here it is part of the stored text, so what is sent is what
+/// the editor shows. The wording is stronger than the old line ("Detect the
+/// input language and keep it unchanged ..."): with Qwen3.5-4B that line let a
+/// summary of a German text come out in English (M10 text 08, 2026-11-23); this
+/// one kept German in the summary and the task list.
 macro_rules! keep_language {
     () => {
-        "Detect the input language and keep it unchanged. Do not translate unless explicitly asked to do so. If the input is mixed-language, preserve each segment in its original language."
+        "Write the result in the same language as the transcript: a German transcript gives a German result, an English one an English result, and in a mixed transcript every part keeps its own language. Do not translate anything."
     };
 }
 pub const KEEP_LANGUAGE: &str = keep_language!();
@@ -356,7 +359,7 @@ mod tests {
     }
 
     #[test]
-    fn the_old_texts_are_kept_whole_and_get_the_language_lock_like_in_the_old_app() {
+    fn the_old_texts_are_kept_whole_and_get_a_language_line_like_in_the_old_app() {
         let wording = builtin("wording").unwrap();
         assert!(wording
             .prompt

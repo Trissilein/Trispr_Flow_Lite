@@ -201,7 +201,7 @@ pub fn merge(cfg: &mut Config, old: &Old) -> Result<Report, String> {
         if prompt == presets::factory_text(b) {
             continue; // saved without a change
         }
-        // The old app added its language line to an override as well.
+        // The old app added its language line to an override as well; so do we.
         let prompt = if old.keep_language && id != "llm_prompt" {
             format!("{prompt}\n\n{KEEP_LANGUAGE}")
         } else {
@@ -367,7 +367,7 @@ pub mod tests {
             presets::find(&cfg.presets, "summary").unwrap().prompt,
             presets::builtin("summary").unwrap().prompt
         );
-        // the old app added its language line to an override, not to a user preset or llm_prompt
+        // the language line goes to an override, not to a user preset or llm_prompt
         let by_id = |id: &str| presets::find(&cfg.presets, id).unwrap().prompt;
         assert!(by_id("tf-override-summary").ends_with(KEEP_LANGUAGE));
         assert!(by_id("tf-override-summary").starts_with("Fasse in genau zwei Sätzen"));
