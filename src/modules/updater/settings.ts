@@ -8,7 +8,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { engineInfo, moduleCall, openPath } from "../../core/ipc";
 import type { EngineReport } from "../../core/types";
-import { button, errText, h } from "../../ui/dom";
+import { button, errText, fold, h } from "../../ui/dom";
 import type { FrontendModule } from "../index";
 import { mountModels, type Model } from "./models";
 import "./updater.css";
@@ -107,8 +107,8 @@ function progress(): { node: HTMLElement; show(s: UpdaterStatus): void } {
   };
 }
 
-/** The four rows: what runs (from `engine_info`) and what the last check said. */
-function rows(s: UpdaterStatus, info: EngineReport | null, checking: boolean): HTMLElement[] {
+/** The four rows, each an expander: what runs (from `engine_info`) and what the last check said; inside, `body` (the versions, or the model's details). */
+function rows(s: UpdaterStatus, info: EngineReport | null, checking: boolean, body: (label: string) => HTMLElement): HTMLElement[] {
   const w = info?.whisper;
   const r = info?.modules.find((m) => m.module === "refinement");
   const get = (label: string) => r?.items.find((i) => i.label === label)?.value ?? "none";
@@ -124,14 +124,10 @@ function rows(s: UpdaterStatus, info: EngineReport | null, checking: boolean): H
     const todo = parts.find((c) => STATE_TEXT[c.state]);
     const found = source ? s.upstream?.[source] : s.upstream && { state: "ok", text: "Pinned, not checked online" };
     const [text, tone] = checking || value === "Off" ? ["", ""] : todo ? [todo.reason ?? STATE_TEXT[todo.state], "unknown"] : [found?.text ?? "", found?.state ?? ""];
-    return h(
-      "li",
-      { class: "up-item" },
-      h("span", { class: "hint" }, label),
-      h("span", { class: "up-v" }, value),
-      own ? button("Open folder", () => openPath(own.folder ?? ""), "link") : h("span", {}),
-      h("span", { class: "up-r", "data-tone": tone }, text),
-    );
+    const f = fold({ key: `updates.${label}`, title: label, note: value }, body(label));
+    f.details.querySelector(".hint")?.classList.add("up-v");
+    f.details.querySelector("summary")?.append(h("span", { class: "up-r", "data-tone": tone }, text), ...(own ? [button("Open folder", () => openPath(own.folder ?? ""), "link")] : []));
+    return f.el;
   });
 }
 
@@ -149,7 +145,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   const line = h("p", { class: "label", role: "status" }, "Updates are off.");
   const note = h("p", { class: "hint" });
   const bar = progress();
-  const list = h("ul", { class: "up-list" });
+  const list = h("div", { class: "up-list" });
   // The promise ends with the check, so the button stays disabled meanwhile.
   const check = button("Check now", () => new Promise<void>((end) => (begin(Date.now()), (done = end), call("check").then(render, (e) => ((since = 0), (err = errText(e)), end(), last && render(last))))), "btn sub sm");
   const fetchBig = button("Download", () => call("install").then(render));
@@ -169,7 +165,6 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   let done: (() => void) | undefined;
   let wasBusy = false;
   const readInfo = (): void => void engineInfo().then((i) => ((info = i), last && render(last)), () => undefined);
-  const vers = h("div", { class: "up" });
   // The version whose Delete waits for a second click.
   let ask = "";
   const act = (method: string, id: string, version: string): Promise<void> =>
@@ -189,11 +184,19 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     return h("li", { class: "md-item" }, h("div", {}, h("span", { class: "label" }, v.version), h("p", { class: "hint" }, tags)), h("span", { class: "md-size" }, v.size ? gb(v.size) : ""), h("span", { class: "tag", "data-tone": tone }, text), h("span", { class: "md-act" }, main), h("span", { class: "md-more" }, del));
   }
 
+  /** Inside a row: the version table of an engine or runtime, or the details of the model in use. */
+  const body = (label: string): HTMLElement => {
+    const c = last?.versions.find((v) => v.title.startsWith(label));
+    if (c) return h("div", { class: "pad up" }, h("ul", { class: "up-vl" }, head(), ...c.rows.map((v) => versionRow(c.id, v, !!last?.busy))), c.note && h("p", { class: "hint" }, c.note));
+    const m = last?.models.find((x) => x.used && x.group === (label.startsWith("Speech") ? "model_path" : "modules.refinement.model_path"));
+    const lines = m ? [[m.name, m.note].filter(Boolean).join(": "), m.size ? `${gb(m.size)}, ${m.default ? "default" : "picked in the list above"}` : "", m.own ? `Your own file: ${m.own}` : m.page && `Source: ${m.page}`] : ["No model in use."];
+    return h("div", { class: "pad up" }, ...lines.filter(Boolean).map((t) => h("p", { class: "hint" }, t)), h("p", { class: "hint" }, "Choose another model in the list above."));
+  };
+
   /** Switched off: the options stay, disabled (fold rule); nothing to list. */
   const off = (): void => {
     line.textContent = "Updates are off.";
     list.replaceChildren();
-    vers.replaceChildren();
   };
   function render(s: UpdaterStatus): void {
     if (wasBusy && !s.busy) readInfo(); // a download or switch-in may have changed what runs
@@ -216,11 +219,10 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     check.disabled = s.busy;
     fetchBig.hidden = !(s.consent_size > 0) || s.busy;
     fetchBig.textContent = `Download (${gb(s.consent_size)})`;
-    list.replaceChildren(...rows(s, info, checking));
-    vers.replaceChildren(...s.versions.map((c) => h("div", {}, h("p", { class: "label" }, `${c.title}: versions`), h("ul", { class: "up-vl" }, head(), ...c.rows.map((v) => versionRow(c.id, v, s.busy))), c.note && h("p", { class: "hint" }, c.note))));
+    list.replaceChildren(...rows(s, info, checking, body));
   }
 
-  host.append(h("div", { class: "pad up" }, h("div", { class: "up-head" }, line, check, fetchBig), bar.node, list, note, vers));
+  host.append(h("div", { class: "pad up" }, h("div", { class: "up-head" }, line, check, fetchBig), note, bar.node, list));
   const load = (): Promise<void> => (readInfo(), call("status").then(render, off));
   await load();
   onStatus(render);

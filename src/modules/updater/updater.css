@@ -1,9 +1,10 @@
 /* Updates fold and setup card. Rows, buttons and hints come from the settings page. */
 .up { display: grid; gap: var(--s2); }
-.up-list { display: grid; gap: var(--s2); margin: var(--s1) 0 0; padding: 0; list-style: none; }
-.up-item { display: grid; grid-template-columns: 150px minmax(0, 1fr) auto; align-items: baseline; gap: 0 var(--s3); min-height: 28px; }
+.up > * { min-width: 0; }
+.up-list { margin: var(--s1) 0 0; border: 1px solid var(--line); border-radius: var(--r2, 8px); overflow: hidden; }
+.up-list > * + * { border-top: 1px solid var(--line); }
 .up-v { font: 13px var(--mono); overflow-wrap: anywhere; }
-.up-r { grid-column: 2 / -1; color: var(--muted); }
+.up-r { flex: 1 1 0; min-width: 0; margin-left: var(--s2); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .up-r:empty { display: none; }
 .up-r[data-tone="newer"] { color: var(--accent-ink); }
 .up-r[data-tone="error"] { color: var(--danger); }
@@ -27,7 +28,6 @@
 .md-item .tag { justify-self: start; }
 @container (max-width: 560px) { .md-item { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s3); } .md-item > :first-child { flex: 1 0 100%; } .md-head { display: none; } .md-act .btn { width: auto; } .md-more { margin-left: auto; } }
 @media (max-width: 560px) { .md-list { --md-min: var(--s4); } }
-@media (max-width: 560px) { .up-item { grid-template-columns: 1fr auto; } .up-item > :first-child, .up-r { grid-column: 1 / -1; } }
 /* Version lists: the model table's rows in a plain list. */
 .up-vl { margin: var(--s1) 0 0; padding: 0; list-style: none; container-type: inline-size; }
 .up-vl > * + * { border-top: 1px solid var(--line); }
