@@ -4,15 +4,34 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
-- A take that ends at the longest-recording limit plays the system exclamation sound once and shows "Time limit reached" in the overlay, header and tray (the take is still transcribed and pasted).
-- Microphone mode names: "Never miss a word" (was "Always open"; says how many seconds are kept in memory and that nothing is saved or sent before the key press) and "Start on key press" (was "Only while talking"). Behaviour unchanged. The Hands-free texts use the new name.
-- Updates: four rows show what runs (speech model, speech engine with its whisper.cpp version, refinement model, refinement runtime with its llama.cpp build) in the style of the footer, with "Open folder" as a small action for a file of your own; the explanatory paragraphs are gone. "Check now" shows "Checking..." and then keeps its result with the time of the check. It looks up the newest whisper.cpp and llama.cpp releases on GitHub (only on the click, one request each, nothing downloaded or installed) and shows "Up to date" or "Newer version available: <tag> (<date>)" per component, or why it could not check. Models are pinned and not checked online.
-- Updates: a version list for the refinement runtime and the speech engine (version, date, size, In use / Installed / Available, "latest", "tested build"). "Install" on a llama.cpp release found by "Check now" downloads its Windows Vulkan zip (HTTPS, the size and sha256 GitHub reports), unpacks it into its own folder and runs the self-test; it switches nothing. "Use" switches to an installed version (not during a dictation; a running refinement runtime is stopped), and a version picked this way is not replaced by an automatic update. "Delete" (second click) removes one version, never the one in use. Several runtime versions stay side by side. whisper.cpp publishes no Windows Vulkan build, so the speech engine's list is information only. Older `state.json` files load unchanged; a previous runtime version still on disk shows as installed.
-- "Longest recording" help text says it applies to every mode and that the end sound plays.
+## 0.5.0 (2026-11-24)
+
+Follows the owner's test of 0.4.0 on 2026-11-24. Nothing was released as 0.5.0 yet.
+
+### Added
+
 - Overlay: right-click the card for a quick menu: Hands-free, Live transcript and Refinement on or off, Microphone boost (off, +6, +12, +18 dB), Move or resize, History, Settings. A native menu, always opaque; Esc or a click elsewhere closes it, and it does not take the focus from the app you type in. The card shows at full opacity while the menu is open or the pointer is on it.
-- Overlay opacity: the idle card now follows the slider (about half of it, at least 20 %); before, it stayed at 50 % whatever the slider said. An active card stays at 60 % or more, as before.
 - Overlay: the plain card's width can be set in move mode by dragging its right edge (160 to 480 px), like the live card's. Until then it fits its text.
+- A take that ends at the longest-recording limit plays the system exclamation sound once and shows "Time limit reached, take pasted" in the overlay, header and tray (the take is still transcribed and pasted). The "Longest recording" help text says it applies to every mode and that the sound plays.
+- Updates: a version list for the refinement runtime and the speech engine (version, date, size, In use / Installed / Available, "latest", "tested build"). "Install" on a llama.cpp release found by "Check now" downloads its Windows Vulkan zip, unpacks it into its own folder and runs the self-test; it switches nothing. "Use" switches to an installed version (not during a dictation; a running refinement runtime is stopped), and a version picked this way is not replaced by an automatic update. "Delete" (second click) removes one version, never the one in use. Several runtime versions stay side by side. whisper.cpp publishes no Windows Vulkan build, so the speech engine's list is information only. Older `state.json` files load unchanged; a previous runtime version still on disk shows as installed.
+- Updates: "Check now" looks up the newest whisper.cpp and llama.cpp releases on GitHub (only on the click, one request each, nothing downloaded or installed) and shows "Up to date" or "Newer version available: <tag> (<date>)" per component, or why it could not check. It keeps its result with the time of the check. Models are pinned and not checked online.
+
+### Changed
+
+- Decision of the owner (2026-11-24): components can now be installed from the upstream GitHub releases, not only from versions merged into our manifest. This applies to the refinement runtime (llama.cpp); several versions are kept side by side; trust is GitHub's digest (size and sha256 of the release asset) plus our self-test, and nothing is used before you click "Use". This replaces "install only manifest versions".
+- Microphone mode names: "Never miss a word" (was "Always open"; says how many seconds are kept in memory and that nothing is saved or sent before the key press) and "Start on key press" (was "Only while talking"). Behaviour unchanged. The Hands-free texts use the new names.
+- Updates: four rows show what runs (speech model, speech engine with its whisper.cpp version, refinement model, refinement runtime with its llama.cpp build) in the style of the footer, with "Open folder" as a small action for a file of your own; the explanatory paragraphs are gone. "Check now" shows "Checking..." first.
+
+### Fixed
+
+- Overlay opacity: the idle card now follows the slider (about half of it, at least 20 %); before, it stayed at 50 % whatever the slider said. An active card stays at 60 % or more, as before.
 - Overlay: the time-limit note shows as a neutral "Time limit reached, take pasted", not as a red "Recording error".
+- Refinement: in an installer build (without the developer paths) an installed runtime is now found at the start. The updater, which answers for installed components, starts before the modules that ask it (`Module::init_order`); before, "Refinement runtime not found" showed at the start although it was installed, and `TFL_REFINE_WAIT` did not load the model (the first take found it). Self-test, isolated data folder: refinement stage "timeout" after 2.5 s before, "unchanged" after 0.2 s.
+
+### Security
+
+- A refinement runtime from GitHub is accepted only after HTTPS (every redirect hop checked), the size and sha256 that GitHub's release page reports for the asset, and our self-test; it is used only after your click on "Use". This trusts the ggml-org/llama.cpp project and its GitHub releases: a release is not reviewed by us, and the self-test shows that it starts and answers, not what else it does. The tested build that came with the app stays installable to go back to. The version lists send only a component id and a version; the app looks the download up itself (the page never sends a path or URL).
+- The overlay menu is built and answered in Rust. The overlay page still may call only `get_settings` and `module_call`; a picked item passes a fixed whitelist (three module switches and four boost steps) before it reaches the settings. Mouse and keyboard hooks exist only while the menu is open.
 
 ## 0.4.0 (2026-11-23)
 

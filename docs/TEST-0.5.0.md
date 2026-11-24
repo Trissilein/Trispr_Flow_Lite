@@ -1,10 +1,10 @@
-# Acceptance test 0.4.0
+# Acceptance test 0.5.0
 
-About 15 minutes, with the real exe (`npm run app`, or the exe you normally run; on a PC without the engine and model files see "Office note" in `STATUS.md` first). One action per step. Note the step number of anything that differs from "Expect".
+About 20 minutes: parts 1 to 6 repeat the 0.4.0 steps (skip what you already did), parts 7 to 9 are new in 0.5.0 (about 10 minutes). Use the real exe (`npm run app`, or the exe you normally run; on a PC without the engine and model files see "Office note" in `STATUS.md` first). One action per step. Note the step number of anything that differs from "Expect".
 
-Marked **[manual only]**: no agent could test this step. Agents had no interactive desktop; the overlay, the model table and the settings were checked only in a browser mock, with simulated input or in isolated instances. Dictation itself (engine, refinement, the guard on a real model) was proven headless with the self-test on 2026-11-24 (`docs/TECH-CHECK.md`, "0.4.0 close").
+Marked **[manual only]**: no agent could test this step. Agents had no interactive desktop; the overlay, the model table, the quick menu, the Updates versions and the settings were checked only in a browser mock, with simulated input or in isolated instances. Dictation itself (engine, refinement, the guard on a real model) was proven headless with the self-test on 2026-11-24 (`docs/TECH-CHECK.md`, "0.4.0 close"). The 0.5.0 refinement runtime install was run headless with a real download and self-test (STATUS, 2026-11-24).
 
-Needs: a microphone, Notepad, a second monitor for part 2 (skip steps 11 and 14 without one). Refinement and Live transcript on for parts 2 and 5.
+Needs: a microphone, Notepad, a second monitor for part 2 (skip steps 11 and 14 without one), internet for part 8, a refinement model installed. Refinement and Live transcript on for parts 2 and 5.
 
 ## 1. Dictation basics
 
@@ -85,5 +85,44 @@ Settings, Overlay.
     Expect: the History window opens with your last dictation, grouped by day, and its header at once shows the flow and result of that dictation (not "No dictation yet"). **[manual only]**
 30. Drag the History window smaller.
     Expect: it stops at about 480 x 400. **[manual only]**
+
+## 7. Overlay quick menu and look (new in 0.5.0)
+
+Settings, Overlay: Style Card, Show when idle on. Open Notepad and click into it.
+
+31. Right-click the idle card.
+    Expect: a menu opens at the pointer with Hands-free, Live transcript and Refinement (check marks show what is on), Microphone boost (Off, +6, +12, +18 dB), Move or resize, History, Settings. The menu is opaque even at low opacity. **[manual only]**
+32. With the menu open, press Esc. Type a letter.
+    Expect: the menu closes and the letter lands in Notepad: the focus never left the app you type in. **[manual only]**
+33. Open the menu again and click somewhere else (Notepad text, the desktop).
+    Expect: the menu closes at once; nothing stays hooked: mouse and keyboard work normally afterwards. **[manual only]**
+34. Pick Hands-free, then right-click again and look. Do the same for Live transcript and Refinement. Pick +6 dB under Microphone boost.
+    Expect: each check mark flips and the Settings window (if open) shows the same switch; the boost reads +6 dB. Move or resize opens move mode; History and Settings open their windows. **[manual only]**
+35. In move mode (Live transcript off, Style Card) drag the right edge of the card, then click Done.
+    Expect: the card width changes between about 160 and 480 px and keeps it after Done. **[manual only]**
+36. Move the Opacity slider from 100 % down to 20 %. Look at the idle card, then hold `Ctrl+Alt+D`.
+    Expect: the idle card is about half as strong as the slider (100 % shows about 55 %) and never fainter than 20 %; while recording it stays at 60 % or more; with the pointer on the card or the menu open it is at full opacity. **[manual only]**
+37. Settings, Microphone: read the two mode names.
+    Expect: "Never miss a word" (says how many seconds are kept in memory and that nothing is saved or sent before the key press) and "Start on key press"; Hands-free texts use the new names. **[manual only]**
+
+## 8. Updates and runtime versions (new in 0.5.0)
+
+Settings, Engine, Updates fold.
+
+38. Read the four rows, then click "Check now".
+    Expect: speech model, speech engine (with whisper.cpp version), refinement model, refinement runtime (with llama.cpp build); "Checking..." first, then per component "Up to date" or "Newer version available: <tag> (<date>)" or why it could not check, with the time of the check. Nothing is downloaded. **[manual only]**
+39. In the refinement runtime version list click Install on a newer llama.cpp release (about 40 MB).
+    Expect: it downloads, the self-test runs, the row reads Installed; the version in use does not change. If no newer release is listed, skip steps 39 to 42. **[manual only]**
+40. Click Use on the new version, then dictate with Refinement on.
+    Expect: the row reads In use; the dictation is refined or "Unchanged" and the refinement runtime line shows the new build. **[manual only]**
+41. Click Use on the previous version (go back) and dictate once.
+    Expect: it works with the old build. **[manual only]**
+42. Click Delete on the version you do not need, then Delete again to confirm.
+    Expect: the first click turns to Confirm; the second removes it; the version in use has no Delete. **[manual only]**
+
+## 9. Time limit (new in 0.5.0)
+
+43. Settings, Engine, Advanced: set Longest recording to 10 s. In Notepad press `Ctrl+Alt+Shift+D`, speak for about 15 s without pressing again.
+    Expect: at 10 s you hear the system exclamation sound once; the overlay, header and tray show "Time limit reached, take pasted" (neutral, not a red error) and the text is pasted. Set the limit back to 300 s. **[manual only]**
 
 When done, tell the orchestrator which numbers failed and what you saw.

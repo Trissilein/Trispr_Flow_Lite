@@ -2,35 +2,36 @@
 
 This file is the handover between sessions and machines. Read it first. Update it and push before you stop.
 
-Last update: 2026-11-24, home PC. Version 0.4.0 is closed: feature freeze, nothing released, from here on only fixes.
+Last update: 2026-11-24, home PC. Version 0.5.0 (R7) is built and checked: feature freeze again, nothing released, from here on only fixes.
 
 ## Handover (read this first)
 
-State at HEAD of `build/mvp-1`: version 0.4.0 (never released; `CHANGELOG.md` holds everything as one 0.4.0 section, "Unreleased" is empty). `npm run check` exit 0: 460 Rust tests with default features (12 ignored), 159 without modules (3 ignored), 64 frontend tests. `npm run budget` (recounted 2026-11-24, Rust production code without tests): Rust 15,252 of 16,200, TypeScript 3,605 of 4,000, CSS 684 of 800. The exe in `out\trispr-flow-lite-dev.exe` is built from 95fde61 (the documents of the close came after it). `out\Trispr Flow Lite_0.2.0_x64-setup.exe` is a stale 0.2.0 installer; ignore it.
+State at HEAD of `build/mvp-1`: version 0.5.0 (never released; `CHANGELOG.md` has "0.5.0 (2026-11-24)" with Added, Changed, Fixed and Security, then 0.4.0, "Unreleased" is empty). `npm run check` exit 0: 479 Rust tests with default features (14 ignored), 160 without modules (4 ignored), 64 frontend tests. `npm run budget` (recounted 2026-11-24, Rust production code without tests): Rust 16,151 of 16,200 (49 left; raised from 15,252 by R7), TypeScript 3,683 of 4,000, CSS 698 of 800. The exe in `out\trispr-flow-lite-dev.exe (or trispr-flow-lite-dev-next.exe when the first was locked; see the hand-over message)` is built from the commit that carries the 0.5.0 version bump (see `git log`; the exe's `--version` and window title say 0.5.0).
 
-What was done on 2026-11-23:
+What was done on 2026-11-24 (R7, the owner tested 0.4.0 and asked for more):
 
-- Built R5 and R6 (the 0.4.0 UI): fold rule, model picker as a table with Delete and "On this PC", memory footer with "Free memory", flow label "Unchanged", overlay move mode (own drag with content, 40 px grid, snap to the centre line, click on the grid ends it), opacity preview, topmost and Alt+Tab fixes, dot grows around its centre, size range for settings and History, History header filled when opened later.
-- Refinement: guard against a spoken word swapped for a look-alike (clean presets), then fixed to compare word sets so it also catches a respelled word when the model moved others (17824ad); new preset kind "Grammar" that may correct words.
-- Security: read-only review (SEC-FULL) and fixes (SEC-FIX): random request path for whisper-server, trust a server only if our child owns the port, dictated text kept out of Win+V and Cloud Clipboard, network and device paths refused, no relative `llama-server.exe`, `dxgi.dll` from System32, `cookie` 0.18.3, one capability per window.
-- Review findings of core, overlay, updater and refinement fixed (Opus agents; the Codex workspace was out of credits).
-- Removed: CUDA option, remote manifest and rollback in the updater, imports from the old Trispr Flow, old migrations, dead commands.
-- Reduction pass (waves 1 and 2 of the plan): Rust 16,048 to 15,252, TypeScript 3,717 to 3,605. The medium items (QA tooling, 417 lines) were not done: they are decision 18 below.
-- Final headless self-test of the shipped exe on the GPU (2026-11-24): `--selftest`, refinement, `--free`, `--live`, `--kill-engine`, and the guard on the real model (`docs/TECH-CHECK.md`, "0.4.0 close").
+- Overlay: right-click quick menu on the card (Hands-free, Live transcript, Refinement, Microphone boost, Move or resize, History, Settings), native, built in Rust, a whitelist in front of `update_settings`, hooks only while it is open; card width 160 to 480 px in move mode; the idle card follows the opacity slider (slider x 0.55, at least 20 %).
+- Core: the time limit plays the system exclamation sound once and leaves a neutral note ("Time limit reached, take pasted"), the take is still pasted.
+- Microphone modes renamed ("Never miss a word", "Start on key press").
+- Updates reworked: four "what runs" rows, "Check now" against the GitHub releases (one request per source, on the click only), version lists for the refinement runtime and the speech engine, Install (llama.cpp release, GitHub's size and sha256, self-test), Use, go back, Delete; several runtime versions side by side. This is the owner's decision of the day (components from upstream releases; replaces "install only manifest versions"; see Decisions).
+- Fix: the updater starts before the modules that ask it for paths (`Module::init_order`), so an installed refinement runtime is found at the start in a build without `dev-paths` (the defect R7-VERSIONS found).
 
 What is proven how:
 
-- `npm run check` (build, lint for both feature sets, unit tests).
-- Headless self-test on the final exe, RTX 5070 Ti with Vulkan: reference sentence exact; cold start 1.3 to 1.5 s, warm request about 0.1 s; refinement stage 0.1 to 0.4 s; `--free` returns video memory of the app from 2.9 GB to 0 and the next take works; `--live` gives exactly one take; `--kill-engine` recovers with one restart. The guard on the real model: a clean preset rejects both look-alike corrections, a grammar preset accepts them.
-- Isolated instances with simulated input and a browser mock for the settings window, History and the overlay (109 checks for the window permissions).
+- `npm run check` (build, lint for both feature sets, unit tests). New tests: the whitelist of `menu::pick` (other keys and values never pass), idle opacity and card width maths, the time-limit cue and note in the machine, the version lists, install, use and delete on fixtures, old `state.json` files, and the start order (`a_path_provider_starts_before_the_modules_that_ask`, red when the sort in `Registry::sync` is taken out).
+- Self-test on a debug build without `dev-paths`, isolated data folder with an installed llama.cpp b12569, refinement on, `TFL_REFINE_WAIT=1`, default 2,500 ms deadline, RTX 5070 Ti with Vulkan: old order refinement stage `timeout` after 2,514 ms; new order `unchanged` after 200 ms (stages 201 ms, total 3,996 ms), reference sentence exact.
+- R7-VERSIONS on the real servers and a real download: install of llama.cpp b12671 (39 MB) with self-test 4.4 s, use, self-test of the app with refinement on that build, back to b12569, delete b12671.
+- The settings window's Updates fold and the overlay menu were seen only in a browser mock and in isolated instances with simulated input.
 
 What is NOT proven:
 
-- Everything by hand in the real window: every step of [TEST-0.4.0.md](TEST-0.4.0.md) is still "manual only".
-- A real mouse drag of the overlay (snap, grid, monitor change) with "show window contents while dragging" off.
-- Refinement paths that the updater answers in an installer build (no `dev-paths`): the installed runtime is found (2026-11-24, R7-VERSIONS: a debug exe without `dev-paths` ran its self-test with llama.cpp b12671 from `components\llama-server-vulkan\b12671`), the installed model, the setup card and the manifest downloads are not. One real component download ran (llama.cpp b12671, 39 MB, through "Install"); the engine pack is not published (`whisper-vulkan` in `components/manifest.json` is `available: false`).
-- Found 2026-11-24 (R7-VERSIONS), not fixed: refinement's `init` checks its paths before the updater module is on (`modules::all()` order, `Registry::sync`), so in a build without `dev-paths` a runtime that only the updater provides is not seen at start: `TFL_REFINE_WAIT` does not preload and the start publishes "Refinement runtime not found" although the runtime is installed. The first take finds it (warm-up at `Recording`). Fix belongs in the registry (start the updater first, or check after all modules are on).
-- A real paste with the new clipboard formats (Win+V must show no dictation) and hotkeys, paste, microphone and hands-free in real applications.
+- A real right-click menu with the real mouse: that Esc and a click elsewhere close it, that focus stays in the app you type in (static proof only: `WS_EX_NOACTIVATE` and the hooks' logic), that the hooks are gone afterwards, the items on a real desktop. Also a real drag of the card's right edge, and the idle opacity on screen with the real slider (measured on screen once in an isolated instance, not by hand).
+- The time-limit sound heard: the call (`MessageBeep`) is tested as a call, nobody listened; with Windows sounds muted it is silent.
+- The real settings window for Updates, versions, Install, Use, Delete (the headless run used the module's commands).
+- A runtime newer than b12671 from "Check now" in the app (only b12671 was installed once); the digest check against a mismatch is a unit test, not a live case.
+- Everything by hand in the real window: every step of [TEST-0.5.0.md](TEST-0.5.0.md) is "manual only"; parts 7 to 9 are the new ones.
+- Refinement paths that the updater answers in an installer build: the installed runtime is now found at the start (proof above); the installed model, the setup card and the manifest downloads are not. The engine pack is not published (`whisper-vulkan` in `components/manifest.json` is `available: false`).
+- A real paste with the new clipboard formats (Win+V must show no dictation) and hotkeys, paste, microphone and hands-free in real applications; a real mouse drag of the overlay with "show window contents while dragging" off (move mode of 0.4.0).
 - The installer: `npm run bundle` output was never run; install and uninstall in both modes, autostart removal.
 
 Known weaknesses: see "Security notes for a release" (accepted risks and the open review items). In short: History is plain text on disk; a program under your account is trusted; the uninstaller leaves the data folder; model URLs point to a branch; whisper-server still has `/load` and an open CORS header (closed to other programs by the request path); `app.log` has no size limit; autostart has no switch in the UI; a refinement answer is judged by word heuristics (a change of address "sie" to "Sie" or of a number format is not caught everywhere).
@@ -72,11 +73,11 @@ Product decisions from the reduction plan (lines are saved if the item is cut; r
 15. PD6 Refinement "Runtime" info row (`llama-server --version`, 33), PD7 Updater `check_note` hint (18), PD8 Updater "your own path was kept" note (30), PD9 `whisper_version` fallback steps (12): cut or keep (93 together).
 16. PD10 Refinement "Try with sample text" (27 TS plus the Rust command), PD11 hands-free "Listening" display and its 250 ms poll (25 TS), PD12 updater legend, read-only Accent row, footer "This app's video" (22 TS): any one closes a TS gap if you want TypeScript at 3,500.
 17. PD13 (show the refinement state in the Engine section) was decided as a visible fix and is done; PD14 whole modules (live_transcript 595, vad 738 lines) only for completeness: keep.
-18. Cut the QA tooling (the medium items, 417 Rust lines: the in-exe `--live`/`--free` self-tests moved to ignored tests, updater dev hooks, overlay test hooks) to reach 14,500, or keep it until the release. Today's Rust is 15,252; with the cut about 14,835, with PD1 about 14,730. The 14,500 target needs the cut, PD1, the comment pass (about 160) and one of PD3 to PD9.
+18. Cut the QA tooling (the medium items, 417 Rust lines: the in-exe `--live`/`--free` self-tests moved to ignored tests, updater dev hooks, overlay test hooks) to reach 14,500, or keep it until the release. Today's Rust is 16,151 (R7 added about 900: quick menu, time-limit cue, version lists and runtime install; 49 left under the 16,200 limit); with the cut about 15,734, with PD1 about 15,629. The 14,500 target is out of reach with these items alone (the comment pass of about 160 and one of PD3 to PD9 leave about 15,400): it needs PD2 (about 750) or a cut in the new version lists; estimates, recount before acting.
 
 Next steps, in order:
 
-1. Owner acceptance test with [TEST-0.4.0.md](TEST-0.4.0.md), about 15 minutes, on a PC that has the engine files (see the office note).
+1. Owner acceptance test with [TEST-0.5.0.md](TEST-0.5.0.md), about 20 minutes (parts 7 to 9 are new in 0.5.0), on a PC that has the engine files (see the office note).
 2. Decisions above (at least 1 to 4 and 8 before an installer is built for others).
 3. Installer: `npm run bundle`, then M8 on clean virtual machines, then step 11 (one week of daily use by the group).
 
@@ -102,9 +103,10 @@ Still open, owner decisions or installer phase: the uninstaller leaves `%LOCALAP
 
 ## Done
 
+- 2026-11-24: R7-CLOSE (0.5.0): fixed the start order (`Module::init_order`, updater first; red test `a_path_provider_starts_before_the_modules_that_ask`; self-test without `dev-paths`: refinement stage `timeout` 2,514 ms before, `unchanged` 200 ms after), architecture notes for the quick menu and the time limit, `TEST-0.4.0.md` became `TEST-0.5.0.md` with parts 7 to 9, version 0.4.0 to 0.5.0, changelog as "0.5.0 (2026-11-24)", handover recounted (Rust 16,151 of 16,200). `npm run check` exit 0 (479 + 160 Rust tests, 64 frontend).
 - 2026-11-24: R7-VERSIONS (0.5.0 development, owner's decision of the day): version lists for the refinement runtime and the speech engine in Updates; "Install" of a llama.cpp release from "Check now" (HTTPS, GitHub's size and sha256, own folder, self-test, no switch), "Use" (picked versions are not replaced by automatic updates), "Delete" (never the one in use, rename first so nothing is half deleted); several runtime versions side by side; old `state.json` files load (fixtures). Real run: install of b12671 with self-test 4.4 s, use, self-test of the app with refinement on that runtime, back to b12569, delete. Rust +310 (15,829 to 16,139 of 16,200), TypeScript +37, CSS +3.
 - 2026-11-24: Closed 0.4.0: final headless self-test of the shipped exe (reference sentence, refinement, `--free`, `--live`, `--kill-engine`, guard on the real model with clean and grammar presets), changelog merged into one 0.4.0 section, handover, acceptance checklist updated.
-- 2026-11-23: Security review and fixes, review fixes, reduction pass (waves 1 and 2), removals (CUDA, remote manifest, imports): see the handover at the top and `CHANGELOG.md` 0.4.0.
+- 2026-11-23: Security review and fixes, review fixes, reduction pass (waves 1 and 2), removals (CUDA, remote manifest, imports): see `CHANGELOG.md` 0.4.0 (the handover of 2026-11-23 was replaced by the 0.5.0 one; `git show 95fde61:docs/STATUS.md` has it).
 - 2026-11-23: Built version 0.4.0 (R5 and R6, feature freeze): fold rule, model picker table with Delete and "On this PC", footer strip and "Free memory", flow label "Unchanged", look-alike guard, overlay move mode (grid, frame, toolbar, snap, own drag with content, click on grid ends it), opacity preview, topmost and Alt+Tab fixes, 250 ms cursor look. `npm run check` passes; no real-window use by the agents.
 - 2026-11-23: FIX-RESPELLED: `guard::respelled` compares word sets instead of walking the sequence, so a look-alike swap is caught when the model also moves, adds or drops words (real-model g2 sentence); 80 stored M10 answers: 68 accepted before and after, no verdict flipped.
 - 2026-11-23: R5-CORE: why dictations ended "Raw" (the model ran and changed nothing: `unchanged`, shown as Raw by the flow line; "skipped" was a take under 6 words; see TECH-CHECK "R5"), guard rule against a spoken word swapped for a look-alike (English words in German sentences), command `free_memory` with the hook `Module::free_memory` and `--selftest <wav> --free`.
