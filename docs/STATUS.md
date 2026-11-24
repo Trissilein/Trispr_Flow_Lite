@@ -2,11 +2,15 @@
 
 This file is the handover between sessions and machines. Read it first. Update it and push before you stop.
 
-Last update: 2026-11-24, home PC. Version 0.5.0 (R7) is built and checked: feature freeze again, nothing released, from here on only fixes.
+Last update: 2026-11-24 afternoon, home PC. Version 0.5.3: fixes on top of 0.5.0 (R7), nothing released.
 
 ## Handover (read this first)
 
-State at HEAD of `build/mvp-1`: version 0.5.0 (never released; `CHANGELOG.md` has "0.5.0 (2026-11-24)" with Added, Changed, Fixed and Security, then 0.4.0, "Unreleased" is empty). `npm run check` exit 0: 479 Rust tests with default features (14 ignored), 160 without modules (4 ignored), 64 frontend tests. `npm run budget` (recounted 2026-11-24, Rust production code without tests): Rust 16,151 of 16,200 (49 left; raised from 15,252 by R7), TypeScript 3,683 of 4,000, CSS 698 of 800. The exe in `out\trispr-flow-lite-dev.exe` (file version 0.5.0) is a release build (`npm run app`) of the tree at 5c52599; `out\trispr-flow-lite-dev-next.exe` is a stale 0.4.0 copy and `out\Trispr Flow Lite_0.2.0_x64-setup.exe` a stale 0.2.0 installer; ignore both.
+State at HEAD of `build/mvp-1`: version 0.5.3 (never released; `CHANGELOG.md` has 0.5.1 to 0.5.3 on top of 0.5.0, "Unreleased" is empty). `npm run check` exit 0: 480 Rust tests with default features (14 ignored), 160 without modules (4 ignored), 65 frontend tests. `npm run budget`: Rust 16,163 of 16,200, TypeScript 3,675 of 4,000, CSS 714 of 800. `out\trispr-flow-lite-dev.exe` is 0.5.3 (e68f280); `out\trispr-flow-lite-dev-next.exe` is 0.5.2; `out\Trispr Flow Lite_0.2.0_x64-setup.exe` is a stale 0.2.0 installer.
+
+Fixes after 0.5.0 (owner feedback of 2026-11-24, all checked in isolated instances only, no real mouse): 0.5.1 tray menu opens above the tray icon, never behind the taskbar; 0.5.2 tray "Check for updates" opens Engine, Updates and runs the check there, the result stays in the status line, one expander per component with its versions inside; 0.5.3 overlay card resizes from both edges around its centre with its own grips (the native sizing border is gone) and snaps by its centre, model tables inside the Speech model and Refinement model expanders, "?" help marks no longer toggle folds, the pre-roll text names the configured length.
+
+Machine note: since 2026-11-24 the models on the home PC live in `D:\AIModels`; the old paths (`spikes\llama\models`, app data) are links into it. Lite has no code for this.
 
 What was done on 2026-11-24 (R7, the owner tested 0.4.0 and asked for more):
 
