@@ -404,7 +404,7 @@ fn get_settings(core: State<'_, Arc<Core>>) -> Settings {
 /// Strict merge patch. A hotkey that cannot be registered is refused and the
 /// old pair stays active; errors are `{ field, message }`.
 #[tauri::command]
-async fn update_settings(
+pub(crate) async fn update_settings(
     app: AppHandle,
     core: State<'_, Arc<Core>>,
     patch: Value,

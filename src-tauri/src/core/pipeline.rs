@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 /// Presses shorter than this are accidents and are ignored.
 pub const MIN_HOLD_MS: u64 = 250;
-const LIMIT_NOTE: &str = "Time limit reached — the take was pasted. Start a new take to continue.";
+pub const LIMIT_NOTE: &str =
+    "Time limit reached — the take was pasted. Start a new take to continue.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

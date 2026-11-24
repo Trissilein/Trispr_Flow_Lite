@@ -8,6 +8,10 @@ All user-visible changes. Newest first.
 - Microphone mode names: "Never miss a word" (was "Always open"; says how many seconds are kept in memory and that nothing is saved or sent before the key press) and "Start on key press" (was "Only while talking"). Behaviour unchanged. The Hands-free texts use the new name.
 - Updates: four rows show what runs (speech model, speech engine with its whisper.cpp version, refinement model, refinement runtime with its llama.cpp build) in the style of the footer, with "Open folder" as a small action for a file of your own; the explanatory paragraphs are gone. "Check now" shows "Checking..." and then keeps its result with the time of the check. It looks up the newest whisper.cpp and llama.cpp releases on GitHub (only on the click, one request each, nothing downloaded or installed) and shows "Up to date" or "Newer version available: <tag> (<date>)" per component, or why it could not check. Models are pinned and not checked online.
 - "Longest recording" help text says it applies to every mode and that the end sound plays.
+- Overlay: right-click the card for a quick menu: Hands-free, Live transcript and Refinement on or off, Microphone boost (off, +6, +12, +18 dB), Move or resize, History, Settings. A native menu, always opaque; Esc or a click elsewhere closes it, and it does not take the focus from the app you type in. The card shows at full opacity while the menu is open or the pointer is on it.
+- Overlay opacity: the idle card now follows the slider (about half of it, at least 20 %); before, it stayed at 50 % whatever the slider said. An active card stays at 60 % or more, as before.
+- Overlay: the plain card's width can be set in move mode by dragging its right edge (160 to 480 px), like the live card's. Until then it fits its text.
+- Overlay: the time-limit note shows as a neutral "Time limit reached, take pasted", not as a red "Recording error".
 
 ## 0.4.0 (2026-11-23)
 

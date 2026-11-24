@@ -27,6 +27,14 @@ body {
 .pill[hidden] {
   display: none;
 }
+/* The whole card or meter at the chosen opacity (--o, main.ts); a card under the pointer is at full. */
+.pill,
+.hal {
+  opacity: var(--o, 1);
+}
+.pill[data-drag]:hover {
+  opacity: 1;
+}
 .row {
   display: flex;
   align-items: center;

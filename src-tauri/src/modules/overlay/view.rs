@@ -37,9 +37,14 @@ const NOTE_GAP: f64 = 6.0;
 pub const SNAP_PCT: f64 = 2.0;
 /// The idle marker is always this faint, whatever the slider says (old app: 0.97 active, 0.1 idle).
 const IDLE_OPACITY: f64 = 0.2;
-/// The card holds text, so it stays readable: active at least this opaque, idle at a fixed share.
+/// The card holds text, so it stays readable: active at least this opaque. Idle it follows the slider at
+/// this share (90 % gives the 50 % it always had), never under `IDLE_OPACITY`. Measured in 0.4.0: the
+/// whole card faded evenly, but idle ignored the slider and active never went under 60 % (R7).
 const CARD_MIN_OPACITY: f64 = 0.6;
-const CARD_IDLE_OPACITY: f64 = 0.5;
+const CARD_IDLE_SHARE: f64 = 0.55;
+/// Width of the plain card (no live text) once dragged in move mode, logical px; until then it fits its text.
+pub const CARD_MIN: u32 = 160;
+pub const CARD_MAX: u32 = 480;
 pub const OPACITY_DEFAULT: u8 = 90;
 pub const OPACITY_MIN: u8 = 20;
 /// A sample (a setting being tuned) stays on screen this long after its last change.
@@ -126,6 +131,8 @@ pub struct Options {
     pub live_width: u32,
     /// Percent, `OPACITY_MIN..=100`, for every style; the idle marker shows at a share of it.
     pub opacity: u8,
+    /// Plain card width, inside `CARD_MIN..=CARD_MAX`; `None` = fit the text.
+    pub card_width: Option<u32>,
 }
 
 impl Options {
@@ -136,6 +143,14 @@ impl Options {
             live,
             live_width: live_width.clamp(LIVE_MIN, LIVE_MAX),
             opacity: OPACITY_DEFAULT,
+            card_width: None,
+        }
+    }
+
+    pub fn with_card_width(self, w: Option<u32>) -> Self {
+        Self {
+            card_width: w.map(|w| w.clamp(CARD_MIN, CARD_MAX)),
+            ..self
         }
     }
 
@@ -338,6 +353,8 @@ pub struct Model {
     opts: Options,
     move_mode: bool,
     centred: bool,
+    /// The right-click menu is open: the card shows at full opacity.
+    menu: bool,
     /// A setting being tuned: what to show, until when, and the opacity being tried (not saved yet).
     sample: Option<(Kind, Instant, Option<u8>)>,
     flash: Option<Flash>,
@@ -354,6 +371,7 @@ impl Model {
             opts,
             move_mode: false,
             centred: false,
+            menu: false,
             sample: None,
             flash: None,
             partial: String::new(),
@@ -459,6 +477,10 @@ impl Model {
         self.centred = on;
     }
 
+    pub fn set_menu(&mut self, open: bool) {
+        self.menu = open;
+    }
+
     pub fn view(&self) -> View {
         let mut v = self.look();
         if v.visible() {
@@ -467,12 +489,26 @@ impl Model {
                 f64::from(tried.map_or(self.opts.opacity, |o| self.opts.with_opacity(o).opacity))
                     / 100.0;
             v.opacity = match (v.style == Style::Card, v.kind == Kind::Idle) {
-                (true, true) => CARD_IDLE_OPACITY,
+                _ if self.menu => 1.0,
+                (true, true) => (chosen * CARD_IDLE_SHARE).max(IDLE_OPACITY),
                 (true, false) => chosen.max(CARD_MIN_OPACITY),
                 (false, true) => IDLE_OPACITY,
                 (false, false) => chosen,
             };
             v.centred = v.kind == Kind::Move && self.centred;
+            // A width dragged in move mode holds for the plain card's working states; messages fit their text.
+            let sized = matches!(
+                v.kind,
+                Kind::Recording | Kind::Transcribing | Kind::Refining | Kind::Move
+            );
+            if let Some(w) = self
+                .opts
+                .card_width
+                .filter(|_| sized && v.style == Style::Card && v.lines == 0)
+            {
+                v.w = f64::from(w);
+                v.origin.0 = v.w / 2.0;
+            }
         }
         v
     }
@@ -591,6 +627,19 @@ fn cut_at(s: &str, max: usize) -> String {
 /// an ellipsis. A tooltip would need the mouse, and the overlay is
 /// click-through, so nothing is hidden behind one.
 fn error_flash(stage: &str, message: &str) -> Flash {
+    // Not an error: the take was pasted. A neutral note, like a dropped take, for as long as an error.
+    if message == crate::core::pipeline::LIMIT_NOTE {
+        let text = "Time limit reached, take pasted";
+        return Flash {
+            kind: Kind::Dropped,
+            text: text.into(),
+            preview: String::new(),
+            lines: 0,
+            short: text.into(),
+            duration: ERROR_FLASH,
+            until: None,
+        };
+    }
     let mut stage = stage.trim().to_string();
     if let Some(first) = stage.get(..1) {
         stage = first.to_uppercase() + &stage[1..];
@@ -640,6 +689,7 @@ mod tests {
             live,
             live_width: LIVE_DEFAULT,
             opacity: OPACITY_DEFAULT,
+            card_width: None,
         }
     }
     const COMPACT: Options = opts(Style::Card, false);
@@ -1230,7 +1280,22 @@ mod tests {
         let t0 = Instant::now();
         let o = Options::new(true, Style::Card, false, LIVE_DEFAULT).with_opacity(OPACITY_MIN);
         let mut m = Model::new(o);
-        assert!((m.view().opacity - 0.5).abs() < 1e-9, "idle card");
+        assert!(
+            (m.view().opacity - 0.2).abs() < 1e-9,
+            "idle card at its floor"
+        );
+        for (slider, idle) in [(30, 0.2), (60, 0.33), (90, 0.495), (100, 0.55)] {
+            m.set_options(o.with_opacity(slider));
+            assert!(
+                (m.view().opacity - idle).abs() < 1e-9,
+                "idle follows {slider}"
+            );
+        }
+        m.set_menu(true);
+        assert_eq!(m.view().opacity, 1.0, "menu open: full");
+        m.set_menu(false);
+        assert!((m.view().opacity - 0.55).abs() < 1e-9, "menu closed: back");
+        m.set_options(o);
         state(&mut m, PipelineState::Recording, t0);
         assert!(
             (m.view().opacity - 0.6).abs() < 1e-9,
@@ -1248,6 +1313,73 @@ mod tests {
         assert!(
             (dot.view().opacity - 0.2).abs() < 1e-9,
             "meters have no floor"
+        );
+    }
+
+    #[test]
+    fn a_dragged_card_width_holds_for_the_working_states() {
+        let t0 = Instant::now();
+        let mut m = Model::new(COMPACT.with_card_width(Some(300)));
+        m.set_move_mode(true);
+        assert_eq!(m.view().w, 300.0);
+        m.set_move_mode(false);
+        for s in [
+            PipelineState::Recording,
+            PipelineState::Transcribing,
+            PipelineState::Refining,
+        ] {
+            state(&mut m, s, t0);
+            let v = m.view();
+            assert_eq!((v.w, v.origin.0), (300.0, 150.0), "{s:?}");
+        }
+        state(&mut m, PipelineState::Idle, t0);
+        m.on_event(
+            &Event::Dropped {
+                reason: "too_short".into(),
+            },
+            t0,
+        );
+        assert!(m.view().w < 300.0, "a message fits its text");
+        for (asked, got) in [(10, CARD_MIN), (9000, CARD_MAX), (250, 250)] {
+            assert_eq!(COMPACT.with_card_width(Some(asked)).card_width, Some(got));
+        }
+        // the live card keeps its own width
+        let mut l = Model::new(LIVE.with_card_width(Some(200)));
+        state(&mut l, PipelineState::Recording, t0);
+        partial(&mut l, "hello there", t0);
+        assert_eq!(l.view().w, f64::from(LIVE_DEFAULT));
+    }
+
+    #[test]
+    fn the_time_limit_note_is_no_error() {
+        let t0 = Instant::now();
+        let mut m = Model::new(DOTS);
+        let note = Event::Error {
+            stage: "recording".into(),
+            message: crate::core::pipeline::LIMIT_NOTE.into(),
+        };
+        m.on_event(&note, t0);
+        let v = m.view();
+        assert_eq!(v.kind, Kind::Dropped, "neutral, not the error colour");
+        assert_eq!(v.preview, "Time limit reached, take pasted");
+        assert_eq!(m.deadline(), Some(t0 + ERROR_FLASH));
+        let mut c = Model::new(COMPACT);
+        c.on_event(&note, t0);
+        assert_eq!(
+            (c.view().kind, c.view().text.as_str()),
+            (Kind::Dropped, "Time limit reached, take pasted")
+        );
+        c.on_event(
+            &Event::Error {
+                stage: "recording".into(),
+                message: "Microphone lost".into(),
+            },
+            t0,
+        );
+        assert_eq!(
+            c.view().kind,
+            Kind::Error,
+            "other recording errors stay errors"
         );
     }
 

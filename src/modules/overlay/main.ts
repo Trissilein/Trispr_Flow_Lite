@@ -108,7 +108,8 @@ function render(v: View): void {
   box.toggleAttribute("data-drag", v.interactive);
   box.toggleAttribute("data-centred", v.centred);
   // Move mode is chrome, always opaque (the Done button, the frame, the hint); the meter inside shows the chosen opacity.
-  box.style.opacity = v.kind === "move" ? "1" : String(v.opacity);
+  // A variable, not `opacity` itself: overlay.css lifts a card under the pointer to full.
+  box.style.setProperty("--o", v.kind === "move" ? "1" : String(v.opacity));
   box.style.setProperty("--mo", String(v.opacity));
   if (card) {
     label.textContent = v.text;
@@ -190,7 +191,7 @@ let step = 0;
 for (const el of [pill, hal]) {
   el.addEventListener("pointerdown", (e) => {
     if (e.button !== 0 || !el.hasAttribute("data-drag") || (e.target as HTMLElement).closest("button")) return;
-    if (view?.kind === "move" && view.style === "card" && view.lines > 0 && e.clientX >= innerWidth - 8) return; // the width edge
+    if (view?.kind === "move" && view.style === "card" && e.clientX >= innerWidth - 8) return; // the width edge
     el.setPointerCapture(e.pointerId);
     drag(true);
   });
@@ -199,6 +200,11 @@ for (const el of [pill, hal]) {
   });
   el.addEventListener("lostpointercapture", () => drag(false));
 }
+// Right-click where the overlay takes clicks: the quick menu, native and drawn by Rust (`menu` in mod.rs).
+addEventListener("contextmenu", (e) => {
+  e.preventDefault();
+  if (view?.interactive) void moduleCall("overlay", "menu", { x: e.clientX, y: e.clientY }).catch(() => {});
+});
 const endMove = (): void => void moduleCall("overlay", "move_mode", { on: false }).catch(() => {});
 for (const b of document.querySelectorAll(".done")) b.addEventListener("click", endMove);
 

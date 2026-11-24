@@ -21,6 +21,7 @@
 //! call is made there. Its only timeouts: a message showing and the idle look. `view.rs` (what to show) and `place.rs` (where) are pure and tested;
 //! this file is the window glue.
 
+mod menu;
 mod place;
 mod view;
 
@@ -36,11 +37,12 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{
-    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewUrl,
-    WebviewWindow, WebviewWindowBuilder,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
+    WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 use view::{
-    Kind, Model, Options, Style, View, LIVE_DEFAULT, LIVE_MAX, LIVE_MIN, OPACITY_DEFAULT, SNAP_PCT,
+    Kind, Model, Options, Style, View, CARD_MAX, CARD_MIN, LIVE_DEFAULT, LIVE_MAX, LIVE_MIN,
+    OPACITY_DEFAULT, SNAP_PCT,
 };
 
 const NAME: &str = "overlay";
@@ -65,6 +67,8 @@ struct Config {
     show_idle: bool,
     /// Width of the live card in logical px, set by dragging its edge in move mode.
     live_width: u32,
+    /// Width of the plain card, dragged in move mode; `None` = fit the text.
+    card_width: Option<u32>,
     /// Percent of a monitor's work area; `None` = bottom centre.
     anchor: Option<Anchor>,
     /// Percent, for every style; the idle marker shows at a fixed share of it (view.rs).
@@ -77,6 +81,7 @@ impl Default for Config {
             style: Style::Card,
             show_idle: false,
             live_width: LIVE_DEFAULT,
+            card_width: None,
             anchor: None,
             opacity: OPACITY_DEFAULT,
         }
@@ -92,6 +97,8 @@ enum Msg {
     Drag(Option<bool>),
     /// A setting is being tuned: show a sample of it, with this opacity if given (saved later by the settings page).
     Preview(Kind, Option<u8>),
+    /// Right-click at this point of the window (logical px): the quick menu; `None` = it closed.
+    Menu(Option<(f64, f64)>),
     Stop,
 }
 
@@ -128,6 +135,22 @@ impl Module for Overlay {
             return Ok(());
         };
         let window = ensure_window(&app).map_err(|e| format!("cannot create the window: {e}"))?;
+        // Every menu event reaches this (the tray's too): only the quick menu's own ids do anything.
+        window.on_menu_event(|w, e| {
+            if e.id() == menu::MOVE {
+                send(Msg::MoveMode(true));
+            }
+            let app = w.app_handle().clone();
+            menu::pick(e.id().as_ref(), |patch| {
+                let _ = spawn("overlay-menu", move || {
+                    let core = app.state::<Arc<crate::app::Core>>();
+                    let done = crate::app::update_settings(app.clone(), core, patch);
+                    if let Err(e) = tauri::async_runtime::block_on(done) {
+                        log::warn!("overlay: quick setting refused: {e:?}");
+                    }
+                });
+            });
+        });
         let settings = ctx.settings.clone();
         let (cfg, live) = read_config(&settings);
         let (tx, rx) = channel();
@@ -185,6 +208,12 @@ impl Module for Overlay {
             .unwrap_or(Value::Null)),
             "drag" => {
                 send(Msg::Drag(args["phase"].as_bool()));
+                Ok(Value::Null)
+            }
+            // Right-click on the overlay: the page says where, the menu and its changes stay in Rust.
+            "menu" => {
+                let at = |k: &str| args[k].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
+                send(Msg::Menu(Some((at("x"), at("y")))));
                 Ok(Value::Null)
             }
             "move_mode" => {
@@ -358,6 +387,8 @@ impl Worker {
             Msg::MoveMode(on) => self.model.set_move_mode(on),
             Msg::Drag(phase) => self.drag(phase),
             Msg::Preview(kind, opacity) => self.model.preview(kind, opacity, now),
+            Msg::Menu(Some(at)) => self.open_menu(at),
+            Msg::Menu(None) => self.model.set_menu(false),
             Msg::Stop => return false,
         }
         true
@@ -455,6 +486,27 @@ impl Worker {
         }
     }
 
+    /// The quick menu at `at` (logical px in the window), only where the overlay takes clicks. The card shows
+    /// at full opacity until it closes. Native: always opaque, closed by Esc or a click elsewhere.
+    fn open_menu(&mut self, (x, y): (f64, f64)) {
+        if !self.shown.interactive {
+            return;
+        }
+        let menu = match menu::build(&self.app, &self.settings.get()) {
+            Ok(m) => m,
+            Err(e) => return log::warn!("overlay: no menu: {e}"),
+        };
+        self.model.set_menu(true);
+        self.refresh();
+        let at = LogicalPosition::new(x.clamp(0.0, self.shown.w), y.clamp(0.0, self.shown.h));
+        let window = self.window.clone();
+        // The popup blocks until it closes: not on this thread, which keeps drawing takes meanwhile.
+        let _ = spawn("overlay-menu", move || {
+            menu::show(&window, &menu, at);
+            send(Msg::Menu(None));
+        });
+    }
+
     /// Move mode: the grid over the work area of the monitor the overlay is on, under the overlay;
     /// it follows the overlay to another monitor. Created when move mode starts, destroyed after.
     fn sync_grid(&mut self) {
@@ -536,20 +588,20 @@ impl Worker {
         };
         // Position first: the size is in pixels of the monitor the window is on by then.
         let _ = self.window.set_position(PhysicalPosition::new(t.x, t.y));
-        // Move mode of the live card: the user may drag the right edge, but only the width changes.
-        let resizable = v.kind == Kind::Move && v.style == Style::Card && v.lines > 0;
+        // Move mode of the card: the user may drag the right edge, but only the width changes.
+        let resizable = v.kind == Kind::Move && v.style == Style::Card;
         self.set_resizable(resizable);
         let _ = self
             .window
             .set_size(PhysicalSize::new(t.w as u32, t.h as u32));
         if resizable {
-            let h = v.h;
-            let _ = self
-                .window
-                .set_min_size(Some(LogicalSize::new(f64::from(LIVE_MIN), h)));
-            let _ = self
-                .window
-                .set_max_size(Some(LogicalSize::new(f64::from(LIVE_MAX), h)));
+            let (min, max) = width_range(v.lines);
+            let _ = (self.window)
+                .set_min_size(Some(LogicalSize::new(f64::from(min), v.h)))
+                .and(
+                    self.window
+                        .set_max_size(Some(LogicalSize::new(f64::from(max), v.h))),
+                );
         }
         self.cur_mon = Some(t.monitor);
         pin(&self.window);
@@ -624,7 +676,8 @@ impl Worker {
         }
     }
 
-    /// The width of the live card as the user dragged its edge (only a card in move mode has a sizing border).
+    /// The width of the card as the user dragged its edge (only a card in move mode has a sizing border):
+    /// the live card's or the plain card's.
     fn save_width(&mut self) {
         let Ok(size) = self.window.outer_size() else {
             return;
@@ -632,9 +685,15 @@ impl Worker {
         let scale = self.window.scale_factor().unwrap_or(1.0);
         let width = (f64::from(size.width) / scale).round();
         if (width - self.shown.w).abs() > 2.0 {
-            let width = width.clamp(f64::from(LIVE_MIN), f64::from(LIVE_MAX)) as u32;
-            self.store(json!({ "live_width": width }));
-            self.cfg.live_width = width;
+            let (min, max) = width_range(self.shown.lines);
+            let width = width.clamp(f64::from(min), f64::from(max)) as u32;
+            if self.shown.lines > 0 {
+                self.store(json!({ "live_width": width }));
+                self.cfg.live_width = width;
+            } else {
+                self.store(json!({ "card_width": width }));
+                self.cfg.card_width = Some(width);
+            }
             self.model.set_options(options(&self.cfg, self.live));
         }
     }
@@ -658,7 +717,18 @@ fn without_alt_tab(ex_style: isize) -> isize {
 
 /// Display options from the stored config.
 fn options(cfg: &Config, live: bool) -> Options {
-    Options::new(cfg.show_idle, cfg.style, live, cfg.live_width).with_opacity(cfg.opacity)
+    Options::new(cfg.show_idle, cfg.style, live, cfg.live_width)
+        .with_opacity(cfg.opacity)
+        .with_card_width(cfg.card_width)
+}
+
+/// How narrow and wide the card may be dragged: the live card (lines of text) or the plain one.
+fn width_range(lines: u8) -> (u32, u32) {
+    if lines > 0 {
+        (LIVE_MIN, LIVE_MAX)
+    } else {
+        (CARD_MIN, CARD_MAX)
+    }
 }
 
 /// Out of Alt+Tab, and on top of every other window, topmost ones included, without taking
@@ -815,6 +885,23 @@ mod tests {
             LIVE_MAX,
             "an absurd stored width is clamped"
         );
+        assert_eq!(
+            c.card_width, None,
+            "the plain card fits its text until dragged"
+        );
+        let w = |v: Value| {
+            options(
+                &crate::core::settings::tolerant_from_value(Config::default(), &v),
+                false,
+            )
+            .card_width
+        };
+        assert_eq!(w(json!({"card_width": 9000})), Some(CARD_MAX));
+        assert_eq!(w(json!({"card_width": 3})), Some(CARD_MIN));
+        assert_eq!(w(json!({"card_width": 300})), Some(300));
+        assert_eq!(w(json!({"card_width": "wide"})), None);
+        assert_eq!(width_range(0), (CARD_MIN, CARD_MAX), "plain card");
+        assert_eq!(width_range(2), (LIVE_MIN, LIVE_MAX), "live card");
     }
 
     #[test]
