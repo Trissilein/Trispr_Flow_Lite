@@ -54,7 +54,9 @@ export function button(text: string, run: () => unknown, cls = "btn sub"): HTMLB
 }
 
 /** A "?" whose tooltip holds what does not fit in a one-line hint. */
-export const helpMark = (text: string): HTMLElement => h("span", { class: "help", title: text, tabindex: 0, role: "img", "aria-label": text }, "?");
+export const helpMark = (text: string): HTMLElement =>
+  // preventDefault: inside a fold's summary the click must not toggle the fold.
+  h("span", { class: "help", title: text, tabindex: 0, role: "img", "aria-label": text, onclick: (e: Event) => e.preventDefault() }, "?");
 
 /**
  * The one disclosure of the design system: title, a half sentence (or a count) of what is inside, the body.

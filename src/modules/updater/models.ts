@@ -1,13 +1,11 @@
-// Model picker at the top of the Engine section: one dropdown per kind of model (speech, refinement). The row
-// carries the file name of the model in use (for an own file: where to change it). The list is a table, columns
-// name and note, size, state, one action (Download, or Use) and Source / Delete (a file of the user's own: Open folder). The model in use has no Use and
-// no Delete; Delete asks a second click and only removes what the app downloaded. Opening the list
-// or moving through it does nothing; only the buttons act, and a pick takes effect with the next
-// dictation. The list is `components/manifest.json` (entries with `choice`). Repaints on `tfl:updater`.
-import { engineInfo, getStatus, moduleCall } from "../../core/ipc";
-import { row } from "../../settings/controls";
+// The models of the Updates fold: inside the "Speech model" and "Refinement model" expanders a table, one row per
+// model: name and note, size, state, one action (Download, or Use) and Source / Delete (a file of the user's own:
+// Open folder). The model in use has no Use and no Delete; Delete asks a second click and only removes what the app
+// downloaded. A pick takes effect with the next dictation. The list is `components/manifest.json` (entries with
+// `choice`). The caller repaints with the status every action returns.
+import { moduleCall } from "../../core/ipc";
 import { button, errText, h, linkTo } from "../../ui/dom";
-import { gb, onStatus, type UpdaterStatus } from "./settings";
+import { gb, type UpdaterStatus } from "./settings";
 
 export interface Model {
   id: string;
@@ -38,48 +36,23 @@ function state(m: Model, s: UpdaterStatus): [string, string?] {
   return m.used ? ["In use", "ok"] : [m.installed ? "Installed" : "On this PC"];
 }
 
-function picker(key: string, first: UpdaterStatus, paintAll: (s: UpdaterStatus) => void): { el: HTMLElement; paint(s: UpdaterStatus): void } {
-  // The list is a popover: top layer (not clipped by the scrolling page), light dismiss gives outside click and
-  // Esc, and CSS anchor positioning (updater.css) keeps it under the button through scroll and resize.
-  const list = h("ul", { class: "md-list pop", popover: "auto" });
-  const toggle = h("button", { type: "button", class: "select md-btn", "aria-expanded": "false" });
-  const name = `--md-${key.replace(/\W/g, "")}`;
-  toggle.style.setProperty("anchor-name", name);
-  list.style.setProperty("position-anchor", name);
-  toggle.popoverTargetElement = list;
-  list.addEventListener("toggle", (e) => {
-    const on = (e as ToggleEvent).newState === "open";
-    toggle.setAttribute("aria-expanded", String(on));
-    if (!on && ask) ((ask = ""), paintAll(cur));
-  });
-  const box = h("div", { class: "md" }, toggle, list);
-  let cur = first;
-  const r = row(first.models.find((m) => m.group === key)!.title, "", box);
-  const hint = r.el.querySelector(".hint")!;
-  // The file the engine loads, from engine_info; read again when the pick changes.
-  let file: string | undefined;
-  let read = "";
-  let last: (() => void) | undefined;
-  const readFile = (): void =>
-    void engineInfo().then(
-      (r) => {
-        file = key === "model_path" ? (r.whisper.model ?? undefined) : r.modules.find((m) => m.module === key.split(".")[1])?.items.find((i) => i.label === "Model")?.value;
-        last?.();
-      },
-      () => undefined,
-    );
-  // One click at a time: a second one (double click, a repaint that offers the button again) waits for the reply.
-  let busy = false;
-  const act = (method: string, id: string) => {
+// One click at a time (a second one waits for the reply); the model whose Delete waits for a second click; the last error.
+let busy = false;
+let ask = "";
+let err = "";
+
+/** The table of the models of one kind (`group`: the setting they fill); `paint` gets every new status. */
+export function modelTable(group: string, s: UpdaterStatus, paint: (s: UpdaterStatus) => void): HTMLElement {
+  const all = s.models.filter((m) => m.group === group);
+  const act = (method: string, id: string): Promise<void> => {
     if (busy) return Promise.resolve();
     busy = true;
-    paintAll(cur);
-    const done = (): void => ((busy = false), paintAll(cur));
-    return call(method, id).then((s) => (r.error(null), (busy = false), paintAll(s)), (e) => (r.error(errText(e)), done()));
+    paint(s);
+    return call(method, id).then(
+      (n) => ((err = ""), (busy = false), paint(n)),
+      (e) => ((err = errText(e)), (busy = false), paint(s)),
+    );
   };
-
-  // The model whose Delete waits for a second click; cleared when the list closes.
-  let ask = "";
   function entry(m: Model, s: UpdaterStatus): HTMLElement {
     const [text, tone] = state(m, s);
     const use = !m.used && (m.here || m.default) && button("Use", () => act("use", m.id), "btn sm");
@@ -88,7 +61,7 @@ function picker(key: string, first: UpdaterStatus, paintAll: (s: UpdaterStatus) 
     // A file of the user's own: the app never deletes it; Explorer opens its folder and he does.
     const mine = m.here && !m.installed && button("Open folder", () => void act("reveal", m.id), "link");
     if (mine) mine.title = "Your own file. Delete it in Explorer if you no longer need it.";
-    const del = mine || m.installed && !m.used && (sure ? button("Confirm", () => ((ask = ""), act("delete", m.id)), "btn danger sm") : button("Delete", () => ((ask = m.id), paintAll(cur)), "link md-del"));
+    const del = mine || m.installed && !m.used && (sure ? button("Confirm", () => ((ask = ""), act("delete", m.id)), "btn danger sm") : button("Delete", () => ((ask = m.id), paint(s)), "link md-del"));
     for (const b of [use, get, del]) if (b && b !== mine) b.disabled = s.busy || busy;
     if (del && !mine) del.title = sure ? `Deletes ${m.name} from this PC. Download it again to get it back.` : `Delete ${m.name} from this PC`;
     const source = h("a", { class: "link", href: m.page, title: m.page }, "Source");
@@ -97,7 +70,7 @@ function picker(key: string, first: UpdaterStatus, paintAll: (s: UpdaterStatus) 
       source.addEventListener(ev, (e) => {
         if ((e as MouseEvent).button === 2) return; // the context menu is the browser's
         e.preventDefault();
-        void call("source", m.id).catch((x) => r.error(errText(x)));
+        void call("source", m.id).catch((x) => (err = errText(x)));
       });
     return h(
       "li",
@@ -110,40 +83,13 @@ function picker(key: string, first: UpdaterStatus, paintAll: (s: UpdaterStatus) 
     );
   }
   const head = h("li", { class: "md-item md-head", "aria-hidden": "true" }, ...["Model", "Size", "State", "", ""].map((t) => h("span", {}, t)));
-
-  return {
-    el: r.el,
-    paint(s) {
-      cur = s;
-      const all = s.models.filter((m) => m.group === key);
-      const used = all.find((m) => m.used) ?? all[0];
-      const own = all.find((m) => m.own)?.own;
-      const name = own ? own.split(/[\\/]/).pop() : (file ?? used.name);
-      const change = key === "model_path" ? linkTo("Change in Advanced", "engine", "engine.advanced") : linkTo("Change under Refinement", key.split(".")[1], "refinement.files");
-      last = () => hint.replaceChildren(own ? `Your own file: ${name}. ` : `${name}${used.default ? " (default)" : ""}`, ...(own ? [change] : []));
-      last();
-      if (read !== used.id + own) ((read = used.id + own), readFile());
-      toggle.textContent = `${used.name} · ${gb(used.size)}`;
-      list.replaceChildren(head, ...all.map((m) => entry(m, s)));
-    },
-  };
-}
-
-/** The picker card; false when the module is off or lists no models (the paths in Advanced still work). */
-export async function mountModels(host: HTMLElement): Promise<boolean> {
-  let s: UpdaterStatus;
-  try {
-    s = await moduleCall<UpdaterStatus>("updater", "status");
-  } catch {
-    return false;
-  }
-  const built = new Set((await getStatus()).modules.map((m) => m.name));
-  const keys = [...new Set(s.models.filter((m) => !m.when.startsWith("module:") || built.has(m.when.slice(7))).map((m) => m.group))];
-  if (!keys.length) return false;
-  const paintAll = (n: UpdaterStatus): void => pickers.forEach((p) => p.paint(n));
-  const pickers = keys.map((k) => picker(k, s, paintAll));
-  host.append(h("div", { class: "card" }, ...pickers.map((p) => p.el)));
-  paintAll(s);
-  onStatus(paintAll);
-  return true;
+  const own = all.find((m) => m.own)?.own;
+  const change = group === "model_path" ? linkTo("Change in Advanced", "engine", "engine.advanced") : linkTo("Change under Refinement", "refinement", "refinement.files");
+  return h(
+    "div",
+    {},
+    own && h("p", { class: "hint" }, `Your own file: ${own.split(/[\/]/).pop()}. `, change),
+    all.length ? h("ul", { class: "md-table" }, head, ...all.map((m) => entry(m, s))) : h("p", { class: "hint" }, "No model listed."),
+    err && h("p", { class: "err", role: "alert" }, err),
+  );
 }

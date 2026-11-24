@@ -47,8 +47,6 @@ export interface FrontendModule {
    * updater's "setup needed" card). Resolves true when the card is shown.
    */
   mountSetup?(host: HTMLElement): Promise<boolean>;
-  /** A card at the top of the section named by `section` (the updater's model picker). True when shown. */
-  mountTop?(host: HTMLElement): Promise<boolean>;
 }
 
 export const frontendModules: FrontendModule[] = [

@@ -12,12 +12,9 @@
 .up-live { display: flex; align-items: center; gap: var(--s3); }
 .up-progress { flex: 1; height: 8px; accent-color: var(--accent); }
 .up-actions { display: flex; justify-content: flex-end; gap: var(--s2); }
-/* Model picker: a button that looks like a select; its list opens over the page below it. */
-.md { position: relative; width: 320px; max-width: 100%; }
-.md-btn { width: 100%; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
-.md-btn::after { content: "▾"; float: right; color: var(--muted); }
-.md-list { position: fixed; inset: auto; position-area: bottom span-left; position-try-fallbacks: flip-block; position-try-order: most-block-size; width: min(660px, calc(100% - var(--md-min, calc(176px + var(--s6))))); max-height: 100%; margin: var(--s1) 0; padding: 0; overflow: auto; list-style: none; container-type: inline-size; }
-.md-list > * + * { border-top: 1px solid var(--pop-line); }
+/* Model table inside the Speech model and Refinement model expanders. */
+.md-table { margin: 0; padding: 0; list-style: none; container-type: inline-size; }
+.md-table > * + * { border-top: 1px solid var(--line); }
 .md-item { display: grid; grid-template-columns: minmax(0, 1fr) 64px 116px 84px 128px; align-items: center; gap: var(--s3); padding: var(--s3) var(--s4); }
 .md-head { padding-block: var(--s2); color: var(--muted); font-size: 12px; }
 .md-head span:nth-child(2), .md-size { text-align: right; }
@@ -27,7 +24,6 @@
 .md-more .md-del { color: var(--danger); }
 .md-item .tag { justify-self: start; }
 @container (max-width: 560px) { .md-item { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s3); } .md-item > :first-child { flex: 1 0 100%; } .md-head { display: none; } .md-act .btn { width: auto; } .md-more { margin-left: auto; } }
-@media (max-width: 560px) { .md-list { --md-min: var(--s4); } }
 /* Version lists: the model table's rows in a plain list. */
 .up-vl { margin: var(--s1) 0 0; padding: 0; list-style: none; container-type: inline-size; }
 .up-vl > * + * { border-top: 1px solid var(--line); }

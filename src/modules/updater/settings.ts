@@ -10,7 +10,7 @@ import { engineInfo, moduleCall, openPath } from "../../core/ipc";
 import type { EngineReport } from "../../core/types";
 import { button, errText, fold, h } from "../../ui/dom";
 import type { FrontendModule } from "../index";
-import { mountModels, type Model } from "./models";
+import { modelTable, type Model } from "./models";
 import "./updater.css";
 
 type ItemState =
@@ -184,13 +184,12 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     return h("li", { class: "md-item" }, h("div", {}, h("span", { class: "label" }, v.version), h("p", { class: "hint" }, tags)), h("span", { class: "md-size" }, v.size ? gb(v.size) : ""), h("span", { class: "tag", "data-tone": tone }, text), h("span", { class: "md-act" }, main), h("span", { class: "md-more" }, del));
   }
 
-  /** Inside a row: the version table of an engine or runtime, or the details of the model in use. */
+  /** Inside a row: the version table of an engine or runtime, or the table of the models. */
   const body = (label: string): HTMLElement => {
     const c = last?.versions.find((v) => v.title.startsWith(label));
     if (c) return h("div", { class: "pad up" }, h("ul", { class: "up-vl" }, head(), ...c.rows.map((v) => versionRow(c.id, v, !!last?.busy))), c.note && h("p", { class: "hint" }, c.note));
-    const m = last?.models.find((x) => x.used && x.group === (label.startsWith("Speech") ? "model_path" : "modules.refinement.model_path"));
-    const lines = m ? [[m.name, m.note].filter(Boolean).join(": "), m.size ? `${gb(m.size)}, ${m.default ? "default" : "picked in the list above"}` : "", m.own ? `Your own file: ${m.own}` : m.page && `Source: ${m.page}`] : ["No model in use."];
-    return h("div", { class: "pad up" }, ...lines.filter(Boolean).map((t) => h("p", { class: "hint" }, t)), h("p", { class: "hint" }, "Choose another model in the list above."));
+    const group = label.startsWith("Speech") ? "model_path" : "modules.refinement.model_path";
+    return h("div", { class: "pad up" }, last ? modelTable(group, last, render) : "");
   };
 
   /** Switched off: the options stay, disabled (fold rule); nothing to list. */
@@ -280,5 +279,4 @@ export const updater: FrontendModule = {
   mountSettings,
   onEnabledChange: (on) => on && void reload?.(),
   mountSetup: mountSetupCard,
-  mountTop: mountModels,
 };

@@ -30,7 +30,7 @@ const languageOptions: [string, string][] = [
 const MODE_TEXT: Record<MicMode, [string, (preroll: number) => string, string]> = {
   always_open: [
     "Never miss a word",
-    (ms) => `${ms > 0 ? `Keeps the last ${ms / 1000} ${ms === 1000 ? "second" : "seconds"} in memory so the first word is never cut. ` : "Pre-roll is 0, so the first word can be cut. "}The microphone stays open; nothing is saved or sent until you press the key.`,
+    (ms) => (ms > 0 ? `Keeps a ${ms / 1000}-second pre-roll ring buffer, processed locally, so no first word is lost.` : "Pre-roll is 0, so the first word can be cut."),
     "Windows shows its microphone indicator all the time.",
   ],
   push_to_talk: [
@@ -200,8 +200,6 @@ async function main(): Promise<void> {
   for (const { info, mod } of mods.filter((m) => m.mod?.section)) {
     const target = placed.find((p) => p.id === mod!.section);
     const block = await moduleBlock(info, mod, !!target);
-    const top = h("div", {});
-    if (target && (await mod!.mountTop?.(top).catch(() => false))) (target.el.querySelector("h2")?.after(top), engine?.refresh());
     if (target) target.el.append(block);
     else placed.push({ id: info.name, title: mod?.title ?? titleCase(info.name), el: block, order: mod?.order ?? 500 });
   }

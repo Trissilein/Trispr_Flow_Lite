@@ -4,6 +4,15 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+### Changed
+
+- Updates: the speech model and refinement model tables (Download, Use, Delete, Open folder) sit inside their expanders; the separate model list at the top of Engine is gone.
+- Microphone: the "Never miss a word" text is one line and names the configured pre-roll length.
+
+### Fixed
+
+- Fold headers: clicking the "?" help mark no longer opens or closes the fold.
+
 ## 0.5.2 (2026-11-24)
 
 ### Fixed
