@@ -4,6 +4,10 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+### Fixed
+
+- Tray: the right-click menu opens just above the tray icon instead of at the pointer, so its lower part can no longer end up behind the taskbar. Esc or a click elsewhere closes it even when Windows does not give the app the focus, and the focus goes back to where it was.
+
 ## 0.5.0 (2026-11-24)
 
 Follows the owner's test of 0.4.0 on 2026-11-24. Nothing was released as 0.5.0 yet.

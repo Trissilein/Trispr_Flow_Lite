@@ -591,6 +591,83 @@ pub fn attach_parent_console() {
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 
+// ----------------------------------------------------------------- popup menu
+
+/// Shows a native popup menu (`show` blocks until it closes) owned by window `own`. Windows closes a
+/// popup menu on a click elsewhere only for the foreground window, and may refuse us the foreground.
+/// Two low-level hooks, only while the menu is open, close it on a click outside it and on Esc (which
+/// then does not reach the app you type in); `on_main` must set them on the main thread, whose menu
+/// loop pumps their messages. Should `own` have become the foreground window, the window that had it
+/// gets it back. Returns the foreground window before and after, and whether it was given back.
+pub fn popup_menu(own: isize, on_main: impl Fn(fn()), show: impl FnOnce()) -> (isize, isize, bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
+    // SAFETY: reads the foreground window; gives it back only to the window that had it.
+    let before = unsafe { GetForegroundWindow() } as isize;
+    on_main(|| menu_hooks(true));
+    show();
+    on_main(|| menu_hooks(false));
+    let after = unsafe { GetForegroundWindow() } as isize;
+    let back = after == own && before != own && before != 0;
+    (
+        before,
+        after,
+        back && unsafe { SetForegroundWindow(before as _) } != 0,
+    )
+}
+
+static MENU_HOOKS: [std::sync::atomic::AtomicIsize; 2] =
+    [const { std::sync::atomic::AtomicIsize::new(0) }; 2];
+
+/// Sets (or removes) the mouse and keyboard hooks of an open menu. Main thread only.
+fn menu_hooks(on: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowsHookExW, UnhookWindowsHookEx, HOOKPROC, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    };
+    let procs: [(_, HOOKPROC); 2] = [
+        (WH_MOUSE_LL, Some(on_mouse)),
+        (WH_KEYBOARD_LL, Some(on_key)),
+    ];
+    // SAFETY: this process's own hook procedures; each is removed by the thread that set it.
+    unsafe {
+        for (slot, (kind, f)) in MENU_HOOKS.iter().zip(procs) {
+            let old = slot.swap(0, Relaxed);
+            if old != 0 {
+                UnhookWindowsHookEx(old as _);
+            }
+            if on {
+                slot.store(
+                    SetWindowsHookExW(kind, f, GetModuleHandleW(std::ptr::null()), 0) as isize,
+                    Relaxed,
+                );
+            }
+        }
+    }
+}
+
+/// A button pressed anywhere but on a menu (window class #32768) closes the menu; the click goes on.
+unsafe extern "system" fn on_mouse(code: i32, w: usize, l: isize) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if code >= 0 && matches!(w as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+        let hit = WindowFromPoint((*(l as *const MSLLHOOKSTRUCT)).pt);
+        if GetClassLongPtrW(hit, GCW_ATOM) != 32768 {
+            EndMenu();
+        }
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, w, l)
+}
+
+/// Esc closes the menu and goes nowhere else.
+unsafe extern "system" fn on_key(code: i32, w: usize, l: isize) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if code >= 0 && w as u32 == WM_KEYDOWN && (*(l as *const KBDLLHOOKSTRUCT)).vkCode == 0x1B {
+        EndMenu();
+        return 1;
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, w, l)
+}
+
 /// Test helper: the clipboard text.
 #[cfg(test)]
 pub mod test_clipboard {

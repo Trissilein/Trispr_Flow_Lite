@@ -110,87 +110,21 @@ pub fn build(app: &AppHandle, s: &Settings) -> tauri::Result<Menu<Wry>> {
     Menu::with_items(app, &refs)
 }
 
-/// Shows `menu` at `at` and blocks until it closes. Windows closes a popup menu on a click elsewhere only
-/// for the foreground window, and the right-click went to the WebView2 process, so muda's attempt to make
-/// the overlay the foreground window may be refused. Two low-level hooks, only while the menu is open,
-/// close it on a click outside it and on Esc (which then does not reach the app you type in). Should the
-/// overlay have become the foreground window, the window that had it gets it back.
+/// Shows `menu` at `at` and blocks until it closes. The right-click went to the WebView2 process, so muda's
+/// attempt to make the overlay the foreground window may be refused: `platform::popup_menu` copes.
 #[cfg(windows)]
 pub fn show(window: &WebviewWindow, menu: &Menu<Wry>, at: LogicalPosition<f64>) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
     let own = window.hwnd().map_or(0, |h| h.0 as isize);
-    // SAFETY: reads the foreground window; gives it back only to the window that had it.
-    let before = unsafe { GetForegroundWindow() } as isize;
-    // The hooks run on the thread that set them, which must pump messages: the main thread, whose menu loop does.
-    let _ = window.run_on_main_thread(|| hooks(true));
-    let _ = window.popup_menu_at(menu, at);
-    let _ = window.run_on_main_thread(|| hooks(false));
-    let after = unsafe { GetForegroundWindow() } as isize;
-    let back = after == own && before != own && before != 0;
-    let restored = back && unsafe { SetForegroundWindow(before as _) } != 0;
+    let on_main = |f: fn()| drop(window.run_on_main_thread(f));
+    let (before, after, restored) = crate::core::platform::popup_menu(own, on_main, || {
+        let _ = window.popup_menu_at(menu, at);
+    });
     log::info!("overlay: menu closed; foreground before {before:#x} after {after:#x} overlay {own:#x} given back {restored}");
 }
 
 #[cfg(not(windows))]
 pub fn show(window: &WebviewWindow, menu: &Menu<Wry>, at: LogicalPosition<f64>) {
     let _ = window.popup_menu_at(menu, at);
-}
-
-#[cfg(windows)]
-static HOOKS: [std::sync::atomic::AtomicIsize; 2] =
-    [const { std::sync::atomic::AtomicIsize::new(0) }; 2];
-
-/// Sets (or removes) the mouse and keyboard hooks of an open menu. Main thread only.
-#[cfg(windows)]
-fn hooks(on: bool) {
-    use std::sync::atomic::Ordering::Relaxed;
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowsHookExW, UnhookWindowsHookEx, HOOKPROC, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    };
-    let procs: [(_, HOOKPROC); 2] = [
-        (WH_MOUSE_LL, Some(on_mouse)),
-        (WH_KEYBOARD_LL, Some(on_key)),
-    ];
-    // SAFETY: this process's own hook procedures; each is removed by the thread that set it.
-    unsafe {
-        for (slot, (kind, f)) in HOOKS.iter().zip(procs) {
-            let old = slot.swap(0, Relaxed);
-            if old != 0 {
-                UnhookWindowsHookEx(old as _);
-            }
-            if on {
-                slot.store(
-                    SetWindowsHookExW(kind, f, GetModuleHandleW(std::ptr::null()), 0) as isize,
-                    Relaxed,
-                );
-            }
-        }
-    }
-}
-
-/// A button pressed anywhere but on a menu (window class #32768) closes the menu; the click goes on.
-#[cfg(windows)]
-unsafe extern "system" fn on_mouse(code: i32, w: usize, l: isize) -> isize {
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    if code >= 0 && matches!(w as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
-        let hit = WindowFromPoint((*(l as *const MSLLHOOKSTRUCT)).pt);
-        if GetClassLongPtrW(hit, GCW_ATOM) != 32768 {
-            EndMenu();
-        }
-    }
-    CallNextHookEx(std::ptr::null_mut(), code, w, l)
-}
-
-/// Esc closes the menu and goes nowhere else.
-#[cfg(windows)]
-unsafe extern "system" fn on_key(code: i32, w: usize, l: isize) -> isize {
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    if code >= 0 && w as u32 == WM_KEYDOWN && (*(l as *const KBDLLHOOKSTRUCT)).vkCode == 0x1B {
-        EndMenu();
-        return 1;
-    }
-    CallNextHookEx(std::ptr::null_mut(), code, w, l)
 }
 
 #[cfg(test)]

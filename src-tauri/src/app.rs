@@ -298,17 +298,29 @@ fn setup_tray(
                 });
             }
         })
-        .on_tray_icon_event(|tray, e| {
-            if let TrayIconEvent::Click {
+        .on_tray_icon_event(|tray, e| match e {
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            } = e
-            {
-                open_settings_window(tray.app_handle());
-            }
+            } => open_settings_window(tray.app_handle()),
+            #[cfg(windows)]
+            TrayIconEvent::Click {
+                button: MouseButton::Right,
+                button_state: MouseButtonState::Up,
+                ..
+            } => drop(tray.with_inner_tray_icon(|t| {
+                let (own, on_main) = (t.window_handle() as isize, |f: fn()| f());
+                let (before, after, back) = platform::popup_menu(own, on_main, || t.show_menu());
+                log::info!("tray: menu closed; foreground before {before:#x} after {after:#x} given back {back}");
+            })),
+            _ => {}
         })
         .build(app)?;
+    // tray-icon opens the menu inside its click handler with the bottom at the cursor, inside the taskbar,
+    // which Explorer may raise over it. Opened from the event loop instead, at the icon's top edge.
+    #[cfg(windows)]
+    let _ = tray.with_inner_tray_icon(|t| t.set_show_menu_on_right_click(false));
     let (handle, reg, errors) = (app.clone(), registry.clone(), last_error.clone());
     bus.subscribe(move |e| match e {
         Event::StateChanged { state } => {
