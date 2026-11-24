@@ -6,7 +6,7 @@ Last update: 2026-11-24, home PC. Version 0.5.0 (R7) is built and checked: featu
 
 ## Handover (read this first)
 
-State at HEAD of `build/mvp-1`: version 0.5.0 (never released; `CHANGELOG.md` has "0.5.0 (2026-11-24)" with Added, Changed, Fixed and Security, then 0.4.0, "Unreleased" is empty). `npm run check` exit 0: 479 Rust tests with default features (14 ignored), 160 without modules (4 ignored), 64 frontend tests. `npm run budget` (recounted 2026-11-24, Rust production code without tests): Rust 16,151 of 16,200 (49 left; raised from 15,252 by R7), TypeScript 3,683 of 4,000, CSS 698 of 800. The exe in `out\trispr-flow-lite-dev.exe (or trispr-flow-lite-dev-next.exe when the first was locked; see the hand-over message)` is built from the commit that carries the 0.5.0 version bump (see `git log`; the exe's `--version` and window title say 0.5.0).
+State at HEAD of `build/mvp-1`: version 0.5.0 (never released; `CHANGELOG.md` has "0.5.0 (2026-11-24)" with Added, Changed, Fixed and Security, then 0.4.0, "Unreleased" is empty). `npm run check` exit 0: 479 Rust tests with default features (14 ignored), 160 without modules (4 ignored), 64 frontend tests. `npm run budget` (recounted 2026-11-24, Rust production code without tests): Rust 16,151 of 16,200 (49 left; raised from 15,252 by R7), TypeScript 3,683 of 4,000, CSS 698 of 800. The exe in `out\trispr-flow-lite-dev.exe` (file version 0.5.0) is a release build (`npm run app`) of the tree at 5c52599; `out\trispr-flow-lite-dev-next.exe` is a stale 0.4.0 copy and `out\Trispr Flow Lite_0.2.0_x64-setup.exe` a stale 0.2.0 installer; ignore both.
 
 What was done on 2026-11-24 (R7, the owner tested 0.4.0 and asked for more):
 
