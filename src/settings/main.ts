@@ -237,6 +237,7 @@ async function main(): Promise<void> {
     const fold = foldKey ? document.querySelector<HTMLDetailsElement>(`[data-fold="${foldKey}"]`) : null;
     if (fold) ((fold.open = true), fold.scrollIntoView({ block: "nearest" }));
   });
+  document.dispatchEvent(new Event("tfl:ready")); // a module that wanted to jump somewhere while loading may now
 }
 
 main().catch((e) => {

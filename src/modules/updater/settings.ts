@@ -42,6 +42,8 @@ export interface UpdaterStatus {
   models: Model[];
   /** What the last "Check now" found at the upstream sources (memory only); null before the first. */
   upstream: { at: number; engine: Verdict; runtime: Verdict } | null;
+  /** When the tray asked to see a check (ms), 0 never. */
+  show: number;
   /** Speech engine and refinement runtime: every version known here, newest first. */
   versions: { id: string; title: string; note: string | null; rows: Version[] }[];
 }
@@ -133,7 +135,15 @@ function rows(s: UpdaterStatus, info: EngineReport | null, checking: boolean): H
   });
 }
 
-const when = (ms: number): string => new Date(ms).toLocaleString("en-GB", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+/** The outcome of the last check, stated plainly; it stays until the next one. */
+function outcome(s: UpdaterStatus): string {
+  const u = s.upstream;
+  if (!u) return "Not checked yet";
+  const bad = [u.engine, u.runtime].find((v) => v.state === "error");
+  if (bad) return `Check failed: ${bad.text.replace("Could not check: ", "")}`;
+  const n = [u.engine, u.runtime].filter((v) => v.state === "newer").length + s.components.filter((c) => c.state === "update" || c.state === "unsafe").length;
+  return `Checked ${new Date(u.at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })} · ${n ? `${n} update${n > 1 ? "s" : ""} available` : "all current"}`;
+}
 
 async function mountSettings(host: HTMLElement): Promise<void> {
   const line = h("p", { class: "label", role: "status" }, "Updates are off.");
@@ -141,12 +151,21 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   const bar = progress();
   const list = h("ul", { class: "up-list" });
   // The promise ends with the check, so the button stays disabled meanwhile.
-  const check = button("Check now", () => new Promise<void>((end) => ((clicked = true), (done = end), line.replaceChildren("Checking…"), call("check").then(render, end))), "btn sub sm");
+  const check = button("Check now", () => new Promise<void>((end) => (begin(Date.now()), (done = end), call("check").then(render, (e) => ((since = 0), (err = errText(e)), end(), last && render(last))))), "btn sub sm");
   const fetchBig = button("Download", () => call("install").then(render));
   fetchBig.hidden = true;
   let info: EngineReport | null = null;
   let last: UpdaterStatus | undefined;
-  let clicked = false;
+  // A check in progress: since = when it began (0 none). "Checking…" shows for at least 400 ms and until the result is in.
+  let since = 0;
+  let from = 0;
+  let seenBusy = false;
+  let err = "";
+  let ready = false;
+  let wanted = false;
+  let shown = 0;
+  const begin = (at: number): void => ((since = at), (from = Date.now()), (seenBusy = false), (err = ""), line.replaceChildren("Checking…"));
+  const go = (): void => void document.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section: "engine", foldKey: "module.updater" } }));
   let done: (() => void) | undefined;
   let wasBusy = false;
   const readInfo = (): void => void engineInfo().then((i) => ((info = i), last && render(last)), () => undefined);
@@ -180,10 +199,17 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     if (wasBusy && !s.busy) readInfo(); // a download or switch-in may have changed what runs
     wasBusy = s.busy;
     last = s;
-    if (!s.busy) ((clicked = false), done?.(), (done = undefined));
-    const checking = clicked || s.live.phase === "checking";
-    line.textContent = checking ? "Checking…" : s.line || (s.upstream ? `Checked ${when(s.upstream.at)}` : "Not checked yet");
-    line.classList.toggle("bad", !!s.live.error);
+    // The tray asked: show the fold and treat the check it started as ours.
+    if (s.show && s.show !== shown && Date.now() - s.show < 5000) ((shown = s.show), begin(s.show), (wanted = true), ready && go());
+    seenBusy ||= s.busy;
+    if (since && ((s.upstream && s.upstream.at >= since) || (seenBusy && !s.busy) || err)) {
+      const wait = from + 400 - Date.now();
+      if (wait > 0) setTimeout(() => last && render(last), wait);
+      else ((since = 0), done?.(), (done = undefined));
+    }
+    const checking = !!since || s.live.phase === "checking";
+    line.textContent = err ? `Check failed: ${err}` : checking ? "Checking…" : s.busy || s.live.error || !s.upstream ? s.line || "Not checked yet" : outcome(s);
+    line.classList.toggle("bad", !!err || !!s.live.error || outcome(s).startsWith("Check failed"));
     note.textContent = [s.live.note, "A check looks up the latest upstream releases and downloads nothing."].filter(Boolean).join(" ");
     bar.show(s);
     bar.node.hidden ||= checking; // the line says it
@@ -199,6 +225,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   await load();
   onStatus(render);
   window.addEventListener("focus", readInfo);
+  document.addEventListener("tfl:ready", () => ((ready = true), wanted && go()));
   reload = load;
 }
 

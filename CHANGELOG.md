@@ -4,6 +4,10 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+### Fixed
+
+- Updates: the tray entry "Check for updates" opens the settings at Engine, Updates and runs the check there. The status line keeps the result ("Checked 11:52 · all current", "2 updates available" or "Check failed: reason"), and "Checking…" stays for at least 400 ms instead of flashing.
+
 ## 0.5.1 (2026-11-24)
 
 ### Fixed

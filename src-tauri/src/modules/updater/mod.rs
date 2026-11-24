@@ -70,6 +70,8 @@ struct Runtime {
     busy: AtomicBool,
     cancel: AtomicBool,
     last_check_ms: AtomicU64,
+    /// When the tray asked to see a check (ms); the settings window opens the fold for a fresh one.
+    shown_ms: AtomicU64,
     has_pending: AtomicBool,
     live: Mutex<Live>,
     manifest: Mutex<Option<(Manifest, Source)>>,
@@ -721,6 +723,7 @@ fn status(ctx: &ModuleContext) -> Value {
         "versions": versions(&m, &st, &l, &s, &|k| ctx.resolve_path(k)),
         "components": items,
         "upstream": rt().upstream.locked().clone(),
+        "show": rt().shown_ms.load(Ordering::Relaxed),
     })
 }
 
@@ -1190,6 +1193,14 @@ impl Module for Updater {
         match method {
             "status" => {}
             "check" => spawn(ctx, Job::CheckNow),
+            // The tray: open the settings at Updates, then check there.
+            "show" => {
+                rt().shown_ms.store(now_ms(), Ordering::Relaxed);
+                if let Some(app) = &ctx.app {
+                    crate::app::open_settings_window(app);
+                }
+                spawn(ctx, Job::CheckNow)
+            }
             "setup" => spawn(ctx, Job::Setup),
             "install" => spawn(ctx, Job::Install),
             "cancel" => rt().cancel.store(true, Ordering::Relaxed),
@@ -1302,7 +1313,7 @@ impl Module for Updater {
         vec![super::TrayItem {
             label: "Check for updates".into(),
             checked: None,
-            method: "check".into(),
+            method: "show".into(),
             args: Value::Null,
         }]
     }
