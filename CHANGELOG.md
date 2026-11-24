@@ -4,6 +4,8 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.5.3 (2026-11-24)
+
 ### Changed
 
 - Updates: the speech model and refinement model tables (Download, Use, Delete, Open folder) sit inside their expanders; the separate model list at the top of Engine is gone.
