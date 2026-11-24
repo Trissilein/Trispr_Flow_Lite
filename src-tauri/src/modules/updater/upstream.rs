@@ -1,8 +1,8 @@
-//! "Check now" against the real upstream sources, for information only: the recent releases of whisper.cpp and
-//! llama.cpp (GitHub releases API), with the Windows Vulkan zip of each (URL, size, the sha256 GitHub reports),
-//! compared with what runs here. Nothing is downloaded or installed from this. One request per source, only on
-//! the click, HTTPS only, short timeouts, a size cap, no token and nothing about the user. `Release` is what
-//! a later install and switch of versions builds on.
+//! "Check now" against the real upstream sources: the recent releases of whisper.cpp and llama.cpp (GitHub
+//! releases API), with the Windows Vulkan zip of each (URL, size, the sha256 GitHub reports), compared with what
+//! runs here. One request per source, only on the click, HTTPS only, short timeouts, a size cap, no token and
+//! nothing about the user. The list stays in memory; "Install" in a version list downloads a zip named here,
+//! pinned by its size and digest, and only after a click (`mod.rs`, `version_component`).
 
 use super::fetch;
 use super::manifest::{compare_versions, is_sha256};
@@ -47,6 +47,17 @@ pub struct Upstream {
     pub runtime: Verdict,
 }
 
+impl Upstream {
+    /// The verdict of the runtime source (llama.cpp) or the engine source (whisper.cpp).
+    pub fn of(&self, runtime: bool) -> &Verdict {
+        if runtime {
+            &self.runtime
+        } else {
+            &self.engine
+        }
+    }
+}
+
 fn windows_vulkan(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     n.contains("win") && n.contains("vulkan") && n.ends_with("x64.zip") && !n.starts_with("cudart")
@@ -88,7 +99,7 @@ fn release(r: &Value) -> Option<Release> {
 }
 
 /// The releases of one answer, drafts left out.
-fn parse_releases(body: &str) -> Result<Vec<Release>, String> {
+pub fn parse_releases(body: &str) -> Result<Vec<Release>, String> {
     let list: Vec<Value> = serde_json::from_str(body).map_err(|_| "unexpected answer")?;
     let out: Vec<Release> = list
         .iter()
@@ -105,7 +116,7 @@ fn parse_releases(body: &str) -> Result<Vec<Release>, String> {
 /// The number of a tag or an installed version: `v1.9.6` and `1.9.5 (tested build)` give the dotted number, `b12670`
 /// and `build 12569` the build. `build`: only a `b<digits>` tag counts, otherwise only a dotted version, so
 /// whisper.cpp's `b5907` binaries and llama.cpp's `v1.0.0` are never compared with the other scheme.
-fn number(s: &str, build: bool) -> Option<&str> {
+pub fn number(s: &str, build: bool) -> Option<&str> {
     let s = s.trim();
     let rest = match build {
         true => s.strip_prefix("build ").or_else(|| s.strip_prefix('b'))?,

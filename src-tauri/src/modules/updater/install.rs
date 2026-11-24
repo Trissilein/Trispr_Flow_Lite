@@ -14,7 +14,8 @@
 //! becomes active only after its self-test passed: activation writes the
 //! settings it provides, then `state.json` (tmp + rename) as the commit; until
 //! then it stays pending. A failed self-test deletes the new folder and leaves
-//! the active one. Only the active version is kept.
+//! the active one. Models keep only the active version; the engine and the
+//! runtime keep every tested version until the user deletes it.
 
 use super::fetch;
 use super::manifest::{Component, SelfTest};
@@ -55,6 +56,7 @@ pub struct State {
     /// automatically, only when the user asks or the manifest moves on.
     pub failed: BTreeMap<String, String>,
     /// The model the user picked per setting (setting -> id); none: the default.
+    /// And the version picked by hand per component (id -> version): no automatic update replaces it.
     pub chosen: BTreeMap<String, String>,
 }
 
@@ -208,6 +210,16 @@ impl Layout {
         let root = self.root.canonicalize().ok()?;
         (real.starts_with(&root) && real.join(TESTED).is_file()).then_some(dir)
     }
+    /// The tested versions of `id` on this PC (`checked_dir`).
+    pub fn versions(&self, id: &str) -> Vec<String> {
+        std::fs::read_dir(self.root.join(id))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|v| self.checked_dir(id, v).is_some())
+            .collect()
+    }
     pub fn owns(&self, p: &Path) -> bool {
         p.starts_with(&self.root)
     }
@@ -344,7 +356,7 @@ pub fn test(
             log::warn!("updater: {} {} self-test failed: {e}", c.id, c.version);
             let _ = std::fs::remove_dir_all(dir);
             Err(format!(
-                "{} {} failed its self-test, the previous version stays: {e}",
+                "{} {} failed its self-test, the version in use stays: {e}",
                 c.title, c.version
             ))
         }
@@ -486,7 +498,7 @@ pub fn activate(
         .map_err(|e| format!("cannot record {} {} as active: {e}", c.id, c.version))?;
     mark_active(l, &c.id, &c.version);
     if !rebuilt {
-        cleanup(l, &c.id, &st);
+        cleanup(l, &c.id, &st, c.choice.is_none());
     }
     log::info!("updater: {} {} active", c.id, c.version);
     Ok(kept)
@@ -547,9 +559,10 @@ fn inside(root: &Path, p: &Path) -> bool {
     matches!((p.canonicalize(), root.canonicalize()), (Ok(p), Ok(r)) if p.starts_with(&r))
 }
 
-/// Delete versions other than the active one and leftovers of interrupted runs. A folder in use stays until next time.
-/// A link (junction) that leads out of the components folder is left alone.
-pub fn cleanup(l: &Layout, id: &str, st: &State) {
+/// Delete versions other than the active one (`keep_tested`: other tested versions stay too) and leftovers of
+/// interrupted runs. A folder in use stays until next time. A link (junction) that leads out of the components
+/// folder is left alone.
+pub fn cleanup(l: &Layout, id: &str, st: &State, keep_tested: bool) {
     if !inside(&l.root, &l.root.join(id)) {
         return;
     }
@@ -566,10 +579,46 @@ pub fn cleanup(l: &Layout, id: &str, st: &State) {
     .collect();
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
-        if !keep.contains(&name.as_str()) && inside(&l.root, &e.path()) {
+        let tested = keep_tested && l.checked_dir(id, &name).is_some();
+        if !keep.contains(&name.as_str()) && !tested && inside(&l.root, &e.path()) {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
+}
+
+/// Size of a folder with everything in it.
+pub fn size_of(dir: &Path) -> u64 {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => size_of(&e.path()),
+            _ => e.metadata().map(|m| m.len()).unwrap_or(0),
+        })
+        .sum()
+}
+
+/// Delete one tested version of `id`, never the active one. The folder is renamed first: a program that runs from
+/// it or a file open in it makes the rename fail, so nothing is half deleted. Only inside the components folder.
+pub fn remove_version(l: &Layout, id: &str, version: &str) -> Result<(), String> {
+    let _g = l.guard();
+    if l.load()
+        .active
+        .get(id)
+        .is_some_and(|a| a.version == version)
+    {
+        return Err("The version in use cannot be deleted.".into());
+    }
+    let dir = l
+        .checked_dir(id, version)
+        .ok_or_else(|| format!("{version} is not installed."))?;
+    let gone = l.root.join(id).join(format!("{version}.deleting"));
+    std::fs::rename(&dir, &gone)
+        .map_err(|_| format!("{version} is in use by a running program; try again in a moment."))?;
+    // Without its marker a leftover is never listed and the next cleanup takes it.
+    let _ = std::fs::remove_file(gone.join(TESTED));
+    std::fs::remove_dir_all(&gone).map_err(|e| e.to_string())
 }
 
 /// Download parts that no component waits for: a cancelled download of
@@ -619,7 +668,7 @@ pub fn remove(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::settings::Settings;
     use crate::modules::updater::fetch::tests::{serve, sha, tmp};
@@ -642,7 +691,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(logs);
     }
 
-    fn zip_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
+    pub fn zip_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
             let mut w = zip::ZipWriter::new(&mut buf);
@@ -694,7 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn install_activate_update_and_keep_only_the_active_one() {
+    fn install_activate_update_and_keep_the_tested_versions() {
         let data = tmp("flow");
         let l = Layout::new(&data);
         let s = store();
@@ -734,9 +783,20 @@ mod tests {
                 version: "1.2".into()
             }
         );
-        assert!(
-            !l.version_dir("eng", "1.0").exists() && !l.version_dir("eng", "1.1").exists(),
-            "only the active version is kept"
+        assert_eq!(
+            l.versions("eng").len(),
+            3,
+            "an engine keeps its tested versions"
+        );
+        std::fs::create_dir_all(l.root.join("eng/0.9.staging")).unwrap();
+        cleanup(&l, "eng", &st, true);
+        assert_eq!(l.versions("eng").len(), 3);
+        assert!(!l.root.join("eng/0.9.staging").exists(), "leftovers go");
+        cleanup(&l, "eng", &st, false);
+        assert_eq!(
+            l.versions("eng"),
+            ["1.2"],
+            "a model keeps only the active one"
         );
         assert!(
             !l.root.join("downloads").read_dir().unwrap().any(|_| true),
@@ -744,27 +804,47 @@ mod tests {
         );
     }
 
-    /// A state.json of an older version (`previous`, `last_sequence`, an
-    /// opt-in) loads as it is, and what it names stays active.
+    /// One version goes, never the active one, never half: a file open in it keeps it whole.
     #[test]
-    fn an_old_state_file_still_loads() {
-        let data = tmp("oldstate");
+    fn a_version_is_deleted_whole_or_not_at_all() {
+        let data = tmp("delversion");
         let l = Layout::new(&data);
-        let dir = l.version_dir("eng", "1.2");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(TESTED), b"ok").unwrap();
-        let old = r#"{"active": {"eng": {"version": "1.2", "previous": "1.1"}},
-            "pending": {}, "opt_in": ["old-component"], "last_check_ms": 7,
-            "last_sequence": 3, "failed": {}, "chosen": {"model_path": "m"}}"#;
-        std::fs::write(l.root.join("state.json"), old).unwrap();
-        let (st, rebuilt) = l.load_checked();
-        assert!(!rebuilt, "not treated as broken");
-        assert_eq!(st.active["eng"].version, "1.2");
-        assert_eq!(
-            (st.last_check_ms, st.chosen["model_path"].as_str()),
-            (7, "m")
+        for v in ["b1", "b2"] {
+            let dir = l.version_dir("llama", v);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(TESTED), b"ok").unwrap();
+            std::fs::write(dir.join("llama-server.exe"), b"x").unwrap();
+            std::fs::write(dir.join("ggml.dll"), b"x").unwrap();
+        }
+        let active = |v: &str| State {
+            active: [("llama".to_string(), Active { version: v.into() })].into(),
+            ..State::default()
+        };
+        l.save(&active("b2")).unwrap();
+        assert!(remove_version(&l, "llama", "b2")
+            .unwrap_err()
+            .contains("in use"));
+        assert!(
+            remove_version(&l, "llama", "b9").is_err()
+                && remove_version(&l, "llama", "..").is_err()
         );
-        assert!(!l.root.join("state.json.bad").exists());
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(l.version_dir("llama", "b1").join("llama-server.exe"))
+            .unwrap();
+        assert!(remove_version(&l, "llama", "b1")
+            .unwrap_err()
+            .contains("running program"));
+        assert!(
+            l.version_dir("llama", "b1").join("ggml.dll").is_file(),
+            "nothing half deleted"
+        );
+        drop(held);
+        remove_version(&l, "llama", "b1").unwrap();
+        assert_eq!(l.versions("llama"), ["b2"]);
+        assert!(!l.root.join("llama/b1.deleting").exists());
     }
 
     #[test]
@@ -839,7 +919,7 @@ mod tests {
         // Point the test at a model that exists, so the start itself fails.
         let model = data.join("components/state.json");
         let e = test(&bad, &d2, &|_| Some(model.clone()), &data).unwrap_err();
-        assert!(e.contains("previous version stays"), "{e}");
+        assert!(e.contains("version in use stays"), "{e}");
         assert!(!d2.exists(), "failed version deleted");
         assert_eq!(l.load().active["eng"].version, "1.0");
         assert!(provided(&[&good], &l.load(), &l, "engine_dir")

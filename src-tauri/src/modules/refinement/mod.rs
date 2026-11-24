@@ -275,7 +275,9 @@ impl Module for Refinement {
                 }
             }
             Event::SettingsChanged => {
-                refresh_deadline(&config(ctx));
+                let cfg = config(ctx);
+                refresh_deadline(&cfg);
+                server().stop_if_moved(&paths(ctx, &cfg));
                 // A running runtime follows a changed idle time at once.
                 server().set_idle_timeout(ctx.settings.get().engine_idle_timeout_s);
             }

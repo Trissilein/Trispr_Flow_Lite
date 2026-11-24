@@ -1,12 +1,14 @@
 // Updates, a closed fold in the Engine section: one status line with "Check now" (Checking..., then the time of
 // the check), four rows of what runs (speech model, speech engine, refinement model, refinement runtime: muted
-// label, monospace value, the result of the last check; a file of your own: a small "Open folder") and progress. `mountSetupCard` is the first-run card ("setup needed" ->
+// label, monospace value, the result of the last check; a file of your own: a small "Open folder"), progress and a
+// version list per engine and runtime (what is here, the tested build, what the last check found: Install, Use,
+// Delete with a second click; the UI sends id and version only). `mountSetupCard` is the first-run card ("setup needed" ->
 // Download -> progress -> ready) for the top of the settings window. No timer: the section listens to
 // `tfl:updater`, which the module sends on every change and at most four times a second while downloading.
 import { listen } from "@tauri-apps/api/event";
 import { engineInfo, moduleCall, openPath } from "../../core/ipc";
 import type { EngineReport } from "../../core/types";
-import { button, h } from "../../ui/dom";
+import { button, errText, h } from "../../ui/dom";
 import type { FrontendModule } from "../index";
 import { mountModels, type Model } from "./models";
 import "./updater.css";
@@ -40,7 +42,21 @@ export interface UpdaterStatus {
   models: Model[];
   /** What the last "Check now" found at the upstream sources (memory only); null before the first. */
   upstream: { at: number; engine: Verdict; runtime: Verdict } | null;
+  /** Speech engine and refinement runtime: every version known here, newest first. */
+  versions: { id: string; title: string; note: string | null; rows: Version[] }[];
 }
+
+interface Version {
+  version: string;
+  date: string;
+  size: number;
+  state: "used" | "installed" | "available" | "listed";
+  latest: boolean;
+  /** The build of the built-in manifest. */
+  tested: boolean;
+}
+
+const VERSION_TEXT: Record<Version["state"], [string, string?]> = { used: ["In use", "ok"], installed: ["Installed"], available: ["Available"], listed: ["No Windows build"] };
 
 interface Verdict {
   state: "ok" | "newer" | "unknown" | "error";
@@ -134,11 +150,31 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   let done: (() => void) | undefined;
   let wasBusy = false;
   const readInfo = (): void => void engineInfo().then((i) => ((info = i), last && render(last)), () => undefined);
+  const vers = h("div", { class: "up" });
+  // The version whose Delete waits for a second click.
+  let ask = "";
+  const act = (method: string, id: string, version: string): Promise<void> =>
+    call(method, { id, version }).then(
+      (s) => ((ask = ""), render(s)),
+      (e) => ((ask = ""), last && render(last), line.classList.add("bad"), void (line.textContent = errText(e))),
+    );
+  const head = (): HTMLElement => h("li", { class: "md-item md-head", "aria-hidden": "true" }, ...["Version", "Size", "State", "", ""].map((t) => h("span", {}, t)));
+  function versionRow(id: string, v: Version, busy: boolean): HTMLElement {
+    const key = `${id} ${v.version}`;
+    const [text, tone] = v.state === "listed" && v.tested ? ["Not published"] : VERSION_TEXT[v.state];
+    const main = v.state === "installed" ? button("Use", () => act("use", id, v.version), "btn sm") : v.state === "available" ? button("Install", () => act("download", id, v.version), "btn sub sm") : null;
+    if (main?.textContent === "Install") main.title = `Downloads ${gb(v.size)}, checks it and runs its self-test. Use switches to it.`;
+    const del = v.state !== "installed" ? null : ask === key ? button("Confirm", () => act("delete", id, v.version), "btn danger sm") : button("Delete", () => ((ask = key), last && render(last)), "link md-del");
+    for (const b of [main, del]) if (b) b.disabled = busy;
+    const tags = [v.date, v.latest && "latest", v.tested && "tested build"].filter(Boolean).join(" · ");
+    return h("li", { class: "md-item" }, h("div", {}, h("span", { class: "label" }, v.version), h("p", { class: "hint" }, tags)), h("span", { class: "md-size" }, v.size ? gb(v.size) : ""), h("span", { class: "tag", "data-tone": tone }, text), h("span", { class: "md-act" }, main), h("span", { class: "md-more" }, del));
+  }
 
   /** Switched off: the options stay, disabled (fold rule); nothing to list. */
   const off = (): void => {
     line.textContent = "Updates are off.";
     list.replaceChildren();
+    vers.replaceChildren();
   };
   function render(s: UpdaterStatus): void {
     if (wasBusy && !s.busy) readInfo(); // a download or switch-in may have changed what runs
@@ -155,9 +191,10 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     fetchBig.hidden = !(s.consent_size > 0) || s.busy;
     fetchBig.textContent = `Download (${gb(s.consent_size)})`;
     list.replaceChildren(...rows(s, info, checking));
+    vers.replaceChildren(...s.versions.map((c) => h("div", {}, h("p", { class: "label" }, `${c.title}: versions`), h("ul", { class: "up-vl" }, head(), ...c.rows.map((v) => versionRow(c.id, v, s.busy))), c.note && h("p", { class: "hint" }, c.note))));
   }
 
-  host.append(h("div", { class: "pad up" }, h("div", { class: "up-head" }, line, check, fetchBig), bar.node, list, note));
+  host.append(h("div", { class: "pad up" }, h("div", { class: "up-head" }, line, check, fetchBig), bar.node, list, note, vers));
   const load = (): Promise<void> => (readInfo(), call("status").then(render, off));
   await load();
   onStatus(render);
@@ -210,7 +247,7 @@ export const updater: FrontendModule = {
   order: 900,
   section: "engine",
   title: "Updates",
-  description: "Installs the speech engine and models at tested versions.",
+  description: "Installs the speech engine, models and refinement runtime, and keeps runtime versions to go back to.",
   mountSettings,
   onEnabledChange: (on) => on && void reload?.(),
   mountSetup: mountSetupCard,

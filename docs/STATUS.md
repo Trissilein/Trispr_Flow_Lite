@@ -28,7 +28,8 @@ What is NOT proven:
 
 - Everything by hand in the real window: every step of [TEST-0.4.0.md](TEST-0.4.0.md) is still "manual only".
 - A real mouse drag of the overlay (snap, grid, monitor change) with "show window contents while dragging" off.
-- Refinement paths that the updater answers in an installer build (no `dev-paths`): installed runtime and model found, setup card, downloads. The engine pack is not published (`whisper-vulkan` in `components/manifest.json` is `available: false`), so no real component download ever ran.
+- Refinement paths that the updater answers in an installer build (no `dev-paths`): the installed runtime is found (2026-11-24, R7-VERSIONS: a debug exe without `dev-paths` ran its self-test with llama.cpp b12671 from `components\llama-server-vulkan\b12671`), the installed model, the setup card and the manifest downloads are not. One real component download ran (llama.cpp b12671, 39 MB, through "Install"); the engine pack is not published (`whisper-vulkan` in `components/manifest.json` is `available: false`).
+- Found 2026-11-24 (R7-VERSIONS), not fixed: refinement's `init` checks its paths before the updater module is on (`modules::all()` order, `Registry::sync`), so in a build without `dev-paths` a runtime that only the updater provides is not seen at start: `TFL_REFINE_WAIT` does not preload and the start publishes "Refinement runtime not found" although the runtime is installed. The first take finds it (warm-up at `Recording`). Fix belongs in the registry (start the updater first, or check after all modules are on).
 - A real paste with the new clipboard formats (Win+V must show no dictation) and hotkeys, paste, microphone and hands-free in real applications.
 - The installer: `npm run bundle` output was never run; install and uninstall in both modes, autostart removal.
 
@@ -92,7 +93,7 @@ Accepted risks, to say in the release notes (wording as the review proposed it):
 - Hands-free types whatever it hears, including loudspeakers, videos and calls, into the window that has the focus.
 - The text goes to the window that has the focus when it is ready, which can be a few seconds after the key release when refinement runs.
 - Vocabulary learning, when switched on, reads the text field you pasted into for up to two minutes after each dictation to spot your corrections. Password fields are never read. Only accepted word pairs are written anywhere.
-- Components (speech engine, models, refinement runtime) are checked against checksums inside the app; newer components or security fixes need a newer app version (no self-update yet).
+- The speech engine and the models are checked against checksums inside the app; newer ones need a newer app version (no self-update yet). The refinement runtime may also come straight from the llama.cpp project: "Install" on a release from "Check now" downloads its Windows Vulkan zip over HTTPS, accepts it only with the size and sha256 that GitHub's release page reports for it, and uses it only after our self-test passed and you clicked "Use". That trusts the ggml-org/llama.cpp project and its GitHub releases; a release is not reviewed by us, and our self-test shows that it starts and answers, not what else it does. The tested build that came with the app stays installable to go back to.
 - If a window crashes, WebView2 may keep a crash report that contains the text the window showed.
 - Install for all users only into Program Files; another folder may be writable by other users, who could replace the program.
 - `npm run app` builds (`dev-paths`, developer variables) are for development and must never be given to others.
@@ -101,6 +102,7 @@ Still open, owner decisions or installer phase: the uninstaller leaves `%LOCALAP
 
 ## Done
 
+- 2026-11-24: R7-VERSIONS (0.5.0 development, owner's decision of the day): version lists for the refinement runtime and the speech engine in Updates; "Install" of a llama.cpp release from "Check now" (HTTPS, GitHub's size and sha256, own folder, self-test, no switch), "Use" (picked versions are not replaced by automatic updates), "Delete" (never the one in use, rename first so nothing is half deleted); several runtime versions side by side; old `state.json` files load (fixtures). Real run: install of b12671 with self-test 4.4 s, use, self-test of the app with refinement on that runtime, back to b12569, delete. Rust +310 (15,829 to 16,139 of 16,200), TypeScript +37, CSS +3.
 - 2026-11-24: Closed 0.4.0: final headless self-test of the shipped exe (reference sentence, refinement, `--free`, `--live`, `--kill-engine`, guard on the real model with clean and grammar presets), changelog merged into one 0.4.0 section, handover, acceptance checklist updated.
 - 2026-11-23: Security review and fixes, review fixes, reduction pass (waves 1 and 2), removals (CUDA, remote manifest, imports): see the handover at the top and `CHANGELOG.md` 0.4.0.
 - 2026-11-23: Built version 0.4.0 (R5 and R6, feature freeze): fold rule, model picker table with Delete and "On this PC", footer strip and "Free memory", flow label "Unchanged", look-alike guard, overlay move mode (grid, frame, toolbar, snap, own drag with content, click on grid ends it), opacity preview, topmost and Alt+Tab fixes, 250 ms cursor look. `npm run check` passes; no real-window use by the agents.
@@ -192,7 +194,7 @@ R4b model picker (2026-11-23): Rust +185 (updater +166, core +19 for `open_url`)
 ## Decisions
 
 - Vocabulary is personal and local. No sync.
-- The app installs only component versions that were merged into the manifest, never upstream "latest" directly.
+- Component versions (owner, 2026-11-24; replaces "the app installs only component versions that were merged into the manifest" and the removal of rollback on 2026-11-23): when the upstream source has a newer version with a usable build, the app offers to install it directly (on a click, digest and self-test, no switch by itself); several versions stay side by side, the list shows every version available, which is the latest and which is in use, and the user can go back to an older one. Today this is the llama.cpp runtime only: whisper.cpp publishes no Windows Vulkan build, and models stay pinned.
 - The installer assumes a bare system.
 - The old repository stays untouched as a reference.
 - Vulkan is the standard engine. A GPU is required. There is no CUDA pack (removed 2026-11-23).

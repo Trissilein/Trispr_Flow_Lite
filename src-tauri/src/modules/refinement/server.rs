@@ -338,6 +338,14 @@ impl Server {
         Self::kill(&mut self.lock());
         self.wake.notify_all();
     }
+
+    /// Runtime or model changed (the updater switched a version): the running server goes now, not at its next
+    /// use, so its old folder is free.
+    pub fn stop_if_moved(&self, paths: &Paths) {
+        if self.lock().key.as_ref().is_some_and(|k| k != paths) {
+            self.stop();
+        }
+    }
 }
 
 /// Per-start key: other programs on this PC cannot use our model server.
@@ -765,5 +773,28 @@ pub mod tests {
         .unwrap_err();
         assert_eq!(e, "refinement HTTP 500");
         assert!(!e.contains("Produktionsdatenbank"));
+    }
+
+    /// A version switch (other runtime folder) stops the running server at once; the same paths keep it.
+    #[test]
+    fn a_switched_runtime_stops_the_server() {
+        let server = Server::default();
+        let at = |d: &str| Paths {
+            exe: Path::new(d).join("llama-server.exe"),
+            model: "m.gguf".into(),
+        };
+        let mut cmd = Command::new("ping");
+        cmd.args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null());
+        platform::hide_console(&mut cmd);
+        {
+            let mut g = server.lock();
+            g.child = Some(cmd.spawn().unwrap());
+            g.key = Some(at("b1"));
+        }
+        server.stop_if_moved(&at("b1"));
+        assert!(server.lock().child.is_some(), "same paths: kept");
+        server.stop_if_moved(&at("b2"));
+        assert_eq!(server.state(), RunState::Stopped);
     }
 }

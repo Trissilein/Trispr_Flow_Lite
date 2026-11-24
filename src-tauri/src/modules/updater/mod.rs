@@ -15,7 +15,8 @@
 //! `module_call` methods: `status`, `check`, `setup` (the setup card's
 //! Download: the missing speech engine and model), `install` (the Updates
 //! Download: what is over 200 MB and not setup), `cancel`; the model picker (docs/ARCHITECTURE.md):
-//! `download {id}`, `use {id}`, `reveal {id}`, `source {id}`.
+//! `download {id}`, `use {id}`, `reveal {id}`, `source {id}`; the version lists of the engine and the
+//! runtime: `download`, `use`, `delete` with `{id, version}` (install and self-test, switch, delete one version).
 //!
 //! Developer hooks (only with the `dev-paths` feature, never in the installer
 //! build): `TFL_MANIFEST` (path or URL of a dev manifest, may use `file://` and
@@ -34,7 +35,7 @@ use crate::core::paths::normalize;
 use crate::core::pipeline::PipelineState;
 use crate::core::Lock;
 use install::{Layout, State};
-use manifest::{Component, Manifest, Source};
+use manifest::{compare_versions, Component, Manifest, SelfTest, Source};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -294,9 +295,9 @@ fn plan(
             } else {
                 match &installed {
                     Some(v) if *v == c.version => "current",
-                    Some(v) if manifest::compare_versions(v, &c.min_safe_version).is_lt() => {
-                        "unsafe"
-                    }
+                    Some(v) if compare_versions(v, &c.min_safe_version).is_lt() => "unsafe",
+                    // Picked by hand in the version list: no automatic update replaces it.
+                    Some(v) if st.chosen.get(&c.id) == Some(v) => "current",
                     Some(_) if c.available => "update",
                     Some(_) => "current",
                     None => match external_path(c, l, s, ask) {
@@ -424,6 +425,8 @@ enum Job {
     Install,
     /// Only switch in what is pending.
     Activate,
+    /// "Install" in a version list: that version, downloaded and tested, not switched in.
+    Version(Box<Component>),
 }
 
 fn spawn(ctx: &ModuleContext, job: Job) {
@@ -445,6 +448,18 @@ fn spawn(ctx: &ModuleContext, job: Job) {
 }
 
 fn run(ctx: &ModuleContext, job: Job) {
+    if let Job::Version(c) = &job {
+        let title = format!("{} {}", c.title, c.version);
+        let fresh = Live {
+            phase: "downloading",
+            title: title.clone(),
+            ..Live::default()
+        };
+        set_live(ctx, |x| *x = fresh, true);
+        let r = install_version(ctx, c)
+            .map(|()| format!("{title} passed its self-test. Use switches to it."));
+        return set_live(ctx, |x| (x.note, x.error) = (r.clone().ok(), r.err()), true);
+    }
     let l = Layout::new(&ctx.data_dir);
     let mut st = l.load();
     if job != Job::Activate {
@@ -641,7 +656,7 @@ fn reconcile(ctx: &ModuleContext) {
         }
     }
     for c in m.components.iter().filter(|_| !rebuilt) {
-        install::cleanup(&l, &c.id, &st);
+        install::cleanup(&l, &c.id, &st, c.choice.is_none());
     }
     // Parts of cancelled downloads that nothing wants any more. Not while a
     // run downloads (its part belongs to what it fetches).
@@ -703,6 +718,7 @@ fn status(ctx: &ModuleContext) -> Value {
         "setup_size": setup_size,
         "consent_size": consent_size,
         "models": models(&m, &st, &l, &s, &|k| ctx.resolve_path(k)),
+        "versions": versions(&m, &st, &l, &s, &|k| ctx.resolve_path(k)),
         "components": items,
         "upstream": rt().upstream.locked().clone(),
     })
@@ -780,17 +796,7 @@ fn pick_model(ctx: &ModuleContext, id: &str) -> Result<(), String> {
     if dir.is_none() && first != Some(true) {
         return Err(format!("{} is not downloaded yet.", c.title));
     }
-    // The speech engine is stopped for a new speech model; a refinement model
-    // needs no engine stop (its server follows the path), only no dictation.
-    let ok = if key == "model_path" {
-        swap_allowed(ctx, true)
-    } else {
-        ctx.pipeline()
-            .is_none_or(|p| p.state() == PipelineState::Idle)
-    };
-    if !ok {
-        return Err("Dictation is running; try again when it is done.".into());
-    }
+    may_swap(ctx, key)?;
     st.chosen.insert(key.to_string(), id.to_string());
     l.save(&st)?;
     match dir {
@@ -808,6 +814,210 @@ fn pick_model(ctx: &ModuleContext, id: &str) -> Result<(), String> {
     // Windows that show the model in use (Engine facts) read it again.
     ctx.bus.publish(Event::SettingsChanged);
     Ok(())
+}
+
+/// A swap of what fills `key` may happen now: the speech engine is stopped for its own files (an idle one at
+/// once); refinement needs no engine stop (its server follows the path), only no dictation.
+fn may_swap(ctx: &ModuleContext, key: &str) -> Result<(), String> {
+    let ok = if matches!(key, "model_path" | "engine_dir") {
+        swap_allowed(ctx, true)
+    } else {
+        ctx.pipeline()
+            .is_none_or(|p| p.state() == PipelineState::Idle)
+    };
+    ok.then_some(())
+        .ok_or_else(|| "Dictation is running; try again when it is done.".into())
+}
+
+/// The release list of the last "Check now" for the source of `c` (runtime or engine); empty before it.
+fn releases(c: &Component) -> Vec<upstream::Release> {
+    let up = rt().upstream.locked();
+    match (up.as_ref(), runtime_kind(c)) {
+        (Some(u), Some(runtime)) => u.of(runtime).releases.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// `Some(true)` for the refinement runtime (llama.cpp), `Some(false)` for the speech engine (whisper.cpp).
+fn runtime_kind(c: &Component) -> Option<bool> {
+    match c.selftest {
+        SelfTest::LlamaServer { .. } => Some(true),
+        SelfTest::WhisperServer { .. } => Some(false),
+        SelfTest::File => None,
+    }
+}
+
+/// A component with a version list (no model choice): the engine or the runtime.
+fn versioned<'a>(m: &'a Manifest, id: &str) -> Result<&'a Component, String> {
+    let mut all = m.components.iter();
+    all.find(|c| c.id == id && c.choice.is_none())
+        .ok_or_else(|| "unknown component".into())
+}
+
+/// `id` at `version`: the manifest's own (tested) build, or a release of the last check with a Windows Vulkan zip
+/// and its digest. What the UI sends is only looked up here, never used as a path or URL.
+fn version_component(
+    m: &Manifest,
+    id: &str,
+    version: &str,
+    releases: &[upstream::Release],
+) -> Result<Component, String> {
+    let c = versioned(m, id)?;
+    if c.version == version && c.available {
+        return Ok(c.clone());
+    }
+    let a = releases
+        .iter()
+        .find(|r| r.tag == version && manifest::safe_name(&r.tag))
+        .and_then(|r| r.asset.as_ref())
+        .ok_or_else(|| format!("{version} is not in the list of the last check."))?;
+    let file = manifest::FileRef {
+        url: a.url.clone(),
+        size: a.size,
+        sha256: a.sha256.clone(),
+        unpack: "zip".into(),
+        name: None,
+    };
+    Ok(Component {
+        version: version.into(),
+        files: vec![file],
+        contents: Vec::new(),
+        ..c.clone()
+    })
+}
+
+/// Download (size cap and sha256 of the release), unpack into its own version folder and run the self-test. A
+/// failed test deletes the folder; the version in use stays. Nothing is switched.
+fn install_version(ctx: &ModuleContext, c: &Component) -> Result<(), String> {
+    let l = Layout::new(&ctx.data_dir);
+    let dir = install::prepare(c, &l, &rt().cancel, &mut |done, total| {
+        set_live(ctx, |x| (x.done, x.total) = (done, total), false)
+    })?;
+    set_live(ctx, |x| x.phase = "testing", true);
+    let (m, _) = current_manifest();
+    let model = |key: &str| model_for_test(ctx, &m, &l, key);
+    install::test(c, &dir, &model, &ctx.data_dir.join("logs"))
+}
+
+/// "Use" in a version list: a tested version on this PC becomes the one in use and stays picked. A running
+/// refinement server stops on the settings event (its paths changed); the speech engine is stopped first.
+fn use_version(ctx: &ModuleContext, id: &str, version: &str) -> Result<(), String> {
+    let l = Layout::new(&ctx.data_dir);
+    let (m, _) = current_manifest();
+    let c = versioned(&m, id)?;
+    l.checked_dir(id, version)
+        .ok_or_else(|| format!("{version} is not installed."))?;
+    may_swap(ctx, c.provides.first().map_or("", |p| p.setting.as_str()))?;
+    l.edit(|st| st.chosen.insert(id.into(), version.into()))?;
+    let at = Component {
+        version: version.into(),
+        ..c.clone()
+    };
+    install::activate(&at, &l, &ctx.settings, true)?;
+    ctx.bus.publish(Event::SettingsChanged);
+    Ok(())
+}
+
+/// One line of a version list.
+#[derive(Serialize)]
+struct Row {
+    version: String,
+    date: String,
+    size: u64,
+    /// `used`, `installed`, `available` (Install), `listed` (nothing to install).
+    state: &'static str,
+    latest: bool,
+    /// The build of the built-in manifest.
+    tested: bool,
+}
+
+/// What is known of `c`, newest first: the tested versions on this PC, the manifest's build and the releases of the
+/// last check (only the tag scheme of the source). `external`: an outside folder serves it, no version is in use.
+fn version_rows(
+    c: &Component,
+    st: &State,
+    l: &Layout,
+    releases: &[upstream::Release],
+    external: bool,
+) -> Vec<Row> {
+    let build = runtime_kind(c) == Some(true);
+    let key = |v: &str| upstream::number(v, build).unwrap_or(v).to_string();
+    let mut rows: Vec<Row> = Vec::new();
+    let mut add =
+        |version: &str, date: &str, size: u64, state: &'static str, tested: bool| match rows
+            .iter_mut()
+            .find(|r| key(&r.version) == key(version))
+        {
+            Some(r) => {
+                r.tested |= tested;
+                if r.date.is_empty() {
+                    r.date = date.into();
+                }
+            }
+            None => rows.push(Row {
+                version: version.into(),
+                date: date.into(),
+                size,
+                state,
+                latest: false,
+                tested,
+            }),
+        };
+    let active = st.active.get(&c.id).map(|a| a.version.as_str());
+    for v in l.versions(&c.id) {
+        let used = !external && active == Some(v.as_str());
+        let (size, state) = (
+            install::size_of(&l.version_dir(&c.id, &v)),
+            if used { "used" } else { "installed" },
+        );
+        add(&v, "", size, state, v == c.version);
+    }
+    let state = if c.available { "available" } else { "listed" };
+    add(
+        &c.version,
+        "",
+        c.files.iter().map(|f| f.size).sum(),
+        state,
+        true,
+    );
+    for r in releases
+        .iter()
+        .filter(|r| upstream::number(&r.tag, build).is_some())
+    {
+        let (size, state) = r
+            .asset
+            .as_ref()
+            .map_or((0, "listed"), |a| (a.size, "available"));
+        add(&r.tag, &r.date, size, state, false);
+    }
+    rows.sort_by(|a, b| compare_versions(&key(&b.version), &key(&a.version)));
+    if let Some(r) = rows.first_mut().filter(|_| !releases.is_empty()) {
+        r.latest = true;
+    }
+    rows
+}
+
+/// The version lists of the engine and the runtime for `status`.
+fn versions(
+    m: &Manifest,
+    st: &State,
+    l: &Layout,
+    s: &crate::core::settings::Settings,
+    ask: Ask,
+) -> Vec<Value> {
+    m.components
+        .iter()
+        .filter(|c| c.choice.is_none())
+        .map(|c| {
+            let rel = releases(c);
+            let project = if runtime_kind(c) == Some(true) { "llama.cpp" } else { "whisper.cpp" };
+            let note = (!rel.is_empty() && rel.iter().all(|r| r.asset.is_none())).then(|| {
+                format!("{project} publishes no Windows Vulkan build, so a newer version needs a new pack from us.")
+            });
+            let external = external_path(c, l, s, ask).is_some();
+            json!({ "id": c.id, "title": c.title, "note": note, "rows": version_rows(c, st, l, &rel, external) })
+        })
+        .collect()
 }
 
 fn status_line(live: &Live, setup_needed: bool, setup: &[&Item], items: &[Item]) -> String {
@@ -970,12 +1180,42 @@ impl Module for Updater {
                 .iter()
                 .find(|c| c.id == id && c.group().is_some())
         };
+        // A version list sends a version with the id; it is only looked up (`version_component`, `checked_dir`).
+        let version = args.get("version").and_then(Value::as_str);
         match method {
             "status" => {}
             "check" => spawn(ctx, Job::CheckNow),
             "setup" => spawn(ctx, Job::Setup),
             "install" => spawn(ctx, Job::Install),
             "cancel" => rt().cancel.store(true, Ordering::Relaxed),
+            "download" if version.is_some() => {
+                let id = id()?;
+                let list = versioned(&m, id).map(releases);
+                let c = version_component(
+                    &m,
+                    id,
+                    version.unwrap_or_default(),
+                    &list.unwrap_or_default(),
+                )?;
+                // A runtime without its model cannot be tested: say so before the download.
+                if let Some(key) = install::needs_model(&c) {
+                    if model_for_test(ctx, &m, &l, key).is_none() {
+                        return Err(format!(
+                            "{} needs its model for the self-test; install the model first.",
+                            c.title
+                        ));
+                    }
+                }
+                spawn(ctx, Job::Version(Box::new(c)));
+            }
+            "use" if version.is_some() => use_version(ctx, id()?, version.unwrap_or_default())?,
+            "delete" if version.is_some() => {
+                let id = id()?;
+                if rt().busy.load(Ordering::Relaxed) || versioned(&m, id).is_err() {
+                    return Err("This version cannot be deleted now.".into());
+                }
+                install::remove_version(&l, id, version.unwrap_or_default())?;
+            }
             // The model picker: only on a click, only a listed model that is not here yet.
             "download" => {
                 let id = id()?;
@@ -2040,7 +2280,7 @@ one"
         if !ok {
             return;
         }
-        install::cleanup(&l, "whisper-vulkan", &State::default());
+        install::cleanup(&l, "whisper-vulkan", &State::default(), true);
         assert!(outside.join("keep.txt").is_file(), "data is safe");
         assert!(link.exists(), "and so is the link itself");
         // The component folder itself a link out: nothing below it is cleaned.
@@ -2053,7 +2293,7 @@ one"
             .is_ok_and(|o| o.status.success());
         if ok {
             std::fs::create_dir_all(outside.join("stuff")).unwrap();
-            install::cleanup(&l, "other", &State::default());
+            install::cleanup(&l, "other", &State::default(), true);
             assert!(outside.join("stuff").is_dir());
         }
     }
@@ -2085,6 +2325,450 @@ one"
             .chosen
             .values()
             .any(|v| v == "refine-model-qwen3.5-2b"));
+    }
+
+    const LLAMA: &str = "llama-server-vulkan";
+
+    /// A tested runtime version on this PC.
+    fn fake_version(l: &Layout, v: &str) {
+        let dir = l.version_dir(LLAMA, v);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in [".tfl-tested", "llama-server.exe"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+    }
+
+    /// Refinement on, with a model file for the runtime's self-test.
+    fn runtime_ctx(d: &std::path::Path) -> ModuleContext {
+        let model = d.join("m.gguf");
+        std::fs::write(&model, b"gguf").unwrap();
+        let c = refine_ctx(d);
+        let set = json!({"modules": {"refinement": {"model_path": model}}});
+        c.settings.update(&set, |_| Ok(())).unwrap();
+        c
+    }
+
+    /// A release whose zip is served locally; `sha` is what the release claims.
+    fn served(tag: &str, zip: &[u8], sha: String) -> (upstream::Release, fetch::tests::Server) {
+        let srv = fetch::tests::serve(zip.to_vec(), None, true);
+        let asset = upstream::Asset {
+            name: format!("llama-{tag}-bin-win-vulkan-x64.zip"),
+            url: srv.url.clone(),
+            size: zip.len() as u64,
+            sha256: sha,
+        };
+        let r = upstream::Release {
+            tag: tag.into(),
+            date: "2026-11-24".into(),
+            asset: Some(asset),
+        };
+        (r, srv)
+    }
+
+    /// Only a tag of the stored list (with its zip and digest) or the manifest's build can be installed.
+    #[test]
+    fn a_tag_not_in_the_stored_list_is_refused() {
+        let m = embedded();
+        let list = upstream::parse_releases(include_str!("fixtures/llama-releases.json")).unwrap();
+        let c = version_component(&m, LLAMA, "b12671", &list).unwrap();
+        assert_eq!((c.version.as_str(), c.files[0].size), ("b12671", 39041005));
+        assert!(c.files[0]
+            .url
+            .starts_with("https://github.com/ggml-org/llama.cpp/"));
+        assert!(
+            c.contents.is_empty()
+                && c.provides
+                    == m.components
+                        .iter()
+                        .find(|c| c.id == LLAMA)
+                        .unwrap()
+                        .provides
+        );
+        let tested = version_component(&m, LLAMA, "b12569", &[]).unwrap();
+        assert!(
+            !tested.contents.is_empty(),
+            "the tested build keeps its pinned contents"
+        );
+        for (id, v) in [
+            (LLAMA, "b99999"),
+            (LLAMA, "../x"),
+            ("whisper-model-tiny", "1"),
+            ("nope", "b12671"),
+        ] {
+            assert!(version_component(&m, id, v, &list).is_err(), "{id} {v}");
+        }
+        let mut bad = list.clone();
+        bad[0].tag = "..".into();
+        assert!(
+            version_component(&m, LLAMA, "..", &bad).is_err(),
+            "unsafe tag"
+        );
+        bad[0].asset = None;
+        bad[0].tag = "b12671".into();
+        assert!(
+            version_component(&m, LLAMA, "b12671", &bad).is_err(),
+            "no zip"
+        );
+        // Through the command: nothing checked yet, so nothing to install.
+        let d = fetch::tests::tmp("tag-refused");
+        let e = Updater
+            .command(
+                &runtime_ctx(&d),
+                "download",
+                json!({"id": LLAMA, "version": "b12671"}),
+            )
+            .unwrap_err();
+        assert!(e.contains("not in the list"), "{e}");
+        assert!(!d.join("components").join(LLAMA).exists());
+    }
+
+    /// A zip whose sha256 is not the release's digest is deleted; nothing is left and the version in use stays.
+    #[test]
+    fn a_wrong_digest_is_refused_and_leaves_nothing() {
+        let d = fetch::tests::tmp("wrong-digest");
+        let l = Layout::new(&d);
+        let c = runtime_ctx(&d);
+        fake_version(&l, "b1");
+        l.edit(|st| {
+            st.active.insert(
+                LLAMA.into(),
+                install::Active {
+                    version: "b1".into(),
+                },
+            )
+        })
+        .unwrap();
+        let zip = install::tests::zip_bytes(&[("llama-server.exe", b"real")]);
+        let (r, _srv) = served("b2", &zip, fetch::tests::sha(b"something else"));
+        let comp = version_component(&embedded(), LLAMA, "b2", &[r]).unwrap();
+        let e = install_version(&c, &comp).unwrap_err();
+        assert!(e.contains("checksum mismatch"), "{e}");
+        assert_eq!(l.versions(LLAMA), ["b1"]);
+        let left: Vec<_> = std::fs::read_dir(l.root.join(LLAMA))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left, ["b1"], "no staging, no folder");
+        assert!(
+            !l.root.join("downloads").read_dir().unwrap().any(|_| true),
+            "no part"
+        );
+        assert_eq!(l.load().active[LLAMA].version, "b1");
+    }
+
+    /// A runtime that cannot start fails its self-test: its folder goes, the active version stays, nothing switches.
+    #[test]
+    fn a_failed_self_test_keeps_the_version_in_use() {
+        let d = fetch::tests::tmp("version-selftest");
+        let l = Layout::new(&d);
+        let c = runtime_ctx(&d);
+        fake_version(&l, "b1");
+        l.edit(|st| {
+            st.active.insert(
+                LLAMA.into(),
+                install::Active {
+                    version: "b1".into(),
+                },
+            )
+        })
+        .unwrap();
+        let zip = install::tests::zip_bytes(&[("llama-server.exe", b"not a program")]);
+        let (r, _srv) = served("b2", &zip, fetch::tests::sha(&zip));
+        let comp = version_component(&embedded(), LLAMA, "b2", &[r]).unwrap();
+        let e = install_version(&c, &comp).unwrap_err();
+        assert!(
+            e.contains("failed its self-test, the version in use stays"),
+            "{e}"
+        );
+        assert_eq!(l.versions(LLAMA), ["b1"]);
+        assert!(!l.version_dir(LLAMA, "b2").exists());
+        assert_eq!(
+            Updater.resolve_path(&c, "modules.refinement.server_dir"),
+            Some(l.version_dir(LLAMA, "b1"))
+        );
+        // Without a model nothing can be tested: refused before any download.
+        let bare = refine_ctx(&fetch::tests::tmp("version-nomodel"));
+        let e = Updater.command(&bare, "download", json!({"id": LLAMA, "version": "b12569"}));
+        assert!(e.unwrap_err().contains("needs its model"));
+    }
+
+    /// Use switches between tested versions and the pick holds against the manifest; Delete never takes the one in
+    /// use, nor anything that is not an installed version.
+    #[test]
+    fn switch_and_delete_rules() {
+        let d = fetch::tests::tmp("switch");
+        let l = Layout::new(&d);
+        let c = runtime_ctx(&d);
+        for v in ["b20000", "b20001"] {
+            fake_version(&l, v);
+        }
+        l.edit(|st| {
+            st.active.insert(
+                LLAMA.into(),
+                install::Active {
+                    version: "b20000".into(),
+                },
+            )
+        })
+        .unwrap();
+        let call =
+            |method: &str, v: &str| Updater.command(&c, method, json!({"id": LLAMA, "version": v}));
+        let key = "modules.refinement.server_dir";
+        let state = || {
+            let items = plan(&embedded(), &l.load(), &l, &c.settings.get(), true, &|_| {
+                None
+            });
+            items.iter().find(|i| i.id == LLAMA).unwrap().state
+        };
+        assert_eq!(state(), "update", "not picked: the manifest's build is due");
+        call("use", "b20001").unwrap();
+        assert_eq!(
+            Updater.resolve_path(&c, key),
+            Some(l.version_dir(LLAMA, "b20001"))
+        );
+        assert_eq!(state(), "current", "picked by hand: no automatic update");
+        assert!(call("delete", "b20001").unwrap_err().contains("in use"));
+        assert!(
+            call("use", "b9").is_err()
+                && call("use", "..").is_err()
+                && call("delete", "..").is_err()
+        );
+        let rows = &Updater.command(&c, "status", Value::Null).unwrap()["versions"];
+        let runtime = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == LLAMA)
+            .unwrap();
+        let states: Vec<String> = runtime["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| format!("{} {}", r["version"], r["state"]))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                r#""b20001" "used""#,
+                r#""b20000" "installed""#,
+                r#""b12569" "available""#
+            ]
+        );
+        call("use", "b20000").unwrap();
+        call("delete", "b20001").unwrap();
+        assert_eq!(l.versions(LLAMA), ["b20000"]);
+        assert_eq!(
+            Updater.resolve_path(&c, key),
+            Some(l.version_dir(LLAMA, "b20000"))
+        );
+        assert!(call("delete", "b20001").is_err(), "gone");
+        // A model has no version list: delete with a version is refused.
+        let e = Updater.command(
+            &c,
+            "delete",
+            json!({"id": "whisper-model-tiny", "version": "1"}),
+        );
+        assert!(e.is_err());
+    }
+
+    /// The list merges what is here, the manifest's build and the last check, newest first, one line per version.
+    #[test]
+    fn the_version_list_merges_and_marks_the_latest() {
+        let d = fetch::tests::tmp("rows");
+        let l = Layout::new(&d);
+        let m = embedded();
+        let c = m.components.iter().find(|c| c.id == LLAMA).unwrap();
+        fake_version(&l, "b12569");
+        fake_version(&l, "b12671");
+        let mut st = State::default();
+        st.active.insert(
+            LLAMA.into(),
+            install::Active {
+                version: "b12569".into(),
+            },
+        );
+        let list = upstream::parse_releases(include_str!("fixtures/llama-releases.json")).unwrap();
+        let rows = version_rows(c, &st, &l, &list, false);
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| (r.version.as_str(), r.state, r.latest, r.tested))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("b12671", "installed", true, false),
+                ("b12670", "available", false, false),
+                ("b12669", "available", false, false),
+                ("b12569", "used", false, true)
+            ]
+        );
+        assert_eq!(rows[0].date, "2026-11-24", "date from the release");
+        assert_eq!(rows[1].size, list[1].asset.as_ref().unwrap().size);
+        assert!(
+            !version_rows(c, &st, &l, &[], false)
+                .iter()
+                .any(|r| r.latest),
+            "no check, no latest"
+        );
+        assert!(
+            version_rows(c, &st, &l, &[], true)
+                .iter()
+                .all(|r| r.state != "used"),
+            "own folder serves"
+        );
+        // The engine: whisper.cpp's tags of the other scheme are left out, a release without a zip is only listed.
+        let e = m
+            .components
+            .iter()
+            .find(|c| c.id == "whisper-vulkan")
+            .unwrap();
+        let w = upstream::parse_releases(include_str!("fixtures/whisper-releases.json")).unwrap();
+        let rows = version_rows(e, &State::default(), &l, &w, false);
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| (r.version.as_str(), r.state, r.latest))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("v1.9.6", "listed", true),
+                ("1.9.5", "listed", false),
+                ("v1.9.4", "listed", false)
+            ]
+        );
+    }
+
+    /// state.json files of 0.4.0 (one version) and of 0.2.0 (`previous`, `opt_in`, `last_sequence`) load as they
+    /// are; a previous version still on disk shows up as installed.
+    #[test]
+    fn old_state_files_load() {
+        for (name, text) in [
+            ("state-0.4.0", include_str!("fixtures/state-0.4.0.json")),
+            (
+                "state-previous",
+                include_str!("fixtures/state-previous.json"),
+            ),
+        ] {
+            let d = fetch::tests::tmp(name);
+            let l = Layout::new(&d);
+            for v in ["b12569", "b12500"] {
+                fake_version(&l, v);
+            }
+            std::fs::write(l.root.join("state.json"), text).unwrap();
+            let (st, rebuilt) = l.load_checked();
+            assert!(
+                !rebuilt && !l.root.join("state.json.bad").exists(),
+                "{name}"
+            );
+            assert_eq!(st.active[LLAMA].version, "b12569", "{name}");
+            assert!(st.last_check_ms > 0, "{name}");
+            reconcile(&ctx(&d));
+            let m = embedded();
+            let c = m.components.iter().find(|c| c.id == LLAMA).unwrap();
+            let rows = version_rows(c, &l.load(), &l, &[], false);
+            let got: Vec<_> = rows.iter().map(|r| (r.version.as_str(), r.state)).collect();
+            assert_eq!(got, [("b12569", "used"), ("b12500", "installed")], "{name}");
+        }
+    }
+
+    /// The one real run (network, GPU, the refinement model): `TFL_E2E_DATA` (data folder with `settings.json`,
+    /// refinement on, and the tested build b12569 installed), `TFL_E2E_EXE` (an exe without `dev-paths`, so the
+    /// installed runtime is the one refinement starts), `TFL_E2E_WAV`. The list is the recorded check of 2026-11-24.
+    #[test]
+    #[ignore = "downloads llama.cpp b12671 (39 MB) and runs llama-server; run by hand"]
+    fn real_runtime_install_use_back_and_delete() {
+        let env = |k: &str| std::env::var(k).unwrap();
+        let d = std::path::PathBuf::from(env("TFL_E2E_DATA"));
+        let text = std::fs::read_to_string(d.join("settings.json")).unwrap();
+        let c = ModuleContext {
+            settings: Arc::new(SettingsStore::in_memory(
+                crate::core::settings::parse_tolerant(&text).unwrap(),
+            )),
+            ..ctx(&d)
+        };
+        let runtime = upstream::Verdict {
+            state: "newer",
+            text: String::new(),
+            releases: upstream::parse_releases(include_str!("fixtures/llama-releases.json"))
+                .unwrap(),
+        };
+        let engine = upstream::Verdict {
+            releases: Vec::new(),
+            ..runtime.clone()
+        };
+        *rt().upstream.locked() = Some(upstream::Upstream {
+            at: now_ms(),
+            engine,
+            runtime,
+        });
+        let call =
+            |method: &str, v: &str| Updater.command(&c, method, json!({"id": LLAMA, "version": v}));
+        let rows = |c: &ModuleContext| {
+            let s = Updater.command(c, "status", Value::Null).unwrap();
+            let v = s["versions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == LLAMA)
+                .cloned()
+                .unwrap();
+            println!("{}", v["rows"]);
+        };
+        let t = Instant::now();
+        rows(&c);
+        // One download only: a second run finds the version installed and goes on from there.
+        if !Layout::new(&d)
+            .versions(LLAMA)
+            .contains(&"b12671".to_string())
+        {
+            call("download", "b12671").unwrap();
+            while rt().busy.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let live = rt().live.locked().clone();
+            println!(
+                "install + self-test: {} ms, {:?}",
+                t.elapsed().as_millis(),
+                live
+            );
+            assert!(live.error.is_none());
+        }
+        let t = Instant::now();
+        call("use", "b12671").unwrap();
+        println!("use b12671: {} ms", t.elapsed().as_millis());
+        rows(&c);
+        let t = Instant::now();
+        let mut cmd = std::process::Command::new(env("TFL_E2E_EXE"));
+        cmd.args(["--selftest", &env("TFL_E2E_WAV")])
+            .env("TFL_DATA_DIR", &d)
+            .env("TFL_REFINE_WAIT", "1");
+        crate::core::platform::hide_console(&mut cmd);
+        let out = cmd.output().unwrap();
+        println!(
+            "selftest {} ms: {}",
+            t.elapsed().as_millis(),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(out.status.success());
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let tech = r["tech"].to_string();
+        assert!(tech.contains("llama.cpp build 12671"), "{tech}");
+        let stage = &r["stages"][0];
+        assert!(
+            stage["module"] == "refinement"
+                && ["changed", "unchanged"].contains(&stage["outcome"].as_str().unwrap()),
+            "{stage}"
+        );
+        let t = Instant::now();
+        call("use", "b12569").unwrap();
+        call("delete", "b12671").unwrap();
+        println!(
+            "back to b12569 and delete b12671: {} ms",
+            t.elapsed().as_millis()
+        );
+        rows(&c);
+        assert_eq!(Layout::new(&d).versions(LLAMA), ["b12569"]);
     }
 
     static ENV: Mutex<()> = Mutex::new(());

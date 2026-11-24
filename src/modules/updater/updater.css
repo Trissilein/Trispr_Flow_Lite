@@ -28,3 +28,6 @@
 @container (max-width: 560px) { .md-item { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s3); } .md-item > :first-child { flex: 1 0 100%; } .md-head { display: none; } .md-act .btn { width: auto; } .md-more { margin-left: auto; } }
 @media (max-width: 560px) { .md-list { --md-min: var(--s4); } }
 @media (max-width: 560px) { .up-item { grid-template-columns: 1fr auto; } .up-item > :first-child, .up-r { grid-column: 1 / -1; } }
+/* Version lists: the model table's rows in a plain list. */
+.up-vl { margin: var(--s1) 0 0; padding: 0; list-style: none; container-type: inline-size; }
+.up-vl > * + * { border-top: 1px solid var(--line); }
