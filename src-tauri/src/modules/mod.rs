@@ -201,6 +201,11 @@ pub trait Module: Send + Sync {
     fn stage_order(&self) -> i32 {
         0
     }
+    /// Modules start in this order, then `all()` order. A module whose
+    /// `resolve_path` others ask in `init` (the updater) is negative.
+    fn init_order(&self) -> i32 {
+        0
+    }
     /// A quick stage: alone it does not put the pipeline into `Refining`.
     fn silent_stage(&self) -> bool {
         false
@@ -315,7 +320,9 @@ impl Registry {
         let Some(ctx) = self.ctx.get() else { return };
         let _one = self.syncing.locked();
         let settings = ctx.settings.get();
-        for m in &self.modules {
+        let mut order: Vec<_> = self.modules.iter().collect();
+        order.sort_by_key(|m| m.init_order());
+        for m in order {
             let want = settings.module_enabled(m.name(), m.default_enabled());
             let have = self.is_active(m.name());
             if want && !have {
@@ -1056,6 +1063,54 @@ mod tests {
             None,
             "only enabled modules answer"
         );
+    }
+
+    /// A module that asks `resolve_path` in `init` (refinement looks for its
+    /// runtime) sees what a provider answers only when the provider is on
+    /// first, whatever the list order: the installed runtime must be found at
+    /// start in a build without `dev-paths`.
+    #[test]
+    fn a_path_provider_starts_before_the_modules_that_ask() {
+        struct Asks(Arc<Mutex<Option<bool>>>);
+        impl Module for Asks {
+            fn name(&self) -> &'static str {
+                "asks"
+            }
+            fn default_enabled(&self) -> bool {
+                true
+            }
+            fn init(&self, ctx: &ModuleContext) -> Result<(), String> {
+                *self.0.locked() = Some(ctx.resolve_path("model_path").is_some());
+                Ok(())
+            }
+        }
+        struct First(PathBuf);
+        impl Module for First {
+            fn name(&self) -> &'static str {
+                "first"
+            }
+            fn default_enabled(&self) -> bool {
+                true
+            }
+            fn init_order(&self) -> i32 {
+                -10
+            }
+            fn resolve_path(&self, _: &ModuleContext, key: &str) -> Option<PathBuf> {
+                (key == "model_path").then(|| self.0.clone())
+            }
+        }
+        let seen = Arc::new(Mutex::new(None));
+        let r = tagged(vec![
+            Arc::new(Asks(seen.clone())),
+            Arc::new(First(std::env::temp_dir())),
+        ]);
+        assert_eq!(
+            *seen.locked(),
+            Some(true),
+            "asked before the provider was on"
+        );
+        let names: Vec<_> = r.infos().iter().map(|i| i.name).collect();
+        assert_eq!(names, ["asks", "first"], "the list order is unchanged");
     }
 
     #[test]

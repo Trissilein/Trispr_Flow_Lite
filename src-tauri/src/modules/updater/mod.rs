@@ -1121,6 +1121,11 @@ impl Module for Updater {
         true
     }
 
+    /// Refinement asks `resolve_path` in its `init`: be on before it.
+    fn init_order(&self) -> i32 {
+        -10
+    }
+
     fn init(&self, ctx: &ModuleContext) -> Result<(), String> {
         // Self-test and unit tests run without the app: no checks there.
         if ctx.app.is_none() {
