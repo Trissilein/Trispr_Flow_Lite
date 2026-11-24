@@ -120,7 +120,7 @@ pub fn parse(text: &str, source: Source) -> Result<Manifest, String> {
     Ok(m)
 }
 
-fn is_sha256(s: &str) -> bool {
+pub fn is_sha256(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))

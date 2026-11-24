@@ -61,7 +61,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     shown = key;
     notes.replaceChildren(
       ...(st.problem === "mic_mode"
-        ? [note("Microphone mode", 'Hands-free needs the mode "Always open".', button("Switch to always open", () => updateSettings({ mic_mode: "always_open" }).then(refresh)))]
+        ? [note("Microphone mode", 'Hands-free needs the mode "Never miss a word".', button("Switch to Never miss a word", () => updateSettings({ mic_mode: "always_open" }).then(refresh)))]
         : st.problem === "no_audio"
           ? [note("No audio", "The microphone delivers no sound. Check the input device.")]
           : st.preroll_short
@@ -107,6 +107,6 @@ export const vad: FrontendModule = {
   section: "microphone",
   title: "Hands-free",
   description: "Starts when you speak, stops after a pause. No key needed.",
-  help: "Needs the microphone mode Always open.",
+  help: "Needs the microphone mode Never miss a word.",
   mountSettings,
 };

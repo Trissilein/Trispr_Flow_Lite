@@ -26,9 +26,18 @@ const languageOptions: [string, string][] = [
   ...LANGUAGES.map((c): [string, string] => [c, languageNames.of(c) ?? c]),
 ];
 
-const MODE_TEXT: Record<MicMode, [string, string, string]> = {
-  always_open: ["Always open", "Keeps what you say just before the key press.", "Windows shows its microphone indicator all the time."],
-  push_to_talk: ["Only while talking", "Frees the microphone for other apps.", "Everything said before the key press and about 50 ms after it is lost."],
+/** Title, description (the pre-roll is the real setting) and the tooltip with the Windows side of the trade. */
+const MODE_TEXT: Record<MicMode, [string, (preroll: number) => string, string]> = {
+  always_open: [
+    "Never miss a word",
+    (ms) => `${ms > 0 ? `Keeps the last ${ms / 1000} ${ms === 1000 ? "second" : "seconds"} in memory so the first word is never cut. ` : "Pre-roll is 0, so the first word can be cut. "}The microphone stays open; nothing is saved or sent until you press the key.`,
+    "Windows shows its microphone indicator all the time.",
+  ],
+  push_to_talk: [
+    "Start on key press",
+    () => "The microphone opens when you press the key and is free for other apps the rest of the time. The very first syllable can be cut.",
+    "Everything said before the key press and about 50 ms after it is lost.",
+  ],
 };
 
 // ---------------------------------------------------------------- sections
@@ -51,14 +60,16 @@ function micGroup(): HTMLElement {
     input.addEventListener("change", () => void save({ mic_mode: mode }, "mic_mode"));
     bind((s) => (input.checked = s.mic_mode === mode));
     const [title, text, more] = MODE_TEXT[mode];
-    modes.append(h("label", { class: "mode", title: more }, input, h("span", { class: "label" }, title), h("span", { class: "hint" }, text)));
+    const hint = h("span", { class: "hint" });
+    bind((s) => (hint.textContent = text(s.preroll_ms)));
+    modes.append(h("label", { class: "mode", title: more }, input, h("span", { class: "label" }, title), hint));
   }
   const modeErr = h("p", { class: "err", role: "alert", hidden: true });
   errorSlot("mic_mode", (m) => ((modeErr.textContent = m ?? ""), (modeErr.hidden = !m)));
 
   const gain = row("Boost", "Raises a quiet microphone; the bar shows the effect.", h("div", { class: "row-control" }, slider("mic_gain_db", -12, 24, 1, "dB"), levelMeter()), "mic_gain_db");
 
-  const preroll = row("Pre-roll", "Audio kept from before the key press (always open only).", slider("preroll_ms", 0, 5000, 100), "preroll_ms");
+  const preroll = row("Pre-roll", "Audio kept from before the key press (only in the mode Never miss a word).", slider("preroll_ms", 0, 5000, 100), "preroll_ms");
   bind((s) => ((preroll.el.querySelector("input") as HTMLInputElement).disabled = s.mic_mode !== "always_open"));
   const advanced = fold(
     { key: "mic.advanced", title: "Advanced", note: "Pre-roll and grace time" },

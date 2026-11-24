@@ -5,6 +5,9 @@ All user-visible changes. Newest first.
 ## Unreleased
 
 - A take that ends at the longest-recording limit plays the system exclamation sound once and shows "Time limit reached" in the overlay, header and tray (the take is still transcribed and pasted).
+- Microphone mode names: "Never miss a word" (was "Always open"; says how many seconds are kept in memory and that nothing is saved or sent before the key press) and "Start on key press" (was "Only while talking"). Behaviour unchanged. The Hands-free texts use the new name.
+- Updates: four rows show what runs (speech model, speech engine with its whisper.cpp version, refinement model, refinement runtime with its llama.cpp build) in the style of the footer, with "Open folder" as a small action for a file of your own; the explanatory paragraphs are gone. "Check now" shows "Checking..." and then keeps its result with the time of the check. It looks up the newest whisper.cpp and llama.cpp releases on GitHub (only on the click, one request each, nothing downloaded or installed) and shows "Up to date" or "Newer version available: <tag> (<date>)" per component, or why it could not check. Models are pinned and not checked online.
+- "Longest recording" help text says it applies to every mode and that the end sound plays.
 
 ## 0.4.0 (2026-11-23)
 

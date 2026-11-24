@@ -26,6 +26,7 @@
 mod fetch;
 mod install;
 mod manifest;
+mod upstream;
 
 use super::{Module, ModuleContext};
 use crate::core::events::Event;
@@ -72,6 +73,8 @@ struct Runtime {
     live: Mutex<Live>,
     manifest: Mutex<Option<(Manifest, Source)>>,
     last_emit: Mutex<Option<Instant>>,
+    /// What the last "Check now" found upstream (memory only).
+    upstream: Mutex<Option<upstream::Upstream>>,
 }
 
 fn rt() -> &'static Runtime {
@@ -463,6 +466,18 @@ fn run(ctx: &ModuleContext, job: Job) {
         st = l.load();
         set_live(ctx, |x| x.note = note, false);
     }
+    if job == Job::CheckNow {
+        // The click only: look at the upstream releases, for information (nothing is installed from it).
+        let runtime = ctx
+            .resolve_path("modules.refinement.server_dir")
+            .and_then(|d| upstream::llama_build(&d));
+        let found = upstream::check(
+            whisper_version(ctx).as_deref(),
+            runtime.as_deref(),
+            now_ms(),
+        );
+        *rt().upstream.locked() = Some(found);
+    }
     let (m, _) = current_manifest();
     let items = plan(&m, &st, &l, &ctx.settings.get(), vulkan_present(), &|k| {
         ctx.resolve_path(k)
@@ -652,7 +667,7 @@ fn status(ctx: &ModuleContext) -> Value {
     let l = Layout::new(&ctx.data_dir);
     let st = l.load();
     let s = ctx.settings.get();
-    let (m, src) = current_manifest();
+    let (m, _) = current_manifest();
     let items = plan(&m, &st, &l, &s, vulkan_present(), &|k| ctx.resolve_path(k));
     let live = rt().live.locked().clone();
     let setup_needed = crate::core::engine::check_paths(&crate::core::engine::resolve_paths_with(
@@ -689,7 +704,7 @@ fn status(ctx: &ModuleContext) -> Value {
         "consent_size": consent_size,
         "models": models(&m, &st, &l, &s, &|k| ctx.resolve_path(k)),
         "components": items,
-        "check_note": check_note(&m, src),
+        "upstream": rt().upstream.locked().clone(),
     })
 }
 
@@ -795,21 +810,6 @@ fn pick_model(ctx: &ModuleContext, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Why "Check now" cannot find anything new yet: one sentence, not an error.
-fn check_note(m: &Manifest, src: Source) -> Option<String> {
-    let list = src == Source::Embedded;
-    let unpublished = m
-        .components
-        .iter()
-        .any(|c| c.when == "always" && !c.available);
-    match (list, unpublished) {
-        (true, true) => Some("Check now compares with the component list built into this app, and the speech engine pack is not published yet, so there is nothing new to find.".into()),
-        (true, false) => Some("Check now compares with the component list built into this app; newer components come with a new version of the app.".into()),
-        (false, true) => Some("The speech engine pack is not published yet, so there is nothing new to find.".into()),
-        (false, false) => None,
-    }
-}
-
 fn status_line(live: &Live, setup_needed: bool, setup: &[&Item], items: &[Item]) -> String {
     match live.phase {
         "checking" => return "Checking for updates.".into(),
@@ -858,19 +858,8 @@ fn status_line(live: &Live, setup_needed: bool, setup: &[&Item], items: &[Item])
     if let Some(i) = items.iter().find(|i| i.state == "blocked") {
         return format!("{}: {}", i.title, i.reason.clone().unwrap_or_default());
     }
-    // Nothing is claimed that was not looked at: the list this app ships with is the only list there is
-    // (check_note says so), and parts from the user's own folders are not ours to update.
-    let wanted: Vec<&Item> = items.iter().filter(|i| i.state != "off").collect();
-    let own = wanted.iter().filter(|i| i.state == "external").count();
-    if wanted.is_empty() {
-        "Nothing to update.".into()
-    } else if own == wanted.len() {
-        "Using your own folders. Nothing to update.".into()
-    } else if own > 0 {
-        "Installed parts are current. The rest uses your own folders.".into()
-    } else {
-        "Installed parts are current.".into()
-    }
+    // Nothing to say: the section shows what runs and what the last check found.
+    String::new()
 }
 
 /// Which whisper.cpp the speech engine in use is. `None` when there is no engine exe.
@@ -1282,26 +1271,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn check_note_says_why_nothing_new_comes() {
-        let m = embedded();
-        let note = check_note(&m, Source::Embedded).unwrap();
-        assert!(note.contains("built into this app"));
-        assert_eq!(
-            note.contains("not published"),
-            m.components
-                .iter()
-                .any(|c| c.when == "always" && !c.available)
-        );
-        let mut m2 = m.clone();
-        for c in &mut m2.components {
-            c.available = true;
-        }
-        let note = check_note(&m2, Source::Embedded).unwrap();
-        assert!(!note.contains("not published"));
-        assert_eq!(check_note(&m2, Source::Dev), None);
-    }
-
     /// An outside folder is reported with its path, its folder to open and
     /// whether the user's setting holds it.
     #[test]
@@ -1416,22 +1385,10 @@ one"
     #[test]
     fn status_line_texts() {
         let live = Live::default();
-        assert_eq!(status_line(&live, false, &[], &[]), "Nothing to update.");
         let own = item("Speech model", "external", "always");
-        let cur = item("Refinement runtime", "current", "module:refinement");
         let off = item("Refinement model", "off", "module:refinement");
-        assert_eq!(
-            status_line(&live, false, &[], &[own.clone(), off.clone()]),
-            "Using your own folders. Nothing to update."
-        );
-        assert_eq!(
-            status_line(&live, false, &[], &[own, cur.clone(), off.clone()]),
-            "Installed parts are current. The rest uses your own folders."
-        );
-        assert_eq!(
-            status_line(&live, false, &[], &[cur, off]),
-            "Installed parts are current."
-        );
+        assert_eq!(status_line(&live, false, &[], &[]), "");
+        assert_eq!(status_line(&live, false, &[], &[own, off]), "");
         let u = item("Speech model", "update", "always");
         assert!(status_line(&live, false, &[], std::slice::from_ref(&u))
             .contains("waiting to download"));

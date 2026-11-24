@@ -223,7 +223,7 @@ fn check_mode(ctx: &ModuleContext, sh: &Shared) {
     } else if !sh.warned.swap(true, Ordering::Relaxed) {
         ctx.bus.publish(Event::Error {
             stage: NAME.into(),
-            message: "Hands-free mode needs the microphone to stay open. Switch the microphone mode to \"always open\".".into(),
+            message: "Hands-free mode needs the microphone to stay open. Switch the microphone mode to \"Never miss a word\".".into(),
         });
     }
 }
@@ -540,7 +540,7 @@ mod tests {
             let seen = seen.lock().unwrap();
             assert_eq!(seen.len(), 1, "{seen:?}");
             assert_eq!(seen[0].0, "vad");
-            assert!(seen[0].1.contains("always open"));
+            assert!(seen[0].1.contains("Never miss a word"));
         }
         let st = Vad.command(&c, "status", Value::Null).unwrap();
         assert_eq!(st["problem"], "mic_mode");

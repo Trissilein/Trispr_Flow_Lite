@@ -1,10 +1,11 @@
-// Updates, a closed fold in the Engine section: what a component is, one status line with "Check now", one
-// row per component (name, state, action; an own folder: its path as tooltip and "Open folder"), what the
-// states mean and progress. `mountSetupCard` is the first-run card ("setup needed" ->
+// Updates, a closed fold in the Engine section: one status line with "Check now" (Checking..., then the time of
+// the check), four rows of what runs (speech model, speech engine, refinement model, refinement runtime: muted
+// label, monospace value, the result of the last check; a file of your own: a small "Open folder") and progress. `mountSetupCard` is the first-run card ("setup needed" ->
 // Download -> progress -> ready) for the top of the settings window. No timer: the section listens to
 // `tfl:updater`, which the module sends on every change and at most four times a second while downloading.
 import { listen } from "@tauri-apps/api/event";
-import { moduleCall, openPath } from "../../core/ipc";
+import { engineInfo, moduleCall, openPath } from "../../core/ipc";
+import type { EngineReport } from "../../core/types";
 import { button, h } from "../../ui/dom";
 import type { FrontendModule } from "../index";
 import { mountModels, type Model } from "./models";
@@ -37,21 +38,24 @@ export interface UpdaterStatus {
   components: Item[];
   /** The model picker's entries (manifest components with `choice`). */
   models: Model[];
-  /** Why "Check now" cannot find anything new yet; null when it can. */
-  check_note: string | null;
+  /** What the last "Check now" found at the upstream sources (memory only); null before the first. */
+  upstream: { at: number; engine: Verdict; runtime: Verdict } | null;
 }
 
-const STATE_TEXT: Record<ItemState, string> = {
-  current: "Current",
+interface Verdict {
+  state: "ok" | "newer" | "unknown" | "error";
+  text: string;
+}
+
+/** States worth a word in a row; "current", "external" and "off" say nothing here. */
+const STATE_TEXT: Record<string, string> = {
   update: "Update waiting",
   unsafe: "Update required",
   missing: "Not installed",
   pending: "Ready, switched in when idle",
   failed: "Self-test failed, previous kept",
-  external: "Your own folder",
   unavailable: "Not published yet",
   blocked: "Not possible here",
-  off: "Not needed",
 };
 
 const call = (method: string, args: unknown = null) => moduleCall<UpdaterStatus>("updater", method, args);
@@ -85,25 +89,51 @@ function progress(): { node: HTMLElement; show(s: UpdaterStatus): void } {
   };
 }
 
-/** Name, state, action: always three cells. A version shows only where it means something (not the model "1"). */
-function item(c: Item): HTMLElement {
-  const own = c.state === "external" && c.path;
-  const v = c.state === "external" || c.state === "off" ? "" : (c.installed ?? c.version);
-  const text = c.reason ?? STATE_TEXT[c.state];
-  const state = h("span", { class: "hint", title: own ? c.path : (c.reason ?? "") }, /\d\.\d|^b\d/.test(v) ? `${text} (${v})` : text);
-  const open = own ? button("Open folder", () => openPath(c.folder ?? c.path ?? ""), "btn sub sm") : h("span", {});
-  return h("li", { class: "up-item" }, h("span", {}, c.title), state, open);
+/** The four rows: what runs (from `engine_info`) and what the last check said. */
+function rows(s: UpdaterStatus, info: EngineReport | null, checking: boolean): HTMLElement[] {
+  const w = info?.whisper;
+  const r = info?.modules.find((m) => m.module === "refinement");
+  const get = (label: string) => r?.items.find((i) => i.label === label)?.value ?? "none";
+  const defs: [string, string, "engine" | "runtime" | null][] = [
+    ["Speech model", w?.model ?? "none found", null],
+    ["Speech engine", w ? `whisper.cpp ${w.version}` : "", "engine"],
+    ["Refinement model", r ? get("Model") : "Off", null],
+    ["Refinement runtime", r ? get("Runtime") : "Off", "runtime"],
+  ];
+  return defs.map(([label, value, source]) => {
+    const parts = s.components.filter((c) => c.title.startsWith(label));
+    const own = parts.find((c) => c.state === "external" && c.folder);
+    const todo = parts.find((c) => STATE_TEXT[c.state]);
+    const found = source ? s.upstream?.[source] : s.upstream && { state: "ok", text: "Pinned, not checked online" };
+    const [text, tone] = checking || value === "Off" ? ["", ""] : todo ? [todo.reason ?? STATE_TEXT[todo.state], "unknown"] : [found?.text ?? "", found?.state ?? ""];
+    return h(
+      "li",
+      { class: "up-item" },
+      h("span", { class: "hint" }, label),
+      h("span", { class: "up-v" }, value),
+      own ? button("Open folder", () => openPath(own.folder ?? ""), "link") : h("span", {}),
+      h("span", { class: "up-r", "data-tone": tone }, text),
+    );
+  });
 }
+
+const when = (ms: number): string => new Date(ms).toLocaleString("en-GB", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
 async function mountSettings(host: HTMLElement): Promise<void> {
   const line = h("p", { class: "label", role: "status" }, "Updates are off.");
-  const trust = h("p", { class: "hint" });
   const note = h("p", { class: "hint" });
   const bar = progress();
   const list = h("ul", { class: "up-list" });
-  const check = button("Check now", () => call("check").then(render), "btn sub sm");
+  // The promise ends with the check, so the button stays disabled meanwhile.
+  const check = button("Check now", () => new Promise<void>((end) => ((clicked = true), (done = end), line.replaceChildren("Checking…"), call("check").then(render, end))), "btn sub sm");
   const fetchBig = button("Download", () => call("install").then(render));
   fetchBig.hidden = true;
+  let info: EngineReport | null = null;
+  let last: UpdaterStatus | undefined;
+  let clicked = false;
+  let done: (() => void) | undefined;
+  let wasBusy = false;
+  const readInfo = (): void => void engineInfo().then((i) => ((info = i), last && render(last)), () => undefined);
 
   /** Switched off: the options stay, disabled (fold rule); nothing to list. */
   const off = (): void => {
@@ -111,33 +141,27 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     list.replaceChildren();
   };
   function render(s: UpdaterStatus): void {
-    line.textContent = s.line;
+    if (wasBusy && !s.busy) readInfo(); // a download or switch-in may have changed what runs
+    wasBusy = s.busy;
+    last = s;
+    if (!s.busy) ((clicked = false), done?.(), (done = undefined));
+    const checking = clicked || s.live.phase === "checking";
+    line.textContent = checking ? "Checking…" : s.line || (s.upstream ? `Checked ${when(s.upstream.at)}` : "Not checked yet");
     line.classList.toggle("bad", !!s.live.error);
-    trust.textContent = [s.live.note, "Downloads are checked by checksum over HTTPS."].filter(Boolean).join(" ");
-    note.textContent = s.check_note ?? "";
-    note.hidden = !s.check_note;
+    note.textContent = [s.live.note, "A check looks up the latest upstream releases and downloads nothing."].filter(Boolean).join(" ");
     bar.show(s);
+    bar.node.hidden ||= checking; // the line says it
     check.disabled = s.busy;
     fetchBig.hidden = !(s.consent_size > 0) || s.busy;
     fetchBig.textContent = `Download (${gb(s.consent_size)})`;
-    list.replaceChildren(...s.components.filter((c) => c.state !== "off" || c.installed).map(item));
+    list.replaceChildren(...rows(s, info, checking));
   }
 
-  const legend = h(
-    "div",
-    { class: "up-legend" },
-    ...[
-      "Your own folder: you set the path yourself, so the app leaves it alone.",
-      "Not needed: not in use now, because another model is picked.",
-      "Check now: looks for newer versions in the list built into this app.",
-    ].map((t) => h("p", { class: "hint" }, t)),
-  );
-  host.append(
-    h("div", { class: "pad up" }, h("p", { class: "hint" }, "A component is a file the app needs: the speech engine, the refinement runtime or a model."), h("div", { class: "up-head" }, line, check, fetchBig), trust, bar.node, list, legend, note),
-  );
-  const load = (): Promise<void> => call("status").then(render, off);
+  host.append(h("div", { class: "pad up" }, h("div", { class: "up-head" }, line, check, fetchBig), bar.node, list, note));
+  const load = (): Promise<void> => (readInfo(), call("status").then(render, off));
   await load();
   onStatus(render);
+  window.addEventListener("focus", readInfo);
   reload = load;
 }
 

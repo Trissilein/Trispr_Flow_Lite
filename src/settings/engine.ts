@@ -66,7 +66,7 @@ export function engineGroup(): Engine {
   const advanced = fold(
     { key: "engine.advanced", title: "Advanced", note: "Time limits, engine folder, model file" },
     row("Stop after idle", "Frees graphics memory after this time without dictation.", select("engine_idle_timeout_s", IDLE_OPTIONS, String, Number, (v) => `${Math.round(Number(v) / 60)} minutes`), "engine_idle_timeout_s").el,
-    row("Longest recording", "A recording ends by itself after this time.", select("max_take_s", TAKE_OPTIONS, String, Number, (v) => `${v} seconds`), "max_take_s").el,
+    row("Longest recording", "Applies to every mode. When it is reached, the recording ends like a key release, is still transcribed and pasted, and you hear a short sound.", select("max_take_s", TAKE_OPTIONS, String, Number, (v) => `${v} seconds`), "max_take_s").el,
     stack("Engine folder", "The speech engine (whisper-server). Empty uses the default.", pathField("engine_dir", "engine folder", "Default", pickFolder), "engine_dir"),
     stack("Model file", "The Whisper speech model (.bin). Empty uses the picked one.", pathField("model_path", "model file", "Default", () => pickFile(modelFilters)), "model_path"),
   );

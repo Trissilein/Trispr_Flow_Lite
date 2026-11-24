@@ -129,7 +129,7 @@ Write the result in one line next to each item when it is answered.
 - [ ] T2 Live transcript: removable module, must handle mixed German and English; to be tried (M3)
 - [x] T3 VAD: VAD built into whisper.cpp; no native OS VAD exists
 - [x] T4 Ollama or llama.cpp server: llama-server; measured, 0.5 s per dictation on NVIDIA with Vulkan
-- [x] T5 Microphone: two modes in the settings (A always open with ring-buffer pre-roll and grace time, B push-to-talk only); proposed default A, to be confirmed; cost of A under 0.2 % of one core, about 1 MB (M5)
+- [x] T5 Microphone: two modes in the settings (A "Never miss a word": always open, ring-buffer pre-roll and grace time; B "Start on key press": push-to-talk only); proposed default A, to be confirmed; cost of A under 0.2 % of one core, about 1 MB (M5)
 - [x] T6 Overlay as webview or native window: webview, kept alive, about 90 MB accepted
 - [ ] T7 Stay on Tauri 2
 - [ ] T8 Hooks for vocabulary learning
@@ -148,7 +148,7 @@ Not started. Open topics collected so far:
 - Overlay: live transcript layout and WYSIWYG configuration.
 - Overlay: which of the further interactions in TECH-CHECK.md go into 1.0.
 - Export: which single format.
-- Mic mode switch: default and wording of the hint (A always open, B push-to-talk only), and the Windows microphone indicator / first-run privacy note.
+- Mic mode switch: default and wording of the hint (A "Never miss a word", B "Start on key press"), and the Windows microphone indicator / first-run privacy note.
 
 ## Rewrite steps
 
@@ -204,7 +204,7 @@ R4b model picker (2026-11-23): Rust +185 (updater +166, core +19 for `open_url`)
 - Module defaults: overlay, history and updater on; refinement, hands-free, vocabulary and live transcript off.
 - Vocabulary learning suggests corrections for Accept or Reject; nothing is learned silently.
 - Hands-free uses an energy detector in the app, not the VAD of whisper.cpp (which needs a Silero model and works only on finished takes).
-- Microphone mode A (always open, 1.5 s pre-roll) is the default.
+- Microphone mode A ("Never miss a word", always open, 1.5 s pre-roll) is the default.
 - No component over 200 MB is downloaded without a click.
 - Installer (the owner, 2026-11-22): the setup offers "all users" (`C:\Program Files\Trispr Flow Lite`, one administrator prompt) or "only me" (no administrator rights, `%LOCALAPPDATA%\Programs`); the folder is changeable; the exe is always in the install root. Preselection: all users when the account is an administrator. This replaces the "unsigned per-user install" of T9 (TECH-CHECK is not rewritten). Consequence: app self-update under Program Files needs elevation; components (engine, model) update without, they live in the data folder.
 
