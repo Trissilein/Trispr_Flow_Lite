@@ -1,7 +1,7 @@
 // Run: node --test src/modules/overlay/meter.test.mjs (Node 24 runs the .ts file as it is).
 import test from "node:test";
 import assert from "node:assert/strict";
-import { FALL_MS, RISE_MS, capFor, cardUnit, frame, levelUnit, meterSize, smooth } from "./meter.ts";
+import { FALL_MS, RISE_MS, capFor, cardUnit, edgeWidth, frame, levelUnit, meterSize, smooth } from "./meter.ts";
 
 const db = (x) => 10 ** (x / 20);
 
@@ -101,4 +101,12 @@ test("cap: a bar at most half the monitor's width, a dot half its smaller side",
   // absurdly small monitor: never below the minimum, the minimum wins
   assert.equal(meterSize("recording", 1, 20, 700, capFor("bar", 20, 20)), 20);
   assert.equal(meterSize("transcribing", 1, 20, 700, 30), 30, "the ring respects the cap too");
+});
+
+test("edge drag: both edges move by the pointer travel, the centre stays", () => {
+  assert.equal(edgeWidth(200, 1, 10), 220, "right edge out: 10 px each side");
+  assert.equal(edgeWidth(200, -1, -10), 220, "left edge out");
+  assert.equal(edgeWidth(200, 1, -30), 140, "right edge in");
+  assert.equal(edgeWidth(200, -1, 30), 140, "left edge in");
+  assert.equal(edgeWidth(200, 1, 0.4), 201, "whole px");
 });

@@ -39,7 +39,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     row("Style", "Card: a pill with a label. Dot and bar: only a meter.", style).el,
     row("Opacity", "A card stays at 60 % or more while active; idle, about half.", opacity).el,
     row("Show when idle", "Keeps a small marker on screen between dictations.", showIdle).el,
-    row("Move", "Drag it; a card's right edge sets its width. Snaps to the middle.", move).el,
+    row("Move", "Drag it; a card's edges set its width. Snaps to the middle.", move).el,
     colours.el,
   );
 }

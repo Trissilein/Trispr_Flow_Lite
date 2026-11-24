@@ -562,7 +562,7 @@ impl Model {
                     style,
                     Kind::Move,
                     "Drag to move",
-                    "Drag the right edge to change the width.",
+                    "Drag an edge to change the width.",
                     2,
                     w,
                 )

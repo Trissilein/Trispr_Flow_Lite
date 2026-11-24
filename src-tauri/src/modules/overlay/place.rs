@@ -507,4 +507,42 @@ mod tests {
         let a = to_anchor(x, 900, ORIGIN, &mons).unwrap();
         assert!(snap_centre(a, 0.05).1, "{a:?}");
     }
+
+    /// A card (origin = its centre) of any width: widening or narrowing keeps the centre on the anchor, and
+    /// the snap compares the centre of the width it has now, not the one it had when move mode began.
+    #[test]
+    fn a_resized_card_keeps_its_centre_and_snaps_by_it() {
+        let mons = home();
+        let mid = 3440 + 1280; // centre line of D2
+        let anchor = Anchor { x: 50.0, y: 90.0 };
+        for w in [160.0_f64, 253.0, 320.0, 480.0] {
+            let origin = (w / 2.0, 16.0);
+            let t = target(
+                Some(anchor),
+                origin,
+                (w, 32.0),
+                Some((4000.0, 5.0)),
+                None,
+                &mons,
+            )
+            .unwrap();
+            let centre = f64::from(t.x) + f64::from(t.w) / 2.0;
+            assert!(
+                (centre - f64::from(mid)).abs() <= 1.0,
+                "{w}: centre {centre}"
+            );
+            // dropped 30 px left of the line at this width: held on the line, by the card's own centre
+            let left = mid - 30 - t.w / 2;
+            let held = snap_x(left, 900, origin, &mons, 2.0).unwrap();
+            let held_centre = f64::from(held) + f64::from(t.w) / 2.0;
+            assert!(
+                (held_centre - f64::from(mid)).abs() <= 1.0,
+                "{w}: held at {held_centre}"
+            );
+            // the old bug: the origin of the narrowest card (stale after a resize) leaves it off the line, or out of the zone
+            let stale = snap_x(left, 900, (80.0, 16.0), &mons, 2.0);
+            let off = |x: i32| (f64::from(x) + f64::from(t.w) / 2.0 - f64::from(mid)).abs() > 1.0;
+            assert!(w == 160.0 || stale.is_none_or(off), "{w}");
+        }
+    }
 }

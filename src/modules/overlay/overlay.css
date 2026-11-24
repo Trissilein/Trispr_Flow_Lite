@@ -185,6 +185,26 @@ html[data-grid] body {
 .pill[data-kind="move"] .label {
   color: var(--text);
 }
+/* An edge grip on each side (main.ts resizes from them, GRIP px wide; Rust keeps the centre in place). */
+.pill[data-kind="move"] {
+  position: relative;
+}
+.pill[data-kind="move"]::before,
+.pill[data-kind="move"]::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 10px;
+  background: linear-gradient(var(--accent), var(--accent)) center / 3px 14px no-repeat;
+  cursor: ew-resize;
+}
+.pill[data-kind="move"]::before {
+  left: 0;
+}
+.pill[data-kind="move"]::after {
+  right: 0;
+}
 .pill[data-kind="move"] .done,
 .hal[data-kind="move"] .done {
   display: block;

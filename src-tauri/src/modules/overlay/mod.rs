@@ -37,8 +37,8 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
-    WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    AppHandle, Emitter, LogicalPosition, Manager, PhysicalPosition, PhysicalSize, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder,
 };
 use view::{
     Kind, Model, Options, Style, View, CARD_MAX, CARD_MIN, LIVE_DEFAULT, LIVE_MAX, LIVE_MIN,
@@ -95,6 +95,8 @@ enum Msg {
     MoveMode(bool),
     /// The page drags the window: `Some(true)` pointer down, `None` a step, `Some(false)` released.
     Drag(Option<bool>),
+    /// The page resizes the card in move mode: width in logical px; `true` = the pointer was released.
+    Width(u32, bool),
     /// A setting is being tuned: show a sample of it, with this opacity if given (saved later by the settings page).
     Preview(Kind, Option<u8>),
     /// Right-click at this point of the window (logical px): the quick menu; `None` = it closed.
@@ -163,7 +165,6 @@ impl Module for Overlay {
             cfg,
             live,
             shown: View::hidden(),
-            resizable: false,
             mons: Vec::new(),
             cur_mon: None,
             look_at: None,
@@ -208,6 +209,12 @@ impl Module for Overlay {
             .unwrap_or(Value::Null)),
             "drag" => {
                 send(Msg::Drag(args["phase"].as_bool()));
+                Ok(Value::Null)
+            }
+            "width" => {
+                if let Some(w) = args["width"].as_u64() {
+                    send(Msg::Width(w.min(9999) as u32, args["done"] == true));
+                }
                 Ok(Value::Null)
             }
             // Right-click on the overlay: the page says where, the menu and its changes stay in Rust.
@@ -316,8 +323,6 @@ struct Worker {
     live: bool,
     model: Model,
     shown: View,
-    /// The window has a sizing border: only in move mode of the live card.
-    resizable: bool,
     /// Monitors as last read; read again when the overlay appears or the cursor is on none of them.
     mons: Vec<Mon>,
     /// Name of the monitor the window is on.
@@ -386,6 +391,7 @@ impl Worker {
             Msg::Check => self.follow_tick(),
             Msg::MoveMode(on) => self.model.set_move_mode(on),
             Msg::Drag(phase) => self.drag(phase),
+            Msg::Width(w, done) => self.set_width(w, done),
             Msg::Preview(kind, opacity) => self.model.preview(kind, opacity, now),
             Msg::Menu(Some(at)) => self.open_menu(at),
             Msg::Menu(None) => self.model.set_menu(false),
@@ -396,14 +402,9 @@ impl Worker {
 
     /// Show what the model says, if that changed.
     fn refresh(&mut self) {
-        let mut v = self.model.view();
+        let v = self.model.view();
         if v == self.shown {
             return;
-        }
-        // Move mode of the live card ends (Done, a click on the grid, a take): store the width it was dragged to.
-        if self.resizable && v.kind != Kind::Move {
-            self.save_width();
-            v = self.model.view();
         }
         if !v.interactive {
             self.grab = None; // a pointer still held on the page must not move what is not draggable now
@@ -439,7 +440,6 @@ impl Worker {
             pin(&self.window);
         } else {
             let _ = self.window.hide();
-            self.set_resizable(false);
             let _ = self.app.emit_to(NAME, VIEW_EVENT, &v);
         }
         *VIEW.locked() = Some(v.clone());
@@ -588,36 +588,11 @@ impl Worker {
         };
         // Position first: the size is in pixels of the monitor the window is on by then.
         let _ = self.window.set_position(PhysicalPosition::new(t.x, t.y));
-        // Move mode of the card: the user may drag the right edge, but only the width changes.
-        let resizable = v.kind == Kind::Move && v.style == Style::Card;
-        self.set_resizable(resizable);
         let _ = self
             .window
             .set_size(PhysicalSize::new(t.w as u32, t.h as u32));
-        if resizable {
-            let (min, max) = width_range(v.lines);
-            let _ = (self.window)
-                .set_min_size(Some(LogicalSize::new(f64::from(min), v.h)))
-                .and(
-                    self.window
-                        .set_max_size(Some(LogicalSize::new(f64::from(max), v.h))),
-                );
-        }
         self.cur_mon = Some(t.monitor);
         pin(&self.window);
-    }
-
-    /// The sizing border exists only while it is needed.
-    fn set_resizable(&mut self, on: bool) {
-        if on == self.resizable {
-            return;
-        }
-        let _ = self.window.set_resizable(on);
-        if !on {
-            let _ = self.window.set_min_size(None::<LogicalSize<f64>>);
-            let _ = self.window.set_max_size(None::<LogicalSize<f64>>);
-        }
-        self.resizable = on;
     }
 
     fn refresh_monitors(&mut self) {
@@ -676,26 +651,29 @@ impl Worker {
         }
     }
 
-    /// The width of the card as the user dragged its edge (only a card in move mode has a sizing border):
-    /// the live card's or the plain card's.
-    fn save_width(&mut self) {
-        let Ok(size) = self.window.outer_size() else {
+    /// The card's width, as the page's edge drag asks (move mode, own drag: the native sizing border showed only an
+    /// outline). The window is placed again with its centre on the anchor, so it grows and shrinks to both sides;
+    /// stored when the pointer is released.
+    fn set_width(&mut self, width: u32, done: bool) {
+        if self.shown.kind != Kind::Move || self.shown.style != Style::Card {
             return;
-        };
-        let scale = self.window.scale_factor().unwrap_or(1.0);
-        let width = (f64::from(size.width) / scale).round();
-        if (width - self.shown.w).abs() > 2.0 {
-            let (min, max) = width_range(self.shown.lines);
-            let width = width.clamp(f64::from(min), f64::from(max)) as u32;
-            if self.shown.lines > 0 {
-                self.store(json!({ "live_width": width }));
-                self.cfg.live_width = width;
-            } else {
-                self.store(json!({ "card_width": width }));
-                self.cfg.card_width = Some(width);
-            }
-            self.model.set_options(options(&self.cfg, self.live));
         }
+        let (min, max) = width_range(self.shown.lines);
+        let width = width.clamp(min, max);
+        if self.shown.lines > 0 {
+            self.cfg.live_width = width;
+        } else {
+            self.cfg.card_width = Some(width);
+        }
+        if done {
+            let key = if self.shown.lines > 0 {
+                "live_width"
+            } else {
+                "card_width"
+            };
+            self.store(json!({ key: width }));
+        }
+        self.model.set_options(options(&self.cfg, self.live));
     }
 
     fn store(&mut self, fields: Value) {

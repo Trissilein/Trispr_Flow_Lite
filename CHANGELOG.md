@@ -12,6 +12,7 @@ All user-visible changes. Newest first.
 ### Fixed
 
 - Fold headers: clicking the "?" help mark no longer opens or closes the fold.
+- Overlay card, move mode: both side edges resize the card, and it grows and shrinks evenly to the left and right, so its centre stays where you put it (the window's own sizing border only drew an outline and grew to one side, so the card jumped on Done). Dragging near the pink centre line now snaps by the card's centre at its current width.
 
 ## 0.5.2 (2026-11-24)
 

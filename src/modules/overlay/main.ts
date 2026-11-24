@@ -13,7 +13,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getSettings, moduleCall, onAppEvent } from "../../core/ipc";
 import { applyLook } from "../../ui/theme";
-import { capFor, cardUnit, frame, levelUnit, meterSize } from "./meter";
+import { capFor, cardUnit, edgeWidth, frame, levelUnit, meterSize } from "./meter";
 
 /** Mirror of `view::View` in Rust. */
 interface View {
@@ -43,6 +43,9 @@ const live = byId("live");
 const capl = byId("capl");
 const capr = byId("capr");
 const rings = [...document.querySelectorAll(".ring")];
+
+/** Width of the edge grips of the card in move mode, px (overlay.css). */
+const GRIP = 12;
 
 let view: View | null = null;
 /** Shown level and the one the last event asked for, 0..1. */
@@ -183,22 +186,35 @@ function loadLook(): void {
 
 // Drag while the overlay is interactive (idle card dot, move mode). The buttons keep their clicks. The page holds
 // the pointer and Rust moves the window to the cursor, at most once a frame (`drag` in mod.rs): Windows' own move
-// loop showed only an outline when "show window contents while dragging" is off.
+// and sizing loops showed only an outline when "show window contents while dragging" is off.
+// The card in move mode has an edge grip on each side (CSS): pulling one sets the width, the same on both sides of
+// the centre (`set_width` in mod.rs places the window around the anchor).
 // One call after the other: calls fired together can arrive swapped (a short click: released before pressed).
 let sent: Promise<unknown> = Promise.resolve();
-const drag = (phase: boolean | null): void => void (sent = sent.then(() => moduleCall("overlay", "drag", { phase })).catch(() => {}));
+const call = (method: string, args: object): void => void (sent = sent.then(() => moduleCall("overlay", method, args)).catch(() => {}));
+const drag = (phase: boolean | null): void => call("drag", { phase });
 let step = 0;
+let edge = { side: 0, x: 0, width: 0 }; // the edge held (-1, 1; 0 = none), the pointer's screen x and the width at the start
+let travel = 0;
+const resize = (done: boolean): void => call("width", { width: edgeWidth(edge.width, edge.side, travel), done });
 for (const el of [pill, hal]) {
   el.addEventListener("pointerdown", (e) => {
     if (e.button !== 0 || !el.hasAttribute("data-drag") || (e.target as HTMLElement).closest("button")) return;
-    if (view?.kind === "move" && view.style === "card" && e.clientX >= innerWidth - 8) return; // the width edge
+    const grip = view?.kind === "move" && el === pill && (e.clientX < GRIP || e.clientX >= innerWidth - GRIP);
     el.setPointerCapture(e.pointerId);
-    drag(true);
+    if (grip) (edge = { side: e.clientX < GRIP ? -1 : 1, x: e.screenX, width: innerWidth }), (travel = 0);
+    else drag(true);
   });
   el.addEventListener("pointermove", (e) => {
-    if (el.hasPointerCapture(e.pointerId) && !step) step = requestAnimationFrame(() => ((step = 0), drag(null)));
+    if (!el.hasPointerCapture(e.pointerId)) return;
+    travel = e.screenX - edge.x;
+    if (!step) step = requestAnimationFrame(() => ((step = 0), edge.side ? resize(false) : drag(null)));
   });
-  el.addEventListener("lostpointercapture", () => drag(false));
+  el.addEventListener("lostpointercapture", () => {
+    if (edge.side) resize(true);
+    else drag(false);
+    edge.side = 0;
+  });
 }
 // Right-click where the overlay takes clicks: the quick menu, native and drawn by Rust (`menu` in mod.rs).
 addEventListener("contextmenu", (e) => {

@@ -37,6 +37,10 @@ export function frame(level: number, target: number, dtMs: number): [number, boo
   return Math.abs(target - next) < SETTLED ? [target, false] : [next, true];
 }
 
+/** Card width while an edge is dragged: both edges move by the pointer's travel, so the centre stays put.
+ *  `side` is the edge held, -1 left and 1 right. */
+export const edgeWidth = (start: number, side: number, travel: number): number => Math.round(start + 2 * side * travel);
+
 /** The old app's cap: a bar at most half the monitor's width, a dot half its smaller side. */
 export function capFor(style: string, width: number, height: number): number {
   return (style === "bar" ? width : Math.min(width, height)) / 2;

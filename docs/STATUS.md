@@ -25,7 +25,7 @@ What is proven how:
 
 What is NOT proven:
 
-- A real right-click menu with the real mouse: that Esc and a click elsewhere close it, that focus stays in the app you type in (static proof only: `WS_EX_NOACTIVATE` and the hooks' logic), that the hooks are gone afterwards, the items on a real desktop. Also a real drag of the card's right edge, and the idle opacity on screen with the real slider (measured on screen once in an isolated instance, not by hand).
+- A real right-click menu with the real mouse: that Esc and a click elsewhere close it, that focus stays in the app you type in (static proof only: `WS_EX_NOACTIVATE` and the hooks' logic), that the hooks are gone afterwards, the items on a real desktop. Also a real mouse pull on the card's two edge grips (own resize: the centre must stay put; so far only driven with CDP pointer events), and the idle opacity on screen with the real slider (measured on screen once in an isolated instance, not by hand).
 - The time-limit sound heard: the call (`MessageBeep`) is tested as a call, nobody listened; with Windows sounds muted it is silent.
 - The real settings window for Updates, versions, Install, Use, Delete (the headless run used the module's commands).
 - A runtime newer than b12671 from "Check now" in the app (only b12671 was installed once); the digest check against a mismatch is a unit test, not a live case.
