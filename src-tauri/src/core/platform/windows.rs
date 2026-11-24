@@ -429,6 +429,16 @@ pub fn foreground_window() -> Option<isize> {
     (pid != 0 && pid != std::process::id()).then_some(hwnd as isize)
 }
 
+/// The system "exclamation" sound, once (time limit ended a take). Returns at once.
+pub fn limit_cue() {
+    // windows-sys has it only behind the Diagnostics_Debug feature: declared here instead.
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBeep(kind: u32) -> i32;
+    }
+    unsafe { MessageBeep(0x30) };
+}
+
 /// Mouse cursor position in physical pixels (virtual screen). One Win32
 /// call on the calling thread; Tauri's `cursor_position` goes through the
 /// main thread and cost 13 times the CPU cycles (overlay measurement).

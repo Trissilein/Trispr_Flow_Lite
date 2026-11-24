@@ -210,6 +210,21 @@ mod tests {
     }
 
     #[test]
+    fn after_the_time_limit_the_next_onset_starts_a_take() {
+        let mut c = ctl();
+        assert_eq!(acts(&mut c, &tone(30), env(S::Idle)), [Act::Start]);
+        acts(&mut c, &tone(30), env(S::Recording));
+        // The limit ended the take; the speaker does not pause: no new take
+        // (same as after Esc), the old onset is spent.
+        assert!(acts(&mut c, &tone(30), env(S::Transcribing)).is_empty());
+        assert!(acts(&mut c, &tone(60), env(S::Idle)).is_empty());
+        assert!(!c.owns_take());
+        // A pause and the next onset start one as usual.
+        assert!(acts(&mut c, &vec![0.0; 100 * FRAME], env(S::Idle)).is_empty());
+        assert_eq!(acts(&mut c, &tone(60), env(S::Idle)), [Act::Start]);
+    }
+
+    #[test]
     fn speech_during_busy_time_starts_when_idle() {
         let mut c = ctl();
         assert!(acts(&mut c, &tone(40), env(S::Transcribing)).is_empty());

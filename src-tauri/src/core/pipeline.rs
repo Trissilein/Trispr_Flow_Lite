@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 /// Presses shorter than this are accidents and are ignored.
 pub const MIN_HOLD_MS: u64 = 250;
+const LIMIT_NOTE: &str = "Time limit reached — the take was pasted. Start a new take to continue.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,6 +101,8 @@ pub enum Action {
     Refine(String),
     Paste(String),
     Publish(Event),
+    /// A short system sound: the time limit ended the take.
+    LimitCue,
 }
 
 /// What the enabled modules offer the pipeline (the `Registry`); core does
@@ -143,6 +146,8 @@ pub struct Machine {
     /// The protocol of the running take, sent as `dictation_done` at its end.
     take: Dictation,
     stats: RunningStats,
+    /// The time limit ended the running take: cue now, note after the paste.
+    limited: bool,
 }
 
 impl Machine {
@@ -195,6 +200,8 @@ impl Machine {
             }
             (S::Recording, Input::TimeLimit(t)) => {
                 log::info!("pipeline: take reached the time limit");
+                self.limited = true;
+                o.push(Action::LimitCue);
                 self.end(t, o)
             }
             (S::Recording, Input::Cancel) => {
@@ -255,6 +262,14 @@ impl Machine {
             }
             (S::Pasting, Input::Pasted(Ok(target))) => {
                 o.push(Action::Publish(Event::Pasted { target }));
+                if self.limited {
+                    // After `pasted`, which clears the header's last error. The
+                    // overlay flashes it once idle, the header and tray keep it.
+                    o.push(Action::Publish(Event::Error {
+                        stage: "recording".into(),
+                        message: LIMIT_NOTE.into(),
+                    }));
+                }
                 self.finish("pasted", None, o)
             }
             (S::Pasting, Input::Pasted(Err(msg))) => self.fail("paste", msg, o),
@@ -268,6 +283,7 @@ impl Machine {
         self.trigger = trigger;
         self.pressed_at = at_ms;
         self.stage = stage;
+        self.limited = false;
         self.take = Dictation {
             at_ms: crate::core::unix_ms(),
             ..Dictation::default()
@@ -489,6 +505,7 @@ fn execute(
             );
         }
         Action::CancelCapture => d.capture.cancel(),
+        Action::LimitCue => crate::core::platform::limit_cue(),
         Action::Transcribe(samples) => {
             let (engine, tx2, settings) = (d.engine.clone(), tx.clone(), d.settings.get());
             let prompt = d.stages.engine_prompt();
@@ -704,6 +721,15 @@ mod tests {
         let a = m.on(Input::Toggle(5000), false);
         assert!(a.contains(&Action::FinishCapture));
         assert_eq!(m.state, S::Transcribing);
+        assert!(!a.contains(&Action::LimitCue));
+    }
+
+    /// Plays the real sound: run by hand only (`cargo test -- --ignored limit_cue`).
+    #[test]
+    #[ignore]
+    fn limit_cue_plays() {
+        crate::core::platform::limit_cue();
+        std::thread::sleep(Duration::from_millis(600));
     }
 
     #[test]
@@ -823,7 +849,30 @@ mod tests {
         m.on(Input::Toggle(0), false);
         let a = m.on(Input::TimeLimit(300_000), false);
         assert!(a.contains(&Action::FinishCapture));
+        assert!(a.contains(&Action::LimitCue));
         assert_eq!(m.state, S::Transcribing);
+        m.on(Input::Captured(loud(16)), false);
+        m.on(Input::Transcribed(Ok(tr(JFK))), false);
+        let a = m.on(Input::Pasted(Ok(None)), false);
+        let note = Action::Publish(Event::Error {
+            stage: "recording".into(),
+            message: LIMIT_NOTE.into(),
+        });
+        assert!(a.contains(&note));
+        // The note comes after `pasted` (which clears the header's error) and before idle.
+        let at = |x: &Action| a.iter().position(|y| y == x).unwrap();
+        assert!(at(&Action::Publish(Event::Pasted { target: None })) < at(&note));
+        assert_eq!(states(&a), [S::Idle]);
+        assert_eq!(
+            a.last(),
+            Some(&Action::Publish(Event::StateChanged { state: S::Idle }))
+        );
+        // The next take starts clean: a normal end has no cue and no note.
+        let a = ptt_run(&mut m, false, JFK);
+        let a2 = m.on(Input::Pasted(Ok(None)), false);
+        let all: Vec<_> = a.iter().chain(&a2).collect();
+        assert!(!all.contains(&&Action::LimitCue));
+        assert!(!all.contains(&&note));
     }
 
     #[test]

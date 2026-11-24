@@ -4,6 +4,8 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- A take that ends at the longest-recording limit plays the system exclamation sound once and shows "Time limit reached" in the overlay, header and tray (the take is still transcribed and pasted).
+
 ## 0.4.0 (2026-11-23)
 
 Nothing was released as 0.3.0 or 0.4.0; this section is the state of the build at the end of 2026-11-23.
