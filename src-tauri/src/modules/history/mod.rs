@@ -1,10 +1,11 @@
-//! History: every dictation that has text, kept on this PC in `history.jsonl`
-//! under the data folder (see `store`), also one that was not pasted
+//! History: every dictation that has text, kept on this PC in one file per
+//! month under `history/` in the data folder (see `store`), also one that was not pasted
 //! (cancelled, dropped, failed): its status says so. Default ON. Disk work
 //! runs on the module's own event thread, never on the pipeline. The module
 //! has its own window (page `window.html`, opened from the tray).
 //!
-//! `module_call` methods: `list` (alias `search`), `delete`, `clear`, `export`.
+//! `module_call` methods: `list` (alias `search`), `delete`, `clear`, `export`,
+//! `months` (the folder and what each month file holds), `delete_month`.
 
 mod export;
 mod store;
@@ -21,7 +22,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use store::{Store, DEFAULT_CAP, FILE};
+use store::{Store, DEFAULT_CAP, DIR, LEGACY};
 
 const NAME: &str = "history";
 const PAGE: usize = 50;
@@ -176,7 +177,8 @@ impl Module for History {
     }
 
     fn init(&self, ctx: &ModuleContext) -> Result<(), String> {
-        let s = Store::open(ctx.data_dir.join(FILE), config(ctx).max_entries)?;
+        let legacy = ctx.data_dir.join(LEGACY);
+        let s = Store::open(ctx.data_dir.join(DIR), &legacy, config(ctx).max_entries)?;
         *store() = Some(s);
         Ok(())
     }
@@ -236,6 +238,14 @@ impl Module for History {
                 Ok(json!({ "deleted": deleted }))
             }
             "clear" => Ok(json!({ "deleted": s.clear()? })),
+            "delete_month" => Ok(json!({ "deleted": s.delete_month(text(&args, "month"))? })),
+            "months" => {
+                let months = s.months().into_iter();
+                let months: Vec<Value> = months
+                    .map(|(month, count, bytes)| json!({ "month": month, "count": count, "bytes": bytes }))
+                    .collect();
+                Ok(json!({ "dir": s.dir().to_string_lossy(), "months": months }))
+            }
             "export" => {
                 let path = Some(text(&args, "path").trim())
                     .filter(|p| !p.is_empty())
@@ -451,6 +461,51 @@ mod tests {
     }
 
     #[test]
+    fn months_are_listed_and_one_can_be_deleted() {
+        let _t = TURN.locked();
+        let c = ctx("months", json!({}));
+        History.init(&c).unwrap();
+        let day = 86_400_000;
+        for (n, age) in [(1, 70 * day), (2, 40 * day), (3, 0), (4, 0)] {
+            let mut d = done(n, "r", &format!("t{n}"));
+            d.at_ms = T - age;
+            feed(&c, d);
+        }
+        let v = call(&c, "months", Value::Null);
+        assert_eq!(
+            PathBuf::from(v["dir"].as_str().unwrap()),
+            c.data_dir.join(DIR)
+        );
+        let m = v["months"].as_array().unwrap();
+        assert_eq!(m.len(), 3, "{v}");
+        assert_eq!(m[0]["month"], store::month_of(T));
+        assert_eq!(m[0]["count"], 2);
+        assert!(m.iter().all(|x| x["bytes"].as_u64().unwrap() > 0));
+        assert!(
+            m[0]["month"].as_str() > m[2]["month"].as_str(),
+            "newest first"
+        );
+        let oldest = m[2]["month"].as_str().unwrap().to_string();
+        assert_eq!(
+            call(&c, "delete_month", json!({"month": oldest}))["deleted"],
+            1
+        );
+        assert_eq!(call(&c, "list", Value::Null)["total"], 3);
+        assert_eq!(
+            call(&c, "months", Value::Null)["months"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(History
+            .command(&c, "delete_month", json!({"month": "../x"}))
+            .is_err());
+        assert!(History.command(&c, "delete_month", Value::Null).is_err());
+        History.shutdown(&c);
+    }
+
+    #[test]
     fn export_by_range_format_and_original() {
         let _t = TURN.locked();
         let c = ctx("export", json!({"export_format": "txt"}));
@@ -556,7 +611,7 @@ mod tests {
         History.init(&c).unwrap();
         feed(&c, done(1, "eins", "Eins."));
         // The file is not writable: a directory in its place.
-        let file = c.data_dir.join(FILE);
+        let file = store::month_file(&c.data_dir.join(DIR), &store::month_of(T));
         let kept = c.data_dir.join("kept.jsonl");
         std::fs::rename(&file, &kept).unwrap();
         std::fs::create_dir(&file).unwrap();
@@ -604,7 +659,7 @@ mod tests {
         let c = ctx("rejected", json!({}));
         // a line of the first format and one of the second (no detail, no output)
         std::fs::write(
-            c.data_dir.join(FILE),
+            c.data_dir.join(LEGACY),
             "{\"id\":1,\"text\":\"alt\",\"raw\":\"alt\",\"pasted\":true}\n\
              {\"id\":2,\"at_ms\":5,\"text\":\"neu\",\"outcome\":\"pasted\",\"stages\":[{\"module\":\"refinement\",\"outcome\":\"rejected\",\"reason\":\"x\",\"ms\":9}]}\n",
         )

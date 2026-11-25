@@ -4,8 +4,13 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+### Added
+
+- History, "Storage…": one line per month on disk with its size and a Delete (asks first), and "Open folder". Removing old dictations no longer means editing one big file.
+
 ### Changed
 
+- History is stored as one file per month (`history6-11.jsonl` in the data folder, same encryption, month by UTC time). The old single `history.jsonl` is split once at the next start and removed only after every month file is written; if anything fails it stays as it is. Deleting a dictation rewrites only its month; the limit of 2,000 dictations still applies across all months.
 - `README.md` for end users; `THIRD_PARTY_NOTICES.md` checked against what the build links and downloads (generated list: `docs/THIRD_PARTY_CRATES.md`).
 
 ## 0.6.0 (2026-11-25)

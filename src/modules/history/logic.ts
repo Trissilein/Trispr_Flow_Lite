@@ -60,3 +60,9 @@ export function dayLabel(ms: number, now: number): string {
   const year = d.getFullYear() === new Date(now).getFullYear() ? undefined : "numeric";
   return d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year }).replace(",", "");
 }
+
+/** "Nov 2026" for a month file name `2026-11` (the month is UTC, so the label is too). */
+export const monthLabel = (month: string): string => new Date(`${month}-01T00:00:00Z`).toLocaleDateString("en-US", { month: "short", year: "numeric", timeZone: "UTC" });
+
+/** "41 KB", "1.3 MB". */
+export const sizeLabel = (bytes: number): string => (bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1048576).toFixed(1)} MB`);

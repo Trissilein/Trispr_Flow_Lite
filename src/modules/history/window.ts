@@ -12,7 +12,7 @@ import { errText, h } from "../../ui/dom";
 import { mountFooter } from "../../ui/footer";
 import { mountHeader } from "../../ui/header";
 import { applyLook } from "../../ui/theme";
-import { dayLabel, differs, seconds, splitMatches, stageLine, statusFull, whisperLine } from "./logic";
+import { dayLabel, differs, monthLabel, seconds, sizeLabel, splitMatches, stageLine, statusFull, whisperLine } from "./logic";
 
 interface Entry {
   id: number;
@@ -34,6 +34,11 @@ interface Page {
   entries: Entry[];
   /** Dictations in the list that the history file does not hold yet (disk write failed). */
   unsaved: number;
+}
+
+interface Months {
+  dir: string;
+  months: { month: string; count: number; bytes: number }[];
 }
 
 const PAGE = 50;
@@ -82,7 +87,8 @@ async function main(app: HTMLElement): Promise<void> {
   const search = h("input", { type: "search", class: "text", placeholder: "Search your dictations", "aria-label": "Search your dictations" });
   const count = h("span", { class: "hint", role: "status" });
   const exportBtn = h("button", { type: "button", class: "btn sub", "aria-expanded": "false" }, "Export…");
-  const bar = h("div", { class: "h-bar" }, search, count, exportBtn);
+  const storageBtn = h("button", { type: "button", class: "btn sub", "aria-expanded": "false" }, "Storage…");
+  const bar = h("div", { class: "h-bar" }, search, count, storageBtn, exportBtn);
   const warn = h("p", { class: "bad", role: "status", hidden: true });
 
   // ---- export panel
@@ -168,6 +174,52 @@ async function main(app: HTMLElement): Promise<void> {
     doExport.disabled = false;
   });
   folder.addEventListener("click", () => void openPath(exportDir).catch((e) => (result.textContent = errText(e))));
+
+  // ---- storage panel: one file per month; delete a month, or open the folder
+  const monthRows = h("div", { class: "h-months" });
+  const storageNote = h("span", { class: "hint", role: "status" });
+  const openDir = h("button", { type: "button", class: "btn sub sm" }, "Open folder");
+  const storage = h(
+    "div",
+    { class: "card h-export", hidden: true },
+    h("p", { class: "hint h-line" }, "Your dictations are kept in one file per month, encrypted for your Windows account. Delete a month to free its space."),
+    monthRows,
+    h("div", { class: "h-line" }, openDir, storageNote),
+  );
+  let monthsDir = "";
+  async function loadMonths(): Promise<void> {
+    try {
+      const r = await moduleCall<Months>("history", "months");
+      monthsDir = r.dir;
+      monthRows.replaceChildren(...r.months.map((m) => monthRow(m.month, m.count, m.bytes)));
+    } catch (e) {
+      storageNote.textContent = errText(e);
+    }
+  }
+  function monthRow(month: string, n: number, bytes: number): HTMLElement {
+    const del = h("button", { type: "button", class: "btn danger sm" }, "Delete…");
+    const row = h("div", { class: "h-line h-month" }, h("span", {}, monthLabel(month)), h("span", { class: "hint" }, `${n} dictation${n === 1 ? "" : "s"} · ${sizeLabel(bytes)}`), del);
+    del.addEventListener("click", () => {
+      const sure = h("button", { type: "button", class: "btn danger sm" }, "Delete");
+      const keep = h("button", { type: "button", class: "btn sub sm" }, "Keep");
+      sure.addEventListener("click", () => {
+        moduleCall("history", "delete_month", { month }).then(
+          () => load(),
+          (e) => ((storageNote.textContent = errText(e)), loadMonths()),
+        );
+      });
+      keep.addEventListener("click", () => void loadMonths());
+      row.replaceChildren(h("span", {}, `Delete ${monthLabel(month)}? This cannot be undone.`), sure, keep);
+      keep.focus();
+    });
+    return row;
+  }
+  storageBtn.addEventListener("click", () => {
+    storage.hidden = !storage.hidden;
+    storageBtn.setAttribute("aria-expanded", String(!storage.hidden));
+    if (!storage.hidden) void loadMonths();
+  });
+  openDir.addEventListener("click", () => void openPath(monthsDir).catch((e) => (storageNote.textContent = errText(e))));
 
   // ---- list and detail
   const list = h("div", { class: "card h-list", role: "listbox", "aria-label": "Dictations" });
@@ -282,6 +334,7 @@ async function main(app: HTMLElement): Promise<void> {
       total = page.total;
       unsaved = page.unsaved;
       failure = null;
+      if (!storage.hidden) void loadMonths();
     } catch (e) {
       if (mine !== seq) return;
       items = [];
@@ -350,7 +403,7 @@ async function main(app: HTMLElement): Promise<void> {
     }
   });
 
-  app.append(bar, warn, panel, emptyNote, body);
+  app.append(bar, warn, storage, panel, emptyNote, body);
   render();
   await load();
 }

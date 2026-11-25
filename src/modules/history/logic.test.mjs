@@ -1,7 +1,7 @@
 // Run: node --test src/modules/history   (Node 24 strips the types of logic.ts itself)
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { dayLabel, differs, seconds, splitMatches, stageLine, statusFull, whisperLine } from "./logic.ts";
+import { dayLabel, differs, monthLabel, seconds, sizeLabel, splitMatches, stageLine, statusFull, whisperLine } from "./logic.ts";
 
 test("differs ignores spacing only", () => {
   assert.equal(differs("a  b\n", "a b"), false);
@@ -52,4 +52,13 @@ test("day groups: today, yesterday, then the date (with the year only when it di
   assert.equal(dayLabel(new Date(2026, 10, 22, 23, 59).getTime(), now), "Yesterday");
   assert.equal(dayLabel(new Date(2026, 10, 20, 12).getTime(), now), "Fri 20 Nov");
   assert.equal(dayLabel(new Date(2025, 11, 31, 12).getTime(), now), "Wed 31 Dec 2025");
+});
+
+test("month labels and sizes", () => {
+  assert.equal(monthLabel("2026-11"), "Nov 2026");
+  assert.equal(monthLabel("2026-01"), "Jan 2026");
+  assert.equal(monthLabel("2026-09"), "Sep 2026");
+  assert.equal(sizeLabel(0), "1 KB");
+  assert.equal(sizeLabel(41 * 1024 + 100), "41 KB");
+  assert.equal(sizeLabel(1.3 * 1048576), "1.3 MB");
 });

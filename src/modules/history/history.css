@@ -6,6 +6,8 @@ body { display: flex; flex-direction: column; }
 .h-bar .text { flex: 1 1 240px; max-width: 420px; }
 .h-bar .hint { margin-right: auto; }
 .h-export { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s4); padding: var(--s3) var(--s4); }
+.h-months { display: flex; flex-direction: column; flex-basis: 100%; gap: var(--s2); }
+.h-month .danger { margin-left: auto; }
 .h-field, .h-line { display: flex; align-items: center; gap: var(--s2); }
 .h-line { flex-basis: 100%; }
 .h-line .hint { overflow-wrap: anywhere; user-select: text; }
