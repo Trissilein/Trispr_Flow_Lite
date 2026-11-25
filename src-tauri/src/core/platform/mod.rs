@@ -209,7 +209,9 @@ mod tests {
         println!("{s:?}");
         assert_eq!(s.processes[0].pid, std::process::id());
         assert!(s.ram_app_mb.is_some_and(|mb| mb > 0.0), "{s:?}");
-        if s.gpu.is_some() {
+        // A runner without a GPU reports the software adapter with no memory.
+        let soft = s.gpu.as_ref().is_none_or(|g| g.contains("Basic Render"));
+        if !soft {
             assert!(s.vram_total_mb.is_some_and(|mb| mb > 0));
         }
     }
