@@ -5,6 +5,7 @@ All user-visible changes. Newest first.
 ## Unreleased
 
 - Updates: no published app release now shows "No app release published yet" in the App row instead of a red "Check failed" at the top.
+- Updates: the llama.cpp build list offers only builds at least 7 days old, the newest per week, five at most (the tested and installed builds stay listed).
 
 ## 0.7.1 (2026-11-25)
 

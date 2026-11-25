@@ -10,10 +10,10 @@ use serde::Serialize;
 use serde_json::Value;
 use std::cmp::Ordering;
 
-/// llama.cpp's six newest releases are about 450 KB (38 assets each), whisper.cpp's 150 KB.
-const CAP: u64 = 2 << 20;
+/// llama.cpp's 100 newest releases (one per commit, about two weeks) are about 7 MB (38 assets each); whisper.cpp's six 150 KB.
+const CAP: u64 = 12 << 20;
 const ENGINE: &str = "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=6";
-const RUNTIME: &str = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=6";
+const RUNTIME: &str = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=100";
 
 /// The Windows Vulkan x64 zip of a release, as GitHub lists it. Only with a size and a sha256 digest.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -105,7 +105,7 @@ pub fn parse_releases(body: &str) -> Result<Vec<Release>, String> {
         .iter()
         .filter(|r| r["draft"] != true)
         .filter_map(release)
-        .take(6)
+        .take(100)
         .collect();
     if out.is_empty() {
         return Err("the answer lists no release".into());
@@ -181,6 +181,36 @@ fn verdict(installed: Option<&str>, build: bool, list: Result<Vec<Release>, Stri
     }
 }
 
+/// Days since 1970-01-01 of a `YYYY-MM-DD` date.
+fn day_number(date: &str) -> Option<i64> {
+    let mut p = date.split('-').map(|x| x.parse::<i64>().ok());
+    let (y, m, d) = (p.next()??, p.next()??, p.next()??);
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    Some(era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468)
+}
+
+/// llama.cpp builds one release per commit: offer only builds at least 7 days old (broken ones are superseded by
+/// then), the newest of each ISO week, five at most. `today`: days since 1970-01-01.
+pub fn soaked(list: Vec<Release>, today: i64) -> Vec<Release> {
+    let mut weeks: Vec<(i64, i64, Release)> = Vec::new();
+    for r in list {
+        let Some(day) = day_number(&r.date).filter(|d| today - d >= 7) else {
+            continue;
+        };
+        let week = (day + 3).div_euclid(7); // Monday-based; 1970-01-01 was a Thursday
+        match weeks.iter_mut().find(|w| w.0 == week) {
+            Some(w) if w.1 < day => *w = (week, day, r),
+            Some(_) => {}
+            None => weeks.push((week, day, r)),
+        }
+    }
+    weeks.sort_by_key(|w| std::cmp::Reverse((w.0, w.1)));
+    weeks.into_iter().take(5).map(|w| w.2).collect()
+}
+
 fn look(url: &str) -> Result<Vec<Release>, String> {
     parse_releases(&fetch::get_small(url, CAP)?)
 }
@@ -190,7 +220,16 @@ pub fn check(engine: Option<&str>, runtime: Option<&str>, at: u64) -> Upstream {
     Upstream {
         at,
         engine: verdict(engine, false, look(ENGINE)),
-        runtime: verdict(runtime, true, look(RUNTIME)),
+        runtime: verdict(
+            runtime,
+            true,
+            look(RUNTIME).and_then(|l| {
+                match soaked(l, i64::try_from(at / 86_400_000).unwrap_or(0)) {
+                    l if l.is_empty() => Err("no build is a week old yet".into()),
+                    l => Ok(l),
+                }
+            }),
+        ),
     }
 }
 
@@ -262,6 +301,36 @@ mod tests {
             date: "2026-11-23".into(),
             asset: None,
         }
+    }
+
+    #[test]
+    fn llama_builds_are_soaked_and_one_per_week() {
+        let r = |tag: &str, date: &str| Release {
+            tag: tag.into(),
+            date: date.into(),
+            asset: None,
+        };
+        // 2026-11-25 is a Wednesday; 2026-11-16..22 is one ISO week, 11-09..15 the one before.
+        let today = day_number("2026-11-25").unwrap();
+        let got = soaked(
+            vec![
+                r("b9", "2026-11-25"),
+                r("b8", "2026-11-19"), // 6 days: too young
+                r("b7", "2026-11-18"),
+                r("b6", "2026-11-17"),
+                r("b5", "2026-11-15"), // Sunday: previous week
+                r("b4", "2026-11-09"),
+                r("b3", "2026-11-02"),
+                r("b2", "2026-10-26"),
+                r("b1", "2026-10-19"),
+                r("b0", "2026-10-12"),
+            ],
+            today,
+        );
+        let tags: Vec<_> = got.iter().map(|x| x.tag.as_str()).collect();
+        assert_eq!(tags, ["b7", "b5", "b3", "b2", "b1"]);
+        assert_eq!(day_number("1970-01-01"), Some(0));
+        assert!(soaked(vec![r("b9", "2026-11-25")], today).is_empty());
     }
 
     #[test]
@@ -451,7 +520,7 @@ mod tests {
             let _ = s.read(&mut buf);
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
             let chunk = vec![b'x'; 64 * 1024];
-            for _ in 0..40 {
+            for _ in 0..200 {
                 if s.write_all(&chunk).is_err() {
                     break;
                 }
