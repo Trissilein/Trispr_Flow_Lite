@@ -12,20 +12,9 @@
 //! engine is stopped: on the engine's stop event, or at once when the user asked
 //! (then the idle engine is stopped first).
 //!
-//! `module_call` methods: `status`, `check`, `setup` (the setup card's
-//! Download: the missing speech engine and model), `install` (the Updates
-//! Download: what is over 200 MB and not setup), `cancel`; the model picker (docs/ARCHITECTURE.md):
-//! `download {id}`, `use {id}`, `reveal {id}`, `source {id}`; the version lists of the engine and the
-//! runtime: `download`, `use`, `delete` with `{id, version}` (install and self-test, switch, delete one version).
-//! The app's own update (`selfupdate.rs`): "Check now" also looks at the GitHub release endpoint, `app_install`
-//! downloads the signed installer and restarts into it; both only on a click, never at the start or on a timer.
-//!
-//! Developer hooks (only with the `dev-paths` feature, never in the installer
-//! build): `TFL_MANIFEST` (path or URL of a dev manifest, may use `file://` and
-//! http to 127.0.0.1), `TFL_UPDATER_ENDPOINT` (the app update endpoint, http to
-//! 127.0.0.1 in a debug build), `TFL_UPDATER_AUTO=1` (installs what setup needs, as if
-//! Download was clicked). A release build follows only the manifest inside the
-//! exe; every download is pinned by size and sha256 in it.
+//! `module_call` methods, the version lists, the app's own update (`selfupdate.rs`, only on a click) and the
+//! developer hooks (`dev-paths` builds only): docs/ARCHITECTURE.md ("updater"). A release build follows only the
+//! manifest inside the exe; every download is pinned by size and sha256 in it.
 
 mod fetch;
 mod install;

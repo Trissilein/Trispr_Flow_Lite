@@ -18,7 +18,7 @@ dev-paths = []
 overlay = []
 refinement = []
 vad = []
-history = []
+history = ["dep:base64"]
 # vocab: `windows` (COM UI Automation + keyboard hook, only for the learning window).
 vocab = ["dep:windows"]
 live_transcript = []
@@ -54,6 +54,8 @@ hound = "3.5"
 ureq = { version = "2.12", default-features = false, features = ["json"] }
 zip = { version = "9.8", optional = true, default-features = false, features = ["deflate-flate2"] }
 sha2 = { version = "0.10", optional = true }
+# history: the sealed lines are base64 (already in the lock via tauri).
+base64 = { version = "0.22", optional = true }
 native-tls = { version = "0.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]

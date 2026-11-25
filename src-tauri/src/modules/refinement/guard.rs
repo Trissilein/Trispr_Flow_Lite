@@ -432,19 +432,7 @@ fn look_alike(x: &str, y: &str) -> bool {
     if x == y || y.iter().any(char::is_ascii_digit) {
         return false;
     }
-    let mut row: Vec<usize> = (0..=y.len()).collect();
-    for (i, cx) in x.iter().enumerate() {
-        let mut prev = row[0];
-        row[0] = i + 1;
-        for (j, cy) in y.iter().enumerate() {
-            let next = (prev + usize::from(cx != cy))
-                .min(row[j] + 1)
-                .min(row[j + 1] + 1);
-            prev = row[j + 1];
-            row[j + 1] = next;
-        }
-    }
-    row[y.len()] * 2 <= x.len().max(y.len())
+    crate::core::levenshtein(&x, &y) * 2 <= x.len().max(y.len())
 }
 
 /// Model output as plain text: trimmed, no reasoning block left over.

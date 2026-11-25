@@ -38,6 +38,23 @@ pub fn unix_ms() -> u64 {
     since.map_or(0, |d| d.as_millis() as u64)
 }
 
+/// Edit distance between two texts (insert, delete, replace: one each).
+pub fn levenshtein(a: &[char], b: &[char]) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let next = (prev + usize::from(x != y))
+                .min(row[j] + 1)
+                .min(row[j + 1] + 1);
+            prev = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()]
+}
+
 /// A named thread. `Err` when the OS refuses one; callers decide whether
 /// that matters (the pipeline turns it into an input).
 pub fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {

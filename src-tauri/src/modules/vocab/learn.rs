@@ -265,22 +265,6 @@ fn fold(text: &str) -> Vec<char> {
         .collect()
 }
 
-fn levenshtein(a: &[char], b: &[char]) -> usize {
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for (i, x) in a.iter().enumerate() {
-        let mut cur = vec![i + 1];
-        for (j, y) in b.iter().enumerate() {
-            cur.push(
-                (prev[j + 1] + 1)
-                    .min(cur[j] + 1)
-                    .min(prev[j] + usize::from(x != y)),
-            );
-        }
-        prev = cur;
-    }
-    prev[b.len()]
-}
-
 fn typography(t: &str) -> String {
     t.chars()
         .map(|c| match c {
@@ -332,7 +316,7 @@ pub fn classify(from: &str, to: &str) -> Kind {
         };
     }
     let len = a.len().max(b.len());
-    let distance = levenshtein(&a, &b) as f64 / len as f64;
+    let distance = crate::core::levenshtein(&a, &b) as f64 / len as f64;
     if distance <= RULE_MAX_DISTANCE && len >= RULE_MIN_LENGTH {
         Kind::Rule
     } else if distance <= HINT_MAX_DISTANCE {
