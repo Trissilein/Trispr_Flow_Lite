@@ -422,6 +422,26 @@ fn put(dir: &Path, month: &str, entries: &[&Entry]) -> Result<(), String> {
     })
 }
 
+/// Remove what else holds a month: the file under the first name
+/// (`2026-11.jsonl`), the `.bad-*` copies and a `.tmp` of a failed rewrite.
+fn remove_leftovers(dir: &Path, month: &str) {
+    let new = month_file(dir, month);
+    let names = [
+        new.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        format!("{month}.jsonl"),
+    ];
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        let rest = names.iter().find_map(|n| name.strip_prefix(n.as_str()));
+        if rest.is_some_and(|r| r.is_empty() || r == ".tmp" || r.starts_with(".bad-")) {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+}
+
 /// Add `buf` to a month file. A last line that lacks its newline (a write that
 /// went half through) gets one first, so the new lines start clean.
 fn append(path: &Path, buf: &str) -> Result<(), String> {
@@ -715,6 +735,7 @@ impl Store {
             return Err(format!("history: '{month}' is not a month"));
         }
         put(&self.dir, month, &[])?;
+        remove_leftovers(&self.dir, month);
         self.backlog.retain(|b| b != month);
         let before = self.entries.len();
         self.entries.retain(|e| month_of(e.at_ms) != month);
@@ -911,6 +932,31 @@ mod tests {
         let s = open(&d);
         assert_eq!(s.page("", 0, 10).1.len(), 2);
         assert_eq!(s.page("b", 0, 10).0, 0);
+    }
+
+    #[test]
+    fn delete_month_removes_copies_tmp_and_old_name() {
+        let d = dir("leftovers");
+        let md = month_dir(&d);
+        std::fs::create_dir_all(&md).unwrap();
+        let mine = [
+            "history-1970-01-January.jsonl",
+            "history-1970-01-January.jsonl.bad-5",
+            "history-1970-01-January.jsonl.tmp",
+            "1970-01.jsonl",
+            "1970-01.jsonl.bad-7",
+        ];
+        let other = [
+            "history-1970-02-February.jsonl",
+            "history-1970-02-February.jsonl.bad-5",
+        ];
+        let mut s = Store::open(md.clone(), &d.join(LEGACY), 0, 0).unwrap();
+        for n in mine.iter().chain(&other) {
+            std::fs::write(md.join(n), "x").unwrap();
+        }
+        s.delete_month("1970-01").unwrap();
+        assert!(mine.iter().all(|n| !md.join(n).exists()));
+        assert!(other.iter().all(|n| md.join(n).exists()));
     }
 
     #[test]

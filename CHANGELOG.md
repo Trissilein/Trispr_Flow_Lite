@@ -5,6 +5,8 @@ All user-visible changes. Newest first.
 ## Unreleased
 
 - Internal: smaller code, no behaviour change.
+- Uninstall with "remove my data" no longer follows junctions or symlinks.
+- Deleting a history month or all history also removes the backup copies of unreadable lines.
 
 ## 0.7.0 (2026-11-25)
 
