@@ -65,7 +65,7 @@ Each optional feature is a module you can switch off in the settings.
 - Speech recognition and refinement run on your PC. The engines listen only on `127.0.0.1`.
 - The app contacts the network only in these cases, all started by you:
   - "Download" of the engine, a model or the refinement runtime (github.com and huggingface.co).
-  - "Check now" under Updates, which asks the GitHub releases API for newer whisper.cpp and llama.cpp builds.
+  - "Check now" under Updates (and the tray entry), which asks GitHub for a newer app version. The speech engine and the refinement runtime come only with app updates.
   - TODO: the app self-update check (updater module, in progress): state here when it runs and what it sends.
 - No telemetry, no accounts.
 - A program running under your Windows account is trusted: it can read your dictations and ask Windows to decrypt the history. Run the app only on a PC you trust. More: "Security notes for a release" in [docs/STATUS.md](docs/STATUS.md).

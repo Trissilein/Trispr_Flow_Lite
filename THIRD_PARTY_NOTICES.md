@@ -87,7 +87,7 @@ The installer contains none of these. The app downloads them from the user's cli
 
 The catalogue is exactly this list: four speech models and three refinement models (`components/manifest.json`, checked 2026-11-25). Gemma and other models from earlier measurements are not offered by the app and are not listed.
 
-Also on the user's click, "Check now" lists newer releases of whisper.cpp and llama.cpp from `api.github.com/repos/ggml-org/...`; "Install" there downloads the Windows Vulkan zip of that release from github.com. Those builds are the upstream project's, under its MIT licence at the time of the release; they are not reviewed here.
+"Check now" asks only GitHub for a newer version of the app itself (the signed installer, `releases/latest/download/latest.json`). whisper.cpp and llama.cpp reach the app only inside our own releases and pinned manifest.
 
 Users may also point the app at their own engine folder or model file; those are theirs and are not covered here.
 
