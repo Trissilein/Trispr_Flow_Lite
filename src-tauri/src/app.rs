@@ -541,12 +541,9 @@ async fn open_path(path: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn open_module_window(app: AppHandle, module: String) -> Result<(), String> {
-    match open_module(&app, &module) {
-        true => Ok(()),
-        false => Err(format!(
-            "module '{module}' has no window or is switched off"
-        )),
-    }
+    open_module(&app, &module)
+        .then_some(())
+        .ok_or_else(|| format!("module '{module}' has no window or is switched off"))
 }
 
 #[tauri::command]

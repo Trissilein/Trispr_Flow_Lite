@@ -10,7 +10,7 @@ use crate::core::dictation::{Dictation, RunningStats, StageTrace, Stats};
 use crate::core::engine::{Engine, Transcript};
 use crate::core::events::{Event, EventBus};
 use crate::core::settings::SettingsStore;
-use crate::core::Lock;
+use crate::core::{spawn, spawn_or_log, Lock};
 use serde::Serialize;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
@@ -120,10 +120,6 @@ pub trait TextStages: Send + Sync {
     /// Run all stages and say what each did; a failed or late stage keeps its input.
     fn run_traced(&self, text: &str) -> (String, Vec<StageTrace>) {
         (text.to_string(), Vec::new())
-    }
-    #[cfg(test)]
-    fn run(&self, text: &str) -> String {
-        self.run_traced(text).0
     }
     /// Whisper's prompt (vocabulary), joined from enabled modules.
     fn engine_prompt(&self) -> Option<String> {
@@ -247,8 +243,7 @@ impl Machine {
                     self.deliver(text, o);
                 }
             }
-            (S::Refining, Input::Refined(text, traces))
-            | (S::Transcribing, Input::Refined(text, traces))
+            (S::Refining | S::Transcribing, Input::Refined(text, traces))
                 if self.stage != StageKind::None =>
             {
                 // Refinement time: stages that ran and take noticeable time.
@@ -352,27 +347,22 @@ impl Pipeline {
             epoch: Instant::now(),
         });
         let epoch = pipeline.epoch;
-        let spawned = std::thread::Builder::new()
-            .name("pipeline".into())
-            .spawn(move || {
-                let mut machine = Machine::default();
-                while let Ok(input) = rx.recv() {
-                    let with_stage = match machine.state {
-                        PipelineState::Idle => StageKind::of(&*deps.stages),
-                        _ => StageKind::None,
-                    };
-                    for action in machine.on(input, with_stage) {
-                        if let Action::Publish(Event::DictationDone(d)) = &action {
-                            *stats.locked() = d.stats.clone();
-                            *last.locked() = Some(d.without_texts());
-                        }
-                        execute(action, &deps, &tx, &state, epoch);
+        spawn_or_log("pipeline", move || {
+            let mut machine = Machine::default();
+            while let Ok(input) = rx.recv() {
+                let with_stage = match machine.state {
+                    PipelineState::Idle => StageKind::of(&*deps.stages),
+                    _ => StageKind::None,
+                };
+                for action in machine.on(input, with_stage) {
+                    if let Action::Publish(Event::DictationDone(d)) = &action {
+                        *stats.locked() = d.stats.clone();
+                        *last.locked() = Some(d.without_texts());
                     }
+                    execute(action, &deps, &tx, &state, epoch);
                 }
-            });
-        if let Err(e) = spawned {
-            log::error!("pipeline: cannot spawn the pipeline thread: {e}");
-        }
+            }
+        });
         pipeline
     }
 
@@ -428,7 +418,7 @@ fn worker_or(
 }
 
 fn os_spawn(name: &str) -> impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()> + '_ {
-    move |f| crate::core::spawn(name, f)
+    move |f| spawn(name, f)
 }
 
 fn worker(name: &str, tx: &Sender<Input>, f: impl FnOnce() + Send + 'static, fail: Input) {

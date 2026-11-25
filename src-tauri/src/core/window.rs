@@ -65,13 +65,10 @@ pub fn open(
         Some((x, y)) => builder.position(x as f64, y as f64).focused(false),
         None => builder.visible(false),
     };
-    let w = match builder.build() {
-        Ok(w) => w,
-        Err(e) => {
-            log::error!("window {label}: {e}");
-            return None;
-        }
-    };
+    let w = builder
+        .build()
+        .map_err(|e| log::error!("window {label}: {e}"))
+        .ok()?;
     if test.is_none() {
         if let Some(p) = w
             .outer_size()

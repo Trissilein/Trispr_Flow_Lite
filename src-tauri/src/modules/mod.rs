@@ -23,7 +23,7 @@ use crate::core::audio::Capture;
 use crate::core::engine::Engine;
 use crate::core::events::{Event, EventBus};
 use crate::core::pipeline::{Pipeline, TextStages};
-use crate::core::settings::SettingsStore;
+use crate::core::settings::{Settings, SettingsStore};
 use crate::core::{spawn, Lock};
 use serde::Serialize;
 use serde_json::Value;
@@ -489,13 +489,11 @@ impl Registry {
     /// the field comes back as `modules.<name>.<field>`.
     pub fn check_settings(
         &self,
-        before: &crate::core::settings::Settings,
-        after: &crate::core::settings::Settings,
+        before: &Settings,
+        after: &Settings,
     ) -> Result<(), (String, String)> {
         for m in &self.modules {
-            let get = |s: &crate::core::settings::Settings| {
-                s.modules.get(m.name()).cloned().unwrap_or(Value::Null)
-            };
+            let get = |s: &Settings| s.modules.get(m.name()).cloned().unwrap_or(Value::Null);
             m.check_settings(&get(before), &get(after))
                 .map_err(|(field, msg)| (format!("modules.{}.{field}", m.name()), msg))?;
         }
@@ -680,8 +678,13 @@ impl TextStages for Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::settings::Settings;
     use serde_json::json;
+
+    impl Registry {
+        pub fn run(&self, text: &str) -> String {
+            self.run_traced(text).0
+        }
+    }
 
     struct Upper(Duration, u64);
     impl Module for Upper {

@@ -51,11 +51,13 @@ pub fn read_wav(path: &str) -> Result<(Vec<f32>, u32, u16), String> {
     Ok((mono.collect(), spec.sample_rate, spec.channels))
 }
 
-pub fn run(path: Option<&str>, live: bool, kill_engine: bool, free: bool) -> i32 {
+/// `args` follow `--selftest`: the file, then the flags.
+pub fn run(args: &[String]) -> i32 {
     platform::attach_parent_console();
-    let out = match path {
-        Some(p) if live => live_chain(p),
-        Some(p) => chain(p, kill_engine, free),
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    let out = match args.first() {
+        Some(p) if flag("--live") => live_chain(p),
+        Some(p) => chain(p, flag("--kill-engine"), flag("--free")),
         None => Err(
             "usage: trispr-flow-lite --selftest <file.wav> [--live | --kill-engine | --free]"
                 .into(),
@@ -114,8 +116,9 @@ fn free_and_again(
     bus.publish(Event::StateChanged {
         state: PipelineState::Recording,
     });
+    let prompt = registry.engine_prompt();
     let next = engine
-        .transcribe(s, &captured.samples, registry.engine_prompt().as_deref())
+        .transcribe_with(s, &captured.samples, prompt.as_deref(), &|| {})
         .map(|tr| registry.run_traced(&crate::core::cleanup::clean(&tr.text)));
     let (ok, stages) = match &next {
         Ok((text, stages)) => (!text.is_empty(), json!(stages)),
@@ -167,7 +170,7 @@ fn chain(path: &str, kill_engine: bool, free: bool) -> Result<Value, String> {
     let restarts = restarts.into_inner();
     let transcribe_ms = ms(t);
     let t = Instant::now();
-    let second = engine.transcribe(&s, &captured.samples, prompt.as_deref());
+    let second = engine.transcribe_with(&s, &captured.samples, prompt.as_deref(), &|| {});
     let transcribe_warm_ms = ms(t);
     // While the engine runs: its video memory counts as the app's.
     let system = platform::system_stats();

@@ -5,10 +5,11 @@
 //! on its command channel: no timer at idle.
 
 use crate::core::settings::MicMode;
-use crate::core::{spawn, Lock};
+use crate::core::{spawn, spawn_or_log, Lock};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::Serialize;
 use std::collections::VecDeque;
+use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -119,12 +120,10 @@ impl Bank {
                 let sinc = if x.abs() < 1e-12 {
                     1.0
                 } else {
-                    (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
+                    (PI * x).sin() / (PI * x)
                 };
                 let r = (d / hw as f64).clamp(-1.0, 1.0);
-                let win = 0.42
-                    + 0.5 * (std::f64::consts::PI * r).cos()
-                    + 0.08 * (2.0 * std::f64::consts::PI * r).cos();
+                let win = 0.42 + 0.5 * (PI * r).cos() + 0.08 * (2.0 * PI * r).cos();
                 *v = (sinc * win) as f32;
                 sum += sinc * win;
             }
@@ -374,16 +373,6 @@ impl Shared {
         self.level.store(0, Ordering::Relaxed);
         self.last_level.store(0, Ordering::Relaxed);
     }
-
-    fn mic_info(&self) -> MicInfo {
-        let rate = self.rate.load(Ordering::Relaxed);
-        let open = self.open.load(Ordering::Relaxed);
-        MicInfo {
-            silent: open
-                && self.frames.load(Ordering::Relaxed) > rate as u64 / 2
-                && self.peak.load(Ordering::Relaxed) == 0,
-        }
-    }
 }
 
 /// Resamples tapped chunks to 16 kHz and hands them to every subscriber.
@@ -460,9 +449,7 @@ impl Capture {
             }
             let _ = done.send(());
         };
-        if let Err(e) = spawn("audio-feed", feeder) {
-            log::error!("audio: cannot spawn the test feed: {e}");
-        }
+        spawn_or_log("audio-feed", feeder);
         (cap, fed)
     }
 
@@ -471,7 +458,8 @@ impl Capture {
         shared.rate.store(fed_rate.unwrap_or(0), Ordering::Relaxed);
         let (tx, rx) = channel::<Cmd>();
         let s = shared.clone();
-        let spawned = spawn("audio", move || {
+        // Without the thread every later call answers "audio thread gone".
+        spawn_or_log("audio", move || {
             let mut worker = Worker {
                 shared: s,
                 config,
@@ -484,10 +472,6 @@ impl Capture {
                 worker.handle(cmd);
             }
         });
-        if let Err(e) = spawned {
-            // Every later call then answers "audio thread gone".
-            log::error!("audio: cannot spawn the audio thread: {e}");
-        }
         Arc::new(Self {
             tx: Mutex::new(tx),
             shared,
@@ -561,7 +545,13 @@ impl Capture {
     }
 
     pub fn mic_info(&self) -> MicInfo {
-        self.shared.mic_info()
+        let s = &self.shared;
+        let half_second = s.rate.load(Ordering::Relaxed) as u64 / 2;
+        MicInfo {
+            silent: s.open.load(Ordering::Relaxed)
+                && s.frames.load(Ordering::Relaxed) > half_second
+                && s.peak.load(Ordering::Relaxed) == 0,
+        }
     }
 
     /// Live 16 kHz mono frames of about 10 ms while the stream is open (mode

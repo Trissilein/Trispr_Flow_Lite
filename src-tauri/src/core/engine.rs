@@ -10,7 +10,7 @@ use crate::core::audio::TARGET_RATE;
 use crate::core::events::{Event, EventBus};
 use crate::core::pipeline::TextStages;
 use crate::core::settings::Settings;
-use crate::core::{child, errors, platform, spawn, Lock};
+use crate::core::{child, errors, platform, spawn_or_log, Lock};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -236,30 +236,14 @@ fn whisper_command(paths: &EnginePaths, port: u16, token: &str) -> Command {
 
 impl Engine {
     pub fn new(bus: Arc<EventBus>, log_dir: PathBuf) -> Arc<Self> {
-        Self::with(
-            bus,
-            log_dir,
-            Arc::new(whisper_command),
-            is_our_server,
-            Arc::new(post_inference),
-        )
-    }
-
-    fn with(
-        bus: Arc<EventBus>,
-        log_dir: PathBuf,
-        launcher: Launcher,
-        probe: Probe,
-        request: Requester,
-    ) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::default(),
             wake: Condvar::new(),
             bus,
             log_dir,
-            launcher,
-            probe,
-            request,
+            launcher: Arc::new(whisper_command),
+            probe: is_our_server,
+            request: Arc::new(post_inference),
         })
     }
 
@@ -303,15 +287,11 @@ impl Engine {
     /// Start in the background so model loading overlaps with speaking.
     pub fn warm_async(self: &Arc<Self>, settings: Settings) {
         let me = self.clone();
-        let spawned = spawn("engine-warm", move || {
+        spawn_or_log("engine-warm", move || {
             if let Err(e) = me.ensure_running(&settings) {
                 log::warn!("engine: warm-up failed: {e}");
             }
         });
-        if let Err(e) = spawned {
-            // Not fatal: the transcription starts the engine itself.
-            log::warn!("engine: cannot spawn warm-up thread: {e}");
-        }
     }
 
     /// Returns the base URL of a running, healthy server. Blocks while it
@@ -448,7 +428,7 @@ impl Engine {
     /// Wakes only at the idle deadline; ends with the server.
     fn spawn_idle_watch(self: &Arc<Self>, generation: u64) {
         let me = self.clone();
-        let spawned = spawn("engine-idle", move || {
+        spawn_or_log("engine-idle", move || {
             let mut g = me.lock();
             loop {
                 if g.generation != generation || g.phase != Phase::Running {
@@ -471,9 +451,6 @@ impl Engine {
                     .0;
             }
         });
-        if let Err(e) = spawned {
-            log::warn!("engine: no idle watcher ({e}); the engine stays loaded until exit");
-        }
     }
 
     /// Blocks on the child's exit (no polling): a server that ends by itself
@@ -484,7 +461,7 @@ impl Engine {
             return;
         };
         let me = self.clone();
-        let spawned = spawn("engine-exit", move || {
+        spawn_or_log("engine-exit", move || {
             exit.wait();
             let mut g = me.lock();
             // A stop, a restart or a start that is still checking the child: not ours.
@@ -498,9 +475,6 @@ impl Engine {
             me.wake.notify_all();
             me.bus.publish(Event::Engine { running: false });
         });
-        if let Err(e) = spawned {
-            log::warn!("engine: no exit watcher ({e})");
-        }
     }
 
     fn kill(g: &mut Inner) {
@@ -541,18 +515,9 @@ impl Engine {
         }
     }
 
-    /// Dictation request: starts the engine when needed and has priority.
-    pub fn transcribe(
-        self: &Arc<Self>,
-        settings: &Settings,
-        samples: &[f32],
-        prompt: Option<&str>,
-    ) -> Result<Transcript, String> {
-        self.transcribe_with(settings, samples, prompt, &|| {})
-    }
-
-    /// Like `transcribe`, healing a broken server; `on_restart` for each
-    /// restart (one after a failed request, one for a server that had ended).
+    /// Dictation request: starts the engine when needed and has priority,
+    /// healing a broken server; `on_restart` for each restart (one after a
+    /// failed request, one for a server that had ended).
     pub fn transcribe_with(
         self: &Arc<Self>,
         settings: &Settings,
@@ -708,20 +673,15 @@ fn inference_body(wav: &[u8], language: &str, prompt: Option<&str>, boundary: &s
 }
 
 fn parse_answer(value: &serde_json::Value) -> Result<Transcript, String> {
-    if let Some(err) = value.get("error").and_then(|v| v.as_str()) {
+    let get = |key: &str| value.get(key).and_then(serde_json::Value::as_str);
+    if let Some(err) = get("error") {
         log::warn!("engine: the server reported: {err}");
         return Err("the speech engine reported an error".into());
     }
-    let text = value
-        .get("text")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "the speech engine answered without text".to_string())?;
+    let text = get("text").ok_or("the speech engine answered without text")?;
     Ok(Transcript {
         text: text.to_string(),
-        language: value
-            .get("language")
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
+        language: get("language").map(str::to_string),
         ms: 0,
         model: None,
     })
@@ -771,6 +731,32 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    impl Engine {
+        /// An engine with its launcher, probe and requester replaced.
+        fn with(
+            bus: Arc<EventBus>,
+            log_dir: PathBuf,
+            launcher: Launcher,
+            probe: Probe,
+            request: Requester,
+        ) -> Arc<Self> {
+            let mut engine = Self::new(bus, log_dir);
+            let e = Arc::get_mut(&mut engine).expect("new engine");
+            (e.launcher, e.probe, e.request) = (launcher, probe, request);
+            engine
+        }
+
+        /// `transcribe_with` without restart counting.
+        pub fn transcribe(
+            self: &Arc<Self>,
+            settings: &Settings,
+            samples: &[f32],
+            prompt: Option<&str>,
+        ) -> Result<Transcript, String> {
+            self.transcribe_with(settings, samples, prompt, &|| {})
+        }
+    }
 
     static LAUNCHES: AtomicUsize = AtomicUsize::new(0);
 

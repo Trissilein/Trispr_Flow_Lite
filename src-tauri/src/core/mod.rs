@@ -47,6 +47,14 @@ pub fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> std::io::Result<(
         .map(|_| ())
 }
 
+/// `spawn` for a thread whose absence the caller survives: a refusal is
+/// only logged.
+pub fn spawn_or_log(name: &str, f: impl FnOnce() + Send + 'static) {
+    if let Err(e) = spawn(name, f) {
+        log::error!("{name}: cannot start the thread ({e})");
+    }
+}
+
 /// Core services that modules may use (see `ModuleContext`).
 #[derive(Clone)]
 pub struct CoreHandles {

@@ -99,13 +99,7 @@ impl Settings {
         if self.language.trim().is_empty() {
             self.language = "auto".into();
         }
-        if self
-            .input_device
-            .as_deref()
-            .is_some_and(|d| d.trim().is_empty())
-        {
-            self.input_device = None;
-        }
+        self.input_device.take_if(|d| d.trim().is_empty());
     }
 
     /// `update_settings`: every `modules.<name>` is an object and its
@@ -261,16 +255,12 @@ impl SettingsStore {
     /// Insert `modules.<name>.enabled` when missing, so the file shows every module.
     pub fn ensure_module(&self, name: &str, default_enabled: bool) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let entry = guard
-            .modules
-            .entry(name.to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
+        let entry = guard.modules.entry(name.into()).or_insert(Value::Null);
         if !entry.is_object() {
             *entry = Value::Object(Map::new());
         }
-        let obj = entry.as_object_mut().expect("object");
-        if !obj.get("enabled").is_some_and(Value::is_boolean) {
-            obj.insert("enabled".into(), Value::Bool(default_enabled));
+        if !entry["enabled"].is_boolean() {
+            entry["enabled"] = default_enabled.into();
         }
     }
 
