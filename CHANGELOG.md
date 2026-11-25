@@ -6,6 +6,7 @@ All user-visible changes. Newest first.
 
 - Updates: no published app release now shows "No app release published yet" in the App row instead of a red "Check failed" at the top.
 - Updates: the llama.cpp build list offers only builds at least 7 days old, the newest per week, five at most (the tested and installed builds stay listed).
+- Overlay: "Move overlay" shows the move grid at once (about 20 ms instead of 0.6 s or more); the grid window is now prepared hidden when the overlay starts.
 
 ## 0.7.1 (2026-11-25)
 

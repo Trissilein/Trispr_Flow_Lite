@@ -47,6 +47,7 @@ use view::{
 
 const NAME: &str = "overlay";
 /// Label of the move grid, a window over the overlay's monitor in move mode; a click on it ends the mode.
+/// Created hidden with the overlay: built on demand it showed 0.6 s after the click (a new webview's first frame).
 /// `module-` gives it the default capability (`module_call`).
 const GRID: &str = "module-overlay-grid";
 /// Rust to the overlay webview: the current `View`.
@@ -136,7 +137,9 @@ impl Module for Overlay {
         let Some(app) = ctx.app.clone() else {
             return Ok(());
         };
-        let window = ensure_window(&app).map_err(|e| format!("cannot create the window: {e}"))?;
+        let window =
+            ensure_window(&app, NAME).map_err(|e| format!("cannot create the window: {e}"))?;
+        let grid = ensure_window(&app, GRID).inspect_err(|e| log::warn!("overlay: no grid: {e}"));
         // Every menu event reaches this (the tray's too): only the quick menu's own ids do anything.
         window.on_menu_event(|w, e| {
             if e.id() == menu::MOVE {
@@ -168,7 +171,8 @@ impl Module for Overlay {
             mons: Vec::new(),
             cur_mon: None,
             look_at: None,
-            grid: None,
+            grid: grid.ok(),
+            grid_on: None,
             grab: None,
         };
         spawn("overlay", move || worker.run(rx)).map_err(|e| e.to_string())
@@ -275,20 +279,20 @@ fn read_config(settings: &SettingsStore) -> (Config, bool) {
     )
 }
 
-/// A fresh overlay window, created hidden. One that is still around (switched
+/// A fresh overlay (or grid) window, created hidden. One that is still around (switched
 /// off and on again within a moment) is destroyed first: it may already be on
 /// its way out, and the label must be free for the new one.
-fn ensure_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
-    if let Some(old) = app.get_webview_window(NAME) {
+fn ensure_window(app: &AppHandle, label: &str) -> tauri::Result<WebviewWindow> {
+    if let Some(old) = app.get_webview_window(label) {
         let _ = old.destroy();
         for _ in 0..100 {
-            if app.get_webview_window(NAME).is_none() {
+            if app.get_webview_window(label).is_none() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    bare_window(app, NAME)
+    bare_window(app, label)
 }
 
 /// A hidden, borderless, transparent, topmost window of the overlay page that never takes focus.
@@ -327,8 +331,10 @@ struct Worker {
     look_at: Option<Instant>,
     /// While the page drags the window: the cursor's offset from the window's top-left, physical px.
     grab: Option<(i32, i32)>,
-    /// Move mode: the grid window and the monitor it covers.
-    grid: Option<(WebviewWindow, String)>,
+    /// The move grid window, hidden outside move mode.
+    grid: Option<WebviewWindow>,
+    /// Move mode: the monitor the grid covers.
+    grid_on: Option<String>,
 }
 
 /// When the idle marker next looks for the cursor: `LOOK_EVERY` after it appeared or was last
@@ -362,7 +368,7 @@ impl Worker {
             if let Some(m) = got {
                 if !self.handle(m, now) {
                     let _ = self.window.destroy();
-                    let _ = self.grid.take().map(|(g, _)| g.destroy());
+                    let _ = self.grid.take().map(|g| g.destroy());
                     return;
                 }
             }
@@ -504,10 +510,13 @@ impl Worker {
     }
 
     /// Move mode: the grid over the work area of the monitor the overlay is on, under the overlay;
-    /// it follows the overlay to another monitor. Created when move mode starts, destroyed after.
+    /// it follows the overlay to another monitor. Shown when move mode starts, hidden after.
     fn sync_grid(&mut self) {
+        let Some(grid) = &self.grid else { return };
         if self.shown.kind != Kind::Move {
-            let _ = self.grid.take().map(|(g, _)| g.destroy());
+            if self.grid_on.take().is_some() {
+                let _ = grid.hide();
+            }
             return;
         }
         let pos = self.window.outer_position().ok();
@@ -516,23 +525,16 @@ impl Worker {
         else {
             return;
         };
-        if self.grid.as_ref().is_some_and(|(_, on)| *on == m.name) {
+        if self.grid_on.as_ref() == Some(&m.name) {
             return;
         }
-        let grid = match self.grid.take() {
-            Some((g, _)) => g,
-            None => match bare_window(&self.app, GRID) {
-                Ok(g) => g,
-                Err(e) => return log::warn!("overlay: no grid: {e}"),
-            },
-        };
         let a = place::area(m);
         let _ = grid.set_position(PhysicalPosition::new(a.x, a.y));
         let _ = grid.set_size(PhysicalSize::new(a.w as u32, a.h as u32));
         let _ = grid.show();
-        pin(&grid);
+        pin(grid);
         pin(&self.window); // the overlay above its grid
-        self.grid = Some((grid, m.name.clone()));
+        self.grid_on = Some(m.name.clone());
     }
 
     /// Where the mouse cursor is, physical px.
