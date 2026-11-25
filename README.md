@@ -2,9 +2,43 @@
 
 Local dictation for Windows: hold a key, speak, release, and the text appears in the active window. Speech recognition runs on your PC; your voice and your text do not leave it.
 
-<!-- TODO screenshot: settings window, first-run card -->
-<!-- TODO screenshot: overlay while recording (card style) -->
-<!-- TODO screenshot: history window with the word diff -->
+![History window: a dictation as spoken (original) next to the refined text, with the removed words marked](docs/images/history.png)
+
+## Screenshots
+
+All pictures show the real app (dark theme, sample dictations). Settings are one section at a time, no long scroll.
+
+**Dictation.** Two hotkeys, language, start with Windows.
+
+![Settings, Dictation section](docs/images/settings-dictation.png)
+
+**Overlay.** Card, dot or bar, opacity, a marker while idle, optional live text.
+
+![Settings, Overlay section](docs/images/settings-overlay.png)
+
+The overlay while you work: the card with live text and level meter while recording, the small idle marker (left), and the refining state (right). The window never takes focus and lets clicks through.
+
+![Overlay states: recording card with live text, idle marker, refining](docs/images/overlay-states.png)
+
+**Refinement.** Presets are a list: two built in (Minimal, Copy words), your own below. "Short email" and "Action items" are rewrite presets; they skip the guard that protects clean-up presets.
+
+![Settings, Refinement section: preset list](docs/images/settings-presets.png)
+
+Models and the runtime are downloaded only when you click, with size and source shown.
+
+![Settings, Refinement section: model list](docs/images/settings-refinement-models.png)
+
+**Engine.** Which speech engine, backend, model and refinement runtime run now, and the speech model list.
+
+![Settings, Engine section: speech models](docs/images/settings-engine.png)
+
+**History.** Every dictation with the original, the refined text, the changed words and the steps with times. A refinement the guard discarded is listed as such, with the rejected suggestion, and the plain text was pasted.
+
+![History window: a refinement that the guard rejected](docs/images/history-guard.png)
+
+**Light theme.** Dark, light or follow Windows.
+
+![Settings in the light theme](docs/images/settings-light.png)
 
 ## Requirements
 
@@ -20,7 +54,7 @@ Local dictation for Windows: hold a key, speak, release, and the text appears in
 2. Run it. Windows SmartScreen may warn, because the installer is not code-signed (this is free software and will stay unsigned). Choose "More info", then "Run anyway".
 3. As an administrator you can install for all users (Program Files); otherwise it installs for your account only.
 
-The installer is about 2 MB. The speech engine and the models are not inside it.
+The installer is about 2.6 MB. The speech engine and the models are not inside it.
 
 ## First start
 
@@ -59,6 +93,41 @@ Both main hotkeys can be changed in the settings. The text is pasted into the wi
 - Microphone boost, themes, accent colour, "Start with Windows" (off by default).
 
 Each optional feature is a module you can switch off in the settings.
+
+## Compared with Trispr Flow
+
+Trispr Flow Lite is a rebuild of the author's earlier, larger app Trispr Flow, with the same goal: local dictation on Windows. Lite keeps the core (hold a key, speak, release, text appears) and rebuilds the rest as small optional modules. It has fewer options by design: a setting is added only when a real user needs it.
+
+Measured on 2026-11-25 on both repositories (non-test source code only):
+
+| | Trispr Flow | Trispr Flow Lite |
+|---|---|---|
+| Source code | about 57,800 lines | about 20,900 lines (2.8 times smaller) |
+| Rust | 29,105 lines | about 15,800 lines |
+| TypeScript | 20,032 lines | about 3,750 lines |
+| CSS and HTML | 8,669 lines | about 710 lines |
+| Tauri commands (the app's front-end to back-end interface) | 63 | 15 |
+| Installer | full about 477 MB, mini about 4.5 MB | about 2.6 MB; the speech engine and models are downloaded on first start and checked against a checksum |
+| Modular | | 7 optional modules, each one Cargo feature (8 features with one development switch); the app dictates with all modules off |
+| Crates in the dependency tree | 561 | 552 |
+
+- The saving is in the code the author maintains, not in the dependencies: both apps are built on Tauri 2 and link about the same number of crates.
+- Speed: there is no comparable measurement of the two apps, so this README makes no speed claim. The timings of Lite on its own (engine start, a dictation, refinement) are in [docs/TECH-CHECK.md](docs/TECH-CHECK.md).
+
+### Refinement models
+
+The app offers two refinement models. Measured on 2026-11-25 with the app's own llama.cpp runtime (Vulkan, context 4096) on an RTX 5070 Ti with 16 GB, on eight read-aloud reference texts of 49 to 63 words (so not live Whisper output; one text per case, a difference of one answer is not a trend). Details: "Refinement models" in [docs/TECH-CHECK.md](docs/TECH-CHECK.md).
+
+| | Qwen3.5 4B (default) | Gemma 4 E2B |
+|---|---|---|
+| Disk | 2.7 GB | 3.3 GB |
+| Graphics memory while loaded | about 3.5 GB | about 1.6 GB |
+| Warm request, median | 0.51 s | 0.33 s |
+| Spoken corrections ("next week, no wait, the week after") with Minimal | resolved | both versions stay in the text |
+| Fillers and punctuation with Copy words | handled, but in 2 of 8 texts the guard discarded the answer (language or form of address changed) and the plain text was pasted | language kept in all 8, but it does almost nothing on the text with many fillers |
+| Minimal: guard result | all 8 pass, language kept | all 8 pass, language kept |
+
+Qwen3.5 4B is the default with Minimal. Gemma 4 E2B suits graphics cards with 6 GB and people who dictate without fillers or take-backs.
 
 ## Privacy
 
