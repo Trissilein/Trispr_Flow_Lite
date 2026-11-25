@@ -4,8 +4,13 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+### Security
+
+- History is encrypted on disk with Windows DPAPI (your account only, one line per dictation). An existing plain `history.jsonl` is encrypted once at the next start; lines that cannot be decrypted are kept in `history.jsonl.bad-<time>`. Exports stay plain text.
+
 ### Added
 
+- Uninstaller: a box "Also remove my history, vocabulary, settings and models" (off by default; a silent uninstall keeps your data, so a reinstall keeps the learned vocabulary).
 - Settings, Dictation: a "Start with Windows" switch (off by default; turning it off removes the start entry).
 - `LICENSE` (MIT); `THIRD_PARTY_NOTICES.md` lists every direct dependency.
 

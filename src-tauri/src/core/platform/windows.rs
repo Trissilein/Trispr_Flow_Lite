@@ -134,6 +134,64 @@ pub fn random_token() -> Result<String, String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Encrypt with the key of the signed-in Windows account (DPAPI, current user):
+/// only this user on this PC reads it back. No prompt, no extra key to store.
+pub fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi(data, true)
+}
+
+/// The reverse of `protect`; an error for data of another account or a damaged blob.
+pub fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi(data, false)
+}
+
+fn dpapi(data: &[u8], seal: bool) -> Result<Vec<u8>, String> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: data.len() as u32,
+        pbData: data.as_ptr() as *mut u8,
+    };
+    let mut out = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: null_mut(),
+    };
+    let ok = unsafe {
+        if seal {
+            CryptProtectData(
+                &input,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        }
+    };
+    if ok == 0 || out.pbData.is_null() {
+        return Err("Windows could not ".to_string()
+            + if seal { "protect" } else { "unprotect" }
+            + " the data");
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec() };
+    unsafe { LocalFree(out.pbData.cast()) };
+    Ok(bytes)
+}
+
 /// Ids of the processes that listen on IPv4 `port`, on the loopback address
 /// or on every address (what a connection to 127.0.0.1:`port` can reach).
 pub fn tcp_listeners(port: u16) -> Vec<u32> {

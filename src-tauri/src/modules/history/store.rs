@@ -1,6 +1,14 @@
-//! The history file: append-only JSONL, one dictation per line.
+//! The history file: append-only, one dictation per line, encrypted at rest.
 //!
-//! Two kinds of line: an entry (has `text`, the protocol of one dictation, also
+//! A line is `dp1:` plus the base64 of the entry's JSON protected with Windows
+//! DPAPI (current user): only this account on this PC reads it. One line each,
+//! so appending, tearing and skipping work as before and a damaged line costs
+//! one entry. A plain JSON line (files before 0.6) is read and the file is
+//! rewritten encrypted at once (temp file, rename). Lines that do not decrypt
+//! are kept: the whole file is copied to `history.jsonl.bad-<ms>` before the
+//! rewrite that leaves them out. Export is plain text on purpose.
+//!
+//! Two kinds of entry: an entry (has `text`, the protocol of one dictation, also
 //! of one that was not pasted) and, in files of the first format, a marker
 //! `{"id":N,"pasted":true}` (read and folded in, never written any more).
 //! Entries of the first format lack the newer fields and read as empty ones.
@@ -14,12 +22,59 @@
 //! delete or clear rewrites the file and ends the wait. `unsaved()` tells the UI.
 
 use crate::core::errors::io_message;
+use crate::core::platform;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const FILE: &str = "history.jsonl";
+const PREFIX: &str = "dp1:";
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64(d: &[u8]) -> String {
+    let mut s = String::with_capacity(d.len() / 3 * 4 + 4);
+    for c in d.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            s.push(if i <= c.len() {
+                B64[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    s
+}
+
+fn unb64(s: &str) -> Option<Vec<u8>> {
+    let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0);
+    for b in s.trim_end_matches('=').bytes() {
+        acc = acc << 6 | B64.iter().position(|&c| c == b)? as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// One file line for `json`. Never falls back to plain text.
+fn seal(json: &str) -> Result<String, String> {
+    Ok(format!(
+        "{PREFIX}{}",
+        b64(&platform::protect(json.as_bytes())?)
+    ))
+}
+
+fn unseal(line: &str) -> Option<String> {
+    let blob = unb64(line.strip_prefix(PREFIX)?)?;
+    String::from_utf8(platform::unprotect(&blob).ok()?).ok()
+}
 pub const DEFAULT_CAP: usize = 2000;
 
 /// What one text stage did (a `StageTrace` of the protocol).
@@ -166,17 +221,39 @@ pub struct Store {
 /// What loading found.
 struct Loaded {
     entries: Vec<Entry>,
-    /// Marker lines, unparsable lines or a missing final newline.
+    /// Plain lines (to encrypt), marker lines, unparsable lines or a missing final newline.
     dirty: bool,
     ends_clean: bool,
+    /// Encrypted lines that did not decrypt (a torn last line does not count).
+    undecryptable: usize,
 }
 
 fn parse(bytes: &[u8]) -> Loaded {
     let text = String::from_utf8_lossy(bytes);
     let mut entries: Vec<Entry> = Vec::new();
     let mut dirty = false;
-    for line in text.split('\n').map(str::trim).filter(|l| !l.is_empty()) {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
+    let mut undecryptable = 0;
+    let ends_clean = bytes.is_empty() || bytes.ends_with(b"\n");
+    let count = text.split('\n').count();
+    for (i, line) in text.split('\n').enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let json = if line.starts_with(PREFIX) {
+            match unseal(line) {
+                Some(j) => j,
+                None => {
+                    dirty = true;
+                    undecryptable += usize::from(ends_clean || i + 1 < count);
+                    continue;
+                }
+            }
+        } else {
+            dirty = true; // plain text: encrypted by the next rewrite
+            line.to_string()
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&json) else {
             dirty = true;
             continue;
         };
@@ -206,25 +283,44 @@ fn parse(bytes: &[u8]) -> Loaded {
     Loaded {
         entries,
         dirty,
-        ends_clean: bytes.is_empty() || bytes.ends_with(b"\n"),
+        ends_clean,
+        undecryptable,
     }
 }
 
-fn lines(entries: &[Entry]) -> String {
+fn lines(entries: &[Entry]) -> Result<String, String> {
     let mut s = String::new();
     for e in entries {
-        if let Ok(l) = serde_json::to_string(e) {
-            s.push_str(&l);
-            s.push('\n');
+        s.push_str(&seal(
+            &serde_json::to_string(e).map_err(|e| e.to_string())?,
+        )?);
+        s.push('\n');
+    }
+    Ok(s)
+}
+
+/// Copy the file aside before a rewrite drops lines that did not decrypt.
+fn keep_aside(path: &Path) -> bool {
+    let to = path.with_extension(format!("jsonl.bad-{}", crate::core::unix_ms()));
+    match std::fs::copy(path, &to) {
+        Ok(_) => {
+            log::warn!(
+                "history: lines did not decrypt; the file is kept as {}",
+                to.display()
+            );
+            true
+        }
+        Err(e) => {
+            log::warn!("history: cannot keep the file aside ({e}); it stays as it is");
+            false
         }
     }
-    s
 }
 
 /// Replace the file with `entries`: write a temp file, then rename over it.
 fn rewrite(path: &Path, entries: &[Entry]) -> Result<(), String> {
     let tmp = path.with_extension("jsonl.tmp");
-    std::fs::write(&tmp, lines(entries)).map_err(|e| io_message("history write", &e))?;
+    std::fs::write(&tmp, lines(entries)?).map_err(|e| io_message("history write", &e))?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         io_message("history replace", &e)
@@ -254,7 +350,8 @@ impl Store {
             needs_newline: !loaded.ends_clean,
             pending: Vec::new(),
         };
-        if loaded.dirty || over > 0 || !loaded.ends_clean {
+        let kept = loaded.undecryptable == 0 || keep_aside(&store.path);
+        if kept && (loaded.dirty || over > 0 || !loaded.ends_clean) {
             match rewrite(&store.path, &store.entries) {
                 Ok(()) => store.needs_newline = false,
                 Err(e) => log::warn!("history: {e}; file stays as it is"),
@@ -323,10 +420,10 @@ impl Store {
         entry.id = self.next_id;
         entry.pasted = entry.outcome == "pasted";
         self.next_id += 1;
-        let line = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string(&entry).map_err(|e| e.to_string());
         self.entries.push(entry);
         self.trim();
-        self.append_line(true, line)
+        self.append_line(true, seal(&json?)?)
     }
 
     /// Newest first. `query` is a case-insensitive substring of text or raw
@@ -681,6 +778,137 @@ mod tests {
         e.id = got.id;
         e.pasted = true;
         assert_eq!(got, e);
+    }
+
+    fn asides(d: &Path) -> Vec<PathBuf> {
+        let rd = std::fs::read_dir(d).unwrap().flatten();
+        rd.map(|e| e.path())
+            .filter(|p| p.to_string_lossy().contains(".bad-"))
+            .collect()
+    }
+
+    #[test]
+    fn base64_round_trips_every_length() {
+        for n in 0..40u8 {
+            let data: Vec<u8> = (0..n)
+                .map(|i| i.wrapping_mul(37).wrapping_add(250))
+                .collect();
+            assert_eq!(unb64(&b64(&data)).unwrap(), data);
+        }
+        assert_eq!(b64(b"Man"), "TWFu");
+        assert_eq!(b64(b"Ma"), "TWE=");
+        assert!(unb64("T*Fu").is_none());
+    }
+
+    #[test]
+    fn the_file_holds_no_plain_text_and_round_trips() {
+        let d = dir("crypt");
+        let p = d.join(FILE);
+        let mut s = Store::open(p.clone(), 10).unwrap();
+        add(&mut s, 1, "Geheimer Satz eins");
+        add(&mut s, 2, "Zwei äöü");
+        drop(s);
+        let bytes = std::fs::read(&p).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("Geheim") && !text.contains("raw") && !text.contains('{'));
+        assert!(text.lines().all(|l| l.starts_with(PREFIX)));
+        assert_eq!(text.lines().count(), 2);
+        let s = Store::open(p, 10).unwrap();
+        let t: Vec<_> = s.all().iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(t, ["Geheimer Satz eins", "Zwei äöü"]);
+        assert!(asides(&d).is_empty());
+    }
+
+    #[test]
+    fn a_plain_file_is_read_once_and_rewritten_encrypted() {
+        let d = dir("migrate");
+        let p = d.join(FILE);
+        let plain = |id: u64, t: &str| {
+            format!("{{\"id\":{id},\"at_ms\":5,\"text\":\"{t}\",\"raw\":\"r\",\"outcome\":\"pasted\"}}\n")
+        };
+        std::fs::write(
+            &p,
+            format!("{}{}", plain(1, "alt eins"), plain(2, "alt zwei")),
+        )
+        .unwrap();
+        let mut s = Store::open(p.clone(), 10).unwrap();
+        assert_eq!(s.len(), 2);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("alt") && text.lines().all(|l| l.starts_with(PREFIX)));
+        assert!(!p.with_extension("jsonl.tmp").exists());
+        assert!(asides(&d).is_empty(), "nothing failed, nothing to keep");
+        add(&mut s, 3, "neu");
+        drop(s);
+        let s = Store::open(p, 10).unwrap();
+        assert_eq!(s.all().iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(s.all()[0].text, "alt eins");
+    }
+
+    #[test]
+    fn a_line_that_does_not_decrypt_is_kept_aside_not_deleted() {
+        let d = dir("badline");
+        let p = d.join(FILE);
+        let mut s = Store::open(p.clone(), 10).unwrap();
+        for i in 1..=3 {
+            add(&mut s, i, &format!("t{i}"));
+        }
+        drop(s);
+        let original = std::fs::read_to_string(&p).unwrap();
+        let mut lines: Vec<String> = original.lines().map(String::from).collect();
+        lines[1] = format!("{PREFIX}{}", b64(b"not a dpapi blob"));
+        lines.push("dp1:@@@".into());
+        std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+        let damaged = std::fs::read_to_string(&p).unwrap();
+        let s = Store::open(p.clone(), 10).unwrap();
+        let t: Vec<_> = s.all().iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(t, ["t1", "t3"]);
+        let kept = asides(&d);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), damaged);
+        assert_eq!(std::fs::read_to_string(&p).unwrap().lines().count(), 2);
+        drop(s);
+        // clean now: the next start makes no second copy
+        Store::open(p, 10).unwrap();
+        assert_eq!(asides(&d).len(), 1);
+    }
+
+    #[test]
+    fn a_torn_last_line_is_not_a_failed_decryption() {
+        let d = dir("torn");
+        let p = d.join(FILE);
+        let mut s = Store::open(p.clone(), 10).unwrap();
+        add(&mut s, 1, "eins");
+        add(&mut s, 2, "zwei");
+        drop(s);
+        let mut text = std::fs::read_to_string(&p).unwrap();
+        text.truncate(text.len() - 20); // a crash in the middle of the last line
+        std::fs::write(&p, text).unwrap();
+        let s = Store::open(p, 10).unwrap();
+        assert_eq!(s.len(), 1);
+        assert!(asides(&d).is_empty());
+    }
+
+    #[test]
+    fn a_deleted_entry_is_gone_from_the_encrypted_file() {
+        let d = dir("deleteenc");
+        let p = d.join(FILE);
+        let mut s = Store::open(p.clone(), 10).unwrap();
+        add(&mut s, 1, "bleibt");
+        add(&mut s, 2, "geht");
+        let before = std::fs::read_to_string(&p).unwrap();
+        let id = s.page("geht", 0, 1).1[0].id;
+        assert!(s.delete(id).unwrap());
+        let after = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(after.lines().count(), 1);
+        assert!(after.lines().all(|l| l.starts_with(PREFIX)));
+        assert!(
+            before.lines().any(|l| !after.contains(l)),
+            "the line of the entry is gone"
+        );
+        drop(s);
+        let s = Store::open(p, 10).unwrap();
+        assert_eq!(s.page("geht", 0, 10).0, 0);
+        assert_eq!(s.page("bleibt", 0, 10).0, 1);
     }
 
     #[test]
