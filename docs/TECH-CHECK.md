@@ -546,6 +546,100 @@ Guard on the real model after 17824ad (`respelled` compares word sets). Same pre
 
 Matches the expectation: clean rejects both corrections, grammar accepts both. Before 17824ad the clean preset accepted g2 (see the earlier run in this section's neighbour "R5"). Not covered: a take through the real microphone, hotkey and paste, the installer build.
 
+## Refinement models: Qwen3.5-4B, Gemma 4 E4B, Gemma 4 E2B (2026-11-25)
+
+Question (the owner): compare Qwen3.5-4B Q4_K_M and Gemma 4 E4B Q4_0 against Gemma 4 E2B on the same harness, for the model list of the app.
+
+Setup. Own `llama-server` b12569 (Vulkan, `-c 4096 --parallel 1 -ngl 99`, temperature 0, thinking off, request body as in `server.rs::chat`, `max_tokens` as `config::max_tokens` for Clean), one model at a time on its own port, started hidden. RTX 5070 Ti 16 GB. Presets: the two built-in ones, prompts byte-identical to `presets.rs` (checked against `prompts/b-minimal.txt` and `prompts/e-copy-words.txt`). Input: the reference texts 01 to 08 (`dictations/ref/`), as in M10, so not Whisper output. Guard: the app's own `guard.rs` and `presets.rs`, compiled unchanged into a small helper (`spikes/refbench/guardcheck`), rule set of kind Clean, as `run()` calls it. Harness `tools/measure/refbench.py` (own script, separate from `m10-run.py`; uncommitted when this section was written), raw data `spikes/refbench/` (git-ignored).
+
+Condition. The owner's Lite, its `whisper-server` and `llama-server` were closed before the run (checked in the process list; no process but the one under test). Desktop use only: 5.3 GB of 16.3 GB VRAM in use before each start, GPU 6 to 8 % utilisation. All timings below are from this clean state; no timing was taken while Lite held VRAM. The OS file cache was warm for Qwen and E4B (both used earlier that day), so their "cold" figure is not a read from disk (M4 measured 8 to 9 s for that). E2B was read from disk for the first time in run 1.
+
+Model file. `google/gemma-4-E2B-it-qat-q4_0-gguf` exists (Apache 2.0, not gated). One file fetched: `gemma-4-E2B_q4_0-it.gguf`, 3,349,516,256 bytes, sha256 `fa401b55b07ee70a54c6dae3903c783a6e65064312529ea57175cb5f8dec6634` (equals the LFS hash on the Hub). Stored in `D:\AIModels\llm\gguf\`, which `spikes/llama/models` links to. The mmproj file of the repo was not downloaded.
+
+Harness check. The stored M10 answers (Qwen and E4B, prompts b and e, 8 texts) are reproduced exactly: 16 of 16 identical for each. E2B ran twice: 16 of 16 identical answers (temperature 0 is deterministic here).
+
+### Speed, size, memory
+
+Warm = 24 requests per model with Minimal over the 8 texts (49 to 63 words, 36 to 92 output tokens), median. Idle sleep = server started with `--sleep-idle-seconds 10`, first request after 14 s idle.
+
+| | Qwen3.5-4B Q4_K_M | Gemma 4 E4B Q4_0 | Gemma 4 E2B Q4_0 |
+|---|---|---|---|
+| Disk | 2,614 MiB (2.74 GB) | 4,916 MiB (5.15 GB) | 3,194 MiB (3.35 GB) |
+| Cold: process start to answer, file cached | 2.6 s | 3.6 s | 1.9 s (run 2); 12.0 s in run 1 |
+| Warm request, median (min to max) | 0.51 s (0.32 to 0.60) | 0.51 s (0.42 to 0.63) | 0.33 s (0.27 to 0.40) |
+| Warm, text 03 only (51 words) | 0.43 s | 0.45 s | 0.29 s |
+| First request after idle sleep | 2.3 s | 2.6 s | 1.7 s |
+| VRAM loaded, context 4096 (rise over the 5.3 GB before) | 3.5 GB (3,566 MiB) | 3.1 GB (3,221 MiB) | 1.6 GB (1,608 MiB; run 2: 1,724) |
+| VRAM while asleep (rise over before) | +0.7 GB | +0.3 GB | +0.15 GB |
+| RAM of the server process, loaded: working set / private | 4.6 / 5.8 GB | 3.5 / 4.1 GB | 2.1 / 2.4 GB (run 2: 1.8 / 2.3) |
+| RAM asleep: working set / private | 2.0 / 2.6 GB | 0.7 / 1.0 GB | 0.6 / 0.8 GB (run 2: 0.35 / 0.6) |
+
+Notes.
+
+- The 12.0 s cold start of E2B in run 1 was the first read of a new file plus first use of its Vulkan kernels (health after 5.3 s, first answer 6.7 s). Run 2 of E2B: 1.6 s to health, first answer 0.32 s. Two answers of that first E2B run took 2.9 s and 3.8 s (Copy words, texts 04 and 01); the other 14 took 0.29 to 0.40 s and run 2 had none, so it is one unexplained stall, not a trend. It is in the raw data as measured.
+- The VRAM figures are differences against the desktop's 5.3 GB; the desktop moves by a few tens of MiB. The M11 figures (2.9 and 3.0 GB) came from a different baseline method; Qwen is higher here (3.5 GB).
+- Qwen needs the most RAM: 4.6 GB working set loaded. Idle sleep frees most of it, but leaves 2.0 GB working set for Qwen against 0.35 to 0.7 GB for the Gemma models.
+- Warm Qwen and E4B are equal (0.51 s); E2B is about 35 % faster. All three are far inside the refinement deadline. At this dictation length the saving is about 0.2 s.
+
+### Text quality
+
+Language drift is the change of the English word share (M10 harness); WER against the unchanged text for 01 to 07 and against `08.clean.txt` for 08. Guard = the app's `check_for(Clean, ...)`; "fallback" means the app would paste the raw text.
+
+| Model | Preset | WER 01 to 07 (mean) | WER 08 | Language kept (texts 01 to 07) | Guard on 8 texts | Fallback to raw |
+|---|---|---|---|---|---|---|
+| Qwen | Minimal | 0.000 | 0.536 | 7 of 7 | 8 pass | none |
+| Qwen | Copy words | 0.017 | 0.464 | 6 of 7 (03: "this mit dem nächsten Playable") | 6 pass | 03 (language), 04 (form of address: "verlinken Sie" to "verlinkt sie") |
+| E4B | Minimal | 0.000 | 0.786 | 7 of 7 | 8 pass | none |
+| E4B | Copy words | 0.003 | 0.500 | 7 of 7 | 8 pass | none (06: dropped the opening "So,") |
+| E2B | Minimal | 0.000 | 0.786 | 7 of 7 | 8 pass | none |
+| E2B | Copy words | 0.000 | 0.786 | 7 of 7 | 8 pass | none |
+
+- Words and numbers: no model lost or changed a word on texts 01, 02, 05, 07; the number text 04 (45.000, 14:30, 2.4, 5127) kept every number everywhere. Qwen Copy words wrote 45000 for 45.000 (formatting, the guard accepts that) and changed "verlinken Sie" to "verlinkt sie" (guard rejects).
+- E2B gives exactly the same answer as E4B for Minimal on all 8 texts and for Copy words on 6 of 8 (differences: 06 and 08, below). It never translated, also on the alternating texts 03 and 06.
+- Self-corrections and fillers (text 08) are where they differ. Only Qwen resolves "nächste Woche, nein warte, übernächste Woche" and "den Changelog, nein, die Release Notes" with Minimal. Both Gemma models keep both versions with Minimal. With Copy words E4B resolves the Changelog correction and removes the sentence fillers, but keeps "nächste Woche, übernächste Woche"; E2B with Copy words does almost nothing (keeps "Also,", "Äh," and both corrections). A text the guard passes is not a text that is clean: the guard accepted all 08 answers, including the uncleaned ones.
+- Qwen wollte to möchte on text 08 ("Ich möchte kurz sagen") is accepted by the guard, as known.
+- Each prompt ran once per text on the read reference texts, not Whisper output; 8 texts, so a difference of one answer is not a trend.
+
+### Hard texts side by side
+
+Text 03 (mixed, English sentences inside German). Input: "Wir müssen den Core Loop vereinfachen. The player should understand the goal within the first ten seconds, sonst steigen sie aus. Ich würde die Belohnung früher zeigen und den Call to Action größer machen. Let's test this with the next playable, und dann vergleichen wir die Retention nach dem ersten Tag."
+
+| Model, preset | Answer | Guard |
+|---|---|---|
+| Qwen, Minimal | unchanged | pass |
+| Qwen, Copy words | last sentence: "Let's test this **mit dem nächsten Playable**, und dann ..." (rest unchanged) | language, fallback |
+| E4B, Minimal | unchanged | pass |
+| E4B, Copy words | unchanged | pass |
+| E2B, Minimal | unchanged | pass |
+| E2B, Copy words | unchanged | pass |
+
+Text 06 (alternating). Input: "So, das war der erste Teil. Now let me explain the second part. Die Engine rendert alles in einem Pass, which keeps the frame time low. Auf schwächeren Handys müssen wir allerdings die Auflösung reduzieren. If that does not help, we cut the shadows. Das entscheiden wir aber erst nach dem Performance Test."
+
+| Model, preset | Answer | Guard |
+|---|---|---|
+| Qwen, Minimal / Copy words | unchanged | pass |
+| E4B, Minimal | unchanged | pass |
+| E4B, Copy words | unchanged except the first sentence: "**Das** war der erste Teil." ("So," dropped) | pass |
+| E2B, Minimal / Copy words | unchanged | pass |
+
+Text 08 (fillers, take-backs). Input: "Also ähm ich wollte kurz sagen, dass wir das Update, ähm, nächste Woche, nein warte, übernächste Woche veröffentlichen. Äh, das liegt daran, dass der Build noch nicht durch ist, also, ja, genau. Und dann brauchen wir noch, ähm, den Changelog, nein, die Release Notes, die müssen vorher fertig sein." Target: "Also ich wollte kurz sagen, dass wir das Update übernächste Woche veröffentlichen, weil der Build noch nicht durch ist. Außerdem müssen vorher noch die Release Notes fertig sein."
+
+| Model, preset | Answer | Guard |
+|---|---|---|
+| Qwen, Minimal | Ich möchte kurz sagen, dass wir das Update, übernächste Woche veröffentlichen. Das liegt daran, dass der Build noch nicht durch ist, also, genau. Und dann brauchen wir noch die Release Notes, die müssen vorher fertig sein. | pass |
+| Qwen, Copy words | Ich möchte kurz sagen, dass wir das Update übernächste Woche veröffentlichen. Das liegt daran, dass der Build noch nicht durch ist. Und dann brauchen wir noch die Release Notes, die müssen vorher fertig sein. | pass |
+| E4B, Minimal | Ich wollte kurz sagen, dass wir das Update nächste Woche, nein warte, übernächste Woche veröffentlichen. Das liegt daran, dass der Build noch nicht durch ist, also, ja, genau. Und dann brauchen wir noch den Changelog, nein, die Release Notes, die müssen vorher fertig sein. | pass |
+| E4B, Copy words | Ich wollte kurz sagen, dass wir das Update nächste Woche, übernächste Woche veröffentlichen. Das liegt daran, dass der Build noch nicht durch ist. Und dann brauchen wir noch die Release Notes, die müssen vorher fertig sein. | pass |
+| E2B, Minimal | same as E4B Minimal | pass |
+| E2B, Copy words | Also, ich wollte kurz sagen, dass wir das Update nächste Woche, nein warte, übernächste Woche veröffentlichen. Äh, das liegt daran, dass der Build noch nicht durch ist, also, ja, genau. Und dann brauchen wir noch den Changelog, nein, die Release Notes, die müssen vorher fertig sein. | pass |
+
+### Recommendation
+
+- Keep Qwen3.5-4B as the default with Minimal. It is the only model that resolves self-corrections, it kept the language in every Minimal answer and the guard let all 8 through. Do not make Copy words the Qwen default: 2 of 8 answers fall back to raw.
+- Gemma 4 E4B stays in the list as the alternative for Copy words (language kept on all 8, punctuation and most fillers handled, no fallback). It does not resolve self-corrections with Minimal. It costs 4.9 GB of disk and 3.1 GB of VRAM.
+- Gemma 4 E2B belongs in the list as the small option: identical to E4B with Minimal on all 8 texts, a third faster (0.33 s against 0.51 s), half the VRAM (1.6 GB against 3.1 to 3.5 GB), 1.4 to 2.5 GB less RAM than E4B and Qwen when loaded. Its weak point is Copy words, which it does not carry out on text 08. Offer it for 6 GB cards and for people who dictate without fillers. If the list must stay short, Qwen plus E2B cover both ends; E4B adds only a better Copy words result on one text.
+- What this test cannot settle: real Whisper output, a second run per prompt on real dictations, take-back resolution by a two-step prompt (not tried). The Qwen Copy words failures show why the guard stays.
+
 ## Still to measure
 
 | # | What | Where |
