@@ -16,7 +16,7 @@
   --accent-ink: var(--accent);
   --on-accent: #0b0d12;
   --danger: #ff5a4e;
-  --ext: #f2b53a; /* entries that open a window (History) */
+  --ext: #f2b53a; /* amber: entries that open a window (History), warnings */
   --radius: 8px;
   --s1: 4px;
   --s2: 8px;

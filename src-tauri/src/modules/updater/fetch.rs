@@ -78,42 +78,6 @@ pub fn fetch_text(url: &str) -> Result<String, String> {
     Ok(s)
 }
 
-/// A small JSON answer for information (the upstream lookup): one GET, short timeouts, no redirect,
-/// a generic User-Agent and nothing else about the user. An answer over `cap` bytes is an error, never cut.
-pub fn get_small(url: &str, cap: u64) -> Result<String, String> {
-    if !url_ok(url) {
-        return Err("only HTTPS sources are allowed".into());
-    }
-    let r = agent_with(6, 8)
-        .get(url)
-        .set("User-Agent", "TrisprFlowLite")
-        .set("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::Status(code, _) => format!("HTTP {code}"),
-            ureq::Error::Transport(t) => format!("no connection ({})", t.kind()),
-        })?;
-    let too_big = || format!("the answer is larger than {} KB", cap / 1024);
-    if r.status() != 200 {
-        return Err(format!("HTTP {}", r.status()));
-    }
-    if r.header("Content-Length")
-        .and_then(|v| v.parse::<u64>().ok())
-        > Some(cap)
-    {
-        return Err(too_big());
-    }
-    let mut body = Vec::new();
-    r.into_reader()
-        .take(cap + 1)
-        .read_to_end(&mut body)
-        .map_err(|e| e.to_string())?;
-    if body.len() as u64 > cap {
-        return Err(too_big());
-    }
-    String::from_utf8(body).map_err(|_| "the answer is not text".into())
-}
-
 /// Bring `part` to the pinned size and verify it. `on` sees the byte count
 /// after every chunk; `cancel` stops between chunks (the part file stays).
 pub fn download(

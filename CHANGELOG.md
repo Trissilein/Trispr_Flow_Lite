@@ -4,6 +4,9 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- Updates: the speech engine (whisper.cpp) and the refinement runtime (llama.cpp) now come only with app updates. "Check now" and the tray entry check only the app; the lists of newer upstream builds and "Install" for them are gone. Versions you installed earlier stay listed with "Use" and "Delete", and the build that comes with the app is always there to go back to.
+- Updates: every row (app, speech model, speech engine, refinement model, refinement runtime) shows one status chip in the same column: "✓ Up to date", "↑ <version> available" (blue, the app only), "– Pinned", "⚠ Check failed" (amber, details in the tooltip) or "– No release yet". The top line reads "Checked HH:MM" and adds "· update available" only when the app has one. Update messages are no longer red.
+
 ## 0.7.2 (2026-11-25)
 
 - Updates: no published app release now shows "No app release published yet" in the App row instead of a red "Check failed" at the top.

@@ -9,12 +9,14 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tauri_plugin_updater::{Update, UpdaterExt};
 
-/// What the last click found: `state` `ok`, `newer` or `error` (the words of the upstream verdicts) and the
-/// update to install, kept in memory (the UI never sends a URL).
+/// What the last click found: `state` `ok`, `newer` (with its `version`), `unknown` (no release published yet) or
+/// `error`, when (`at`, ms) and the update to install, kept in memory (the UI never sends a URL).
 #[derive(Clone, Serialize)]
 pub struct AppUpdate {
     pub state: &'static str,
     pub text: String,
+    pub version: Option<String>,
+    pub at: u64,
     #[serde(skip)]
     update: Option<Update>,
 }
@@ -39,6 +41,8 @@ pub(super) fn verdict(r: Result<Option<Update>, String>) -> AppUpdate {
     AppUpdate {
         state,
         text,
+        version: update.as_ref().map(|u| u.version.clone()),
+        at: super::now_ms(),
         update,
     }
 }

@@ -1,10 +1,12 @@
-// Updates, a closed fold in the Engine section: one status line with "Check now" (Checking..., then the time of
-// the check), four rows of what runs (speech model, speech engine, refinement model, refinement runtime: muted
-// label, monospace value, the result of the last check; a file of your own: a small "Open folder"), progress and a
-// version list per engine and runtime (what is here, the tested build, what the last check found: Install, Use,
-// Delete with a second click; the UI sends id and version only). `mountSetupCard` is the first-run card ("setup needed" ->
-// Download -> progress -> ready) for the top of the settings window. No timer: the section listens to
-// `tfl:updater`, which the module sends on every change and at most four times a second while downloading.
+// Updates, a closed fold in the Engine section: one status line with "Check now" (Checking..., then "Checked
+// HH:MM", plus "update available" when the app has one), then one row each for the app, the speech model, the speech
+// engine, the refinement model and the refinement runtime: muted label, monospace value and one status chip in a
+// column of its own (glyph and short text, the long text in the tooltip). Only the app is looked up online; the engine
+// and the runtime come with app updates. Inside the engine and runtime rows: the versions on this PC and the build that
+// comes with the app (Install, Use, Delete with a second click; the UI sends id and version only). `mountSetupCard` is
+// the first-run card ("setup needed" -> Download -> progress -> ready) for the top of the settings window. No timer: the
+// section listens to `tfl:updater`, which the module sends on every change and at most four times a second while
+// downloading.
 import { listen } from "@tauri-apps/api/event";
 import { engineInfo, moduleCall, openPath } from "../../core/ipc";
 import type { EngineReport } from "../../core/types";
@@ -40,44 +42,49 @@ export interface UpdaterStatus {
   components: Item[];
   /** The model picker's entries (manifest components with `choice`). */
   models: Model[];
-  /** What the last "Check now" found at the upstream sources (memory only); null before the first. */
-  upstream: { at: number; engine: Verdict; runtime: Verdict } | null;
-  /** The app's own update as the last click found it; null before the first. */
-  app: Verdict | null;
+  /** The app's own update as the last "Check now" found it (memory only); null before the first. */
+  app: AppVerdict | null;
   /** This app's version. */
   version: string;
   /** When the tray asked to see a check (ms), 0 never. */
   show: number;
-  /** Speech engine and refinement runtime: every version known here, newest first. */
-  versions: { id: string; title: string; note: string | null; rows: Version[] }[];
+  /** Speech engine and refinement runtime: the versions on this PC and the app's own build, newest first. */
+  versions: { id: string; title: string; rows: Version[] }[];
 }
 
 interface Version {
   version: string;
-  date: string;
   size: number;
   state: "used" | "installed" | "available" | "listed";
-  latest: boolean;
   /** The build of the built-in manifest. */
   tested: boolean;
 }
 
 const VERSION_TEXT: Record<Version["state"], [string, string?]> = { used: ["In use", "ok"], installed: ["Installed"], available: ["Available"], listed: ["No Windows build"] };
 
-interface Verdict {
+interface AppVerdict {
   state: "ok" | "newer" | "unknown" | "error";
   text: string;
+  /** The new version when `state` is "newer". */
+  version: string | null;
+  /** When the check ran (ms). */
+  at: number;
 }
 
-/** States worth a word in a row; "current", "external" and "off" say nothing here. */
-const STATE_TEXT: Record<string, string> = {
-  update: "Update waiting",
-  unsafe: "Update required",
-  missing: "Not installed",
-  pending: "Ready, switched in when idle",
-  failed: "Self-test failed, previous kept",
-  unavailable: "Not published yet",
-  blocked: "Not possible here",
+/** What a row says: text (glyph and a short word), tone ("", "ok" accent, "warn" amber) and the long text for the tooltip. Glyphs, never red. */
+type Chip = [text: string, tone: "" | "ok" | "warn", tip: string];
+const WARN = "⚠\uFE0E"; // text presentation, not the emoji
+const UP: Chip = ["✓ Up to date", "", "Matches the build that comes with this app."];
+const pinned = (tip: string): Chip => ["– Pinned", "", tip];
+/** A component that is not settled yet: short text and a default tooltip (the module's reason wins). */
+const WAITING: Record<string, [string, string]> = {
+  update: ["– Update waiting", "A newer build that comes with this app is waiting to be downloaded."],
+  unsafe: ["– Update required", "The installed version is too old to keep; the build that comes with this app is installed next."],
+  missing: ["– Not installed", "Not downloaded yet."],
+  pending: ["– Ready to switch", "Ready; it is switched in when dictation is idle."],
+  unavailable: ["– No release yet", "Not published for download yet."],
+  failed: [`${WARN} Check failed`, "It failed its self-test; the previous version stays."],
+  blocked: [`${WARN} Not possible here`, "This PC cannot run it."],
 };
 
 const call = (method: string, args: unknown = null) => moduleCall<UpdaterStatus>("updater", method, args);
@@ -111,46 +118,66 @@ function progress(): { node: HTMLElement; show(s: UpdaterStatus): void } {
   };
 }
 
-/** The four rows, each an expander: what runs (from `engine_info`) and what the last check said; inside, `body` (the versions, or the model's details). */
-function rows(s: UpdaterStatus, info: EngineReport | null, checking: boolean, body: (label: string) => HTMLElement): HTMLElement[] {
+/** The chip of one component row. `online`: engine and runtime, whose build comes with the app; models are never checked. */
+function rowChip(parts: Item[], value: string, online: boolean): Chip {
+  if (value === "Off") return ["– Off", "", "Switched off."];
+  const todo = parts.find((c) => WAITING[c.state]);
+  if (todo) {
+    const [text, tip] = WAITING[todo.state];
+    return [text, text.startsWith(WARN) ? "warn" : "", todo.reason ?? tip];
+  }
+  if (parts.some((c) => c.state === "external")) return pinned("Your own folder or file; it is not managed or checked here.");
+  if (!online) return pinned("Models are not checked online; they change when you pick another.");
+  const old = parts.find((c) => c.installed && c.installed !== c.version);
+  return old ? pinned(`You use ${old.installed}; this app comes with ${old.version}.`) : UP;
+}
+
+const chip = ([text, tone, tip]: Chip): HTMLElement => h("span", { class: "tag", "data-tone": tone, title: tip }, text);
+
+/** The four component rows, each an expander: what runs (from `engine_info`), the chip, and inside `body` (the versions, or the model's details). */
+function rows(s: UpdaterStatus, info: EngineReport | null, body: (label: string) => HTMLElement): HTMLElement[] {
   const w = info?.whisper;
   const r = info?.modules.find((m) => m.module === "refinement");
   const get = (label: string) => r?.items.find((i) => i.label === label)?.value ?? "none";
-  const defs: [string, string, "engine" | "runtime" | null][] = [
-    ["Speech model", w?.model ?? "none found", null],
-    ["Speech engine", w ? `whisper.cpp ${w.version}` : "", "engine"],
-    ["Refinement model", r ? get("Model") : "Off", null],
-    ["Refinement runtime", r ? get("Runtime") : "Off", "runtime"],
+  const defs: [string, string, boolean][] = [
+    ["Speech model", w?.model ?? "none found", false],
+    ["Speech engine", w ? `whisper.cpp ${w.version}` : "", true],
+    ["Refinement model", r ? get("Model") : "Off", false],
+    ["Refinement runtime", r ? get("Runtime") : "Off", true],
   ];
-  return defs.map(([label, value, source]) => {
+  return defs.map(([label, value, online]) => {
     const parts = s.components.filter((c) => c.title.startsWith(label));
     const own = parts.find((c) => c.state === "external" && c.folder);
-    const todo = parts.find((c) => STATE_TEXT[c.state]);
-    const found = source ? s.upstream?.[source] : s.upstream && { state: "ok", text: "Pinned, not checked online" };
-    const [text, tone] = checking || value === "Off" ? ["", ""] : todo ? [todo.reason ?? STATE_TEXT[todo.state], "unknown"] : [found?.text ?? "", found?.state ?? ""];
     const f = fold({ key: `updates.${label}`, title: label, note: value }, body(label));
-    f.details.querySelector(".hint")?.classList.add("up-v");
-    f.details.querySelector("summary")?.append(h("span", { class: "up-r", "data-tone": tone }, text), ...(own ? [button("Open folder", () => openPath(own.folder ?? ""), "link")] : []));
+    const v = f.details.querySelector(".hint");
+    v?.classList.add("up-v");
+    v?.setAttribute("title", value);
+    f.details.querySelector("summary")?.append(...(own ? [button("Open folder", () => openPath(own.folder ?? ""), "link")] : []), chip(rowChip(parts, value, online)));
     return f.el;
   });
 }
 
-/** The app's own row: this version, what the last check found, "Install and restart" when a newer one is there. */
-function appRow(s: UpdaterStatus, checking: boolean, install: () => void): HTMLElement {
-  const a = checking ? null : s.app;
+/** The app's own row: this version, the chip, "Install and restart" when a newer one is there. */
+function appRow(s: UpdaterStatus, install: () => void): HTMLElement {
+  const a = s.app;
   const go = a?.state === "newer" ? button("Install and restart", install, "btn sm") : null;
   if (go) go.disabled = s.busy;
-  return h("div", { class: "up-app" }, h("span", { class: "label" }, "App"), h("span", { class: "hint up-v" }, `Trispr Flow Lite ${s.version}`), h("span", { class: "up-r", "data-tone": a?.state ?? "" }, a?.text ?? ""), go);
+  const c: Chip = !a
+    ? ["– Not checked", "", "Click Check now to look for a new app version."]
+    : a.state === "newer"
+      ? [`↑ ${a.version} available`, "ok", a.text]
+      : a.state === "ok"
+        ? ["✓ Up to date", "", a.text]
+        : a.state === "unknown"
+          ? ["– No release yet", "", a.text]
+          : [`${WARN} Check failed`, "warn", a.text];
+  return h("div", { class: "up-app" }, h("span", { class: "label" }, "App"), h("span", { class: "hint up-v" }, `Trispr Flow Lite ${s.version}`), go, chip(c));
 }
 
-/** The outcome of the last check, stated plainly; it stays until the next one. */
+/** The outcome of the last check, stated plainly; it stays until the next one. A failure is the App row's chip. */
 function outcome(s: UpdaterStatus): string {
-  const u = s.upstream;
-  if (!u) return "Not checked yet";
-  // Red only if nothing could be checked; a failed row says so in its own row.
-  if (u.engine.state === "error" && u.runtime.state === "error") return `Check failed: ${u.engine.text.replace("Could not check: ", "")}`;
-  const n = [u.engine, u.runtime].filter((v) => v.state === "newer").length + +(s.app?.state === "newer") + s.components.filter((c) => c.state === "update" || c.state === "unsafe").length;
-  return `Checked ${new Date(u.at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })} · ${n ? `${n} update${n > 1 ? "s" : ""} available` : "all current"}`;
+  if (!s.app) return "Not checked yet";
+  return `Checked ${new Date(s.app.at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}${s.app.state === "newer" ? " · update available" : ""}`;
 }
 
 async function mountSettings(host: HTMLElement): Promise<void> {
@@ -179,7 +206,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   const readInfo = (): void => void engineInfo().then((i) => ((info = i), last && render(last)), () => undefined);
   // The version whose Delete waits for a second click.
   let ask = "";
-  const fail = (e: unknown): void => (last && render(last), line.classList.add("bad"), void (line.textContent = errText(e)));
+  const fail = (e: unknown): void => (last && render(last), line.classList.add("warn"), void (line.textContent = errText(e)));
   const act = (method: string, id: string, version: string): Promise<void> =>
     call(method, { id, version }).then((s) => ((ask = ""), render(s)), (e) => ((ask = ""), fail(e)));
   const head = (): HTMLElement => h("li", { class: "md-item md-head", "aria-hidden": "true" }, ...["Version", "Size", "State", "", ""].map((t) => h("span", {}, t)));
@@ -190,14 +217,13 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     if (main?.textContent === "Install") main.title = `Downloads ${gb(v.size)}, checks it and runs its self-test. Use switches to it.`;
     const del = v.state !== "installed" ? null : ask === key ? button("Confirm", () => act("delete", id, v.version), "btn danger sm") : button("Delete", () => ((ask = key), last && render(last)), "link md-del");
     for (const b of [main, del]) if (b) b.disabled = busy;
-    const tags = [v.date, v.latest && "latest", v.tested && "tested build"].filter(Boolean).join(" · ");
-    return h("li", { class: "md-item" }, h("div", {}, h("span", { class: "label" }, v.version), h("p", { class: "hint" }, tags)), h("span", { class: "md-size" }, v.size ? gb(v.size) : ""), h("span", { class: "tag", "data-tone": tone }, text), h("span", { class: "md-act" }, main), h("span", { class: "md-more" }, del));
+    return h("li", { class: "md-item" }, h("div", {}, h("span", { class: "label" }, v.version), h("p", { class: "hint" }, v.tested ? "comes with this app" : "")), h("span", { class: "md-size" }, v.size ? gb(v.size) : ""), h("span", { class: "tag", "data-tone": tone }, text), h("span", { class: "md-act" }, main), h("span", { class: "md-more" }, del));
   }
 
   /** Inside a row: the version table of an engine or runtime, or the table of the models. */
   const body = (label: string): HTMLElement => {
     const c = last?.versions.find((v) => v.title.startsWith(label));
-    if (c) return h("div", { class: "pad up" }, h("ul", { class: "up-vl" }, head(), ...c.rows.map((v) => versionRow(c.id, v, !!last?.busy))), c.note && h("p", { class: "hint" }, c.note));
+    if (c) return h("div", { class: "pad up" }, h("ul", { class: "up-vl" }, head(), ...c.rows.map((v) => versionRow(c.id, v, !!last?.busy))));
     const group = label.startsWith("Speech") ? "model_path" : "modules.refinement.model_path";
     return h("div", { class: "pad up" }, last ? modelTable(group, last, render) : "");
   };
@@ -214,21 +240,21 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     // The tray asked: show the fold and treat the check it started as ours.
     if (s.show && s.show !== shown && Date.now() - s.show < 5000) ((shown = s.show), begin(s.show), (wanted = true), ready && go());
     seenBusy ||= s.busy;
-    if (since && ((s.upstream && s.upstream.at >= since) || (seenBusy && !s.busy) || err)) {
+    if (since && ((s.app && s.app.at >= since) || (seenBusy && !s.busy) || err)) {
       const wait = from + 400 - Date.now();
       if (wait > 0) setTimeout(() => last && render(last), wait);
       else ((since = 0), done?.(), (done = undefined));
     }
     const checking = !!since || s.live.phase === "checking";
-    line.textContent = err ? `Check failed: ${err}` : checking ? "Checking…" : s.busy || s.live.error || !s.upstream ? s.line || "Not checked yet" : outcome(s);
-    line.classList.toggle("bad", !!err || !!s.live.error || outcome(s).startsWith("Check failed"));
-    note.textContent = [s.live.note, "A check looks up the latest upstream releases and downloads nothing."].filter(Boolean).join(" ");
+    line.textContent = err ? `Check failed: ${err}` : checking ? "Checking…" : s.busy || s.live.error || !s.app ? s.line || "Not checked yet" : outcome(s);
+    line.classList.toggle("warn", !!err || !!s.live.error);
+    note.textContent = [s.live.note, "Check now looks for a new app version and downloads nothing. The speech engine and the refinement runtime come with app updates."].filter(Boolean).join(" ");
     bar.show(s);
     bar.node.hidden ||= checking; // the line says it
     check.disabled = s.busy;
     fetchBig.hidden = !(s.consent_size > 0) || s.busy;
     fetchBig.textContent = `Download (${gb(s.consent_size)})`;
-    list.replaceChildren(appRow(s, checking, () => void call("app_install").then(render, fail)), ...rows(s, info, checking, body));
+    list.replaceChildren(appRow(s, () => void call("app_install").then(render, fail)), ...rows(s, info, body));
   }
 
   host.append(h("div", { class: "pad up" }, h("div", { class: "up-head" }, line, check, fetchBig), note, bar.node, list));
@@ -285,7 +311,7 @@ export const updater: FrontendModule = {
   order: 900,
   section: "engine",
   title: "Updates",
-  description: "Installs the speech engine, models and refinement runtime, and keeps runtime versions to go back to.",
+  description: "Engine, models and runtime; checks for a new app version.",
   mountSettings,
   onEnabledChange: (on) => on && void reload?.(),
   mountSetup: mountSetupCard,
