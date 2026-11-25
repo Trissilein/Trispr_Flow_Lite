@@ -40,6 +40,7 @@ He uses the tool and likes it: dictation works, Vulkan feels as fast as CUDA. Hi
 - One agent owns `src-tauri/src/core/**`, `app.rs`, `modules/mod.rs`, `Cargo.toml`, `tauri.conf.json`, capabilities, `package.json`, `src/core/**`, `src/modules/index.ts` and the docs. Everyone else stays in their own folders and reports wishes.
 - The owner may run the app from `out\trispr-flow-lite-dev.exe` while you work. The app is single instance: your test start would land in his instance. Check for a running `trispr-flow-lite` first; if one runs that you did not start, do not start another, do not end it, prove with tests and say so.
 - Never overwrite `out\trispr-flow-lite-dev.exe` or `src-tauri/target/release/`. Build with your own `CARGO_TARGET_DIR` and delete it when you are done (each costs about 4 GB).
+- No visible console windows (owner, 2026-11-25: they pop up and steal focus). Every process you start runs hidden: PowerShell `Start-Process -WindowStyle Hidden` or `-NoNewWindow`, Node `spawn(..., { windowsHide: true })`, never `start` or `cmd /c start`. App instances stay on DISPLAY2 and never take focus.
 - Windows only on DISPLAY2, unfocused. He may be playing or working on DISPLAY1.
 - A change the user can see gets a line in `CHANGELOG.md` under "Unreleased" (report the line; the core agent writes it).
 

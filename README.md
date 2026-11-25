@@ -8,9 +8,9 @@ Local dictation for Windows: hold a key, speak, release, and the text appears in
 
 ## Requirements
 
-- Windows 11, 64-bit. TODO: Windows 10 is not tested; the docs only name Windows 11 (WebView2 is part of it). The installer downloads WebView2 if it is missing.
+- Windows 11, 64-bit. Windows 10 is not supported (Microsoft ended its support).
 - A graphics card with a Vulkan driver (NVIDIA, AMD or Intel). The app checks for `vulkan-1.dll` before it offers the speech engine.
-- No CPU-only mode: the only speech engine the app installs is the Vulkan build, so without Vulkan it cannot dictate. TODO: confirm with the owner whether a CPU pack is planned.
+- No CPU-only mode and none planned: without Vulkan the app cannot dictate. A CUDA build of whisper-server can be set as the engine folder in Engine, Advanced; that is unsupported and at your own risk.
 - Disk and graphics memory: the default speech model is 1.6 GB on disk and uses graphics memory while it works. Refinement (optional) adds a 1.3 to 5.7 GB model. TODO: add measured VRAM figures for the default setup.
 - A microphone.
 
