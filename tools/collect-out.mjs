@@ -1,6 +1,6 @@
 // Copies the finished build output into the flat folder <repo>/out/.
 // Usage: node tools/collect-out.mjs app | bundle
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -38,12 +38,23 @@ if (!existsSync(job.source) || !statSync(job.source).isFile()) {
 mkdirSync(outDir, { recursive: true });
 const target = join(outDir, job.name);
 
+// Old copies a running exe was moved aside to (see below); they go once nothing runs them.
+for (const name of readdirSync(outDir).filter((n) => n.startsWith(`${job.name}.old-`))) {
+  try { rmSync(join(outDir, name)); } catch { /* still running */ }
+}
 try {
   copyFileSync(job.source, target);
 } catch (err) {
-  console.error(`collect-out: could not write ${target}: ${err.message}`);
-  console.error('collect-out: is the old file still running or open in another program?');
-  process.exit(1);
+  // A running exe cannot be overwritten, but Windows lets it be renamed: move it aside, then copy.
+  try {
+    renameSync(target, `${target}.old-${Date.now()}`);
+    copyFileSync(job.source, target);
+    console.log('collect-out: the old exe is still running; it keeps running until you restart it');
+  } catch {
+    console.error(`collect-out: could not write ${target}: ${err.message}`);
+    console.error('collect-out: is the old file still running or open in another program?');
+    process.exit(1);
+  }
 }
 
 if (mode === 'bundle') {
