@@ -4,6 +4,8 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.4 (2026-11-25)
+
 - Updates: the section is one row: "Trispr Flow Lite <version>", a status chip ("✓ Up to date", "↑ <version> available", "– No release yet", "⚠ Check failed", details in the tooltip), "Install and restart" when a newer app is there, and "Check now". The rows for speech model, speech engine, refinement model and refinement runtime are gone from it.
 - Engine: a line "Engine pack" (what is installed, status chip, "Open folder" for a folder of your own) and the "Speech model" list (Download, Use, Delete) now sit in the Engine section; Refinement has the same: "Runtime pack" and the "Refinement model" list.
 - The speech engine and the refinement runtime always run the build that comes with the app: no version lists, no "Use" or "Delete" for versions, no picking another build. If an earlier version had you pick another build, the app goes back to the shipped one. Version folders already on your disk are left alone.
