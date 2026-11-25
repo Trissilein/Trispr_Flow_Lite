@@ -65,7 +65,7 @@ Not shipped: `global-hotkey` 0.8.0 is listed in `[dev-dependencies]` for a test 
 | @tauri-apps/api | 2.12.5 | Apache-2.0 OR MIT | https://github.com/tauri-apps/tauri |
 | @tauri-apps/plugin-dialog | 2.8.4 | MIT OR Apache-2.0 | https://github.com/tauri-apps/plugins-workspace |
 
-Not shipped, build tools only (`devDependencies`: `@tauri-apps/cli` 2.12.4, `typescript` 7.0.2, `vite` 8.3.8, and their dependencies). Vite's bundled output is the frontend; the plain TypeScript source of this project is MIT. They are not listed individually because none of their code ends up in the installer. If a build step ever copies a runtime helper from them into `dist/`, add it here. TODO: check `dist/assets/*.js` of a release build for banner comments that name a library.
+Not shipped, build tools only (`devDependencies`: `@tauri-apps/cli` 2.12.4, `typescript` 7.0.2, `vite` 8.3.8, and their dependencies). Vite's bundled output is the frontend; the plain TypeScript source of this project is MIT. They are not listed individually because none of their code ends up in the installer. If a build step ever copies a runtime helper from them into `dist/`, add it here. Checked 2026-11-25: the built `dist/assets/*.js` hold no block comments, licence banners or SPDX lines, so no library name hides in them.
 
 No web fonts, icon fonts or image libraries are used: the UI uses the system font stack; the icons in `design/icons/final` are the project's own.
 
@@ -92,7 +92,36 @@ Users may also point the app at their own engine folder or model file; those are
 
 ### Open items
 
-- The engine pack `whisper-vulkan` in `components/manifest.json` is still `available: false`, with a placeholder URL (`OWNER`). Its contents (whisper-server and its ggml libraries; the pack of an earlier measurement also carried `LICENSE-LLVM-OpenMP` for an OpenMP runtime) have not been read from a published pack. TODO: when the pack is published, read each licence file inside the zip and the zip of llama.cpp b12569 (the `llama-bXXXXX-bin-win-vulkan-x64.zip` asset), and add them here or ship them next to the engine.
-- The model licences above are read from the model cards' metadata, not from a licence file inside each repository. The Qwen GGUFs are third-party quantisations (unsloth) of Alibaba's Qwen3.5 weights. TODO: confirm that each repository holds the licence text.
+- The engine pack `whisper-vulkan` (`whisper-vulkan-win64.zip`) is built by `.github/workflows/engine-pack.yml` from the whisper.cpp tag v1.9.5 (pinned by commit), without OpenMP, and carries `LICENSE-whisper.cpp` (MIT, the ggml authors) next to its six files (`whisper-server.exe`, `whisper.dll`, `ggml.dll`, `ggml-base.dll`, `ggml-cpu.dll`, `ggml-vulkan.dll`). Until the owner has run the workflow and published the pack, `components/manifest.json` still marks it `available: false` with the checksum of the earlier pack; when it is published, re-read the licence file inside the zip against this list.
+- The llama.cpp zip `llama-b12569-bin-win-vulkan-x64.zip` (53 files, read 2026-11-25 from the copy in `spikes/llama`) holds one licence file: `LICENSE-LLVM-OpenMP` for `libomp.dll` (LLVM OpenMP runtime, Apache-2.0 with LLVM Exceptions). It holds no licence file for llama.cpp itself. llama.cpp is MIT, copyright 2023-2026 The ggml authors (GitHub licence API of `ggml-org/llama.cpp`, 2026-11-25); that text is given below, because the zip does not carry it. The same MIT text is whisper.cpp's.
+- Model licences, read from the Hugging Face API on 2026-11-25 (all models public, not gated): `Qwen/Qwen3.5-4B` has a `LICENSE` file (Apache-2.0). `unsloth/Qwen3.5-4B-GGUF`, `google/gemma-4-E2B-it-qat-q4_0-gguf` and `ggerganov/whisper.cpp` have no licence file, only the licence in the model card metadata (`apache-2.0`, `apache-2.0`, `mit`). The licence texts are therefore not shipped by the model repositories; the terms are those named in the table. The models are downloaded from there by the user and are not part of the installer.
 - The Whisper weights are published by OpenAI under MIT; the ggml conversions are by ggerganov. Model URLs point to the `main` branch, not a commit (see `docs/STATUS.md`, F10); the sha256 in the manifest pins the content.
 - Microsoft Edge WebView2 and the Windows system libraries are not distributed by this project (the installer's bootstrapper downloads WebView2 if it is missing; Windows 11 has it).
+
+## Licence text of whisper.cpp and llama.cpp (MIT)
+
+Both projects carry the same text, copyright 2023-2026 The ggml authors (copied from their repositories on 2026-11-25). The app downloads their binaries; it does not link or bundle them.
+
+```
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

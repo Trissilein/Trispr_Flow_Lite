@@ -11,12 +11,12 @@ Local dictation for Windows: hold a key, speak, release, and the text appears in
 - Windows 11, 64-bit. Windows 10 is not supported (Microsoft ended its support).
 - A graphics card with a Vulkan driver (NVIDIA, AMD or Intel). The app checks for `vulkan-1.dll` before it offers the speech engine.
 - No CPU-only mode and none planned: without Vulkan the app cannot dictate. A CUDA build of whisper-server can be set as the engine folder in Engine, Advanced; that is unsupported and at your own risk.
-- Disk and graphics memory: the default speech model is 1.6 GB on disk and uses graphics memory while it works. Refinement (optional) adds a 1.3 to 5.7 GB model. TODO: add measured VRAM figures for the default setup.
+- Disk and graphics memory: the default speech model is 1.6 GB on disk and takes about 1.9 GB of graphics memory while it is loaded (measured with Vulkan, large-v3 turbo). Refinement (optional) adds a model of 2.7 or 3.3 GB on disk and, at the app's context size of 4096, about 3.5 GB of graphics memory (Qwen3.5 4B) or 1.6 GB (Gemma 4 E2B). So dictation plus refinement needs roughly 3.5 to 5.5 GB of free graphics memory; measured on an RTX 5070 Ti with 16 GB, see [docs/TECH-CHECK.md](docs/TECH-CHECK.md).
 - A microphone.
 
 ## Install
 
-1. Download the installer (`Trispr Flow Lite_<version>_x64-setup.exe`) from the Releases page. TODO: add the link once the repository is public.
+1. Download the installer (`Trispr Flow Lite_<version>_x64-setup.exe`) from the [Releases page](https://github.com/Trissilein/Trispr_Flow_Lite/releases/latest).
 2. Run it. Windows SmartScreen may warn, because the installer is not code-signed (this is free software and will stay unsigned). Choose "More info", then "Run anyway".
 3. As an administrator you can install for all users (Program Files); otherwise it installs for your account only.
 
@@ -31,9 +31,9 @@ The settings window opens by itself and shows "Setup needed". One click on "Down
 | Speech engine (whisper.cpp, Vulkan build) | 16 MB |
 | Speech model, Whisper large-v3 turbo (default) | 1.6 GB |
 
-Everything is checked against a checksum and kept under `%LOCALAPPDATA%\TrisprFlowLite`. TODO: the engine pack is not published yet, so the download cannot work until it is.
+Everything is checked against a checksum and kept under `%LOCALAPPDATA%\TrisprFlowLite`.
 
-Other speech models (Engine section): large-v3 turbo q8 (874 MB), small (488 MB, for weak graphics cards), tiny (78 MB). Refinement models, only if you switch refinement on: Qwen3.5 4B (2.7 GB, default, best at spoken corrections) or Gemma 4 E2B (3.3 GB, faster, half the video memory), plus the llama.cpp runtime (39 MB). Nothing is downloaded until you click.
+Other speech models (Engine section): large-v3 turbo q8 (874 MB), small (488 MB, for weak graphics cards), tiny (78 MB). Refinement models, only if you switch refinement on: Qwen3.5 4B (2.7 GB, default, the only one that resolves spoken corrections such as "next week, no wait, the week after") or Gemma 4 E2B (3.3 GB, about a third faster, half the graphics memory, but it does less with the "Copy words" preset), plus the llama.cpp runtime (39 MB). Nothing is downloaded until you click.
 
 The first-run card also asks for your hotkey and whether to use refinement, and checks the microphone.
 
@@ -66,13 +66,13 @@ Each optional feature is a module you can switch off in the settings.
 - The app contacts the network only in these cases, all started by you:
   - "Download" of the engine, a model or the refinement runtime (github.com and huggingface.co).
   - Updates is one row: this version, a status chip, "Install and restart" when a newer app is there, and "Check now" (also the tray entry), which asks GitHub for a newer app version. The speech engine and the refinement runtime come only with app updates; the Engine and Refinement sections show which build runs and list the models.
-  - TODO: the app self-update check (updater module, in progress): state here when it runs and what it sends.
+  - The update check sends one HTTPS GET to `https://github.com/Trissilein/Trispr_Flow_Lite/releases/latest/download/latest.json`, only when you click "Check now" or the tray entry "Check for updates"; never at the start and never on a timer. The request carries no user data, no identifier and no history; GitHub sees your IP address, like for any download. An update is installed only after you click "Install and restart", and only if its signature matches the key built into the app.
 - No telemetry, no accounts.
 - A program running under your Windows account is trusted: it can read your dictations and ask Windows to decrypt the history. Run the app only on a PC you trust. More: "Security notes for a release" in [docs/STATUS.md](docs/STATUS.md).
 
 ## Uninstall
 
-Use "Apps" in Windows Settings or the uninstaller. It asks "Also remove my history, vocabulary, settings and models"; the box is off by default, so your data stays. Tick it to remove `%LOCALAPPDATA%\TrisprFlowLite` and the WebView profile `%LOCALAPPDATA%\com.trispr.flow.lite`. A silent uninstall never removes your data. TODO: the uninstaller was built but not yet run on a clean machine.
+Use "Apps" in Windows Settings or the uninstaller. It asks "Also remove my history, vocabulary, settings and models"; the box is off by default, so your data stays. Tick it to remove `%LOCALAPPDATA%\TrisprFlowLite` and the WebView profile `%LOCALAPPDATA%\com.trispr.flow.lite`. A silent uninstall never removes your data.
 
 ## Build from source
 

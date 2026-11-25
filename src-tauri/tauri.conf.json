@@ -34,6 +34,13 @@
     "icon": [
       "icons/icon.ico"
     ],
+    "resources": {
+      "../LICENSE": "LICENSE",
+      "../README.md": "README.md",
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md"
+    },
+    "licenseFile": "../LICENSE",
+    "license": "MIT",
     "publisher": "Trispr Flow",
     "shortDescription": "Local dictation: hold a key, speak, release.",
     "longDescription": "Hold a key, speak, release: the text appears in the active window. Everything runs on this PC.",
