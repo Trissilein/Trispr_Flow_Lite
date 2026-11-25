@@ -25,7 +25,7 @@ use control::{Act, Controller, Env};
 use detect::Tuning;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -59,25 +59,6 @@ struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self { sensitivity: 3 }
-    }
-}
-
-/// Worker threads that exist (one per live tap); the test counts them.
-static WORKERS: AtomicUsize = AtomicUsize::new(0);
-
-/// Counts a worker thread for as long as it lives.
-struct Live;
-
-impl Live {
-    fn new() -> Self {
-        WORKERS.fetch_add(1, Ordering::SeqCst);
-        Live
-    }
-}
-
-impl Drop for Live {
-    fn drop(&mut self) {
-        WORKERS.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -249,15 +230,13 @@ fn sync_worker(ctx: &ModuleContext) -> Result<(), String> {
         return Ok(());
     };
     let stop = Arc::new(AtomicBool::new(false));
-    let (rx, sh, stop2, live) = (
-        capture.tap(TAP_FRAMES),
-        st.shared.clone(),
-        stop.clone(),
-        Live::new(),
-    );
+    let (rx, sh, stop2) = (capture.tap(TAP_FRAMES), st.shared.clone(), stop.clone());
+    #[cfg(test)]
+    let live = tests::Live::new();
     std::thread::Builder::new()
         .name("vad".into())
         .spawn(move || {
+            #[cfg(test)]
             let _live = live;
             run_worker(rx, pipeline, sh, stop2)
         })
@@ -367,8 +346,28 @@ mod tests {
     use super::*;
     use crate::core::events::EventBus;
     use crate::core::settings::SettingsStore;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::sync_channel;
     use std::time::Duration;
+
+    /// Worker threads that exist (one per live tap); the test counts them.
+    pub(super) static WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Counts a worker thread for as long as it lives.
+    pub(super) struct Live;
+
+    impl Live {
+        pub(super) fn new() -> Self {
+            WORKERS.fetch_add(1, Ordering::SeqCst);
+            Live
+        }
+    }
+
+    impl Drop for Live {
+        fn drop(&mut self) {
+            WORKERS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 
     /// Tests that use the module's static state run one at a time.
     static SERIAL: Mutex<()> = Mutex::new(());

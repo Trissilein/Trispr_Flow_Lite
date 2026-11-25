@@ -18,8 +18,8 @@
 //! runtime keep every tested version until the user deletes it.
 
 use super::fetch;
-use super::manifest::{Component, SelfTest};
-use crate::core::settings::SettingsStore;
+use super::manifest::{safe_name, Component, SelfTest};
+use crate::core::settings::{Settings, SettingsStore};
 use crate::core::{child, engine, platform};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -64,20 +64,22 @@ impl State {
     /// Every id and version must be a plain folder name: a state file that
     /// names `..` or a path is treated as broken (quarantine, rebuild).
     fn check(&self) -> Result<(), String> {
-        let names = self.active.iter().flat_map(|(k, a)| [k, &a.version]).chain(
+        let mut names = self.active.iter().flat_map(|(k, a)| [k, &a.version]).chain(
             self.pending
                 .iter()
                 .chain(&self.failed)
                 .chain(&self.chosen)
                 .flat_map(|(k, v)| [k, v]),
         );
-        for n in names {
-            if !super::manifest::safe_name(n) {
-                return Err(format!("unsafe name {n:?}"));
-            }
-        }
-        Ok(())
+        names
+            .find(|n| !safe_name(n))
+            .map_or(Ok(()), |n| Err(format!("unsafe name {n:?}")))
     }
+}
+
+/// The readable entries of a folder; none when it cannot be read.
+fn entries(dir: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten()
 }
 
 pub struct Layout {
@@ -136,28 +138,20 @@ impl Layout {
     /// newest `.tfl-active`, else the highest tested version.
     fn rebuild(&self) -> (State, bool) {
         let mut st = State::default();
-        for e in std::fs::read_dir(&self.root)
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
+        for e in entries(&self.root) {
             let id = e.file_name().to_string_lossy().to_string();
             if id == "downloads" || !e.path().is_dir() {
                 continue;
             }
-            let mut tested: Vec<(Option<std::time::SystemTime>, String)> =
-                std::fs::read_dir(e.path())
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter(|v| v.path().join(TESTED).is_file())
-                    .map(|v| {
-                        let mark = std::fs::metadata(v.path().join(ACTIVE))
-                            .and_then(|m| m.modified())
-                            .ok();
-                        (mark, v.file_name().to_string_lossy().to_string())
-                    })
-                    .collect();
+            let mut tested: Vec<(Option<std::time::SystemTime>, String)> = entries(&e.path())
+                .filter(|v| v.path().join(TESTED).is_file())
+                .map(|v| {
+                    let mark = std::fs::metadata(v.path().join(ACTIVE))
+                        .and_then(|m| m.modified())
+                        .ok();
+                    (mark, v.file_name().to_string_lossy().to_string())
+                })
+                .collect();
             tested.sort_by(|a, b| {
                 b.0.cmp(&a.0)
                     .then_with(|| super::manifest::compare_versions(&b.1, &a.1))
@@ -201,7 +195,6 @@ impl Layout {
     /// A version folder that is really ours: plain names, inside the
     /// components folder after links are resolved, self-test passed.
     pub fn checked_dir(&self, id: &str, version: &str) -> Option<PathBuf> {
-        use super::manifest::safe_name;
         if !safe_name(id) || !safe_name(version) {
             return None;
         }
@@ -212,10 +205,7 @@ impl Layout {
     }
     /// The tested versions of `id` on this PC (`checked_dir`).
     pub fn versions(&self, id: &str) -> Vec<String> {
-        std::fs::read_dir(self.root.join(id))
-            .into_iter()
-            .flatten()
-            .flatten()
+        entries(&self.root.join(id))
             .filter_map(|e| e.file_name().into_string().ok())
             .filter(|v| self.checked_dir(id, v).is_some())
             .collect()
@@ -236,7 +226,7 @@ pub fn prepare(
     if dir.is_dir() {
         return Ok(dir);
     }
-    let total: u64 = c.files.iter().map(|f| f.size).sum();
+    let total = c.size();
     let mut before = 0;
     for f in &c.files {
         let part = l.part(&f.sha256);
@@ -462,6 +452,12 @@ pub fn get_path<'a>(v: &'a Value, dotted: &str) -> Option<&'a Value> {
         .filter(|v| !v.is_null())
 }
 
+/// The path the settings hold at the dotted `key`.
+pub fn setting_path(s: &Settings, key: &str) -> Option<PathBuf> {
+    let v = serde_json::to_value(s).unwrap_or(Value::Null);
+    get_path(&v, key).and_then(Value::as_str).map(PathBuf::from)
+}
+
 pub fn patch_for(dotted: &str, value: Value) -> Value {
     dotted
         .rsplit('.')
@@ -531,13 +527,10 @@ pub fn apply_settings(
     l: &Layout,
     settings: &SettingsStore,
 ) -> Result<Vec<String>, String> {
-    let current = serde_json::to_value(settings.get()).unwrap_or(Value::Null);
+    let current = settings.get();
     let mut kept = Vec::new();
     for p in &c.provides {
-        let now = get_path(&current, &p.setting)
-            .and_then(Value::as_str)
-            .map(PathBuf::from);
-        match now {
+        match setting_path(&current, &p.setting) {
             // A null in the patch removes the value (merge patch).
             Some(n) if l.owns(&n) => {
                 settings.update(&patch_for(&p.setting, Value::Null), |s| s.check_modules())?;
@@ -588,10 +581,7 @@ pub fn cleanup(l: &Layout, id: &str, st: &State, keep_tested: bool) {
 
 /// Size of a folder with everything in it.
 pub fn size_of(dir: &Path) -> u64 {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
+    entries(dir)
         .map(|e| match e.file_type() {
             Ok(t) if t.is_dir() => size_of(&e.path()),
             _ => e.metadata().map(|m| m.len()).unwrap_or(0),
@@ -624,11 +614,7 @@ pub fn remove_version(l: &Layout, id: &str, version: &str) -> Result<(), String>
 /// Download parts that no component waits for: a cancelled download of
 /// something that is no longer wanted would otherwise stay for good.
 pub fn drop_parts(l: &Layout, claimed: &[String]) {
-    for e in std::fs::read_dir(l.root.join("downloads"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
+    for e in entries(&l.root.join("downloads")) {
         let p = e.path();
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
         if p.extension().is_some_and(|x| x == "part") && !claimed.iter().any(|c| c == stem) {
@@ -646,7 +632,7 @@ pub fn remove(
     in_use: impl FnOnce(&State) -> bool,
 ) -> Result<(), String> {
     let id = &c.id;
-    if !super::manifest::safe_name(id) {
+    if !safe_name(id) {
         return Err("bad id".into());
     }
     let _g = l.guard();

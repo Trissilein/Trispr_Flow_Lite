@@ -37,11 +37,13 @@ use super::{Module, ModuleContext};
 use crate::core::events::Event;
 use crate::core::paths::normalize;
 use crate::core::pipeline::PipelineState;
+use crate::core::settings::Settings;
 use crate::core::Lock;
 use install::{Layout, State};
 use manifest::{compare_versions, Component, Manifest, SelfTest, Source};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -56,7 +58,7 @@ const LARGE: u64 = 200 * 1024 * 1024;
 
 /// What enabled modules (not this one) say they already have for a settings
 /// key: `Module::resolve_path` through the registry. `None` in tests.
-type Ask<'a> = &'a dyn Fn(&str) -> Option<std::path::PathBuf>;
+type Ask<'a> = &'a dyn Fn(&str) -> Option<PathBuf>;
 
 #[derive(Clone, Debug, Default, Serialize)]
 struct Live {
@@ -67,6 +69,16 @@ struct Live {
     total: u64,
     error: Option<String>,
     note: Option<String>,
+}
+
+impl Live {
+    fn start(phase: &'static str, title: String) -> Self {
+        Self {
+            phase,
+            title,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -169,7 +181,7 @@ fn chosen(m: &Manifest, st: &State, c: &Component) -> bool {
     }
 }
 
-fn needed(m: &Manifest, c: &Component, st: &State, s: &crate::core::settings::Settings) -> bool {
+fn needed(m: &Manifest, c: &Component, st: &State, s: &Settings) -> bool {
     if !chosen(m, st, c) {
         return false;
     }
@@ -184,12 +196,7 @@ fn needed(m: &Manifest, c: &Component, st: &State, s: &crate::core::settings::Se
 /// A path outside our folder already serves this component (manual
 /// setting, env variable, the development default, or what the module that
 /// uses it answers for its settings key).
-fn external_path(
-    c: &Component,
-    l: &Layout,
-    s: &crate::core::settings::Settings,
-    ask: Ask,
-) -> Option<std::path::PathBuf> {
+fn external_path(c: &Component, l: &Layout, s: &Settings, ask: Ask) -> Option<PathBuf> {
     let mut core = crate::core::engine::resolve_paths(s);
     if dev_env("TFL_UPDATER_AUTO").is_some() {
         // Dev hook "behave like a fresh machine": the build PC's default
@@ -198,29 +205,26 @@ fn external_path(
             std::env::var(env)
                 .ok()
                 .or_else(|| set.clone())
-                .map(std::path::PathBuf::from)
+                .map(PathBuf::from)
         };
         core.exe = own("TFL_ENGINE_DIR", &s.engine_dir)
             .unwrap_or_default()
             .join("whisper-server.exe");
         core.model = own("TFL_MODEL", &s.model_path).unwrap_or_default();
     }
-    let v = serde_json::to_value(s).unwrap_or(Value::Null);
     let mut first = None;
     for p in &c.provides {
         let path = match p.setting.as_str() {
             "engine_dir" => Some(core.exe.clone()),
             "model_path" => Some(core.model.clone()),
-            other => install::get_path(&v, other)
-                .and_then(Value::as_str)
-                .map(std::path::PathBuf::from)
+            other => install::setting_path(s, other)
                 .filter(|p| p.exists())
                 .or_else(|| ask(other)),
         }
         .filter(|p| p.exists() && !l.owns(p))?;
         // An engine is shown by its folder, not by its exe.
         let shown = normalize(&if p.setting == "engine_dir" {
-            path.parent().map(std::path::Path::to_path_buf)?
+            path.parent().map(Path::to_path_buf)?
         } else {
             path
         });
@@ -231,54 +235,27 @@ fn external_path(
 
 /// The folder of a model file the user put on this PC (the picker's "On this PC"), resolved here, never
 /// taken from the UI. A model the app installed has none: it is deleted, not opened.
-fn own_folder(
-    c: &Component,
-    l: &Layout,
-    st: &State,
-    s: &crate::core::settings::Settings,
-    ask: Ask,
-) -> Option<std::path::PathBuf> {
+fn own_folder(c: &Component, l: &Layout, st: &State, s: &Settings, ask: Ask) -> Option<PathBuf> {
     l.active_dir(st, &c.id).is_none().then_some(())?;
     folder_of(&external_path(c, l, s, ask)?)
 }
 
 /// The folder a path is in, or the path itself when it is a folder.
-fn folder_of(p: &std::path::Path) -> Option<std::path::PathBuf> {
-    if p.is_dir() {
-        Some(p.to_path_buf())
-    } else {
-        p.parent().map(std::path::Path::to_path_buf)
-    }
-}
-
-/// A Vulkan loader is the only requirement a component can have.
-fn meets(c: &Component, vulkan: bool) -> Result<(), String> {
-    if c.requires.vulkan && !vulkan {
-        return Err(
-            "No Vulkan driver was found. Install the current driver for your graphics card.".into(),
-        );
-    }
-    Ok(())
+fn folder_of(p: &Path) -> Option<PathBuf> {
+    (if p.is_dir() { Some(p) } else { p.parent() }).map(Path::to_path_buf)
 }
 
 /// The loader file, not a device: a GPU without a Vulkan driver still fails
 /// at the engine self-test with the engine's own message.
 fn vulkan_present() -> bool {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    std::path::Path::new(&root)
+    Path::new(&root)
         .join("System32")
         .join("vulkan-1.dll")
         .is_file()
 }
 
-fn plan(
-    m: &Manifest,
-    st: &State,
-    l: &Layout,
-    s: &crate::core::settings::Settings,
-    vulkan: bool,
-    ask: Ask,
-) -> Vec<Item> {
+fn plan(m: &Manifest, st: &State, l: &Layout, s: &Settings, vulkan: bool, ask: Ask) -> Vec<Item> {
     m.components
         .iter()
         .map(|c| {
@@ -292,8 +269,12 @@ fn plan(
                 "off"
             } else if st.pending.get(&c.id) == Some(&c.version) {
                 "pending"
-            } else if let Err(r) = meets(c, vulkan) {
-                reason = Some(r);
+            } else if c.requires.vulkan && !vulkan {
+                // A Vulkan loader is the only requirement a component can have.
+                reason = Some(
+                    "No Vulkan driver was found. Install the current driver for your graphics card."
+                        .into(),
+                );
                 "blocked"
             } else if st.failed.get(&c.id) == Some(&c.version)
                 && installed.as_ref() != Some(&c.version)
@@ -325,7 +306,7 @@ fn plan(
                 installed,
                 state,
                 reason,
-                size: c.files.iter().map(|f| f.size).sum(),
+                size: c.size(),
                 when: c.when.clone(),
                 path: own.as_ref().map(|p| p.display().to_string()),
                 folder: own.as_ref().map(|p| {
@@ -385,7 +366,7 @@ fn to_install(items: &[Item], take: Take, asked: bool) -> Vec<String> {
         .collect()
 }
 
-fn set_live(ctx: &ModuleContext, f: impl FnOnce(&mut Live), force: bool) {
+fn set_live(ctx: &ModuleContext, force: bool, f: impl FnOnce(&mut Live)) {
     f(&mut rt().live.locked());
     let mut last = rt().last_emit.locked();
     if force || last.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
@@ -406,16 +387,13 @@ fn swap_allowed(ctx: &ModuleContext, interactive: bool) -> bool {
     {
         return false;
     }
-    match ctx.engine() {
-        Some(e) if e.is_running() => {
-            if interactive && e.is_idle() {
-                e.stop();
-                true
-            } else {
-                false
-            }
+    match ctx.engine().filter(|e| e.is_running()) {
+        Some(e) if interactive && e.is_idle() => {
+            e.stop();
+            true
         }
-        _ => true,
+        Some(_) => false,
+        None => true,
     }
 }
 
@@ -450,7 +428,7 @@ fn spawn(ctx: &ModuleContext, job: Job) {
         .spawn(move || {
             run(&ctx, job);
             rt().busy.store(false, Ordering::Release);
-            set_live(&ctx, |l| l.phase = "idle", true);
+            set_live(&ctx, true, |l| l.phase = "idle");
         });
     if spawned.is_err() {
         rt().busy.store(false, Ordering::Release);
@@ -460,42 +438,29 @@ fn spawn(ctx: &ModuleContext, job: Job) {
 fn run(ctx: &ModuleContext, job: Job) {
     if job == Job::AppInstall {
         if let Err(e) = selfupdate::install(ctx) {
-            set_live(ctx, |x| x.error = Some(e), true);
+            set_live(ctx, true, |x| x.error = Some(e));
         }
         return;
     }
     if let Job::Version(c) = &job {
         let title = format!("{} {}", c.title, c.version);
-        let fresh = Live {
-            phase: "downloading",
-            title: title.clone(),
-            ..Live::default()
-        };
-        set_live(ctx, |x| *x = fresh, true);
+        let fresh = Live::start("downloading", title.clone());
+        set_live(ctx, true, |x| *x = fresh);
         let r = install_version(ctx, c)
             .map(|()| format!("{title} passed its self-test. Use switches to it."));
-        return set_live(ctx, |x| (x.note, x.error) = (r.clone().ok(), r.err()), true);
+        return set_live(ctx, true, |x| (x.note, x.error) = (r.clone().ok(), r.err()));
     }
     let l = Layout::new(&ctx.data_dir);
     let mut st = l.load();
     if job != Job::Activate {
-        set_live(
-            ctx,
-            |x| {
-                *x = Live {
-                    phase: "checking",
-                    ..Live::default()
-                };
-            },
-            true,
-        );
+        set_live(ctx, true, |x| *x = Live::start("checking", String::new()));
         let (m, src, note) = load_manifest();
         *rt().manifest.locked() = Some((m, src));
         let now = now_ms();
         rt().last_check_ms.store(now, Ordering::Relaxed);
         record_check(&l, now);
         st = l.load();
-        set_live(ctx, |x| x.note = note, false);
+        set_live(ctx, false, |x| x.note = note);
     }
     if job == Job::CheckNow {
         // The click only: look at the upstream releases, for information (nothing is installed from it).
@@ -522,18 +487,14 @@ fn run(ctx: &ModuleContext, job: Job) {
         _ => to_install(&items, Take::Auto, job != Job::Check),
     };
     for c in m.components.iter().filter(|c| todo.contains(&c.id)) {
-        set_live(
-            ctx,
-            |x| {
-                x.phase = "downloading";
-                x.title = c.title.clone();
-                x.done = 0;
-                x.total = c.files.iter().map(|f| f.size).sum();
-            },
-            true,
-        );
+        set_live(ctx, true, |x| {
+            x.phase = "downloading";
+            x.title = c.title.clone();
+            x.done = 0;
+            x.total = c.size();
+        });
         match install::prepare(c, &l, &rt().cancel, &mut |done, total| {
-            set_live(ctx, |x| (x.done, x.total) = (done, total), false)
+            set_live(ctx, false, |x| (x.done, x.total) = (done, total))
         }) {
             Ok(_) => {
                 let _ = l.edit(|st| st.pending.insert(c.id.clone(), c.version.clone()));
@@ -542,7 +503,7 @@ fn run(ctx: &ModuleContext, job: Job) {
             }
             Err(e) => {
                 log::warn!("updater: {}: {e}", c.id);
-                set_live(ctx, |x| x.error = Some(format!("{}: {e}", c.title)), true);
+                set_live(ctx, true, |x| x.error = Some(format!("{}: {e}", c.title)));
                 if rt().cancel.load(Ordering::Relaxed) {
                     return;
                 }
@@ -585,44 +546,34 @@ fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: 
         // No model yet is not a failure of this version: it stays pending
         // and is tested when a model arrives (a later run or download).
         if install::needs_model(c).is_some_and(|key| model(key).is_none()) {
-            set_live(
-                ctx,
-                |x| x.note = Some(format!("{} waits for its model.", c.title)),
-                true,
-            );
+            set_live(ctx, true, |x| {
+                x.note = Some(format!("{} waits for its model.", c.title))
+            });
             continue;
         }
-        set_live(
-            ctx,
-            |x| {
-                x.phase = "testing";
-                x.title = c.title.clone();
-            },
-            true,
-        );
+        set_live(ctx, true, |x| {
+            x.phase = "testing";
+            x.title = c.title.clone();
+        });
         if let Err(e) = install::test(c, &dir, &model, &ctx.data_dir.join("logs")) {
             let _ = l.edit(|st| {
                 st.pending.remove(&c.id);
                 st.failed.insert(c.id.clone(), c.version.clone());
             });
-            set_live(ctx, |x| x.error = Some(e), true);
+            set_live(ctx, true, |x| x.error = Some(e));
             continue;
         }
         // A failed switch keeps the version pending: tried again when idle.
         match install::activate(c, l, &ctx.settings, need) {
-            Ok(kept) if !kept.is_empty() => set_live(
-                ctx,
-                |x| {
-                    x.note = Some(format!(
-                        "{} installed; your own path for {} was kept.",
-                        c.title,
-                        kept.join(", ")
-                    ))
-                },
-                true,
-            ),
+            Ok(kept) if !kept.is_empty() => set_live(ctx, true, |x| {
+                x.note = Some(format!(
+                    "{} installed; your own path for {} was kept.",
+                    c.title,
+                    kept.join(", ")
+                ))
+            }),
             Ok(_) => {}
-            Err(e) => set_live(ctx, |x| x.error = Some(e), true),
+            Err(e) => set_live(ctx, true, |x| x.error = Some(e)),
         }
     }
     rt().has_pending
@@ -632,17 +583,9 @@ fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: 
 /// The model a self-test runs with for the setting `key`: the user's own file
 /// (a dead path would fail the test), else an installed one (the picked one
 /// first), else what the module or the core finds (env, dev default).
-fn model_for_test(
-    ctx: &ModuleContext,
-    m: &Manifest,
-    l: &Layout,
-    key: &str,
-) -> Option<std::path::PathBuf> {
+fn model_for_test(ctx: &ModuleContext, m: &Manifest, l: &Layout, key: &str) -> Option<PathBuf> {
     let s = ctx.settings.get();
-    let own = install::get_path(&serde_json::to_value(&s).unwrap_or(Value::Null), key)
-        .and_then(Value::as_str)
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_file());
+    let own = install::setting_path(&s, key).filter(|p| p.is_file());
     let st = l.load();
     let comps: Vec<&Component> = m.components.iter().filter(|c| chosen(m, &st, c)).collect();
     own.or_else(|| install::provided(&comps, &st, l, key))
@@ -748,13 +691,7 @@ fn status(ctx: &ModuleContext) -> Value {
 /// installed by us, or (the default only) a file of the user's or the
 /// development default serves it. `own`: the user's file in the setting
 /// (Advanced), which wins over any choice.
-fn models(
-    m: &Manifest,
-    st: &State,
-    l: &Layout,
-    s: &crate::core::settings::Settings,
-    ask: Ask,
-) -> Vec<Value> {
+fn models(m: &Manifest, st: &State, l: &Layout, s: &Settings, ask: Ask) -> Vec<Value> {
     let v = serde_json::to_value(s).unwrap_or(Value::Null);
     m.components
         .iter()
@@ -763,13 +700,13 @@ fn models(
             let first = m.components.iter().find(|o| o.group() == Some(key))?.id == c.id;
             let own = install::get_path(&v, key)
                 .and_then(Value::as_str)
-                .map(|p| std::path::Path::new(p.trim()))
+                .map(|p| Path::new(p.trim()))
                 .filter(|p| p.is_file() && !l.owns(p))
                 .map(|p| p.display().to_string());
             let installed = l.active_dir(st, &c.id).is_some();
             Some(json!({
                 "id": c.id, "group": key, "name": pick.name, "note": pick.note, "title": c.title,
-                "size": c.files.iter().map(|f| f.size).sum::<u64>(),
+                "size": c.size(),
                 "page": source_page(&c.files[0].url), "when": c.when, "available": c.available, "default": first,
                 "installed": installed, "here": installed || (first && external_path(c, l, s, ask).is_some()),
                 "used": chosen(m, st, c), "own": own,
@@ -781,13 +718,15 @@ fn models(
 /// The page that shows a download (size, checksum): a Hugging Face `resolve`
 /// link becomes its `blob` page, so a click does not start a browser download.
 fn source_page(url: &str) -> String {
-    match url.strip_prefix("https://huggingface.co/") {
-        Some(rest) => format!(
-            "https://huggingface.co/{}",
-            rest.replacen("/resolve/", "/blob/", 1)
-        ),
-        None => url.to_string(),
-    }
+    url.strip_prefix("https://huggingface.co/").map_or_else(
+        || url.to_string(),
+        |rest| {
+            format!(
+                "https://huggingface.co/{}",
+                rest.replacen("/resolve/", "/blob/", 1)
+            )
+        },
+    )
 }
 
 /// "Use" in the model picker: remember the pick and fill the setting at once
@@ -823,9 +762,8 @@ fn pick_model(ctx: &ModuleContext, id: &str) -> Result<(), String> {
         Some(_) => drop(install::apply_settings(c, &l, &ctx.settings)?),
         // The default from elsewhere: a value that points into our folder goes.
         None => {
-            let v = serde_json::to_value(ctx.settings.get()).unwrap_or(Value::Null);
-            let ours = install::get_path(&v, key).and_then(Value::as_str);
-            if ours.is_some_and(|p| l.owns(std::path::Path::new(p))) {
+            let ours = install::setting_path(&ctx.settings.get(), key);
+            if ours.is_some_and(|p| l.owns(&p)) {
                 ctx.settings
                     .update(&install::patch_for(key, Value::Null), |s| s.check_modules())?;
             }
@@ -852,10 +790,9 @@ fn may_swap(ctx: &ModuleContext, key: &str) -> Result<(), String> {
 /// The release list of the last "Check now" for the source of `c` (runtime or engine); empty before it.
 fn releases(c: &Component) -> Vec<upstream::Release> {
     let up = rt().upstream.locked();
-    match (up.as_ref(), runtime_kind(c)) {
-        (Some(u), Some(runtime)) => u.of(runtime).releases.clone(),
-        _ => Vec::new(),
-    }
+    up.as_ref()
+        .zip(runtime_kind(c))
+        .map_or_else(Vec::new, |(u, runtime)| u.of(runtime).releases.clone())
 }
 
 /// `Some(true)` for the refinement runtime (llama.cpp), `Some(false)` for the speech engine (whisper.cpp).
@@ -911,9 +848,9 @@ fn version_component(
 fn install_version(ctx: &ModuleContext, c: &Component) -> Result<(), String> {
     let l = Layout::new(&ctx.data_dir);
     let dir = install::prepare(c, &l, &rt().cancel, &mut |done, total| {
-        set_live(ctx, |x| (x.done, x.total) = (done, total), false)
+        set_live(ctx, false, |x| (x.done, x.total) = (done, total))
     })?;
-    set_live(ctx, |x| x.phase = "testing", true);
+    set_live(ctx, true, |x| x.phase = "testing");
     let (m, _) = current_manifest();
     let model = |key: &str| model_for_test(ctx, &m, &l, key);
     install::test(c, &dir, &model, &ctx.data_dir.join("logs"))
@@ -986,20 +923,17 @@ fn version_rows(
     let active = st.active.get(&c.id).map(|a| a.version.as_str());
     for v in l.versions(&c.id) {
         let used = !external && active == Some(v.as_str());
-        let (size, state) = (
-            install::size_of(&l.version_dir(&c.id, &v)),
+        let size = install::size_of(&l.version_dir(&c.id, &v));
+        add(
+            &v,
+            "",
+            size,
             if used { "used" } else { "installed" },
+            v == c.version,
         );
-        add(&v, "", size, state, v == c.version);
     }
     let state = if c.available { "available" } else { "listed" };
-    add(
-        &c.version,
-        "",
-        c.files.iter().map(|f| f.size).sum(),
-        state,
-        true,
-    );
+    add(&c.version, "", c.size(), state, true);
     for r in releases
         .iter()
         .filter(|r| upstream::number(&r.tag, build).is_some())
@@ -1018,13 +952,7 @@ fn version_rows(
 }
 
 /// The version lists of the engine and the runtime for `status`.
-fn versions(
-    m: &Manifest,
-    st: &State,
-    l: &Layout,
-    s: &crate::core::settings::Settings,
-    ask: Ask,
-) -> Vec<Value> {
+fn versions(m: &Manifest, st: &State, l: &Layout, s: &Settings, ask: Ask) -> Vec<Value> {
     m.components
         .iter()
         .filter(|c| c.choice.is_none())
@@ -1271,10 +1199,9 @@ impl Module for Updater {
                 // really points at (after a failed pick, or by the user's hand).
                 let key = c.group().unwrap_or_default();
                 let ours = normalize(&l.root.join(id));
-                let inside = |p: &std::path::Path| normalize(p).starts_with(&ours);
-                let v = serde_json::to_value(ctx.settings.get()).unwrap_or(Value::Null);
-                let set = install::get_path(&v, key).and_then(Value::as_str);
-                let used = set.is_some_and(|p| inside(std::path::Path::new(p)))
+                let inside = |p: &Path| normalize(p).starts_with(&ours);
+                let set = install::setting_path(&ctx.settings.get(), key);
+                let used = set.is_some_and(|p| inside(&p))
                     || ctx.resolve_path(key).is_some_and(|p| inside(&p));
                 install::remove(&l, c, |st| {
                     used || chosen(&m, st, c) || !st.active.contains_key(id)
@@ -1305,7 +1232,7 @@ impl Module for Updater {
 
     /// The core asks here for `engine_dir` and `model_path`, refinement for
     /// its own keys: the installed components. Nothing is written into the settings for them.
-    fn resolve_path(&self, ctx: &ModuleContext, key: &str) -> Option<std::path::PathBuf> {
+    fn resolve_path(&self, ctx: &ModuleContext, key: &str) -> Option<PathBuf> {
         let l = Layout::new(&ctx.data_dir);
         let st = l.load();
         let s = ctx.settings.get();
@@ -2812,13 +2739,13 @@ one"
         use std::sync::atomic::Ordering::Relaxed;
         let d = fetch::tests::tmp("appclick");
         let c = ctx(&d);
-        let before = selfupdate::LOOKS.load(Relaxed);
+        let before = selfupdate::tests::LOOKS.load(Relaxed);
         Updater.init(&c).unwrap();
         Updater.on_event(&c, &Event::Engine { running: false });
         run(&c, Job::Check);
         run(&c, Job::Activate);
         Updater.command(&c, "status", Value::Null).unwrap();
-        assert_eq!(selfupdate::LOOKS.load(Relaxed), before);
+        assert_eq!(selfupdate::tests::LOOKS.load(Relaxed), before);
         let src = include_str!("mod.rs");
         let prod = &src[..src.find("mod tests {").unwrap()];
         assert_eq!(prod.matches("selfupdate::look(").count(), 1);

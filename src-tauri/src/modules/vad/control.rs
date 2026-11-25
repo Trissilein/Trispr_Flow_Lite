@@ -112,18 +112,16 @@ impl Controller {
                 }
                 self.pending = self.own == Own::No;
             }
-            Some(Edge::Offset) => {
+            // Stuck: noise, the take is thrown away instead of ended.
+            Some(end @ (Edge::Offset | Edge::Stuck)) => {
                 self.pending = false;
                 if self.own != Own::No {
                     self.own = Own::No;
-                    return Some(Act::Stop);
-                }
-            }
-            Some(Edge::Stuck) => {
-                self.pending = false;
-                if self.own != Own::No {
-                    self.own = Own::No;
-                    return Some(Act::Cancel);
+                    return Some(if end == Edge::Offset {
+                        Act::Stop
+                    } else {
+                        Act::Cancel
+                    });
                 }
             }
             None => {

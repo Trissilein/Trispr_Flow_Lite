@@ -51,6 +51,10 @@ pub struct Choice {
 }
 
 impl Component {
+    /// What all its files weigh together.
+    pub fn size(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
     /// The setting a model choice fills; `None` for anything else.
     pub fn group(&self) -> Option<&str> {
         self.choice.as_ref()?;

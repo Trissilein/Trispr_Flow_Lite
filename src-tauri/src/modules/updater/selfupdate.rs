@@ -2,7 +2,7 @@
 //! public key in `tauri.conf.json`). Looked up and installed only on a click. The plugin's own commands are
 //! granted to no window (capabilities): only this module reaches them.
 
-use super::{dev_env, rt, set_live, swap_allowed, ModuleContext};
+use super::{dev_env, may_swap, rt, set_live, ModuleContext};
 use crate::core::Lock;
 use serde::Serialize;
 use std::sync::atomic::Ordering;
@@ -18,9 +18,6 @@ pub struct AppUpdate {
     #[serde(skip)]
     update: Option<Update>,
 }
-
-#[cfg(test)]
-pub static LOOKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub(super) fn verdict(r: Result<Option<Update>, String>) -> AppUpdate {
     let (state, text, update) = match r {
@@ -42,7 +39,7 @@ pub(super) fn verdict(r: Result<Option<Update>, String>) -> AppUpdate {
 /// One request to the release endpoint (`TFL_UPDATER_ENDPOINT` in a `dev-paths` build replaces it).
 pub fn look(ctx: &ModuleContext) -> AppUpdate {
     #[cfg(test)]
-    LOOKS.fetch_add(1, Ordering::Relaxed);
+    tests::LOOKS.fetch_add(1, Ordering::Relaxed);
     let Some(app) = &ctx.app else {
         return verdict(Err("no window system".into()));
     };
@@ -64,21 +61,16 @@ pub fn install(ctx: &ModuleContext) -> Result<(), String> {
     if cfg!(feature = "dev-paths") {
         return Err("A development build is not updated from releases.".into());
     }
-    if !swap_allowed(ctx, true) {
-        return Err("Dictation is running; try again when it is done.".into());
-    }
+    // The engine's own files are the strictest case: an idle engine is stopped, a dictation refuses.
+    may_swap(ctx, "engine_dir")?;
     let title = format!("Trispr Flow Lite {}", u.version);
-    set_live(
-        ctx,
-        |l| (l.phase, l.title, l.done, l.total) = ("downloading", title, 0, 0),
-        true,
-    );
+    set_live(ctx, true, |l| {
+        (l.phase, l.title, l.done, l.total) = ("downloading", title, 0, 0)
+    });
     let more = |n: usize, total: Option<u64>| {
-        set_live(
-            ctx,
-            |l| (l.done, l.total) = (l.done + n as u64, total.unwrap_or(0)),
-            false,
-        )
+        set_live(ctx, false, |l| {
+            (l.done, l.total) = (l.done + n as u64, total.unwrap_or(0))
+        })
     };
     let bytes = tauri::async_runtime::block_on(u.download(more, || ()))
         .map_err(|e| format!("Download failed: {e}"))?;
@@ -86,4 +78,9 @@ pub fn install(ctx: &ModuleContext) -> Result<(), String> {
         return Err("Cancelled".into());
     }
     u.install(bytes).map_err(|e| format!("Install failed: {e}"))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    pub static LOOKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 }
