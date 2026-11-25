@@ -52,9 +52,9 @@ const STATUS_TEXT: Record<Status["state"], string> = {
 };
 
 const KIND_HINT: Record<Kind, string> = {
-  clean: "Checked against what you said, word for word; a translation, a rewrite or a respelled word is thrown away.",
-  grammar: "Like clean, but a word may be corrected (das to dass); a translation or rewrite is thrown away.",
-  rewrite: "May change anything; only checked for empty or runaway answers.",
+  clean: "Strict: the answer must keep your words; a translation, a rewrite or a respelled word is thrown away.",
+  grammar: "Grammar fixes allowed: a word may be corrected (das to dass); a translation or rewrite is thrown away.",
+  rewrite: "Free rewrite: may change anything; only checked for empty or runaway answers.",
 };
 
 /** Clean is the normal case and gets no tag; the other kinds get a neutral one. */
@@ -166,7 +166,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
 
   // ---- editor (own presets only) and the active prompt to read ----
   const name = h("input", { type: "text", class: "text", "aria-label": "Preset name", spellcheck: false, maxLength: 48 });
-  const kind = h("select", { class: "select", "aria-label": "Kind of preset" }, h("option", { value: "clean" }, "Clean"), h("option", { value: "grammar" }, "Grammar"), h("option", { value: "rewrite" }, "Rewrite"));
+  const kind = h("select", { class: "select", "aria-label": "Answer check" }, h("option", { value: "clean" }, "Strict: same words"), h("option", { value: "grammar" }, "Grammar fixes allowed"), h("option", { value: "rewrite" }, "Free rewrite"));
   const kindHint = h("p", { class: "hint" });
   const prompt = h("textarea", { class: "text", "aria-label": "Prompt", spellcheck: false, rows: 7 });
   const editErr = h("p", { class: "err", role: "alert", hidden: true });
@@ -179,7 +179,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   const loaded = (): Preset | undefined => state?.presets.find((p) => p.id === editing);
   const paintSave = (): void => {
     const p = loaded();
-    kindHint.textContent = KIND_HINT[kind.value as Kind];
+    kindHint.textContent = `The prompt is always used; this sets how the answer is checked: ${KIND_HINT[kind.value as Kind]}`;
     save.disabled = !p || (name.value.trim() === p.name && prompt.value.trim() === p.prompt && kind.value === p.kind);
   };
   function openEditor(id: string | null): void {

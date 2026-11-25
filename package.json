@@ -1,6 +1,7 @@
 {
   "name": "trispr-flow-lite",
   "private": true,
+  "license": "MIT",
   "version": "0.5.3",
   "type": "module",
   "engines": {
@@ -10,10 +11,10 @@
     "dev": "vite build --watch",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
-    "lint": "npm run typecheck && cargo fmt --manifest-path src-tauri/Cargo.toml --check && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 4 -- -D warnings && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --no-default-features -j 4 -- -D warnings",
-    "test": "npm run test:ui && cargo test --manifest-path src-tauri/Cargo.toml -j 4 && cargo test --manifest-path src-tauri/Cargo.toml --no-default-features -j 4",
+    "lint": "npm run typecheck && cargo fmt --manifest-path src-tauri/Cargo.toml --check && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -j 4 -- -D warnings && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --no-default-features -j 4 -- -D warnings && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --features dev-paths -j 4 -- -D warnings",
+    "test": "npm run test:ui && cargo test --manifest-path src-tauri/Cargo.toml -j 4 && cargo test --manifest-path src-tauri/Cargo.toml --no-default-features -j 4 && cargo test --manifest-path src-tauri/Cargo.toml --features dev-paths -j 4",
     "test:ui": "node --test \"src/**/*.test.mjs\"",
-    "app": "npm run build && cargo build --manifest-path src-tauri/Cargo.toml --release -j 4 && node tools/collect-out.mjs app",
+    "app": "npm run build && cargo build --manifest-path src-tauri/Cargo.toml --release --features dev-paths -j 4 && node tools/collect-out.mjs app",
     "check": "npm run build && npm run lint && npm run test",
     "budget": "node tools/check-budgets.mjs",
     "audit": "npm audit --audit-level=high && cargo audit --file src-tauri/Cargo.lock",

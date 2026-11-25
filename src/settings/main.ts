@@ -50,6 +50,7 @@ function dictationGroup(): HTMLElement {
       hotkeyRow("hotkey_toggle", "Toggle", "Press once to start, again to stop and paste.").el,
       row("Language", "Your language gives better results on short phrases.", select("language", languageOptions, (v) => v, (v) => v, (v) => v), "language").el,
     ),
+    card(row("Start with Windows", "Starts Trispr Flow Lite in the tray when you sign in.", toggle((s) => s.autostart, (on) => ({ autostart: on }), "autostart"), "autostart").el),
   );
 }
 

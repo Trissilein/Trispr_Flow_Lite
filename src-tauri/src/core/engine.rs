@@ -33,9 +33,8 @@ pub fn request_timeout(samples: usize) -> Duration {
 
 /// The message after the restart did not help either.
 pub const RESTART_FAILED: &str = "The speech engine stopped working and could not be restarted. Try again; if it keeps failing, quit and restart Trispr Flow Lite.";
-
-/// The build PC's paths (feature `dev-paths`, in `default` until the engine
-/// pack is published; `npm run bundle` is built without it).
+/// The build PC's paths (feature `dev-paths`, not in `default`; `npm run app`
+/// adds it, `npm run bundle` is built without it).
 #[cfg(feature = "dev-paths")]
 const DEV: Option<(&str, &str)> = Some((
     concat!(env!("CARGO_MANIFEST_DIR"), "/../spikes/rt195/vulkan"),

@@ -6,7 +6,7 @@ Last update: 2026-11-24 afternoon, home PC. Version 0.5.3: fixes on top of 0.5.0
 
 ## Handover (read this first)
 
-State at HEAD of `build/mvp-1`: version 0.5.3 (never released; `CHANGELOG.md` has 0.5.1 to 0.5.3 on top of 0.5.0, "Unreleased" is empty). `npm run check` exit 0: 480 Rust tests with default features (14 ignored), 160 without modules (4 ignored), 65 frontend tests. `npm run budget`: Rust 16,163 of 16,200, TypeScript 3,675 of 4,000, CSS 714 of 800. `out\trispr-flow-lite-dev.exe` is 0.5.3 (e68f280); `out\trispr-flow-lite-dev-next.exe` is 0.5.2; `out\Trispr Flow Lite_0.2.0_x64-setup.exe` is a stale 0.2.0 installer.
+State at HEAD of `build/mvp-1`: version 0.5.3 (never released; `CHANGELOG.md` has 0.5.1 to 0.5.3 on top of 0.5.0, "Unreleased" is empty). `npm run check` exit 0: 480 Rust tests with default features (14 ignored), 160 without modules (4 ignored), 65 frontend tests. `npm run budget`: Rust 16,163 of 16,600, TypeScript 3,675 of 4,000, CSS 714 of 800. `out\trispr-flow-lite-dev.exe` is 0.5.3 (e68f280); `out\trispr-flow-lite-dev-next.exe` is 0.5.2; `out\Trispr Flow Lite_0.2.0_x64-setup.exe` is a stale 0.2.0 installer.
 
 Fixes after 0.5.0 (owner feedback of 2026-11-24, all checked in isolated instances only, no real mouse): 0.5.1 tray menu opens above the tray icon, never behind the taskbar; 0.5.2 tray "Check for updates" opens Engine, Updates and runs the check there, the result stays in the status line, one expander per component with its versions inside; 0.5.3 overlay card resizes from both edges around its centre with its own grips (the native sizing border is gone) and snaps by its centre, model tables inside the Speech model and Refinement model expanders, "?" help marks no longer toggle folds, the pre-roll text names the configured length.
 
@@ -55,16 +55,16 @@ Known weaknesses: see "Security notes for a release" (accepted risks and the ope
 
 ## Decisions for the owner
 
-Release decisions:
+Release decisions (also decided 2026-11-25: "Start with Windows" is a visible switch, default off; Rust budget 16,600 for this release wave):
 
-1. Publish the engine pack (`whisper-vulkan`, then the models) and where; until then the installer build cannot dictate.
-2. The public releases-only repository for components and app releases.
-3. Code signing: certificate or none (SmartScreen warns on an unsigned installer).
-4. Take `dev-paths` out of the Cargo `default` features before the first external release (the installer build already omits it).
-5. App self-updater (Tauri updater, T9): build it or ship new versions by installer only.
-6. Licence, and review of `THIRD_PARTY_NOTICES.md`.
-7. History encryption (plain `history.jsonl` today) and the default export folder (Documents may sync to OneDrive).
-8. Uninstaller data removal (F8): remove `%LOCALAPPDATA%\TrisprFlowLite` (history, settings, models) on uninstall, ask, or leave it.
+1. DECIDED 2026-11-25: the engine pack is hosted as a GitHub release asset, built by CI (later wave, repo to be decided); until then the installer build cannot dictate. The installer test is the very last step.
+2. The public releases-only repository for components and app releases. Open (see 1).
+3. DECIDED 2026-11-25: no code signing, ever (free software; SmartScreen will warn).
+4. DECIDED 2026-11-25: `dev-paths` is out of the Cargo `default` features (`npm run app` and `npm run check` add it explicitly).
+5. DECIDED 2026-11-25: app self-updater via GitHub releases: yes (later wave).
+6. DECIDED 2026-11-25: licence MIT (`LICENSE`, `license` in package.json and Cargo.toml). `THIRD_PARTY_NOTICES.md` direct dependencies completed; the components table (engine, models) still has "from knowledge" entries to verify against the shipped packs.
+7. DECIDED 2026-11-25: history encryption: yes (other agent). Default export folder (Documents may sync to OneDrive): still open.
+8. DECIDED 2026-11-25: the uninstaller asks whether to remove the user's data, default keep (other agent).
 9. Model URLs pinned to a commit instead of a branch (F10).
 
 Product decisions from the reduction plan (lines are saved if the item is cut; recount before acting, some were touched by the passes):

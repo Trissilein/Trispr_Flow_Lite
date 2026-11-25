@@ -4,6 +4,16 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+### Added
+
+- Settings, Dictation: a "Start with Windows" switch (off by default; turning it off removes the start entry).
+- `LICENSE` (MIT); `THIRD_PARTY_NOTICES.md` lists every direct dependency.
+
+### Changed
+
+- Refinement presets: the "Kind" select is now "Answer check" (Strict: same words, Grammar fixes allowed, Free rewrite) and says that the prompt is always used; the kind only sets how strictly the answer is checked.
+- Developer builds: `dev-paths` is no longer a default Cargo feature; `npm run app` adds it, `npm run check` covers both variants.
+
 ## 0.5.3 (2026-11-24)
 
 ### Changed

@@ -70,13 +70,13 @@ The WAV with 2 s of silence before and after is fed in real time into the captur
 
 ## Features
 
-All modules and `dev-paths` are in `default`. `dev-paths` adds the build PC's engine, model and refinement paths as the last fallback; without it a fresh machine reports "Setup needed" until the updater has installed the engine. Builds without it:
+All modules are in `default`; `dev-paths` is not (owner, 2026-11-25). `dev-paths` adds the build PC's engine, model and refinement paths as the last fallback; without it a fresh machine reports "Setup needed" until the updater has installed the engine. `npm run app` adds it (`--features dev-paths`); `npm run check` runs clippy and tests for default features, for `--no-default-features` and for `--features dev-paths`. A build as for others:
 
 ```
 cargo build --manifest-path src-tauri/Cargo.toml --release -j 4 --no-default-features --features overlay,refinement,vad,history,vocab,live_transcript,updater
 ```
 
-`npm run bundle` uses exactly these features. Take `dev-paths` out of `default` before the first external release.
+`npm run bundle` uses exactly these features.
 
 ## Development paths
 

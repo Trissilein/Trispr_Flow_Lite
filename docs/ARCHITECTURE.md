@@ -367,7 +367,7 @@ The Engine section starts with one dropdown per kind of model: speech (`model_pa
 | Feature | In `default` | What it does |
 |---|---|---|
 | `overlay`, `refinement`, `vad`, `history`, `vocab`, `live_transcript`, `updater` | yes | one module each |
-| `dev-paths` | yes, until the engine pack is published | the build PC's paths (`spikes/rt195/vulkan`, `D:\GIT\whisper.cpp\models\...`, `spikes/llama/...`) as the last fallback. Take it out of `default` before the first external release |
+| `dev-paths` | no (since 2026-11-25; `npm run app` and the `npm run check` clippy and test runs add it) | the build PC's paths (`spikes/rt195/vulkan`, `D:\GIT\whisper.cpp\models\...`, `spikes/llama/...`) as the last fallback |
 
 `npm run bundle` builds the NSIS installer without `dev-paths` (all modules on) and copies it to `out\` (build intermediate: `src-tauri/target/installer/release/bundle/nsis/`), English, WebView2 through the download bootstrapper (Windows 11 has the runtime; the embedded bootstrapper of T14 needs a download at bundle time and is left for CI). No engine or model is inside; the updater fetches them.
 
