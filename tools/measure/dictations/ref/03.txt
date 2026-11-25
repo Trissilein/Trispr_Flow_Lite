@@ -1,0 +1,1 @@
+Wir müssen den Core Loop vereinfachen. The player should understand the goal within the first ten seconds, sonst steigen sie aus. Ich würde die Belohnung früher zeigen und den Call to Action größer machen. Let's test this with the next playable, und dann vergleichen wir die Retention nach dem ersten Tag.

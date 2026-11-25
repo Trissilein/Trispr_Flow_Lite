@@ -1,0 +1,1 @@
+So, das war der erste Teil. Now let me explain the second part. Die Engine rendert alles in einem Pass, which keeps the frame time low. Auf schwächeren Handys müssen wir allerdings die Auflösung reduzieren. If that does not help, we cut the shadows. Das entscheiden wir aber erst nach dem Performance Test.

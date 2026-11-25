@@ -1,0 +1,17 @@
+/* Refinement: the preset list, the editor, the sample test. Rows, folds, tags and buttons come from the settings page. */
+.rf-top { display: grid; gap: var(--s2); }
+.rf-list { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); max-height: 260px; overflow-y: auto; border: 1px solid var(--line); border-radius: var(--radius); }
+.rf-row { display: flex; align-items: center; gap: var(--s2); height: 36px; padding: 0 var(--s2) 0 var(--s3); }
+.rf-row + .rf-row { border-top: 1px solid var(--line); }
+.rf-row:hover, .rf-row:focus-within, .rf-row[data-on] { background: var(--raised); }
+.rf-row label { display: flex; flex: 1; align-items: center; gap: var(--s2); min-width: 0; cursor: pointer; }
+.rf-row input { flex: none; margin: 0; accent-color: var(--accent); }
+.rf-name { flex: none; font-weight: 500; }
+.rf-row .hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rf-acts { display: flex; flex: none; gap: var(--s1); visibility: hidden; }
+.rf-row:hover .rf-acts, .rf-row:focus-within .rf-acts { visibility: visible; }
+.rf-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.rf-bar .text { flex: 1 1 200px; width: auto; }
+.rf-edit { display: grid; gap: var(--s3); }
+.rf-prompt, .rf-out { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.rf-out { display: grid; gap: var(--s1); }

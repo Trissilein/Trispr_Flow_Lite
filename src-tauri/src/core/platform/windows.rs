@@ -1,0 +1,770 @@
+//! Win32: Job Object for child processes, hidden consoles, clipboard
+//! snapshot and restore, Ctrl+V through SendInput, console for the self-test.
+
+use super::{
+    release_after_partial_paste, snapshot_complete, ClipboardSnapshot, Key, HANDLE_FORMATS,
+};
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
+use std::process::{Child, Command};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard,
+    SetClipboardData,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
+use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub fn hide_console(cmd: &mut Command) {
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+// ------------------------------------------------------------------ job object
+
+/// One job for the app's lifetime; children die with the app, even on a crash.
+fn job() -> Option<usize> {
+    static JOB: OnceLock<Option<usize>> = OnceLock::new();
+    *JOB.get_or_init(|| unsafe {
+        let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if handle.is_null() {
+            log::warn!("platform: CreateJobObjectW failed");
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            handle,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            log::warn!("platform: SetInformationJobObject failed");
+            CloseHandle(handle);
+            return None;
+        }
+        // The handle is never closed: closing it is what kills the children.
+        Some(handle as usize)
+    })
+}
+
+pub fn assign_to_job(child: &Child) {
+    let Some(job) = job() else { return };
+    let ok = unsafe { AssignProcessToJobObject(job as HANDLE, child.as_raw_handle() as HANDLE) };
+    if ok == 0 {
+        log::warn!(
+            "platform: AssignProcessToJobObject failed for pid {}",
+            child.id()
+        );
+    }
+}
+
+/// An own handle to a child process, to wait for its end on another thread
+/// while the `Child` stays where it is (closing the original handle under a
+/// waiting thread would be undefined).
+pub struct ProcessExit(usize);
+
+/// `None` when Windows refuses the duplicate.
+pub fn process_exit(child: &Child) -> Option<ProcessExit> {
+    use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut out: HANDLE = std::ptr::null_mut();
+    // SAFETY: duplicates a live process handle into this process.
+    let ok = unsafe {
+        let me = GetCurrentProcess();
+        DuplicateHandle(
+            me,
+            child.as_raw_handle() as HANDLE,
+            me,
+            &mut out,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    (ok != 0 && !out.is_null()).then_some(ProcessExit(out as usize))
+}
+
+impl ProcessExit {
+    /// Blocks until the process has ended. No timeout, no polling.
+    pub fn wait(&self) {
+        use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+        unsafe { WaitForSingleObject(self.0 as HANDLE, INFINITE) };
+    }
+}
+
+impl Drop for ProcessExit {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0 as HANDLE) };
+    }
+}
+
+/// 128 random bits as 32 hex characters, from the system generator.
+pub fn random_token() -> Result<String, String> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    };
+    let mut bytes = [0u8; 16];
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            16,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err("Windows gave no random numbers".into());
+    }
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Encrypt with the key of the signed-in Windows account (DPAPI, current user):
+/// only this user on this PC reads it back. No prompt, no extra key to store.
+pub fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi(data, true)
+}
+
+/// The reverse of `protect`; an error for data of another account or a damaged blob.
+pub fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi(data, false)
+}
+
+fn dpapi(data: &[u8], seal: bool) -> Result<Vec<u8>, String> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: data.len() as u32,
+        pbData: data.as_ptr() as *mut u8,
+    };
+    let mut out = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: null_mut(),
+    };
+    let ok = unsafe {
+        if seal {
+            CryptProtectData(
+                &input,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        }
+    };
+    if ok == 0 || out.pbData.is_null() {
+        return Err("Windows could not ".to_string()
+            + if seal { "protect" } else { "unprotect" }
+            + " the data");
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec() };
+    unsafe { LocalFree(out.pbData.cast()) };
+    Ok(bytes)
+}
+
+/// Ids of the processes that listen on IPv4 `port`, on the loopback address
+/// or on every address (what a connection to 127.0.0.1:`port` can reach).
+pub fn tcp_listeners(port: u16) -> Vec<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    const AF_INET: u32 = 2;
+    const INSUFFICIENT_BUFFER: u32 = 122;
+    // A count, then rows of six DWORDs: state, local address, local port
+    // (network order), remote address, remote port, owning pid.
+    let mut table = vec![0u32; 1024];
+    for _ in 0..3 {
+        let mut bytes = (table.len() * 4) as u32;
+        let rc = unsafe {
+            GetExtendedTcpTable(
+                table.as_mut_ptr().cast(),
+                &mut bytes,
+                0,
+                AF_INET,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        match rc {
+            0 => {
+                let rows = table[0] as usize;
+                return table[1..]
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
+                    .take(rows)
+                    .filter(|r| {
+                        u16::from_be(r[2] as u16) == port && matches!(r[1], 0 | 0x0100_007F)
+                    })
+                    .map(|r| r[5])
+                    .collect();
+            }
+            // The table grew between the two calls.
+            INSUFFICIENT_BUFFER => table.resize((bytes as usize).div_ceil(4) + 64, 0),
+            _ => break,
+        }
+    }
+    Vec::new()
+}
+
+// ------------------------------------------------------------------- clipboard
+
+const SNAPSHOT_LIMIT: usize = 64 * 1024 * 1024;
+
+struct OpenGuard;
+
+impl OpenGuard {
+    /// Other apps hold the clipboard briefly; retry for up to one second.
+    fn open() -> Result<Self, String> {
+        let start = Instant::now();
+        loop {
+            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                return Ok(Self);
+            }
+            if start.elapsed() > Duration::from_secs(1) {
+                return Err("clipboard is busy".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        unsafe { CloseClipboard() };
+    }
+}
+
+/// Copy every HGLOBAL format. `complete` says whether a restore is safe.
+pub fn clipboard_snapshot() -> Result<ClipboardSnapshot, String> {
+    let _guard = OpenGuard::open()?;
+    let mut listed = Vec::new();
+    let mut formats = Vec::new();
+    let mut total = 0usize;
+    let mut format = 0u32;
+    loop {
+        format = unsafe { EnumClipboardFormats(format) };
+        if format == 0 {
+            break;
+        }
+        listed.push(format);
+        if HANDLE_FORMATS.contains(&format) {
+            continue;
+        }
+        unsafe {
+            let h = GetClipboardData(format) as HGLOBAL;
+            if h.is_null() {
+                continue;
+            }
+            let size = GlobalSize(h);
+            if size == 0 || total + size > SNAPSHOT_LIMIT {
+                continue;
+            }
+            let p = GlobalLock(h) as *const u8;
+            if p.is_null() {
+                continue;
+            }
+            formats.push((format, std::slice::from_raw_parts(p, size).to_vec()));
+            GlobalUnlock(h);
+            total += size;
+        }
+    }
+    let copied: Vec<u32> = formats.iter().map(|(f, _)| *f).collect();
+    Ok(ClipboardSnapshot {
+        complete: snapshot_complete(&listed, &copied),
+        formats,
+    })
+}
+
+/// Moveable global memory holding a copy of `bytes`; freed on drop unless
+/// the clipboard took it.
+struct Global(HGLOBAL);
+
+impl Global {
+    fn new(bytes: &[u8]) -> Option<Self> {
+        unsafe {
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1));
+            if h.is_null() {
+                return None;
+            }
+            let g = Self(h);
+            let p = GlobalLock(h) as *mut u8;
+            if p.is_null() {
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            GlobalUnlock(h);
+            Some(g)
+        }
+    }
+
+    fn hand_to_clipboard(self, format: u32) -> bool {
+        let ok = unsafe { !SetClipboardData(format, self.0 as HANDLE).is_null() };
+        if ok {
+            std::mem::forget(self); // the clipboard owns it now
+        }
+        ok
+    }
+}
+
+impl Drop for Global {
+    fn drop(&mut self) {
+        unsafe { GlobalFree(self.0) };
+    }
+}
+
+/// Replace the clipboard with `formats`. All memory is prepared before the
+/// clipboard is emptied, so an allocation failure leaves it untouched.
+fn write_formats(formats: &[(u32, Vec<u8>)]) -> Result<(), String> {
+    let mut prepared = Vec::with_capacity(formats.len());
+    for (format, bytes) in formats {
+        let g = Global::new(bytes).ok_or("out of memory for the clipboard")?;
+        prepared.push((*format, g));
+    }
+    let _guard = OpenGuard::open()?;
+    if unsafe { EmptyClipboard() } == 0 {
+        return Err("could not empty the clipboard".into());
+    }
+    let failed: Vec<u32> = prepared
+        .into_iter()
+        .filter_map(|(format, g)| (!g.hand_to_clipboard(format)).then_some(format))
+        .collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("clipboard refused formats {failed:?}"))
+    }
+}
+
+/// Only a complete snapshot is restored; see `ClipboardSnapshot::complete`.
+pub fn clipboard_restore(snapshot: ClipboardSnapshot) -> Result<(), String> {
+    if !snapshot.complete {
+        return Err("snapshot incomplete, not restored".into());
+    }
+    write_formats(&snapshot.formats)
+}
+
+/// The dictated text, marked "do not record": Win+V history, Cloud Clipboard
+/// and clipboard managers skip content that carries these three formats.
+pub fn clipboard_set_text(text: &str) -> Result<(), String> {
+    use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
+    let bytes: Vec<u8> = (text.encode_utf16().chain(std::iter::once(0)))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut formats = vec![(CF_UNICODETEXT as u32, bytes)];
+    for name in [
+        "ExcludeClipboardContentFromMonitorProcessing",
+        "CanIncludeInClipboardHistory",
+        "CanUploadToCloudClipboard",
+    ] {
+        match unsafe { RegisterClipboardFormatW(wide(name).as_ptr()) } {
+            0 => log::warn!("platform: clipboard format {name} not registered"),
+            id => formats.push((id, vec![0; 4])),
+        }
+    }
+    write_formats(&formats)
+}
+
+// ---------------------------------------------------------------------- input
+
+fn key_down(vk: u16) -> bool {
+    (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
+}
+
+/// The hotkey's modifiers may still be held after release of the main key;
+/// Ctrl+V would then become Ctrl+Alt+V. Wait until they are up.
+pub fn wait_modifiers_released(timeout: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        if ![VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+            .iter()
+            .any(|&vk| key_down(vk))
+        {
+            return true;
+        }
+        if start.elapsed() > timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn key(vk: u16, up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+pub fn send_ctrl_v() -> Result<(), String> {
+    let v = b'V' as u16;
+    let inputs = [
+        key(VK_CONTROL, false),
+        key(v, false),
+        key(v, true),
+        key(VK_CONTROL, true),
+    ];
+    let sent = send(&inputs);
+    if sent as usize == inputs.len() {
+        return Ok(());
+    }
+    // Never leave Ctrl or V virtually held after a partial send.
+    let ups: Vec<INPUT> = release_after_partial_paste(sent)
+        .iter()
+        .map(|k| match k {
+            Key::VUp => key(v, true),
+            Key::CtrlUp => key(VK_CONTROL, true),
+        })
+        .collect();
+    if !ups.is_empty() {
+        send(&ups);
+    }
+    Err("Windows blocked the paste keystroke (target may run as administrator)".into())
+}
+
+fn send(inputs: &[INPUT]) -> u32 {
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        )
+    }
+}
+
+// ------------------------------------------------------------ windows, folders
+
+/// The foreground window, unless it belongs to this app or there is none.
+/// Read just before the paste: it is the window the text goes to.
+pub fn foreground_window() -> Option<isize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    (pid != 0 && pid != std::process::id()).then_some(hwnd as isize)
+}
+
+/// The system "exclamation" sound, once (time limit ended a take). Returns at once.
+pub fn limit_cue() {
+    // windows-sys has it only behind the Diagnostics_Debug feature: declared here instead.
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBeep(kind: u32) -> i32;
+    }
+    unsafe { MessageBeep(0x30) };
+}
+
+/// Mouse cursor position in physical pixels (virtual screen). One Win32
+/// call on the calling thread; Tauri's `cursor_position` goes through the
+/// main thread and cost 13 times the CPU cycles (overlay measurement).
+pub fn cursor_position() -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut p = POINT { x: 0, y: 0 };
+    (unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y))
+}
+
+/// The user's Documents folder (Known Folder, follows OneDrive redirection).
+pub fn documents_dir() -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_Documents, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+    };
+    let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_Documents,
+            KF_FLAG_DEFAULT as u32,
+            std::ptr::null_mut(),
+            &mut raw,
+        )
+    };
+    let path = (hr >= 0 && !raw.is_null()).then(|| {
+        let len = (0..).take_while(|&i| unsafe { *raw.add(i) } != 0).count();
+        let wide = unsafe { std::slice::from_raw_parts(raw, len) };
+        std::path::PathBuf::from(String::from_utf16_lossy(wide))
+    });
+    unsafe { CoTaskMemFree(raw as *const _) };
+    path
+}
+
+/// Show an existing folder in Explorer. Only folders: nothing is executed.
+pub fn open_folder(path: &std::path::Path) -> Result<(), String> {
+    // `is_dir` on a UNC path already opens a connection to that machine.
+    if crate::core::paths::is_network(&path.to_string_lossy()) {
+        return Err(crate::core::paths::NETWORK_REFUSED.into());
+    }
+    if !path.is_absolute() || !path.is_dir() {
+        return Err(format!("Folder not found: {}", path.display()));
+    }
+    shell_open(&path.display().to_string())
+        .then_some(())
+        .ok_or_else(|| format!("Explorer could not open {}", path.display()))
+}
+
+/// Open an `https://` page in the default browser. Anything else is refused.
+pub fn open_url(url: &str) -> Result<(), String> {
+    if !super::is_web_page(url) {
+        return Err("Only https links are opened.".into());
+    }
+    shell_open(url)
+        .then_some(())
+        .ok_or_else(|| "The browser could not be started.".into())
+}
+
+fn shell_open(target: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let (verb, file) = (wide("open"), wide(target));
+    // SW_SHOWNORMAL; a result above 32 means success.
+    let r = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    r as usize > 32
+}
+
+// ------------------------------------------------------------------- autostart
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// The product name: the uninstaller Tauri generates deletes exactly this value.
+const RUN_VALUE: &str = "Trispr Flow Lite";
+
+pub(super) fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The command in `HKCU\...\Run\Trispr Flow Lite`, if the value exists.
+pub fn autostart_get() -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let (key, value) = (wide(RUN_KEY), wide(RUN_VALUE));
+    let mut buf = vec![0u16; 1024];
+    let mut bytes = (buf.len() * 2) as u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut _,
+            &mut bytes,
+        )
+    };
+    if r != 0 {
+        return None;
+    }
+    let len = (bytes as usize / 2).saturating_sub(1);
+    Some(String::from_utf16_lossy(&buf[..len.min(buf.len())]))
+}
+
+/// Write (`Some(command)`) or delete (`None`) the Run value. Per user, no
+/// administrator rights.
+pub fn autostart_set(command: Option<&str>) -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::{
+        RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ,
+    };
+    let (key, value) = (wide(RUN_KEY), wide(RUN_VALUE));
+    let r = match command {
+        Some(c) => {
+            let data = wide(c);
+            unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    key.as_ptr(),
+                    value.as_ptr(),
+                    REG_SZ,
+                    data.as_ptr() as *const _,
+                    (data.len() * 2) as u32,
+                )
+            }
+        }
+        None => {
+            match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr()) } {
+                2 => 0, // ERROR_FILE_NOT_FOUND: already gone
+                e => e,
+            }
+        }
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(format!("autostart: registry error {r}"))
+    }
+}
+
+// -------------------------------------------------------------------- console
+
+/// Release builds have no console; the self-test attaches to the caller's.
+pub fn attach_parent_console() {
+    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
+// ----------------------------------------------------------------- popup menu
+
+/// Shows a native popup menu (`show` blocks until it closes) owned by window `own`. Windows closes a
+/// popup menu on a click elsewhere only for the foreground window, and may refuse us the foreground.
+/// Two low-level hooks, only while the menu is open, close it on a click outside it and on Esc (which
+/// then does not reach the app you type in); `on_main` must set them on the main thread, whose menu
+/// loop pumps their messages. Should `own` have become the foreground window, the window that had it
+/// gets it back. Returns the foreground window before and after, and whether it was given back.
+pub fn popup_menu(own: isize, on_main: impl Fn(fn()), show: impl FnOnce()) -> (isize, isize, bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
+    // SAFETY: reads the foreground window; gives it back only to the window that had it.
+    let before = unsafe { GetForegroundWindow() } as isize;
+    on_main(|| menu_hooks(true));
+    show();
+    on_main(|| menu_hooks(false));
+    let after = unsafe { GetForegroundWindow() } as isize;
+    let back = after == own && before != own && before != 0;
+    (
+        before,
+        after,
+        back && unsafe { SetForegroundWindow(before as _) } != 0,
+    )
+}
+
+static MENU_HOOKS: [std::sync::atomic::AtomicIsize; 2] =
+    [const { std::sync::atomic::AtomicIsize::new(0) }; 2];
+
+/// Sets (or removes) the mouse and keyboard hooks of an open menu. Main thread only.
+fn menu_hooks(on: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowsHookExW, UnhookWindowsHookEx, HOOKPROC, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    };
+    let procs: [(_, HOOKPROC); 2] = [
+        (WH_MOUSE_LL, Some(on_mouse)),
+        (WH_KEYBOARD_LL, Some(on_key)),
+    ];
+    // SAFETY: this process's own hook procedures; each is removed by the thread that set it.
+    unsafe {
+        for (slot, (kind, f)) in MENU_HOOKS.iter().zip(procs) {
+            let old = slot.swap(0, Relaxed);
+            if old != 0 {
+                UnhookWindowsHookEx(old as _);
+            }
+            if on {
+                slot.store(
+                    SetWindowsHookExW(kind, f, GetModuleHandleW(std::ptr::null()), 0) as isize,
+                    Relaxed,
+                );
+            }
+        }
+    }
+}
+
+/// A button pressed anywhere but on a menu (window class #32768) closes the menu; the click goes on.
+unsafe extern "system" fn on_mouse(code: i32, w: usize, l: isize) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if code >= 0 && matches!(w as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+        let hit = WindowFromPoint((*(l as *const MSLLHOOKSTRUCT)).pt);
+        if GetClassLongPtrW(hit, GCW_ATOM) != 32768 {
+            EndMenu();
+        }
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, w, l)
+}
+
+/// Esc closes the menu and goes nowhere else.
+unsafe extern "system" fn on_key(code: i32, w: usize, l: isize) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if code >= 0 && w as u32 == WM_KEYDOWN && (*(l as *const KBDLLHOOKSTRUCT)).vkCode == 0x1B {
+        EndMenu();
+        return 1;
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, w, l)
+}
+
+/// Test helper: the clipboard text.
+#[cfg(test)]
+pub mod test_clipboard {
+    use super::*;
+
+    pub fn get_text() -> Option<String> {
+        let _guard = OpenGuard::open().ok()?;
+        unsafe {
+            let h = GetClipboardData(CF_UNICODETEXT as u32) as HGLOBAL;
+            if h.is_null() {
+                return None;
+            }
+            let p = GlobalLock(h) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let len = GlobalSize(h) / 2;
+            let slice = std::slice::from_raw_parts(p, len);
+            let end = slice.iter().position(|&c| c == 0).unwrap_or(len);
+            let s = String::from_utf16_lossy(&slice[..end]);
+            GlobalUnlock(h);
+            Some(s)
+        }
+    }
+
+    /// The bytes of a registered format (`None`: not on the clipboard).
+    pub fn get_named(name: &str) -> Option<Vec<u8>> {
+        use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
+        let _guard = OpenGuard::open().ok()?;
+        unsafe {
+            let h = GetClipboardData(RegisterClipboardFormatW(wide(name).as_ptr())) as HGLOBAL;
+            if h.is_null() {
+                return None;
+            }
+            let p = GlobalLock(h) as *const u8;
+            let bytes =
+                (!p.is_null()).then(|| std::slice::from_raw_parts(p, GlobalSize(h)).to_vec());
+            GlobalUnlock(h);
+            bytes
+        }
+    }
+}

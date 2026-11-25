@@ -1,0 +1,1 @@
+Ich möchte kurz über den Release Plan sprechen. Zuerst brauchen wir den Feature Freeze, dann folgt der Bugfix Sprint, und am Ende steht der Rollout in drei Stufen. Wichtig ist, dass der Hotfix Branch sauber bleibt. Wenn der Rollback nötig wird, muss er in unter zehn Minuten klappen. Das üben wir vorher einmal komplett durch.

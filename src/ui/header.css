@@ -1,0 +1,28 @@
+/* Header strip (src/ui/header.ts): one row of 40 px. Also holds .dot and .meter, which the settings page reuses. */
+.hdr { display: flex; flex: none; align-items: center; gap: var(--s4); height: 40px; padding: 0 var(--s5); border-bottom: 1px solid var(--line); white-space: nowrap; }
+.state { display: flex; flex: none; align-items: center; gap: var(--s2); min-width: 112px; color: var(--muted); }
+.dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.dot[data-state="on"], .dot[data-state="recording"] { background: var(--accent); }
+.dot[data-state="error"] { background: var(--danger); }
+.dot[data-state="transcribing"], .dot[data-state="refining"], .dot[data-state="pasting"] { background: var(--text); }
+.meter { flex: none; width: 64px; height: 8px; border-radius: var(--s1); background: var(--raised); overflow: hidden; }
+.dot:not([data-state="recording"]) ~ .meter { display: none; }
+.meter i { display: block; height: 100%; background: var(--accent); transform: scaleX(0); transform-origin: left; transition: transform 60ms linear; }
+.flow { display: flex; flex: 1; align-items: center; gap: var(--s2); min-width: 0; margin: 0; padding: 0; overflow: hidden; list-style: none; }
+.step + .step::before { content: "\203A"; margin-right: var(--s2); color: var(--muted); }
+.step small { margin-left: var(--s1); color: var(--muted); font-size: 12px; }
+.step:is([data-s="idle"], [data-s="unchanged"], [data-s="bypassed"], [data-s="stopped"]) { color: var(--muted); }
+.step[data-s="active"] { color: var(--accent-ink); }
+.step[data-f] { text-decoration: underline dotted var(--muted); text-underline-offset: var(--s1); }
+.flow:is([data-tight="1"], [data-tight="2"]) { gap: var(--s3); }
+.flow:is([data-tight="1"], [data-tight="2"]) .step::before { display: none; }
+.flow[data-tight="2"] .step:is([data-s="ok"], [data-s="unchanged"], [data-s="idle"]) { display: none; }
+.avg { flex: none; margin: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+@media (max-width: 560px) { .hdr { padding: 0 var(--s4); } }
+/* Footer strip (src/ui/footer.ts): three readings (muted label, strong monospace value) left, "Free memory" right. */
+.ftr { display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--s4); height: 40px; padding: 0 var(--s5); border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; white-space: nowrap; }
+.ftr p { display: flex; align-items: center; min-width: 0; margin: 0; overflow: hidden; }
+.ftr-i { display: flex; align-items: baseline; gap: var(--s2); }
+.ftr-i + .ftr-i { margin-left: var(--s4); padding-left: var(--s4); border-left: 1px solid var(--line-strong); }
+.ftr-i b { color: var(--text); font: 600 13px var(--mono); font-variant-numeric: tabular-nums; }
+@media (max-width: 560px) { .ftr { padding: 0 var(--s4); } }

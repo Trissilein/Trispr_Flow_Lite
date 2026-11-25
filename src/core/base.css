@@ -1,0 +1,55 @@
+/* Design tokens (the only place for colours, .agents/UI-REVIEW.md) and the reset. Every window imports this
+   first. src/ui/theme.ts sets data-theme, --accent, --accent-ink (accent as text, at least 4.5:1) and --on-accent. */
+:root {
+  color-scheme: dark;
+  --bg: #14161d;
+  --surface: #1b1e27;
+  --raised: #232734;
+  --line: #2a2e3a;
+  --pop: #2e3342; /* popovers and menus: one step above the cards */
+  --pop-line: #474e63; /* dividers on the popover surface */
+  --pop-shadow: 0 10px 28px rgb(0 0 0 / 55%);
+  --line-strong: #6b7285;
+  --text: #e8ebf1;
+  --muted: #9aa1b2;
+  --accent: #17bedb;
+  --accent-ink: var(--accent);
+  --on-accent: #0b0d12;
+  --danger: #ff5a4e;
+  --ext: #f2b53a; /* amber: entries that open a window (History), warnings */
+  --radius: 8px;
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 24px;
+  --s6: 32px;
+  --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-family: system-ui, "Segoe UI", sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f5f7;
+  --surface: #ffffff;
+  --raised: #eceef2;
+  --line: #dfe2e8;
+  --pop: #ffffff;
+  --pop-line: #c9cdd8;
+  --pop-shadow: 0 10px 28px rgb(26 29 36 / 22%);
+  --line-strong: #858b9a;
+  --text: #1a1d24;
+  --muted: #5b6270;
+  --danger: #c62f24;
+  --ext: #8a5700;
+}
+
+/* Popover surface: lighter than a card in dark, shadow and a firm edge in light. */
+.pop { border: 1px solid var(--line-strong); border-radius: 12px; background: var(--pop); color: var(--text); box-shadow: var(--pop-shadow); }
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); }
+@media (prefers-reduced-motion: reduce) {
+  * { animation: none !important; transition: none !important; }
+}

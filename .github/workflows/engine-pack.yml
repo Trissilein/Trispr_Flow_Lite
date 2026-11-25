@@ -1,0 +1,166 @@
+# Builds the speech engine pack (whisper-server with the Vulkan backend) from a whisper.cpp release tag and
+# stores it as a draft pre-release asset. whisper.cpp publishes no Windows Vulkan binary, so this is our own
+# build. By hand only. Nothing here changes the manifest: the last step prints the snippet for
+# components/manifest.json (docs/RELEASING.md, step 7).
+#
+# Recipe = the pack the app was tested with (components/manifest.json, `whisper-vulkan`): MSVC, no native CPU
+# flags but AVX2/FMA/F16C/BMI2, no OpenMP, shared libraries (whisper-server.exe, whisper.dll, ggml.dll,
+# ggml-base.dll, ggml-cpu.dll, ggml-vulkan.dll). The pack needs the VC++ runtime and the system Vulkan loader
+# (vulkan-1.dll), like the app itself. Checked on the home PC with the same flags: it builds in under two
+# minutes and transcribes a clip on Vulkan.
+#
+# The release is a draft AND a pre-release on purpose: a pre-release can never become "latest", and
+# `releases/latest/download/latest.json` (the app updater endpoint) must keep pointing at the app release.
+#
+# Supply chain (docs/SECURITY-AUDIT-0.7.0.md, SEC7-3): whisper.cpp is fetched by commit, and the tag must still point
+# at that commit (a moved tag stops the run). The job token (`contents: write`) is set only on the two steps that run
+# `gh`; the Vulkan SDK installer, the whisper.cpp CMake scripts and the compiler never see it.
+name: Engine pack
+
+on:
+  workflow_dispatch:
+    inputs:
+      whisper_tag:
+        description: "whisper.cpp release tag (for example v1.9.5)"
+        required: true
+        default: v1.9.5
+      whisper_commit:
+        description: "Full commit SHA of that tag (git ls-remote https://github.com/ggml-org/whisper.cpp 'refs/tags/<tag>^{}'). The build uses the commit, not the tag."
+        required: true
+        default: d1be6fde11ac6e0407606b4e42fe72d34add8037
+
+permissions:
+  contents: write # creates the draft release
+
+env:
+  # LunarG installer, pinned by version and sha256 (the value LunarG publishes next to the file, checked once by
+  # hand against a download on 2026-11-25). The manifest records the same version as `build.vulkan_sdk`.
+  VULKAN_SDK_VERSION: "1.4.363.0"
+  VULKAN_SDK_SHA256: "94a82d378f7a5e3e54c9db7d2fb7016af136e14ac0a18dbf0f2f67a36352d141"
+
+jobs:
+  pack:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      WHISPER_TAG: ${{ inputs.whisper_tag }}
+      WHISPER_COMMIT: ${{ inputs.whisper_commit }}
+      RELEASE_TAG: engine-whisper-vulkan-${{ inputs.whisper_tag }}
+    steps:
+      - name: Check the tag and that the release does not exist yet
+        shell: pwsh
+        run: |
+          if ($env:WHISPER_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw "whisper_tag must look like v1.9.5, got '$env:WHISPER_TAG'" }
+          if ($env:WHISPER_COMMIT -notmatch '^[0-9a-f]{40}$') { throw "whisper_commit must be the full 40-character SHA, got '$env:WHISPER_COMMIT'" }
+          gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) { throw "Release $env:RELEASE_TAG exists. Delete the draft first, then run again." }
+          $global:LASTEXITCODE = 0
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Install the Vulkan SDK
+        shell: pwsh
+        run: |
+          $v = $env:VULKAN_SDK_VERSION
+          $exe = Join-Path $env:RUNNER_TEMP "vulkan-sdk.exe"
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/$v/windows/vulkansdk-windows-X64-$v.exe" -OutFile $exe
+          $sha = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sha -ne $env:VULKAN_SDK_SHA256) { throw "Vulkan SDK installer sha256 is $sha, expected $env:VULKAN_SDK_SHA256" }
+          Start-Process -FilePath $exe -ArgumentList "--accept-licenses", "--default-answer", "--confirm-command", "install" -Wait -NoNewWindow
+          $sdk = "C:\VulkanSDK\$v"
+          if (-not (Test-Path "$sdk\Bin\glslc.exe")) { throw "Vulkan SDK not found at $sdk" }
+          "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$sdk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      # Short paths: MSBuild's file tracker fails on the nested shader-generator build below 260 characters.
+      - name: Get whisper.cpp
+        shell: pwsh
+        run: |
+          $url = "https://github.com/ggml-org/whisper.cpp.git"
+          # The tag is only a label: it must still point at the commit that was reviewed (an annotated tag is peeled by ^{}).
+          $remote = git ls-remote $url "refs/tags/$env:WHISPER_TAG" "refs/tags/$env:WHISPER_TAG^{}"
+          if ($LASTEXITCODE -ne 0 -or -not $remote) { throw "git ls-remote found no tag $env:WHISPER_TAG" }
+          $tagSha = ($remote | Select-Object -Last 1).Split("`t")[0]
+          if ($tagSha -ne $env:WHISPER_COMMIT) { throw "Tag $env:WHISPER_TAG points at $tagSha now, expected $env:WHISPER_COMMIT. Check upstream, then pass the new commit." }
+          git init -q C:\w\s
+          if ($LASTEXITCODE -ne 0) { throw "git init failed" }
+          git -C C:\w\s fetch -q --depth 1 $url $env:WHISPER_COMMIT
+          if ($LASTEXITCODE -ne 0) { throw "git fetch of $env:WHISPER_COMMIT failed" }
+          git -C C:\w\s -c advice.detachedHead=false checkout -q FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "git checkout failed" }
+          $sha = git -C C:\w\s rev-parse HEAD
+          if ($sha -ne $env:WHISPER_COMMIT) { throw "Checked out $sha, expected $env:WHISPER_COMMIT" }
+          "whisper.cpp $env:WHISPER_TAG = $sha"
+
+      - name: Build whisper-server with Vulkan
+        shell: pwsh
+        run: |
+          cmake -S C:\w\s -B C:\w\b -A x64 `
+            -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON `
+            -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=ON -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=ON -DWHISPER_SDL2=OFF
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+          cmake --build C:\w\b --config Release --target whisper-server --parallel 4
+          if ($LASTEXITCODE -ne 0) { throw "cmake build failed" }
+
+      - name: Collect the pack, smoke test, hash
+        id: pack
+        shell: pwsh
+        run: |
+          $out = "C:\w\pack"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $bin = "C:\w\b\bin\Release"
+          $names = "ggml-base.dll", "ggml-cpu.dll", "ggml-vulkan.dll", "ggml.dll", "whisper-server.exe", "whisper.dll"
+          foreach ($n in $names) { Copy-Item (Join-Path $bin $n) $out }
+          # Any other file the build put there would be a surprise: say so, do not ship it silently.
+          $extra = Get-ChildItem $bin -File | Where-Object { $names -notcontains $_.Name -and $_.Extension -in ".dll", ".exe" }
+          if ($extra) { Write-Warning ("Not in the pack: " + ($extra.Name -join ", ")) }
+          Copy-Item C:\w\s\LICENSE (Join-Path $out "LICENSE-whisper.cpp")
+
+          # The server must start and print its usage (the runner has no GPU, so no transcription here; the app's
+          # own self-test runs the real one on first install).
+          $help = & (Join-Path $out "whisper-server.exe") --help 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0 -or $help -notmatch "usage:") { throw "whisper-server --help failed:`n$help" }
+
+          $zip = "C:\w\whisper-vulkan-win64.zip"
+          Compress-Archive -Path "$out\*" -DestinationPath $zip -CompressionLevel Optimal
+          $cl = (Get-Content (Get-ChildItem C:\w\b\CMakeFiles\*\CMakeCXXCompiler.cmake | Select-Object -First 1) |
+            Select-String 'CMAKE_CXX_COMPILER_VERSION "([^"]+)"').Matches[0].Groups[1].Value
+          $hash = { param($p) (Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant() }
+          $snippet = [ordered]@{
+            version = $env:WHISPER_TAG.TrimStart("v")
+            min_safe_version = $env:WHISPER_TAG.TrimStart("v")
+            files = @([ordered]@{
+              url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE_TAG/whisper-vulkan-win64.zip"
+              size = (Get-Item $zip).Length
+              sha256 = & $hash $zip
+              unpack = "zip"
+            })
+            contents = @($names | ForEach-Object { [ordered]@{ name = $_; size = (Get-Item (Join-Path $out $_)).Length; sha256 = & $hash (Join-Path $out $_) } })
+            upstream = [ordered]@{ kind = "github"; repo = "ggml-org/whisper.cpp"; version = $env:WHISPER_TAG }
+            build = [ordered]@{
+              whisper_cpp_version = $env:WHISPER_TAG
+              whisper_cpp_commit = $env:WHISPER_COMMIT
+              compiler = "MSVC $cl"
+              cpu_baseline = "AVX2/FMA/F16C/BMI2"
+              vulkan_sdk = $env:VULKAN_SDK_VERSION
+            }
+          }
+          $json = $snippet | ConvertTo-Json -Depth 6
+          Set-Content -Path C:\w\manifest-snippet.json -Value $json -Encoding utf8
+          "## Manifest snippet for ``whisper-vulkan``" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "Replace these keys in the component, set ``available`` to true, commit (docs/RELEASING.md, step 7)." | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          '```json' | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          $json | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          '```' | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          $json
+
+      - name: Upload to a draft pre-release
+        shell: pwsh
+        run: |
+          gh release create $env:RELEASE_TAG C:\w\whisper-vulkan-win64.zip C:\w\manifest-snippet.json `
+            --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --draft --prerelease `
+            --title "Speech engine $env:WHISPER_TAG (Vulkan)" `
+            --notes "whisper.cpp $env:WHISPER_TAG ($env:WHISPER_COMMIT), Vulkan SDK $env:VULKAN_SDK_VERSION, built by the Engine pack workflow. Not an app release: the app downloads this file after checking its size and sha256 from components/manifest.json."
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+        env:
+          GH_TOKEN: ${{ github.token }}

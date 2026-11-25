@@ -1,0 +1,252 @@
+// Updates, a closed fold in the Engine section: ONE row. "Trispr Flow Lite <version>", one status chip (✓ Up to
+// date, ↑ <v> available, – No release yet, ⚠ Check failed; the long text in the tooltip), "Install and restart" when
+// a newer app is there and "Check now". Only the app is looked up online; the speech engine and the refinement
+// runtime are the build that comes with the app. `componentBlock` is what the module adds to the Engine and
+// Refinement sections: one line for the engine or runtime (what is installed, chip, Open folder) and the model
+// list. `mountSetupCard` is the first-run card ("setup needed" -> Download -> progress -> ready) for the top of the
+// settings window. No timer: the section listens to `tfl:updater`, which the module sends on every change and at
+// most four times a second while downloading.
+import { listen } from "@tauri-apps/api/event";
+import { moduleCall, openPath } from "../../core/ipc";
+import { row } from "../../settings/controls";
+import { button, errText, fold, h } from "../../ui/dom";
+import type { FrontendModule } from "../index";
+import { modelTable, type Model } from "./models";
+import "./updater.css";
+
+type ItemState =
+  | "current" | "update" | "unsafe" | "missing" | "pending" | "failed"
+  | "external" | "unavailable" | "blocked" | "off";
+
+interface Item {
+  title: string;
+  version: string;
+  installed: string | null;
+  state: ItemState;
+  reason: string | null;
+  /** Only for "external": what serves the component and the folder to open. */
+  path: string | null;
+  folder: string | null;
+}
+
+export interface UpdaterStatus {
+  line: string;
+  busy: boolean;
+  live: { phase: "idle" | "checking" | "downloading" | "testing"; title: string; done: number; total: number; error: string | null; note: string | null };
+  setup_needed: boolean;
+  setup_ready: boolean;
+  setup_size: number;
+  components: Item[];
+  /** The model picker's entries (manifest components with `choice`). */
+  models: Model[];
+  /** The app's own update as the last "Check now" found it (memory only); null before the first. */
+  app: AppVerdict | null;
+  /** This app's version. */
+  version: string;
+  /** When the tray asked to see a check (ms), 0 never. */
+  show: number;
+}
+
+interface AppVerdict {
+  state: "ok" | "newer" | "unknown" | "error";
+  text: string;
+  /** The new version when `state` is "newer". */
+  version: string | null;
+  /** When the check ran (ms). */
+  at: number;
+}
+
+/** What a chip says: text (glyph and a short word), tone ("", "ok" accent, "warn" amber) and the long text for the tooltip. Glyphs, never red. */
+type Chip = [text: string, tone: "" | "ok" | "warn", tip: string];
+const WARN = "⚠︎"; // text presentation, not the emoji
+const chip = ([text, tone, tip]: Chip): HTMLElement => h("span", { class: "tag", "data-tone": tone, title: tip }, text);
+
+const call = (method: string, args: unknown = null) => moduleCall<UpdaterStatus>("updater", method, args);
+
+/** Status pushes from Rust; `fn` gets every new status. */
+export const onStatus = (fn: (s: UpdaterStatus) => void): void => void listen<UpdaterStatus>("tfl:updater", (e) => fn(e.payload));
+
+export const gb = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`);
+
+/** Progress bar plus text; hidden unless a download or test runs. */
+function progress(): { node: HTMLElement; show(s: UpdaterStatus): void } {
+  const bar = h("progress", { class: "up-progress", max: 1, value: 0 });
+  const text = h("span", { class: "hint" });
+  const cancel = button("Cancel", () => call("cancel"), "btn sub sm");
+  const node = h("div", { class: "up-live", hidden: true }, bar, text, cancel);
+  return {
+    node,
+    show(s) {
+      const { phase, done, total, title } = s.live;
+      node.hidden = !s.busy || phase === "idle";
+      cancel.hidden = phase !== "downloading";
+      if (phase === "downloading" && total > 0) {
+        bar.max = total;
+        bar.value = done;
+        text.textContent = `${title}: ${gb(done)} of ${gb(total)}`;
+      } else {
+        bar.removeAttribute("value"); // indeterminate while checking or testing
+        text.textContent = phase === "testing" ? `Testing ${title}` : "Checking";
+      }
+    },
+  };
+}
+
+/** The chip of the engine or runtime in use: what is installed, or what is not settled yet. */
+function packChip(c: Item | undefined): Chip {
+  if (!c || c.state === "off") return ["– Off", "", "Switched off."];
+  const why = (text: string) => c.reason ?? text;
+  const waiting: Partial<Record<ItemState, Chip>> = {
+    update: ["– Update waiting", "", why("The build that comes with this app is waiting to be downloaded.")],
+    unsafe: ["– Update required", "", why("The installed version is too old to keep; the build that comes with this app is installed next.")],
+    missing: ["– Not installed", "", why("Not downloaded yet.")],
+    pending: ["– Ready to switch", "", why("Ready; it is switched in when dictation is idle.")],
+    unavailable: ["– No release yet", "", why("Not published for download yet.")],
+    failed: [`${WARN} Check failed`, "warn", why("It failed its self-test; the previous version stays.")],
+    blocked: [`${WARN} Not possible here`, "warn", why("This PC cannot run it.")],
+  };
+  const w = waiting[c.state];
+  if (w) return w;
+  if (c.state === "external") return ["– Pinned", "", "Your own folder; it is not managed or checked here."];
+  return c.installed && c.installed !== c.version ? ["– Pinned", "", `You use ${c.installed}; this app comes with ${c.version}.`] : ["✓ Up to date", "", "Matches the build that comes with this app."];
+}
+
+const PACKS = {
+  speech: { label: "Engine pack", item: "Speech engine", models: "Speech model", group: "model_path" },
+  refinement: { label: "Runtime pack", item: "Refinement runtime", models: "Refinement model", group: "modules.refinement.model_path" },
+};
+
+/** What the updater adds to a section where its things are picked: the engine or runtime line, and the model list in a fold. */
+async function componentBlock(kind: keyof typeof PACKS): Promise<HTMLElement> {
+  const p = PACKS[kind];
+  const control = h("span", { class: "row-control" });
+  const list = h("div", { class: "pad up" });
+  const models = fold({ key: `models.${kind}`, title: p.models, note: "Pick, download or delete" }, list);
+  const line = row(p.label, "", control).el;
+  const paint = (s: UpdaterStatus): void => {
+    const c = s.components.find((x) => x.title === p.item);
+    line.querySelector(".hint")!.textContent = c?.state === "external" ? "Your own folder" : c?.installed ? `Version ${c.installed}` : "Not installed";
+    control.replaceChildren(...(c?.state === "external" && c.folder ? [button("Open folder", () => openPath(c.folder ?? ""), "link")] : []), chip(packChip(c)));
+    list.replaceChildren(modelTable(p.group, s, paint));
+  };
+  await call("status").then(paint, () => undefined);
+  onStatus(paint);
+  return h("div", { class: "card" }, line, models.el);
+}
+
+/** The app's chip: the verdict of the last check, "Checking…" while one runs. */
+function appChip(a: AppVerdict | null, checking: boolean, err: string): Chip {
+  if (checking) return ["Checking…", "", "Looking for a new app version. Nothing is downloaded."];
+  if (err) return [`${WARN} Check failed`, "warn", err];
+  if (!a) return ["– Not checked", "", "Click Check now to look for a new app version."];
+  if (a.state === "newer") return [`↑ ${a.version} available`, "ok", a.text];
+  if (a.state === "ok") return ["✓ Up to date", "", a.text];
+  return a.state === "unknown" ? ["– No release yet", "", a.text] : [`${WARN} Check failed`, "warn", a.text];
+}
+
+async function mountSettings(host: HTMLElement): Promise<void> {
+  const control = h("span", { class: "row-control" });
+  const r = row("Trispr Flow Lite", "", control);
+  const name = r.el.querySelector("label")!;
+  const text = r.el.querySelector(".hint")!;
+  let last: UpdaterStatus | undefined;
+  // A check in progress: since = when it began (0 none). "Checking…" shows for at least 400 ms and until the result is in.
+  let since = 0;
+  let from = 0;
+  let seenBusy = false;
+  let err = "";
+  let ready = false;
+  let wanted = false;
+  let shown = 0;
+  let done: (() => void) | undefined;
+  const begin = (at: number): void => void ((since = at), (from = Date.now()), (seenBusy = false), (err = ""));
+  const go = (): void => void document.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section: "engine", foldKey: "module.updater" } }));
+  const fail = (e: unknown): void => void ((err = errText(e)), last && render(last));
+  // The promise ends with the check, so the button stays disabled meanwhile.
+  const check = button("Check now", () => new Promise<void>((end) => (begin(Date.now()), last && render(last), (done = end), call("check").then(render, (e) => ((since = 0), end(), fail(e))))), "btn sub sm");
+
+  /** Switched off: the row stays, disabled (fold rule). */
+  const off = (): void => {
+    name.textContent = "Updates are off";
+    control.replaceChildren(chip(["– Off", "", "Switched off."]), check);
+    check.disabled = true;
+  };
+  function render(s: UpdaterStatus): void {
+    last = s;
+    // The tray asked: show the fold and treat the check it started as ours.
+    if (s.show && s.show !== shown && Date.now() - s.show < 5000) ((shown = s.show), begin(s.show), (wanted = true), ready && go());
+    seenBusy ||= s.busy;
+    if (since && ((s.app && s.app.at >= since) || (seenBusy && !s.busy) || err)) {
+      const wait = from + 400 - Date.now();
+      if (wait > 0) setTimeout(() => last && render(last), wait);
+      else ((since = 0), done?.(), (done = undefined));
+    }
+    const checking = !!since || s.live.phase === "checking";
+    const install = !checking && s.app?.state === "newer" ? button("Install and restart", () => call("app_install").then(render, fail), "btn sm") : null;
+    if (install) install.disabled = s.busy;
+    name.textContent = `Trispr Flow Lite ${s.version}`;
+    // A failed download or a note of the last run is the only other thing this row ever says.
+    text.textContent = s.live.error ?? s.live.note ?? "";
+    check.disabled = s.busy;
+    control.replaceChildren(chip(appChip(s.app, checking, err)), ...(install ? [install] : []), check);
+  }
+
+  host.append(r.el);
+  const load = (): Promise<void> => call("status").then(render, off);
+  await load();
+  onStatus(render);
+  document.addEventListener("tfl:ready", () => ((ready = true), wanted && go()));
+  reload = load;
+}
+
+let reload: (() => Promise<void>) | undefined;
+
+/**
+ * First-run card: renders into `host` only while the speech engine or model
+ * is missing. One "Download" button, progress, then "Ready". Returns false
+ * when nothing is needed (the caller may then remove `host`).
+ */
+export async function mountSetupCard(host: HTMLElement): Promise<boolean> {
+  let s: UpdaterStatus;
+  try {
+    s = await call("status");
+  } catch {
+    return false; // module switched off or not in this build: manual paths apply
+  }
+  if (!s.setup_needed) return false;
+  const title = h("h3", {}, "Setup needed");
+  const text = h("p", { class: "hint" });
+  const bar = progress();
+  const go = button("Download", () => call("setup").then(render), "btn");
+
+  function render(n: UpdaterStatus): void {
+    s = n;
+    if (!n.setup_needed) {
+      title.textContent = "Ready";
+      text.textContent = "Speech engine and model are installed. Hold the dictation key and speak.";
+      go.hidden = true;
+      bar.node.hidden = true;
+      return;
+    }
+    text.textContent = n.setup_ready ? `Speech engine and model are missing. One download of ${gb(n.setup_size)}, all kept on this PC.` : n.line;
+    go.hidden = !n.setup_ready || n.busy;
+    bar.show(n);
+  }
+
+  host.append(h("section", { class: "card pad up" }, title, text, bar.node, h("div", { class: "up-actions" }, go)));
+  render(s);
+  onStatus(render);
+  return true;
+}
+
+export const updater: FrontendModule = {
+  name: "updater",
+  order: 900,
+  section: "engine",
+  title: "Updates",
+  description: "Checks for a new app version; the engine and runtime come with it.",
+  mountSettings,
+  onEnabledChange: (on) => on && void reload?.(),
+  mountSetup: mountSetupCard,
+  into: { engine: () => componentBlock("speech"), refinement: () => componentBlock("refinement") },
+};

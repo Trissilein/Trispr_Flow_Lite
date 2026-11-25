@@ -1,0 +1,319 @@
+# Changelog
+
+All user-visible changes. Newest first.
+
+## Unreleased
+
+## 0.7.5 (2026-11-25)
+
+- Installer: shows the MIT licence on a page (skipped for updates) and puts `LICENSE`, `README.md` and `THIRD_PARTY_NOTICES.md` next to the program.
+- Refinement models: Qwen3.5 4B (default) and Gemma 4 E2B (faster, half the video memory), both measured; the untested Qwen3.5 2B and 9B are gone from the list.
+
+## 0.7.4 (2026-11-25)
+
+- Updates: the section is one row: "Trispr Flow Lite <version>", a status chip ("✓ Up to date", "↑ <version> available", "– No release yet", "⚠ Check failed", details in the tooltip), "Install and restart" when a newer app is there, and "Check now". The rows for speech model, speech engine, refinement model and refinement runtime are gone from it.
+- Engine: a line "Engine pack" (what is installed, status chip, "Open folder" for a folder of your own) and the "Speech model" list (Download, Use, Delete) now sit in the Engine section; Refinement has the same: "Runtime pack" and the "Refinement model" list.
+- The speech engine and the refinement runtime always run the build that comes with the app: no version lists, no "Use" or "Delete" for versions, no picking another build. If an earlier version had you pick another build, the app goes back to the shipped one. Version folders already on your disk are left alone.
+- Updates: the "Download (2.7 GB)" button is gone; the refinement model downloads with "Download" in the Refinement model list.
+
+## 0.7.3 (2026-11-25)
+
+- Updates: the speech engine (whisper.cpp) and the refinement runtime (llama.cpp) now come only with app updates. "Check now" and the tray entry check only the app; the lists of newer upstream builds and "Install" for them are gone. Versions you installed earlier stay listed with "Use" and "Delete", and the build that comes with the app is always there to go back to.
+- Updates: every row (app, speech model, speech engine, refinement model, refinement runtime) shows one status chip in the same column: "✓ Up to date", "↑ <version> available" (blue, the app only), "– Pinned", "⚠ Check failed" (amber, details in the tooltip) or "– No release yet". The top line reads "Checked HH:MM" and adds "· update available" only when the app has one. Update messages are no longer red.
+
+## 0.7.2 (2026-11-25)
+
+- Updates: no published app release now shows "No app release published yet" in the App row instead of a red "Check failed" at the top.
+- Updates: the llama.cpp build list offers only builds at least 7 days old, the newest per week, five at most (the tested and installed builds stay listed).
+- Overlay: "Move overlay" shows the move grid at once (about 20 ms instead of 0.6 s or more); the grid window is now prepared hidden when the overlay starts.
+
+## 0.7.1 (2026-11-25)
+
+- Internal: smaller code, no behaviour change.
+- Uninstall with "remove my data" no longer follows junctions or symlinks.
+- Deleting a history month or all history also removes the backup copies of unreadable lines.
+
+## 0.7.0 (2026-11-25)
+
+### Added
+
+- History, "Storage…": the months on disk with size and a Delete (asks first), "Open folder", and "Keep dictations for" (3 months, 12 months or forever; default 12 months). Removing old dictations no longer means editing one big file.
+- Settings, Engine, Updates: the app updates itself. "Check now" (and the tray entry) also looks at the GitHub releases and shows "App x.y.z available" with "Install and restart". It asks only when you click, never at the start or on a timer; the update package is signed with our key and the app refuses one it cannot verify. The installer is not code signed. Release steps for the owner: `docs/RELEASING.md`; workflows `engine-pack.yml` (speech engine pack, built from a whisper.cpp tag) and `release.yml` (installer, signed update, draft release).
+
+### Changed
+
+- The model download links in the manifest name a Hugging Face commit instead of the `main` branch (sizes and checksums unchanged, compared with Hugging Face's own metadata), so a changed upstream file cannot reach the app unnoticed.
+- History is stored as one file per month (`history\history-2026-11-November.jsonl` in the data folder, same encryption, month by UTC time). The old single `history.jsonl` is split once at the next start and removed only after every month file is written; if anything fails it stays as it is. Deleting a dictation rewrites only its month.
+- History keeps whole months, no longer the last 2,000 dictations: this month and the 12 before it by default (3 months or forever in the Storage panel). Older month files are deleted when the app starts, or when you change the setting (after asking). The old `max_entries` setting is ignored.
+- `README.md` for end users; `THIRD_PARTY_NOTICES.md` checked against what the build links and downloads (generated list: `docs/THIRD_PARTY_CRATES.md`).
+
+## 0.6.0 (2026-11-25)
+
+### Security
+
+- History is encrypted on disk with Windows DPAPI (your account only, one line per dictation). An existing plain `history.jsonl` is encrypted once at the next start; lines that cannot be decrypted are kept in `history.jsonl.bad-<time>`. Exports stay plain text.
+
+### Added
+
+- Uninstaller: a box "Also remove my history, vocabulary, settings and models" (off by default; a silent uninstall keeps your data, so a reinstall keeps the learned vocabulary).
+- Settings, Dictation: a "Start with Windows" switch (off by default; turning it off removes the start entry).
+- `LICENSE` (MIT); `THIRD_PARTY_NOTICES.md` lists every direct dependency.
+
+### Changed
+
+- Refinement presets: the "Kind" select is now "Answer check" (Strict: same words, Grammar fixes allowed, Free rewrite) and says that the prompt is always used; the kind only sets how strictly the answer is checked.
+- Developer builds: `dev-paths` is no longer a default Cargo feature; `npm run app` adds it, `npm run check` covers both variants.
+
+## 0.5.3 (2026-11-24)
+
+### Changed
+
+- Updates: the speech model and refinement model tables (Download, Use, Delete, Open folder) sit inside their expanders; the separate model list at the top of Engine is gone.
+- Microphone: the "Never miss a word" text is one line and names the configured pre-roll length.
+
+### Fixed
+
+- Fold headers: clicking the "?" help mark no longer opens or closes the fold.
+- Overlay card, move mode: both side edges resize the card, and it grows and shrinks evenly to the left and right, so its centre stays where you put it (the window's own sizing border only drew an outline and grew to one side, so the card jumped on Done). Dragging near the pink centre line now snaps by the card's centre at its current width.
+
+## 0.5.2 (2026-11-24)
+
+### Fixed
+
+- Updates: the tray entry "Check for updates" opens the settings at Engine, Updates and runs the check there. The status line keeps the result ("Checked 11:52 · all current", "2 updates available" or "Check failed: reason"), and "Checking…" stays for at least 400 ms instead of flashing.
+
+### Changed
+
+- Updates: speech model, speech engine, refinement model and refinement runtime are each an expander; the version lists with Install, Use and Delete sit inside their component instead of below.
+
+## 0.5.1 (2026-11-24)
+
+### Fixed
+
+- Tray: the right-click menu opens just above the tray icon instead of at the pointer, so its lower part can no longer end up behind the taskbar. Esc or a click elsewhere closes it even when Windows does not give the app the focus, and the focus goes back to where it was.
+
+## 0.5.0 (2026-11-24)
+
+Follows the owner's test of 0.4.0 on 2026-11-24. Nothing was released as 0.5.0 yet.
+
+### Added
+
+- Overlay: right-click the card for a quick menu: Hands-free, Live transcript and Refinement on or off, Microphone boost (off, +6, +12, +18 dB), Move or resize, History, Settings. A native menu, always opaque; Esc or a click elsewhere closes it, and it does not take the focus from the app you type in. The card shows at full opacity while the menu is open or the pointer is on it.
+- Overlay: the plain card's width can be set in move mode by dragging its right edge (160 to 480 px), like the live card's. Until then it fits its text.
+- A take that ends at the longest-recording limit plays the system exclamation sound once and shows "Time limit reached, take pasted" in the overlay, header and tray (the take is still transcribed and pasted). The "Longest recording" help text says it applies to every mode and that the sound plays.
+- Updates: a version list for the refinement runtime and the speech engine (version, date, size, In use / Installed / Available, "latest", "tested build"). "Install" on a llama.cpp release found by "Check now" downloads its Windows Vulkan zip, unpacks it into its own folder and runs the self-test; it switches nothing. "Use" switches to an installed version (not during a dictation; a running refinement runtime is stopped), and a version picked this way is not replaced by an automatic update. "Delete" (second click) removes one version, never the one in use. Several runtime versions stay side by side. whisper.cpp publishes no Windows Vulkan build, so the speech engine's list is information only. Older `state.json` files load unchanged; a previous runtime version still on disk shows as installed.
+- Updates: "Check now" looks up the newest whisper.cpp and llama.cpp releases on GitHub (only on the click, one request each, nothing downloaded or installed) and shows "Up to date" or "Newer version available: <tag> (<date>)" per component, or why it could not check. It keeps its result with the time of the check. Models are pinned and not checked online.
+
+### Changed
+
+- Decision of the owner (2026-11-24): components can now be installed from the upstream GitHub releases, not only from versions merged into our manifest. This applies to the refinement runtime (llama.cpp); several versions are kept side by side; trust is GitHub's digest (size and sha256 of the release asset) plus our self-test, and nothing is used before you click "Use". This replaces "install only manifest versions".
+- Microphone mode names: "Never miss a word" (was "Always open"; says how many seconds are kept in memory and that nothing is saved or sent before the key press) and "Start on key press" (was "Only while talking"). Behaviour unchanged. The Hands-free texts use the new names.
+- Updates: four rows show what runs (speech model, speech engine with its whisper.cpp version, refinement model, refinement runtime with its llama.cpp build) in the style of the footer, with "Open folder" as a small action for a file of your own; the explanatory paragraphs are gone. "Check now" shows "Checking..." first.
+
+### Fixed
+
+- Overlay opacity: the idle card now follows the slider (about half of it, at least 20 %); before, it stayed at 50 % whatever the slider said. An active card stays at 60 % or more, as before.
+- Overlay: the time-limit note shows as a neutral "Time limit reached, take pasted", not as a red "Recording error".
+- Refinement: in an installer build (without the developer paths) an installed runtime is now found at the start. The updater, which answers for installed components, starts before the modules that ask it (`Module::init_order`); before, "Refinement runtime not found" showed at the start although it was installed, and `TFL_REFINE_WAIT` did not load the model (the first take found it). Self-test, isolated data folder: refinement stage "timeout" after 2.5 s before, "unchanged" after 0.2 s.
+
+### Security
+
+- A refinement runtime from GitHub is accepted only after HTTPS (every redirect hop checked), the size and sha256 that GitHub's release page reports for the asset, and our self-test; it is used only after your click on "Use". This trusts the ggml-org/llama.cpp project and its GitHub releases: a release is not reviewed by us, and the self-test shows that it starts and answers, not what else it does. The tested build that came with the app stays installable to go back to. The version lists send only a component id and a version; the app looks the download up itself (the page never sends a path or URL).
+- The overlay menu is built and answered in Rust. The overlay page still may call only `get_settings` and `module_call`; a picked item passes a fixed whitelist (three module switches and four boost steps) before it reaches the settings. Mouse and keyboard hooks exist only while the menu is open.
+
+## 0.4.0 (2026-11-23)
+
+Nothing was released as 0.3.0 or 0.4.0; this section is the state of the build at the end of 2026-11-23.
+
+### Added
+
+- Model picker: the list is anchored under its dropdown (right edges aligned, grows leftwards, flips or scrolls when short of room, follows scroll and resize, closes on outside click and Esc). Popovers get their own lighter surface token `--pop` with shadow.
+- Model picker: "Delete" for a downloaded model that is not in use (asks for a second click; only files the app downloaded; command `delete`).
+- Model picker: a model served by a file of your own reads "On this PC" and offers "Open folder" (Explorer shows its folder, you delete it yourself; the app never deletes outside its components folder; command `reveal`).
+- "Free memory" (command `free_memory`): stops the speech engine and the refinement runtime between dictations so their graphics memory is free; the next dictation starts them again. Refused while a dictation runs. Returns the same figures as `system_stats`.
+- Footer strip in the settings and history windows: video memory, this app's video memory, app memory and a "Free memory" button. Read when the window gets focus, after each dictation and after the button; no timer.
+- Refinement: a preset kind "Grammar" for presets that correct words (das to dass). "Clean" still keeps every spoken word as spoken.
+- Settings and History windows get a size range (settings 720 x 480 to 1280 x 960, History 480 x 400 to 1280 x 960; no maximise button).
+- Self-test: `--selftest <wav> --free` (what "Free memory" does, plus one more take); the updater's self-tests also run against the real servers.
+
+### Changed
+
+- Model picker (speech and refinement): the rows are a table with fixed columns (name and note, size, state, one action, Source and Delete). Download for models not on the PC, Use for installed ones, nothing for the one in use.
+- Footer: an instrument strip with three separated readings (video memory, this app's video memory, app memory), muted labels and monospace values.
+- "History" in the navigation is an amber outlined button with an arrow, so it reads as the entry that opens a window.
+- Folds with a switch in their title (Hands-free, Live transcript, Updates) always show their options; switched off they are greyed out and disabled instead of empty.
+- Overlay section: the live text options (width, size, colour) sit in the Live transcript fold; "Colours" holds the accent and the refinement pulse colour.
+- Refinement, "Runtime and model files": shows what runs now (runtime build, model file and where it comes from: default, picked in Engine, own path).
+- Engine: the picker rows carry the file name of the model in use; each path is changed in one place (speech engine and model under Engine, Advanced; refinement runtime and model under Refinement) and shown read-only with a link elsewhere; the Memory row is gone (see the footer). The refinement runtime state (Running, Starting, Stopped) shows with the same dot as the speech engine.
+- Updates: explained (what a component is, "Your own folder", "Not needed", "Check now"), one row per component with name, state and action.
+- Settings window content fills the width with an even 26 px margin instead of sticking left at 640 px.
+- Flow line: a refinement that ran and changed nothing shows "Unchanged" instead of "Raw". "Raw" means refinement did not run, was rejected, failed or took too long. The result tag no longer says "Unchanged" when another stage changed the text or failed.
+- A window opened later (History) shows the last dictation's flow and result in its header at once, like the settings window, instead of "No dictation yet".
+- Overlay: moving the opacity, live text or pulse sliders shows a preview of the overlay as it looks while recording for about a second instead of opening move mode.
+- Overlay move mode: Done is the accent button and always fully opaque, whatever the opacity setting; the frame text too. The overlay moves with its content visible (also with "Show window contents while dragging" off in Windows) and snaps to the monitor's centre line while you drag (held within 2 % of it); a fine grid (40 px) with a pink centre line covers the monitor; a thin frame with corner handles and one toolbar (grip, label, Done); a click on the grid ends move mode like Done.
+- Overlay: the dot grows around its centre, which is the overlay's anchor, instead of upwards from a fixed bottom edge (the live text line sits under the largest dot as before); the working ring is centred on the same point.
+- Overlay: it looks for the mouse cursor every 250 ms (was once a second) while a take records and while the idle marker is on screen, so it follows the cursor to another monitor without a noticeable delay. With the marker hidden and no take running there is still no timer.
+- Privacy: the dictated text, while it sits on the clipboard for the paste, is marked "do not record" (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory` 0, `CanUploadToCloudClipboard` 0). Windows clipboard history (Win+V), Cloud Clipboard and clipboard managers no longer keep your dictations. Your own clipboard content comes back after the paste as before.
+
+### Fixed
+
+- Refinement: a clean preset (Minimal, Copy words) no longer lets the model "correct" a spoken word into a look-alike, which hit English words in German sentences ("refinen" became "refinieren", "forwarde" became "fordere"), also when the model moved other words in the same step ("gestern den Kollegen" became "dem Kollegen gestern"; the spelling rule compares the words, not their places). Such a result is discarded and the dictation keeps its words.
+- Refinement finds an installed runtime and model without any setting being written, also when the module is switched on after the download, a model path cleared in settings, or a runtime whose self-test has no model yet (it waits instead of failing). A changed idle time reaches the running speech engine and refinement runtime. A refinement or vocabulary stage that crashes no longer stays skipped until restart. A failed refinement request of an older start no longer stops a newer one.
+- Updater: the setup card downloads only what it names (the 2.7 GB refinement model waits for the Download in Updates); a refinement pick no longer stops the speech engine; cancelled downloads leave no parts behind; Delete looks at what is really in use, removes files before the state and takes the download part along; the runtime is accepted only when our own process still lives after its health answer; a double click in the model list no longer starts two actions, Delete repaints with the current list, a middle click on Source opens the browser.
+- Overlay: it puts itself back on top of other always-on-top windows (a video player, a borderless game, another tool's overlay) every time it appears, is placed or looks at the cursor, without taking focus.
+- Overlay: the interactive idle card and move mode lost the tool-window style when they appeared, so the card showed up in Alt+Tab. It is restored on every show.
+- Overlay: moving itself to another monitor no longer holds the next cursor look back for 1.5 s. A window move by the system (monitor asleep or unplugged, resolution or DPI change, remote desktop) no longer overwrites the saved position, which is stored only when you drop the overlay; a take that starts while you drag no longer lets the pointer move the recording overlay; a very quick click no longer leaves a drag half open; the opacity you try with the slider no longer sticks to later samples when it is not saved; resizing the live card no longer moves its saved position; the monitor list is read again when a drag starts.
+- Esc no longer stays registered system-wide after a take that ended within milliseconds; an unclosed `*` or `[` in dictation ("the * operator") no longer deletes the rest of the text; recording a new hotkey no longer risks leaving the hotkeys off.
+- "Free memory" shows the refinement runtime stopped at once; the error under it clears on the next reading. The microphone test no longer doubles its level loop after quick blur and focus, and a new take no longer inherits the previous take's time limit.
+- `--selftest` no longer writes settings or History.
+
+### Security
+
+- The speech engine answers only below a random request path that is new at every start (`--request-path`, 128 bits from the Windows generator). Before, any program on this PC could reach it on a fixed port, make it load another model through `/load` or use it for its own audio; the old URLs now answer 404. Dictation speed is unchanged.
+- While the speech engine or the refinement runtime loads its model, another program could take the engine's port and answer first; the app now trusts a server only when its own child process is the one listening on that port (Windows' TCP table), and sends nothing to anything else. The updater's self-test checks the same.
+- Every window may call only the commands it uses (an app permission manifest and one capability per window; `core:default` is gone). Before, the overlay, its click grid and History could call all commands, for example change settings or open folders, if a page ever ran foreign script.
+- Network and device paths (`\\host\share`, `\\?\`, `\\.\`, also with `//`) are refused for the engine and runtime folders, model files, "Open folder" and the History export target. Opening such a path made Windows connect to another machine with your credentials.
+- `dxgi.dll` (video memory in the footer) is loaded from the Windows System32 folder only, not by bare name.
+- Without a refinement runtime set or installed (and in builds without `dev-paths`) the app no longer falls back to a relative `llama-server.exe`; it reports "Refinement runtime not found" instead.
+- Developer overrides (`TFL_ENGINE_DIR`, `TFL_MODEL`, `TFL_REFINE_DIR`, `TFL_REFINE_MODEL`, `TFL_WINDOW_POS`, `TFL_DATA_DIR`, `TFL_OVERLAY_TEST`) work only in debug builds and builds with the `dev-paths` feature; in a release for others they are off whatever the environment says.
+- Dependency: `cookie` 0.18.2 to 0.18.3 (RUSTSEC-2026-0594, not reachable in this app). `npm run audit` passes again, which CI's audit step needs.
+
+### Removed
+
+- CUDA option (decided by the owner): the opt-in checkbox, the CUDA pack entry in the component list, the graphics card, driver and compute capability checks and the loading of `nvcuda.dll`. Only the check for a Vulkan driver stays. An old `state.json` with an opt-in still loads.
+- Import of presets and of vocabulary from the old Trispr Flow (the sections "Import from Trispr Flow", the `import` commands and the one-time seeding of the old five presets). Presets, terms and corrections you already imported stay as they are.
+- From the updater, none of it was ever switched on: the remote manifest with minisign signature and replay protection (the manifest built into the exe is the only source; the minisign-verify dependency is gone), the `rollback` command (a failed self-test still keeps the active version) and status fields the settings window never read. An old `state.json` still loads.
+- Commands `list_input_devices` (`list_input_devices_detailed` stays) and `open_settings` (nothing called it).
+- Migrations of 0.2.0 overlay positions (a missing position falls back to the default) and of the pre-0.2.0 first-run marker; no release wrote either.
+
+## 0.3.0 (2026-11-23)
+
+### Added
+
+- Microphone boost (`mic_gain_db`, -12 to +24 dB, default 0): raises or lowers the input before everything else, so the level meter, the microphone test and what Whisper hears all follow it. Samples that would go past full scale are clipped and counted in the log.
+- Theme: follow Windows, light or dark (Settings, Appearance).
+- Overlay: one opacity setting for card, dot and bar (20 to 100 %, default 90 %).
+- Overlay move mode: a centre line; near the middle it turns solid and the overlay snaps to the centre.
+- Refinement: "New preset" creates an own preset.
+- Overlay: live text options for dot and bar, in one closed fold shown only while Live transcript is on: width (240 to 800 px), size (11 to 16 px) and colour.
+- Overlay: pulse colour for dot and bar while refining (default: the accent colour).
+- Engine: model picker for the speech model (Whisper large-v3 turbo, turbo q8, small, tiny) and the refinement model (Qwen3.5 4B, 2B, 9B). Each entry shows size, state, Use or Download and a link to its source page. Nothing downloads without the click; a pick takes effect with the next dictation; an own file under Advanced still wins.
+
+### Changed
+
+- Overlay pulse and working dot run on the Web Animations API, so they also move when Windows "Animation effects" is off (reduced motion shows a fade there); no frame loop runs for them.
+- Overlay idle marker: a fixed 20 % opacity, whatever the opacity setting. The card never drops below 60 % while active and 50 % when idle.
+- Overlay card is anchored by its middle and grows both ways, so it snaps to the centre line.
+- Overlay idle marker follows the mouse cursor to another monitor: one look per second, only while the idle marker is on screen. Nothing runs when it is hidden.
+- The overlay window takes theme and accent colour like the settings window.
+- Overlay meter moves smoothly: 40 level updates a second while recording, animated per frame, faster rise and fall; the level shows the loudest moment since the last update instead of a random 10 ms slice.
+- Overlay dot grows upwards from a fixed bottom edge, so the live text line under it stays put; the text line sits on a small capsule that reads on light backgrounds.
+- Refinement: only Minimal and Copy words are built in. Wording, Summary, Action items, Technical specs and LLM prompt become your own presets: editable, deletable, kind changeable. The preset list shows the active preset on top and Edit, Delete or Copy per row.
+- Header strip: one row with state, the flow of the last dictation with a short reason and the average times. The Customize menu and the memory figures are gone; video memory and RAM show in the Engine section with Refresh.
+- Settings: Hands-free sits under Microphone and Live transcript under Overlay; History is the last navigation entry and opens its window. Less-used options sit in closed folds; hints are one line with a "?" for more.
+- Settings: one button style, one tag style, clearer control borders.
+- History: entries grouped by day; a refinement that was rejected, failed or timed out but still pasted the raw text reads "Raw pasted" instead of an alarm; one word diff in the detail.
+- Error texts of the refinement runtime start, the history and vocabulary imports and the updater name the cause in English instead of the system's (German) text.
+
+- History has its own window (tray: History, or "Open history" in Settings): list with status, the refined text next to Whisper's original, the words that changed, and the steps with times and models. Search, copy, delete, clear all.
+- History export: today, yesterday, last 7 days, last 30 days or everything, as Markdown, text or JSON, with or without the original.
+- History also keeps dictations that were not pasted (cancelled, dropped, failed), marked as such. Older entries still show.
+- Refinement: presets to choose from. Clean presets keep what you said and are checked for it; rewrite presets may change everything and are only checked for empty, chat-like or runaway answers.
+- Refinement: your own presets: make a copy of any preset, then rename, edit, change its kind or delete it. A custom prompt from an earlier version becomes one of them.
+- Refinement: "Import from Trispr Flow" takes over your presets, edited built-in presets and custom prompt (as rewrite presets, nothing twice) and sets the active preset when it is clear which one it was.
+- Refinement: rewrite presets wait up to 6 s for the model (clean ones 2.5 s).
+- Header strip in the settings and history windows: state, input level, average transcription and refinement time, dictations, optional video and app memory; choose what shows with "Customize".
+- Flow line under the header: Record, Whisper, Rules, Vocabulary, Refinement, Output with the result of the last dictation (Raw, Refined, Cancelled, Dropped, Failed) and the reason for every bypass, rejection, timeout or failure in the tooltip.
+- Engine section lists what runs: whisper.cpp version and backend, running state and port, speech model, refinement runtime and model; folder and file paths moved under "Advanced".
+- Updates: "Uses your own folder" now shows the real path with "Open folder" and "Change…", and a sentence says why "Check now" finds nothing new yet.
+- Live transcript: the "Last dictation" cost line is gone (the header shows the transcription time).
+- Overlay follows the mouse lazily: it is placed on the monitor under the cursor whenever it appears (at the latest when you press the key), and checked once a second while you dictate. Nothing runs while it is idle, except the idle marker's own look at the cursor (see above). The dot and bar are limited to half the monitor width.
+- Overlay dot and bar use the old app's sizes (dot 16 to 128 px, bar 20 to 700 px by 13 px) and its level curve and smoothing, half transparent.
+- Settings window: navigation on the left, one section at a time instead of one long page. Modules have their own section with the switch on top; Updates sits in Engine.
+- Hotkey recording reads the key by keyboard layout: on a German keyboard the Y key is shown and registered as Y. Keys that depend on the layout (umlauts, #, <) are refused with a message.
+- Engine folder and model file: Browse button for the Windows dialog and a Save button inside the field (also Enter); the field shows "Saved" and no longer saves while typing.
+- Overlay follows the mouse cursor to the monitor it is on, also during a dictation. Its position is stored as one spot relative to the monitor, so it sits at the same place on every monitor; an earlier position is converted automatically.
+- Overlay style: Card (as before), Dot or Bar (a half-transparent meter without a capsule that follows your voice, rings while transcribing, a pulse while refining, a grey line for live text and short messages). The old Layout choice is gone: the card shows live text whenever the Live transcript module is on.
+- Overlay settings: style, show when idle, move overlay. "Reset position" is removed.
+- Tray menu: Settings comes first, then module windows and module entries, Quit last.
+- Installer: choose "all users" (Program Files, one administrator prompt) or "only me" (no administrator rights needed for that choice on a standard account); the folder can still be changed. The exe sits in the root of the install folder. Before, it was current user only.
+- `npm run bundle` builds into `src-tauri/target/installer` and no longer overwrites the developer test exe in `target/release`.
+
+### Security
+
+- The updater ignores developer overrides (`TFL_MANIFEST`, `TFL_UPDATER_AUTO`, `file://` and local HTTP) in release builds; only the built-in or a signed HTTPS manifest counts.
+- Every redirect of a component download must stay on HTTPS.
+
+### Fixed
+
+- Model picker: "Use" during a dictation is refused ("Dictation is running; try again when it is done") instead of switching the model between the live text and the final text of one dictation.
+- Model picker: a background update check no longer puts the previous model choice back when it saves its result; every write to the component state is one step under one lock.
+- Refinement: with 40 own presets already, the old preset that was active is still put in (one over the limit) instead of falling back to Minimal.
+- Microphone boost: clipping inside the pre-roll (the audio kept before you pressed the key) is counted in the log line, not only clipping after the press.
+- A local server (speech engine, refinement runtime, component self-test) that finds no free port now fails at once with "No free local port for the server" instead of starting on port 0 and waiting 90 to 120 seconds.
+- Engine folder and model file: a path that does not exist, a folder without whisper-server.exe or a file that is not a .bin model is refused with a message instead of being saved and silently ignored.
+- Error messages from Windows and the network library no longer appear in German or as raw system text; the app shows a short English sentence and keeps the original in the log.
+- Engine and data paths are shown without "..".
+- The refinement runtime restarts at its next use after a broken answer (for example after a graphics driver update), not only after three failures; the dictation still gets the unrefined text.
+- The speech engine restarts itself when it stops answering, for example after a graphics driver update; the dictation is transcribed again instead of being lost.
+- A damaged components state file no longer deletes installed components; it is kept as `state.json.bad` and rebuilt.
+- A tampered state file can no longer point the speech engine at a folder outside the components folder.
+- A component switch that fails half way keeps the previous version active and retries later.
+- A model path in settings that no longer exists no longer fails the engine's self-test.
+
+## 0.2.0 (2026-11-21)
+
+First complete build: dictation core plus all modules of PLAN steps 1 to 10.
+
+### Added
+
+- Updates: the app installs the speech engine and model from a pinned component list (resumable download, sha256 check, self-test, switch while idle, automatic rollback) and shows one status line in settings. Downloads over 200 MB start only when you click Download, also when a module that needs them is switched on; a component that is already on this PC is used instead of downloaded.
+- Installer: one per-user setup program for Windows (English, no extra pages); it brings no engine or model, the app downloads them.
+- Start with Windows (setting `autostart`, off by default).
+- The settings window opens by itself on the first start; the microphone check shows the level without holding a key.
+
+- Tray app that starts without a window and uses no CPU while idle. Tray menu: status, settings, quit.
+- Push-to-talk (`Ctrl+Alt+D`, hold) and hands-free toggle (`Ctrl+Alt+Shift+D`). Presses under 250 ms are ignored.
+- Two microphone modes: always open with 1.5 s pre-roll (default), or open on key press. Both keep recording 300 ms after release.
+- Local transcription through `whisper-server`, started on the first key press and stopped after 5 minutes without use.
+- Cleanup of every transcript: spacing, capitalisation, removal of Whisper's noise tags and invented filler on silence.
+- Paste into the active window; the previous clipboard content comes back afterwards.
+- Settings file with defaults, tolerant of old or broken files.
+- `--selftest <wav>` prints the transcript and timings as JSON; `--quit` ends a running instance.
+- Esc while recording discards the take; Esc works normally the rest of the time.
+- A take ends by itself after 5 minutes (`max_take_s`), so a forgotten hands-free take does not record for hours.
+- The settings window opens centred on the monitor under the mouse pointer.
+- A hotkey that another program holds is refused with a message naming it; the previous hotkeys stay active.
+
+- Hands-free mode (off by default): starts a dictation when you speak and ends it after a pause. One setting: sensitivity. Needs the microphone mode Always open. The toggle key also ends a hands-free take.
+- Refinement module (off by default): cleans dictated text with a local llama-server model; results that translate or rewrite are discarded.
+- Overlay: a small indicator that never takes focus shows recording with the microphone level, transcribing, refining and short messages; drag it where you want it, the position is kept.
+- Settings window: all settings on one page, grouped into dictation, microphone and modules, with hotkey recording that checks whether a combination is free.
+- History: every dictation is kept on this PC (up to 2000), searchable in settings, with copy, delete, clear all and export to Markdown, text or JSON.
+- Vocabulary module (off by default): your terms bias the recognizer, correction pairs fix words after each dictation, opt-in learning suggests corrections for you to accept or reject, one-click import of the old app's terms. Corrections run before refinement and do not show "refining".
+- Live transcript (optional, off by default): the overlay shows the recognized text while you speak. The speech engine is asked about once a second with the same model, only during a recording; the pasted text is not delayed, and the preview switches itself off on a PC that is too slow. The preview includes the words spoken just before the key press and uses your vocabulary terms.
+- Overlay: live transcript layout, Cancelled message, two-line errors.
+- Modules can add entries to the tray menu; the tray tooltip shows the current state or the last error.
+
+### Changed
+
+- Refinement: results that drop a negation, change a number, lose a name or noun, or turn "sie" into "Sie" are discarded and the raw text is pasted. Words inside a spoken correction ("nein warte") may still be removed.
+- Engine and model paths the updater installs are no longer written into your settings; your own paths still win.
+
+### Fixed
+
+- Hands-free: switching the module on and off while the microphone is in push-to-talk mode no longer leaves a listener thread behind.
+- History: a dictation that could not be written to disk stays in the list, is saved with the next dictation, and the History section shows a notice.
+- Live transcript: switching the module off during a take clears the preview in the overlay; no preview text appears after the take ended.
+- Learning from typing: a slow start of the keyboard hook can no longer leave a global hook installed.
+- Logs: error messages from the refinement server and the live preview no longer carry reply text; the core's debug log no longer contains dictated text.
+- Switching refinement on no longer starts its 2.7 GB download without asking.
+
+- A hands-free take of rustling or breathing is no longer pasted as "You" or similar filler.
+- The last dictation is no longer missing from the history when the app is closed right after it.
+- A module switch in settings.json that is not on or off is refused with a message instead of being stored.
+
+- Two dictations within a third of a second no longer leave the first dictated text on the clipboard instead of your own content.
+- A clipboard that could not be read completely is no longer emptied after the paste; the dictated text stays instead.
+- A microphone that fails during a recording now reports an error instead of transcribing a cut-off take.
+- Settings that could not be saved no longer appear saved until the next restart.

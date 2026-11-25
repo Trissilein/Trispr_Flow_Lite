@@ -1,0 +1,17 @@
+{
+  "active": {
+    "llama-server-vulkan": {
+      "version": "b12569",
+      "previous": "b12500"
+    },
+    "whisper-model-large-v3-turbo": {
+      "version": "1",
+      "previous": null
+    }
+  },
+  "pending": {},
+  "opt_in": [],
+  "last_check_ms": 1763700000000,
+  "last_sequence": 2,
+  "failed": {}
+}

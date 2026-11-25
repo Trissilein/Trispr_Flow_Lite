@@ -1,0 +1,105 @@
+[package]
+name = "trispr-flow-lite"
+version = "0.7.5"
+description = "Local dictation: hold a key, speak, release, text appears."
+edition = "2021"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+# Optional modules. Each feature compiles one folder under src/modules/.
+# `--no-default-features` builds a working dictation app without any of them.
+[features]
+default = ["overlay", "refinement", "vad", "history", "vocab", "live_transcript", "updater"]
+# Development paths of the build PC (spikes/, D:\GIT\whisper.cpp\models) as the
+# last fallback for engine, model and refinement runtime. Not in `default`:
+# `npm run app` (the dev exe) and `npm run check` add it explicitly.
+dev-paths = []
+overlay = []
+refinement = []
+vad = []
+history = ["dep:base64"]
+# vocab: `windows` (COM UI Automation + keyboard hook, only for the learning window).
+vocab = ["dep:windows"]
+live_transcript = []
+# updater: zip (unpack packs), sha2 (already in the lock via tauri), native-tls
+# (Windows' own TLS for ureq: system certificate store, no root bundle to keep
+# current).
+updater = [
+  "dep:zip",
+  "dep:sha2",
+  "dep:native-tls",
+  "ureq/native-tls",
+  "ureq/proxy-from-env",
+  "dep:tauri-plugin-updater",
+]
+
+[build-dependencies]
+tauri-build = { version = "=2.7.6", features = [] }
+
+[dependencies]
+# custom-protocol: assets are embedded from ../dist (no dev server, see docs/DEVELOPMENT.md).
+tauri = { version = "=2.12.7", features = ["tray-icon", "image-png", "custom-protocol"] }
+tauri-plugin-global-shortcut = "=2.4.1"
+tauri-plugin-single-instance = "=2.5.5"
+# Folder and file pickers for the settings window (only `open` is allowed).
+tauri-plugin-dialog = "=2.8.4"
+# App self-update (updater module): Windows' own TLS like ureq, no zip (the NSIS installer is one .exe).
+tauri-plugin-updater = { version = "=2.14.1", optional = true, default-features = false, features = ["native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = { version = "0.4", features = ["std"] }
+cpal = "0.15"
+hound = "3.5"
+ureq = { version = "2.12", default-features = false, features = ["json"] }
+zip = { version = "9.8", optional = true, default-features = false, features = ["deflate-flate2"] }
+sha2 = { version = "0.10", optional = true }
+# history: the sealed lines are base64 (already in the lock via tauri).
+base64 = { version = "0.22", optional = true }
+native-tls = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  # random_token: BCryptGenRandom
+  "Win32_Security_Cryptography",
+  # tcp_listeners: who owns a listening port
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_System_Console",
+  "Win32_System_DataExchange",
+  "Win32_System_JobObjects",
+  "Win32_System_Memory",
+  "Win32_System_Ole",
+  "Win32_System_Threading",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_System_Com",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_System_Registry",
+  # system_stats: process tree, private working set, GPU memory counters, dxgi.dll
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Performance",
+  "Win32_System_ProcessStatus",
+] }
+# vocab only: UI Automation interfaces are COM and not in windows-sys. Same
+# version Tauri already locks (0.62.2), so nothing new is downloaded.
+windows = { version = "0.62", optional = true, features = [
+  "Win32_System_Com",
+  "Win32_System_Threading",
+  "Win32_UI_Accessibility",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# Hotkey test: proves which virtual key a stored combination registers.
+# Same version the global-shortcut plugin locks.
+global-hotkey = "=0.8.0"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+# Size over speed: the hot path is the whisper-server child, not this binary.
+opt-level = "s"

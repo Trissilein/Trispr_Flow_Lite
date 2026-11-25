@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlay",
+  "description": "The overlay window: its look (settings), its own module commands and the events from Rust. Nothing that changes settings or opens things.",
+  "windows": [
+    "overlay"
+  ],
+  "permissions": [
+    "allow-get-settings",
+    "allow-module-call",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

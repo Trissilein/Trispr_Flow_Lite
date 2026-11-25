@@ -1,0 +1,10 @@
+/* Vocabulary: the add line and the pills. Rows, folds and buttons come from the settings page. */
+.vc-add { display: flex; flex-wrap: wrap; gap: var(--s2); }
+.vc-add .text { flex: 1 1 160px; width: auto; }
+.vc-list { display: flex; flex-wrap: wrap; gap: var(--s2); margin: 0; list-style: none; }
+.vc-list:empty { display: none; }
+.vc-list li { display: inline-flex; align-items: center; gap: var(--s1); padding-left: var(--s3); border: 1px solid var(--line-strong); border-radius: 16px; }
+.vc-list li > button { height: 28px; padding: 0 var(--s3); border: 0; border-radius: 14px; background: none; color: var(--muted); font: inherit; cursor: pointer; }
+.vc-list li > button:hover { color: var(--text); }
+.vc-suggest { display: grid; }
+.vc-suggest li { display: grid; grid-template-columns: 1fr auto auto auto; gap: var(--s3); padding: var(--s2); border-radius: var(--radius); }

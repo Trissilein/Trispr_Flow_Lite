@@ -1,0 +1,13 @@
+{
+  "active": {
+    "llama-server-vulkan": {
+      "version": "b12671"
+    }
+  },
+  "pending": {},
+  "last_check_ms": 1764000000000,
+  "failed": {},
+  "chosen": {
+    "llama-server-vulkan": "b12671"
+  }
+}

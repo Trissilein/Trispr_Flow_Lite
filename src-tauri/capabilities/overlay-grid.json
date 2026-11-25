@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlay-grid",
+  "description": "The click-catching grid of the overlay's move mode: one click ends the mode (module_call). It listens to nothing.",
+  "windows": [
+    "module-overlay-grid"
+  ],
+  "permissions": [
+    "allow-module-call"
+  ]
+}

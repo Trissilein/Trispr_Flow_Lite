@@ -1,0 +1,19 @@
+/* Setup card and the model list. Rows, buttons, hints and the status chip (.tag) come from the settings page. */
+.up { display: grid; gap: var(--s2); }
+.up > * { min-width: 0; }
+.tag[data-tone="warn"] { border-color: var(--ext); color: var(--ext); }
+.up-live { display: flex; align-items: center; gap: var(--s3); }
+.up-progress { flex: 1; height: 8px; accent-color: var(--accent); }
+.up-actions { display: flex; justify-content: flex-end; gap: var(--s2); }
+/* Model table inside the Speech model and Refinement model expanders. */
+.md-table { margin: 0; padding: 0; list-style: none; container-type: inline-size; }
+.md-table > * + * { border-top: 1px solid var(--line); }
+.md-item { display: grid; grid-template-columns: minmax(0, 1fr) 64px 116px 84px 128px; align-items: center; gap: var(--s3); padding: var(--s3) var(--s4); }
+.md-head { padding-block: var(--s2); color: var(--muted); font-size: 12px; }
+.md-head span:nth-child(2), .md-size { text-align: right; }
+.md-size { font: 13px var(--mono); }
+.md-act .btn { width: 100%; }
+.md-more { display: flex; align-items: center; justify-content: flex-end; gap: var(--s3); white-space: nowrap; }
+.md-more .md-del { color: var(--danger); }
+.md-item .tag { justify-self: start; }
+@container (max-width: 560px) { .md-item { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s3); } .md-item > :first-child { flex: 1 0 100%; } .md-head { display: none; } .md-act .btn { width: auto; } .md-more { margin-left: auto; } }

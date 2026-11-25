@@ -1,0 +1,40 @@
+/* History window. Shared parts (.card, .tag, .btn, .text, .select, .hint) come from the settings stylesheet.
+   A list on the left, the selected dictation on the right; when narrow, one of the two. */
+body { display: flex; flex-direction: column; }
+#app.hist { flex: 1 1 0; min-height: 0; gap: var(--s3); padding: var(--s3) var(--s5) var(--s4); }
+.h-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); }
+.h-bar .text { flex: 1 1 240px; max-width: 420px; }
+.h-bar .hint { margin-right: auto; }
+.h-export { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s4); padding: var(--s3) var(--s4); }
+.h-months { display: flex; flex-direction: column; flex-basis: 100%; gap: var(--s2); }
+.h-month .danger { margin-left: auto; }
+.h-field, .h-line { display: flex; align-items: center; gap: var(--s2); }
+.h-line { flex-basis: 100%; }
+.h-line .hint { overflow-wrap: anywhere; user-select: text; }
+.h-list > *, .h-detail > *, .h-export > * { border-top: 0; }
+.h-empty { margin: 18vh 0 0; text-align: center; }
+.h-body { display: grid; flex: 1; grid-template-columns: minmax(300px, 2fr) 3fr; gap: var(--s3); min-height: 0; }
+.h-list, .h-detail { min-height: 0; overflow-y: auto; }
+.h-list { padding: var(--s1); }
+.h-day { padding: var(--s2) var(--s3) var(--s1); color: var(--muted); font-size: 12px; font-weight: 500; }
+.h-row { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: var(--s1) var(--s2); width: 100%; height: 56px; padding: var(--s2) var(--s3); border: 0; border-radius: var(--radius); background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.h-row:hover, .h-row[aria-selected="true"] { background: var(--raised); }
+.h-row[aria-selected="true"] { box-shadow: inset 2px 0 var(--accent); }
+.h-row .tag { max-width: 28ch; overflow: hidden; text-overflow: ellipsis; }
+.h-snip { grid-column: 1 / -1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.h-more { display: block; margin: var(--s2) auto; }
+.h-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--s2); padding: var(--s3); }
+.h-detail { display: flex; flex-direction: column; gap: var(--s4); padding: var(--s4) var(--s5); }
+.h-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); }
+.h-head .tag { height: auto; white-space: normal; }
+.h-acts { display: flex; gap: var(--s2); }
+.h-acts .danger { margin-left: auto; }
+.h-label { margin-bottom: var(--s1); color: var(--muted); font-size: 12px; }
+.h-text { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.h-step { user-select: text; }
+mark { border-radius: 2px; background: color-mix(in srgb, var(--accent) 35%, transparent); color: inherit; }
+@media (max-width: 760px) {
+  #app.hist { padding: var(--s3) var(--s4); }
+  .h-body { grid-template-columns: 1fr; }
+  .h-body[data-view="list"] .h-detail, .h-body[data-view="detail"] .h-list { display: none; }
+}

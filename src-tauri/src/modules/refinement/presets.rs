@@ -1,0 +1,390 @@
+//! Prompt presets: what one is, the built-in ones, and the operations on the
+//! user's own list. Pure functions, no I/O.
+//!
+//! A preset is `Clean` (the guard rules of `guard::check` apply: the answer
+//! must keep the sense of what was said, and no spoken word is respelled),
+//! `Grammar` (the same, except that a word may be corrected: das to dass) or
+//! `Rewrite` (only the basic checks of `guard::sane` apply, because a summary
+//! would break every clean rule). Only `minimal` and `copy_words` are built in (table below); every
+//! other preset is the user's, in `modules.refinement.presets`: own, and the
+//! ones an older version imported from the old app (`Origin::Imported`, kept
+//! as they are).
+
+use serde::{Deserialize, Serialize};
+
+/// Measured in M10 (docs/TECH-CHECK.md): the only prompt that never translated.
+pub const PROMPT_MINIMAL: &str = "You clean up dictated text. Remove filler words (for example \"ähm\", \"äh\", \"uh\", \"um\") and spoken self-corrections: when the speaker corrects themselves, keep only the corrected version. Keep the language of every sentence exactly as spoken: German stays German, English stays English, mixed stays mixed. Never translate. Never add, answer, explain or reorder anything. Keep all other words unchanged. Output only the cleaned text.";
+
+/// Also adds punctuation and paragraphs; closest to a clean result on Qwen, but it may translate a phrase.
+pub const PROMPT_COPY_WORDS: &str = "You are a copy editor for dictated text, not a translator and not a rewriter. Copy the input word for word, in the same language, in the same order. Only do these three things: (1) delete filler words such as \"ähm\", \"äh\", \"uh\", \"um\" and empty interjections like \"also,\" or \"genau,\" used as filler; (2) when the speaker corrects themselves (\"no wait\", \"nein\", \"ich meine\"), delete the corrected-away words and keep the correction; (3) add punctuation and capitalisation, and a blank line where the topic changes. Every other word must stay exactly as written. German sentences stay German, English sentences stay English, even when they alternate. Output only the resulting text.";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// The answer must keep the sense: language, negations, numbers, names,
+    /// and every spoken word as it was spoken (a copy edit).
+    #[default]
+    Clean,
+    /// As `Clean`, but a word may be corrected (grammar, spelling).
+    Grammar,
+    /// The answer may be anything (summary, task list, a prompt).
+    Rewrite,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    BuiltIn,
+    Imported,
+    #[default]
+    User,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preset {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    pub kind: Kind,
+    pub origin: Origin,
+}
+
+pub struct Builtin {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub hint: &'static str,
+    pub prompt: &'static str,
+    pub kind: Kind,
+}
+
+/// The two measured presets, the only built-in ones. Order is the order in the list.
+pub const BUILTIN: &[Builtin] = &[
+    Builtin {
+        id: "minimal",
+        name: "Minimal",
+        hint: "Removes fillers and self-corrections, changes nothing else. The safest choice; verb forms may still change (wollte to möchte).",
+        prompt: PROMPT_MINIMAL,
+        kind: Kind::Clean,
+    },
+    Builtin {
+        id: "copy_words",
+        name: "Copy words",
+        hint: "Also adds punctuation and paragraphs. It can reword a phrase now and then; such results are discarded, small changes like wollte to möchte are not.",
+        prompt: PROMPT_COPY_WORDS,
+        kind: Kind::Clean,
+    },
+];
+
+pub const DEFAULT_ID: &str = "minimal";
+pub const MAX_PRESETS: usize = 40;
+pub const MAX_NAME_CHARS: usize = 48;
+/// The model context is 4096 tokens and holds the dictation as well.
+pub const MAX_PROMPT_CHARS: usize = 4000;
+
+pub fn builtin(id: &str) -> Option<&'static Builtin> {
+    BUILTIN.iter().find(|b| b.id == id)
+}
+
+impl From<&Builtin> for Preset {
+    fn from(b: &Builtin) -> Self {
+        Preset {
+            id: b.id.into(),
+            name: b.name.into(),
+            prompt: b.prompt.into(),
+            kind: b.kind,
+            origin: Origin::BuiltIn,
+        }
+    }
+}
+
+/// Built-in presets first, then the stored ones.
+pub fn all(stored: &[Preset]) -> Vec<Preset> {
+    BUILTIN
+        .iter()
+        .map(Preset::from)
+        .chain(stored.iter().cloned())
+        .collect()
+}
+
+pub fn find(stored: &[Preset], id: &str) -> Option<Preset> {
+    builtin(id)
+        .map(Preset::from)
+        .or_else(|| stored.iter().find(|p| p.id == id).cloned())
+}
+
+/// What the user's list may hold: every entry with a name, a prompt and an id
+/// of its own. Anything else (hand edits, an older file) is dropped.
+pub fn sanitize(list: &mut Vec<Preset>) {
+    let mut seen = std::collections::HashSet::new();
+    list.retain_mut(|p| {
+        p.id = p.id.trim().to_string();
+        p.name = p.name.trim().to_string();
+        p.prompt = p.prompt.trim().to_string();
+        !p.id.is_empty()
+            && !p.name.is_empty()
+            && !p.prompt.is_empty()
+            && builtin(&p.id).is_none()
+            && seen.insert(p.id.clone())
+    });
+    // The cap is for what the user adds; the five of an old import may sit above it.
+    list.truncate(MAX_PRESETS + 5);
+}
+
+fn name_taken(stored: &[Preset], name: &str, except: Option<&str>) -> bool {
+    let same = |n: &str| n.to_lowercase() == name.to_lowercase();
+    BUILTIN.iter().any(|b| same(b.name))
+        || stored
+            .iter()
+            .any(|p| same(&p.name) && Some(p.id.as_str()) != except)
+}
+
+/// Name and prompt as stored, or the sentence that says what is wrong.
+fn check_fields(name: &str, prompt: &str) -> Result<(String, String), String> {
+    let (name, prompt) = (name.trim(), prompt.trim());
+    if name.is_empty() {
+        return Err("Give the preset a name.".into());
+    }
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err(format!(
+            "The name is too long ({MAX_NAME_CHARS} characters at most)."
+        ));
+    }
+    if prompt.is_empty() {
+        return Err("The prompt is empty.".into());
+    }
+    if prompt.chars().count() > MAX_PROMPT_CHARS {
+        return Err(format!(
+            "The prompt is too long ({MAX_PROMPT_CHARS} characters at most)."
+        ));
+    }
+    Ok((name.into(), prompt.into()))
+}
+
+/// First free `<prefix>-<n>`.
+pub fn new_id(stored: &[Preset], prefix: &str) -> String {
+    (1..)
+        .map(|n| format!("{prefix}-{n}"))
+        .find(|id| !stored.iter().any(|p| &p.id == id))
+        .unwrap_or_default()
+}
+
+/// `name`, or `name (2)`, `name (3)` ... when it is taken.
+pub fn free_name(stored: &[Preset], name: &str) -> String {
+    let mut out = name.to_string();
+    let mut n = 1;
+    while name_taken(stored, &out, None) {
+        n += 1;
+        out = format!("{name} ({n})");
+    }
+    out
+}
+
+pub fn add(
+    stored: &mut Vec<Preset>,
+    name: &str,
+    prompt: &str,
+    kind: Kind,
+) -> Result<String, String> {
+    let (name, prompt) = check_fields(name, prompt)?;
+    if stored.len() >= MAX_PRESETS {
+        return Err(format!(
+            "At most {MAX_PRESETS} own presets. Delete one first."
+        ));
+    }
+    if name_taken(stored, &name, None) {
+        return Err("Another preset already has this name.".into());
+    }
+    let id = new_id(stored, "user");
+    stored.push(Preset {
+        id: id.clone(),
+        name,
+        prompt,
+        kind,
+        origin: Origin::User,
+    });
+    Ok(id)
+}
+
+/// Change what is given; built-in presets stay as they are.
+pub fn update(
+    stored: &mut [Preset],
+    id: &str,
+    name: Option<&str>,
+    prompt: Option<&str>,
+    kind: Option<Kind>,
+) -> Result<(), String> {
+    if builtin(id).is_some() {
+        return Err("Built-in presets cannot be changed. Make a copy to edit it.".into());
+    }
+    let at = stored
+        .iter()
+        .position(|p| p.id == id)
+        .ok_or("This preset is gone.")?;
+    let (name, prompt) = check_fields(
+        name.unwrap_or(&stored[at].name),
+        prompt.unwrap_or(&stored[at].prompt),
+    )?;
+    if name_taken(stored, &name, Some(id)) {
+        return Err("Another preset already has this name.".into());
+    }
+    let p = &mut stored[at];
+    (p.name, p.prompt) = (name, prompt);
+    p.kind = kind.unwrap_or(p.kind);
+    Ok(())
+}
+
+pub fn remove(stored: &mut Vec<Preset>, id: &str) -> Result<(), String> {
+    if builtin(id).is_some() {
+        return Err("Built-in presets cannot be deleted.".into());
+    }
+    let before = stored.len();
+    stored.retain(|p| p.id != id);
+    (stored.len() < before)
+        .then_some(())
+        .ok_or_else(|| "This preset is gone.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(id: &str, name: &str, prompt: &str) -> Preset {
+        Preset {
+            id: id.into(),
+            name: name.into(),
+            prompt: prompt.into(),
+            kind: Kind::Clean,
+            origin: Origin::User,
+        }
+    }
+
+    #[test]
+    fn minimal_and_copy_words_match_the_measured_prompt_files() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tools/measure/dictations/prompts/"
+        );
+        for (name, text) in [
+            ("b-minimal.txt", PROMPT_MINIMAL),
+            ("e-copy-words.txt", PROMPT_COPY_WORDS),
+        ] {
+            let file = std::fs::read_to_string(format!("{dir}{name}")).unwrap();
+            assert_eq!(file.trim(), text, "{name} drifted from the constant");
+        }
+    }
+
+    #[test]
+    fn only_the_two_measured_presets_are_built_in() {
+        let ids: Vec<_> = BUILTIN.iter().map(|b| b.id).collect();
+        assert_eq!(ids, ["minimal", "copy_words"]);
+        assert_eq!(ids[0], DEFAULT_ID);
+        assert!(BUILTIN
+            .iter()
+            .all(|b| !b.prompt.is_empty() && !b.hint.is_empty() && b.hint.ends_with('.')));
+    }
+
+    #[test]
+    fn add_update_and_remove_check_their_input() {
+        let mut list = Vec::new();
+        let id = add(&mut list, "  My style ", " Make it formal. ", Kind::Rewrite).unwrap();
+        assert_eq!(id, "user-1");
+        assert_eq!(list[0].name, "My style");
+        assert_eq!(list[0].prompt, "Make it formal.");
+        assert_eq!(list[0].origin, Origin::User);
+        assert_eq!(
+            add(&mut list, "Second", "x", Kind::Clean).unwrap(),
+            "user-2"
+        );
+        for (name, prompt, why) in [
+            ("", "x", "Give the preset a name."),
+            ("a", "  ", "The prompt is empty."),
+            ("my STYLE", "x", "Another preset already has this name."),
+            ("copy WORDS", "x", "Another preset already has this name."),
+        ] {
+            assert_eq!(add(&mut list, name, prompt, Kind::Clean).unwrap_err(), why);
+        }
+        assert!(add(&mut list, &"n".repeat(49), "x", Kind::Clean).is_err());
+        assert!(add(&mut list, "long", &"p".repeat(4001), Kind::Clean).is_err());
+        assert_eq!(list.len(), 2, "refused input changes nothing");
+
+        // rename, edit, switch the kind; keep what is not given
+        update(&mut list, "user-1", Some("Formal"), None, None).unwrap();
+        update(
+            &mut list,
+            "user-1",
+            None,
+            Some("Be formal."),
+            Some(Kind::Clean),
+        )
+        .unwrap();
+        assert_eq!(
+            (list[0].name.as_str(), list[0].prompt.as_str(), list[0].kind),
+            ("Formal", "Be formal.", Kind::Clean)
+        );
+        // a name stays yours, another's is taken
+        update(&mut list, "user-1", Some("formal"), None, None).unwrap();
+        assert!(update(&mut list, "user-1", Some("Second"), None, None).is_err());
+        assert!(update(&mut list, "nope", None, None, None).is_err());
+        assert!(update(&mut list, "minimal", Some("x"), None, None).is_err());
+
+        remove(&mut list, "user-1").unwrap();
+        assert!(remove(&mut list, "user-1").is_err());
+        assert!(remove(&mut list, "copy_words").is_err());
+        assert_eq!(list.len(), 1);
+        // ids are not reused while one of them is taken
+        assert_eq!(add(&mut list, "Third", "x", Kind::Clean).unwrap(), "user-1");
+        assert_eq!(
+            add(&mut list, "Fourth", "x", Kind::Clean).unwrap(),
+            "user-3"
+        );
+    }
+
+    #[test]
+    fn the_list_is_capped() {
+        let mut list: Vec<Preset> = (0..MAX_PRESETS)
+            .map(|n| user(&format!("u{n}"), &format!("P{n}"), "x"))
+            .collect();
+        assert!(add(&mut list, "One more", "x", Kind::Clean).is_err());
+        // what the user adds stops at the cap; the five of an old import may sit above it
+        for n in 0..=5 {
+            list.push(user(&format!("extra{n}"), &format!("Extra {n}"), "x"));
+        }
+        sanitize(&mut list);
+        assert_eq!(list.len(), MAX_PRESETS + 5);
+    }
+
+    #[test]
+    fn sanitize_drops_what_cannot_be_used() {
+        let mut list = vec![
+            user("a", "A", "text"),
+            user("a", "Again", "text"),
+            user("", "No id", "text"),
+            user("b", " ", "text"),
+            user("c", "No prompt", "  "),
+            user("copy_words", "Shadow", "text"),
+            user("d", "Fine", "text"),
+        ];
+        sanitize(&mut list);
+        let ids: Vec<_> = list.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["a", "d"]);
+    }
+
+    #[test]
+    fn find_looks_at_built_ins_first_and_all_lists_them_first() {
+        let stored = vec![user("user-1", "Mine", "p")];
+        assert_eq!(find(&stored, "copy_words").unwrap().origin, Origin::BuiltIn);
+        assert_eq!(find(&stored, "user-1").unwrap().name, "Mine");
+        assert!(find(&stored, "gone").is_none());
+        let all = all(&stored);
+        assert_eq!(all.len(), BUILTIN.len() + 1);
+        assert_eq!(all.last().unwrap().id, "user-1");
+    }
+
+    #[test]
+    fn a_free_name_gets_a_number() {
+        let stored = vec![user("a", "Copy words (2)", "x")];
+        assert_eq!(free_name(&stored, "Mine"), "Mine");
+        assert_eq!(free_name(&stored, "Copy words"), "Copy words (3)");
+    }
+}

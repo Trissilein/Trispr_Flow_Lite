@@ -1,0 +1,10 @@
+[package]
+name = "m7-hooks"
+version = "0.1.0"
+edition = "2021"
+
+# No dependencies on purpose: raw Win32 FFI, same calls as the old app's
+# uiautomation_capture.rs (SetWindowsHookExW WH_KEYBOARD_LL + WH_MOUSE_LL).
+[dependencies]
+
+[workspace]
