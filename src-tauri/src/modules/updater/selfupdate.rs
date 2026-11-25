@@ -1,0 +1,89 @@
+//! The app's own update: the signed installer of the GitHub releases (`tauri-plugin-updater`; endpoint and
+//! public key in `tauri.conf.json`). Looked up and installed only on a click. The plugin's own commands are
+//! granted to no window (capabilities): only this module reaches them.
+
+use super::{dev_env, rt, set_live, swap_allowed, ModuleContext};
+use crate::core::Lock;
+use serde::Serialize;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use tauri_plugin_updater::{Update, UpdaterExt};
+
+/// What the last click found: `state` `ok`, `newer` or `error` (the words of the upstream verdicts) and the
+/// update to install, kept in memory (the UI never sends a URL).
+#[derive(Clone, Serialize)]
+pub struct AppUpdate {
+    pub state: &'static str,
+    pub text: String,
+    #[serde(skip)]
+    update: Option<Update>,
+}
+
+#[cfg(test)]
+pub static LOOKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(super) fn verdict(r: Result<Option<Update>, String>) -> AppUpdate {
+    let (state, text, update) = match r {
+        Ok(Some(u)) => ("newer", format!("App {} available", u.version), Some(u)),
+        Ok(None) => (
+            "ok",
+            format!("App {} is current", env!("CARGO_PKG_VERSION")),
+            None,
+        ),
+        Err(e) => ("error", format!("Could not check: {e}"), None),
+    };
+    AppUpdate {
+        state,
+        text,
+        update,
+    }
+}
+
+/// One request to the release endpoint (`TFL_UPDATER_ENDPOINT` in a `dev-paths` build replaces it).
+pub fn look(ctx: &ModuleContext) -> AppUpdate {
+    #[cfg(test)]
+    LOOKS.fetch_add(1, Ordering::Relaxed);
+    let Some(app) = &ctx.app else {
+        return verdict(Err("no window system".into()));
+    };
+    let r: Result<_, Box<dyn std::error::Error>> = tauri::async_runtime::block_on(async {
+        let mut b = app.updater_builder().timeout(Duration::from_secs(10));
+        if let Some(e) = dev_env("TFL_UPDATER_ENDPOINT") {
+            b = b.endpoints(vec![e.parse()?])?;
+        }
+        Ok(b.build()?.check().await?)
+    });
+    verdict(r.map_err(|e| e.to_string()))
+}
+
+/// "Install and restart": download (the plugin verifies the signature), then the installer ends this process.
+/// Refused in a development build and during a dictation.
+pub fn install(ctx: &ModuleContext) -> Result<(), String> {
+    let u = rt().app.locked().clone().and_then(|a| a.update);
+    let u = u.ok_or("No app update is known; click Check now first.")?;
+    if cfg!(feature = "dev-paths") {
+        return Err("A development build is not updated from releases.".into());
+    }
+    if !swap_allowed(ctx, true) {
+        return Err("Dictation is running; try again when it is done.".into());
+    }
+    let title = format!("Trispr Flow Lite {}", u.version);
+    set_live(
+        ctx,
+        |l| (l.phase, l.title, l.done, l.total) = ("downloading", title, 0, 0),
+        true,
+    );
+    let more = |n: usize, total: Option<u64>| {
+        set_live(
+            ctx,
+            |l| (l.done, l.total) = (l.done + n as u64, total.unwrap_or(0)),
+            false,
+        )
+    };
+    let bytes = tauri::async_runtime::block_on(u.download(more, || ()))
+        .map_err(|e| format!("Download failed: {e}"))?;
+    if rt().cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
+    u.install(bytes).map_err(|e| format!("Install failed: {e}"))
+}

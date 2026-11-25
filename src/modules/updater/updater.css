@@ -27,3 +27,5 @@
 /* Version lists: the model table's rows in a plain list. */
 .up-vl { margin: var(--s1) 0 0; padding: 0; list-style: none; container-type: inline-size; }
 .up-vl > * + * { border-top: 1px solid var(--line); }
+.up-app { display: flex; align-items: center; gap: var(--s3); padding: var(--s3) var(--s4) var(--s3) calc(var(--s4) + 16px); }
+.up-app .up-r { margin-left: 0; }

@@ -42,7 +42,7 @@ pub fn run() {
     let data_dir = data_dir();
     logging::init(&data_dir.join("logs"));
     log::info!("Trispr Flow Lite {} starting", env!("CARGO_PKG_VERSION"));
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // A second start opens settings; `--quit` ends the running app cleanly.
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if args.iter().any(|a| a == "--quit") {
@@ -53,7 +53,11 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         // Folder and file pickers; capability `dialog.json` allows only `open`.
-        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_dialog::init());
+    // The app's own update: used by the updater module only; no window may call its commands.
+    #[cfg(feature = "updater")]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    let app = builder
         .setup(move |app| Ok(setup(app.handle(), data_dir.clone())?))
         .invoke_handler(tauri::generate_handler![
             get_settings,

@@ -17,16 +17,20 @@
 //! Download: what is over 200 MB and not setup), `cancel`; the model picker (docs/ARCHITECTURE.md):
 //! `download {id}`, `use {id}`, `reveal {id}`, `source {id}`; the version lists of the engine and the
 //! runtime: `download`, `use`, `delete` with `{id, version}` (install and self-test, switch, delete one version).
+//! The app's own update (`selfupdate.rs`): "Check now" also looks at the GitHub release endpoint, `app_install`
+//! downloads the signed installer and restarts into it; both only on a click, never at the start or on a timer.
 //!
 //! Developer hooks (only with the `dev-paths` feature, never in the installer
 //! build): `TFL_MANIFEST` (path or URL of a dev manifest, may use `file://` and
-//! http to 127.0.0.1), `TFL_UPDATER_AUTO=1` (installs what setup needs, as if
+//! http to 127.0.0.1), `TFL_UPDATER_ENDPOINT` (the app update endpoint, http to
+//! 127.0.0.1 in a debug build), `TFL_UPDATER_AUTO=1` (installs what setup needs, as if
 //! Download was clicked). A release build follows only the manifest inside the
 //! exe; every download is pinned by size and sha256 in it.
 
 mod fetch;
 mod install;
 mod manifest;
+mod selfupdate;
 mod upstream;
 
 use super::{Module, ModuleContext};
@@ -78,6 +82,8 @@ struct Runtime {
     last_emit: Mutex<Option<Instant>>,
     /// What the last "Check now" found upstream (memory only).
     upstream: Mutex<Option<upstream::Upstream>>,
+    /// The app's own update, as the last click found it (memory only).
+    app: Mutex<Option<selfupdate::AppUpdate>>,
 }
 
 fn rt() -> &'static Runtime {
@@ -427,6 +433,8 @@ enum Job {
     Install,
     /// Only switch in what is pending.
     Activate,
+    /// "Install and restart": the app's own update.
+    AppInstall,
     /// "Install" in a version list: that version, downloaded and tested, not switched in.
     Version(Box<Component>),
 }
@@ -450,6 +458,12 @@ fn spawn(ctx: &ModuleContext, job: Job) {
 }
 
 fn run(ctx: &ModuleContext, job: Job) {
+    if job == Job::AppInstall {
+        if let Err(e) = selfupdate::install(ctx) {
+            set_live(ctx, |x| x.error = Some(e), true);
+        }
+        return;
+    }
     if let Job::Version(c) = &job {
         let title = format!("{} {}", c.title, c.version);
         let fresh = Live {
@@ -494,6 +508,7 @@ fn run(ctx: &ModuleContext, job: Job) {
             now_ms(),
         );
         *rt().upstream.locked() = Some(found);
+        *rt().app.locked() = Some(selfupdate::look(ctx));
     }
     let (m, _) = current_manifest();
     let items = plan(&m, &st, &l, &ctx.settings.get(), vulkan_present(), &|k| {
@@ -723,6 +738,8 @@ fn status(ctx: &ModuleContext) -> Value {
         "versions": versions(&m, &st, &l, &s, &|k| ctx.resolve_path(k)),
         "components": items,
         "upstream": rt().upstream.locked().clone(),
+        "app": &*rt().app.locked(),
+        "version": env!("CARGO_PKG_VERSION"),
         "show": rt().shown_ms.load(Ordering::Relaxed),
     })
 }
@@ -1203,6 +1220,7 @@ impl Module for Updater {
             }
             "setup" => spawn(ctx, Job::Setup),
             "install" => spawn(ctx, Job::Install),
+            "app_install" => spawn(ctx, Job::AppInstall),
             "cancel" => rt().cancel.store(true, Ordering::Relaxed),
             "download" if version.is_some() => {
                 let id = id()?;
@@ -1914,7 +1932,7 @@ one"
         );
         assert_eq!(
             e["page"],
-            "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/blob/main/Qwen3.5-2B-Q4_K_M.gguf"
+            "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/blob/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf"
         );
     }
 
@@ -2785,6 +2803,39 @@ one"
         );
         rows(&c);
         assert_eq!(Layout::new(&d).versions(LLAMA), ["b12569"]);
+    }
+
+    /// The app's own update is looked up only after a click: not at the start, not by the daily check, not by
+    /// an event, and `status` only reads. The online part has one call site, inside the `CheckNow` branch.
+    #[test]
+    fn the_app_update_waits_for_the_click() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let d = fetch::tests::tmp("appclick");
+        let c = ctx(&d);
+        let before = selfupdate::LOOKS.load(Relaxed);
+        Updater.init(&c).unwrap();
+        Updater.on_event(&c, &Event::Engine { running: false });
+        run(&c, Job::Check);
+        run(&c, Job::Activate);
+        Updater.command(&c, "status", Value::Null).unwrap();
+        assert_eq!(selfupdate::LOOKS.load(Relaxed), before);
+        let src = include_str!("mod.rs");
+        let prod = &src[..src.find("mod tests {").unwrap()];
+        assert_eq!(prod.matches("selfupdate::look(").count(), 1);
+        let at = prod.find("selfupdate::look(").unwrap();
+        assert!(at - prod[..at].rfind("if job == Job::CheckNow").unwrap() < 900);
+    }
+
+    #[test]
+    fn app_update_verdicts() {
+        let ok = selfupdate::verdict(Ok(None));
+        assert_eq!(ok.state, "ok");
+        assert!(ok.text.contains(env!("CARGO_PKG_VERSION")));
+        let bad = selfupdate::verdict(Err("timed out".into()));
+        assert_eq!(
+            (bad.state, bad.text.as_str()),
+            ("error", "Could not check: timed out")
+        );
     }
 
     static ENV: Mutex<()> = Mutex::new(());

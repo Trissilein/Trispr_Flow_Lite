@@ -42,6 +42,10 @@ export interface UpdaterStatus {
   models: Model[];
   /** What the last "Check now" found at the upstream sources (memory only); null before the first. */
   upstream: { at: number; engine: Verdict; runtime: Verdict } | null;
+  /** The app's own update as the last click found it; null before the first. */
+  app: Verdict | null;
+  /** This app's version. */
+  version: string;
   /** When the tray asked to see a check (ms), 0 never. */
   show: number;
   /** Speech engine and refinement runtime: every version known here, newest first. */
@@ -131,13 +135,21 @@ function rows(s: UpdaterStatus, info: EngineReport | null, checking: boolean, bo
   });
 }
 
+/** The app's own row: this version, what the last check found, "Install and restart" when a newer one is there. */
+function appRow(s: UpdaterStatus, checking: boolean, install: () => void): HTMLElement {
+  const a = checking ? null : s.app;
+  const go = a?.state === "newer" ? button("Install and restart", install, "btn sm") : null;
+  if (go) go.disabled = s.busy;
+  return h("div", { class: "up-app" }, h("span", { class: "label" }, "App"), h("span", { class: "hint up-v" }, `Trispr Flow Lite ${s.version}`), h("span", { class: "up-r", "data-tone": a?.state ?? "" }, a?.text ?? ""), go);
+}
+
 /** The outcome of the last check, stated plainly; it stays until the next one. */
 function outcome(s: UpdaterStatus): string {
   const u = s.upstream;
   if (!u) return "Not checked yet";
-  const bad = [u.engine, u.runtime].find((v) => v.state === "error");
+  const bad = [u.engine, u.runtime, s.app].find((v) => v?.state === "error");
   if (bad) return `Check failed: ${bad.text.replace("Could not check: ", "")}`;
-  const n = [u.engine, u.runtime].filter((v) => v.state === "newer").length + s.components.filter((c) => c.state === "update" || c.state === "unsafe").length;
+  const n = [u.engine, u.runtime].filter((v) => v.state === "newer").length + +(s.app?.state === "newer") + s.components.filter((c) => c.state === "update" || c.state === "unsafe").length;
   return `Checked ${new Date(u.at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })} · ${n ? `${n} update${n > 1 ? "s" : ""} available` : "all current"}`;
 }
 
@@ -167,11 +179,9 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   const readInfo = (): void => void engineInfo().then((i) => ((info = i), last && render(last)), () => undefined);
   // The version whose Delete waits for a second click.
   let ask = "";
+  const fail = (e: unknown): void => (last && render(last), line.classList.add("bad"), void (line.textContent = errText(e)));
   const act = (method: string, id: string, version: string): Promise<void> =>
-    call(method, { id, version }).then(
-      (s) => ((ask = ""), render(s)),
-      (e) => ((ask = ""), last && render(last), line.classList.add("bad"), void (line.textContent = errText(e))),
-    );
+    call(method, { id, version }).then((s) => ((ask = ""), render(s)), (e) => ((ask = ""), fail(e)));
   const head = (): HTMLElement => h("li", { class: "md-item md-head", "aria-hidden": "true" }, ...["Version", "Size", "State", "", ""].map((t) => h("span", {}, t)));
   function versionRow(id: string, v: Version, busy: boolean): HTMLElement {
     const key = `${id} ${v.version}`;
@@ -218,7 +228,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     check.disabled = s.busy;
     fetchBig.hidden = !(s.consent_size > 0) || s.busy;
     fetchBig.textContent = `Download (${gb(s.consent_size)})`;
-    list.replaceChildren(...rows(s, info, checking, body));
+    list.replaceChildren(appRow(s, checking, () => void call("app_install").then(render, fail)), ...rows(s, info, checking, body));
   }
 
   host.append(h("div", { class: "pad up" }, h("div", { class: "up-head" }, line, check, fetchBig), note, bar.node, list));

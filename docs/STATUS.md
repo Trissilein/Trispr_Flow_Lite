@@ -38,7 +38,7 @@ What is NOT proven:
 - A real paste with the new clipboard formats (Win+V must show no dictation) and hotkeys, paste, microphone and hands-free in real applications; a real mouse drag of the overlay with "show window contents while dragging" off (move mode of 0.4.0).
 - The installer: `npm run bundle` output was never run; install and uninstall in both modes, autostart removal.
 
-Known weaknesses: see "Security notes for a release" (accepted risks and the open review items). In short: a program under your account is trusted (it can also read the encrypted history); the uninstaller asks whether to remove the data (default keep; built, not run); model URLs point to a branch; whisper-server still has `/load` and an open CORS header (closed to other programs by the request path); `app.log` has no size limit; autostart has no switch in the UI; a refinement answer is judged by word heuristics (a change of address "sie" to "Sie" or of a number format is not caught everywhere).
+Known weaknesses: see "Security notes for a release" (accepted risks and the open review items). In short: a program under your account is trusted (it can also read the encrypted history); the uninstaller asks whether to remove the data (default keep; built, not run); whisper-server still has `/load` and an open CORS header (closed to other programs by the request path); `app.log` has no size limit; autostart has no switch in the UI; a refinement answer is judged by word heuristics (a change of address "sie" to "Sie" or of a number format is not caught everywhere).
 
 ### Office note: engine and models are not in git
 
@@ -57,15 +57,15 @@ Known weaknesses: see "Security notes for a release" (accepted risks and the ope
 
 Release decisions (also decided 2026-11-25: "Start with Windows" is a visible switch, default off; Rust budget 16,600 for this release wave):
 
-1. DECIDED 2026-11-25: the engine pack is hosted as a GitHub release asset, built by CI (later wave, repo to be decided); until then the installer build cannot dictate. The installer test is the very last step.
+1. DECIDED 2026-11-25: the engine pack is hosted as a GitHub release asset of this repository, built by CI (`.github/workflows/engine-pack.yml`, written, not yet run on GitHub: needs the public repository, `docs/RELEASING.md` steps 5 to 7; the manifest entry is `available: false` until then); until then the installer build cannot dictate. The installer test is the very last step.
 2. The public releases-only repository for components and app releases. Open (see 1).
 3. DECIDED 2026-11-25: no code signing, ever (free software; SmartScreen will warn).
 4. DECIDED 2026-11-25: `dev-paths` is out of the Cargo `default` features (`npm run app` and `npm run check` add it explicitly).
-5. DECIDED 2026-11-25: app self-updater via GitHub releases: yes (later wave).
+5. DECIDED 2026-11-25: app self-updater via GitHub releases: yes. BUILT 2026-11-25 (updater module, `release.yml`, `docs/RELEASING.md`); needs the owner's key pair, the public key in `tauri.conf.json` and a first real update test.
 6. DECIDED 2026-11-25: licence MIT (`LICENSE`, `license` in package.json and Cargo.toml). `THIRD_PARTY_NOTICES.md` direct dependencies completed; the components table (engine, models) still has "from knowledge" entries to verify against the shipped packs.
 7. DECIDED 2026-11-25: history encryption: yes (other agent). Default export folder (Documents may sync to OneDrive): still open.
 8. DECIDED 2026-11-25: the uninstaller asks whether to remove the user's data, default keep (other agent).
-9. Model URLs pinned to a commit instead of a branch (F10).
+9. Model URLs pinned to a commit instead of a branch (F10): DONE 2026-11-25 (sizes and sha256 compared with Hugging Face's LFS metadata at those commits, all equal).
 
 Product decisions from the reduction plan (lines are saved if the item is cut; recount before acting, some were touched by the passes):
 
@@ -98,12 +98,13 @@ Accepted risks, to say in the release notes (wording as the review proposed it):
 - Hands-free types whatever it hears, including loudspeakers, videos and calls, into the window that has the focus.
 - The text goes to the window that has the focus when it is ready, which can be a few seconds after the key release when refinement runs.
 - Vocabulary learning, when switched on, reads the text field you pasted into for up to two minutes after each dictation to spot your corrections. Password fields are never read. Only accepted word pairs are written anywhere.
-- The speech engine and the models are checked against checksums inside the app; newer ones need a newer app version (no self-update yet). The refinement runtime may also come straight from the llama.cpp project: "Install" on a release from "Check now" downloads its Windows Vulkan zip over HTTPS, accepts it only with the size and sha256 that GitHub's release page reports for it, and uses it only after our self-test passed and you clicked "Use". That trusts the ggml-org/llama.cpp project and its GitHub releases; a release is not reviewed by us, and our self-test shows that it starts and answers, not what else it does. The tested build that came with the app stays installable to go back to.
+- The speech engine and the models are checked against checksums inside the app; newer ones need a newer app version (the app itself updates on a click from the signed GitHub release, `docs/RELEASING.md`). The refinement runtime may also come straight from the llama.cpp project: "Install" on a release from "Check now" downloads its Windows Vulkan zip over HTTPS, accepts it only with the size and sha256 that GitHub's release page reports for it, and uses it only after our self-test passed and you clicked "Use". That trusts the ggml-org/llama.cpp project and its GitHub releases; a release is not reviewed by us, and our self-test shows that it starts and answers, not what else it does. The tested build that came with the app stays installable to go back to.
+- App updates (on your click only) trust the GitHub account that owns the repository and the update signing key: whoever holds the private key and can publish a release can ship code to every installed copy. The app checks the signature against the public key inside the exe and refuses a signature made for another version (no silent downgrade to an older signed build); the installer itself is not code signed, so Windows SmartScreen warns on a first manual install.
 - If a window crashes, WebView2 may keep a crash report that contains the text the window showed.
 - Install for all users only into Program Files; another folder may be writable by other users, who could replace the program.
 - `npm run app` builds (`dev-paths`, developer variables) are for development and must never be given to others.
 
-Still open, owner decisions or installer phase: the uninstaller test (F8 is built: the confirm box "Also remove my history, vocabulary, settings and models", default off, also removes `%LOCALAPPDATA%\TrisprFlowLite`; a silent uninstall keeps the data; the installer was not run); the model URLs point to a branch, not a commit (F10); code signing; `dev-paths` out of `default`; rebuilding whisper-server without `/load` and the open CORS header (the request path already closes both for other programs); install mode and folder choice; the default export folder (Documents may sync to OneDrive); `THIRD_PARTY_NOTICES.md` not reviewed. Smaller leftovers of the review, not done: the multipart fields `language` and `prompt` are not stripped of CR/LF (I1), `app.log` has no size limit (I2), IPv6 listeners are not looked at by the port-owner check, `module_call` is not narrowed to the caller's own module.
+Still open, owner decisions or installer phase: the uninstaller test (F8 is built: the confirm box "Also remove my history, vocabulary, settings and models", default off, also removes `%LOCALAPPDATA%\TrisprFlowLite`; a silent uninstall keeps the data; the installer was not run); code signing; `dev-paths` out of `default`; rebuilding whisper-server without `/load` and the open CORS header (the request path already closes both for other programs); install mode and folder choice; the default export folder (Documents may sync to OneDrive); `THIRD_PARTY_NOTICES.md` not reviewed. Smaller leftovers of the review, not done: the multipart fields `language` and `prompt` are not stripped of CR/LF (I1), `app.log` has no size limit (I2), IPv6 listeners are not looked at by the port-owner check, `module_call` is not narrowed to the caller's own module.
 
 ## Done
 
@@ -172,7 +173,7 @@ Not started. Open topics collected so far:
 - [x] 7 History and export: entries survive restart, export writes one file (tests, self-test writes an entry)
 - [ ] 8 Vocabulary: built; corrections and prompt tested; the learning window needs a manual check
 - [ ] 9 Settings window and first run: built, needs a manual check by the owner
-- [ ] 10 Installer, updaters, model swap: installer built (2.1 MB) but not installed; component updater built; app self-update (Tauri updater, T9) and model swap are not built
+- [ ] 10 Installer, updaters, model swap: installer built (2.1 MB) but not installed; component updater built; app self-update (Tauri updater, T9) is built but never run against a real release; model swap is not built
 - [ ] 11 Polish and soak
 
 ## Budget

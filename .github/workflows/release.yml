@@ -1,0 +1,101 @@
+# Builds the installer for a version tag, signs the updater artifact and uploads installer + latest.json to a
+# DRAFT release. Publishing the draft (by hand, docs/RELEASING.md) is what makes the new version reach the
+# apps: they read https://github.com/<repo>/releases/latest/download/latest.json.
+#
+# Needs the repository secrets TAURI_SIGNING_PRIVATE_KEY (the content of the private key file) and
+# TAURI_SIGNING_PRIVATE_KEY_PASSWORD, which the owner sets himself (docs/RELEASING.md, step 3).
+# The installer is `npm run bundle:release` (the same as `npm run bundle` on a PC plus the update package): no dev-paths, all modules. The installer is not code
+# signed (decision 3); only the update package is signed, with our own key, which the app checks.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # creates the draft release
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  release:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # A tag that does not match the files, a pubkey nobody filled in, or an engine pack that is not
+      # published must stop here, not after the apps have been told to update.
+      - name: Check the tag, the public key and the engine pack
+        shell: pwsh
+        run: |
+          $v = $env:GITHUB_REF_NAME.TrimStart("v")
+          $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $conf = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($pkg -ne $v -or $conf.version -ne $v -or $cargo -ne $v) { throw "Tag is $v but package.json is $pkg, tauri.conf.json is $($conf.version), Cargo.toml is $cargo" }
+          if ($conf.plugins.updater.pubkey -match "REPLACE_WITH") { throw "tauri.conf.json still has the placeholder public key (docs/RELEASING.md, step 4)" }
+          $engine = (Get-Content components/manifest.json -Raw | ConvertFrom-Json).components | Where-Object { $_.id -eq "whisper-vulkan" }
+          if ($engine.available -eq $false) { throw "components/manifest.json: whisper-vulkan is not available yet (docs/RELEASING.md, steps 6 and 7)" }
+          # The checksum of the pack from the old repository, still in the manifest until step 7 replaces it.
+          if ($engine.files[0].sha256 -eq "1c19fe8700837a7d32b4e954e043b6916b21d27824d48c39409e26e00dca61e2") { throw "components/manifest.json: whisper-vulkan still has the old pack's checksum (docs/RELEASING.md, step 7)" }
+          if (-not (Select-String -Path CHANGELOG.md -Pattern "^## $([regex]::Escape($v))( |$)" -Quiet)) { throw "CHANGELOG.md has no section for $v" }
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { throw "Secret TAURI_SIGNING_PRIVATE_KEY is not set (docs/RELEASING.md, step 3)" }
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+          key: installer
+
+      - name: npm ci
+        run: npm ci
+
+      # `bundle:release` = `bundle` plus createUpdaterArtifacts (tauri.release.conf.json). It is not in
+      # tauri.conf.json because with it every `tauri build` needs the private key, which a PC build of the
+      # installer (npm run bundle) does not have.
+      - name: Build and sign the installer
+        run: npm run bundle:release
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+      # GitHub turns spaces in asset names into dots, so the installer gets a name without spaces.
+      - name: Write latest.json and checksums
+        shell: pwsh
+        run: |
+          $v = $env:GITHUB_REF_NAME.TrimStart("v")
+          $src = "src-tauri/target/installer/release/bundle/nsis/Trispr Flow Lite_${v}_x64-setup.exe"
+          if (-not (Test-Path $src) -or -not (Test-Path "$src.sig")) { throw "Installer or its .sig is missing in $(Split-Path $src)" }
+          New-Item -ItemType Directory -Force release | Out-Null
+          $name = "Trispr-Flow-Lite_${v}_x64-setup.exe"
+          Copy-Item $src "release/$name"
+          Copy-Item "$src.sig" "release/$name.sig"
+          $hash = (Get-FileHash "release/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name" | Set-Content "release/$name.sha256" -Encoding ascii
+          node tools/ci/latest-json.mjs $v "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/$name" "release/$name.sig" release/latest.json
+          if ($LASTEXITCODE -ne 0) { throw "latest.json failed" }
+          Get-ChildItem release | Select-Object Name, Length
+
+      - name: Upload to a draft release
+        shell: pwsh
+        run: |
+          $v = $env:GITHUB_REF_NAME.TrimStart("v")
+          $notes = "Trispr Flow Lite $v. What changed: CHANGELOG.md. The installer is not code signed, so Windows SmartScreen may warn: More info, Run anyway. SHA-256 of the installer is in the .sha256 file."
+          gh release create $env:GITHUB_REF_NAME (Get-ChildItem release -File).FullName `
+            --repo $env:GITHUB_REPOSITORY --verify-tag --draft --title "Trispr Flow Lite $v" --notes $notes
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+        env:
+          GH_TOKEN: ${{ github.token }}

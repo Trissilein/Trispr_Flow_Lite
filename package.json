@@ -19,6 +19,7 @@
     "budget": "node tools/check-budgets.mjs",
     "audit": "npm audit --audit-level=high && cargo audit --file src-tauri/Cargo.lock",
     "bundle": "tauri build --ci -- -j 4 --target-dir target/installer --no-default-features --features overlay,refinement,vad,history,vocab,live_transcript,updater && node tools/collect-out.mjs bundle",
+    "bundle:release": "tauri build --ci --config src-tauri/tauri.release.conf.json -- -j 4 --target-dir target/installer --no-default-features --features overlay,refinement,vad,history,vocab,live_transcript,updater && node tools/collect-out.mjs bundle",
     "tauri": "tauri"
   },
   "dependencies": {

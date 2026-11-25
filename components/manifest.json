@@ -9,7 +9,7 @@
       "when": "always",
       "files": [
         {
-          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin",
+          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo.bin",
           "size": 1624555275,
           "sha256": "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
           "unpack": "copy",
@@ -28,7 +28,7 @@
       "when": "always",
       "files": [
         {
-          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin",
+          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q8_0.bin",
           "size": 874188075,
           "sha256": "317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1",
           "unpack": "copy",
@@ -47,7 +47,7 @@
       "when": "always",
       "files": [
         {
-          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
+          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small.bin",
           "size": 487601967,
           "sha256": "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
           "unpack": "copy",
@@ -66,7 +66,7 @@
       "when": "always",
       "files": [
         {
-          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin",
+          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.bin",
           "size": 77691713,
           "sha256": "be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21",
           "unpack": "copy",
@@ -87,7 +87,7 @@
       "requires": { "vulkan": true },
       "files": [
         {
-          "url": "https://github.com/OWNER/trispr-flow-lite-releases/releases/download/whisper-runtime-v1.9.5/whisper-runtime-vulkan-win64.zip",
+          "url": "https://github.com/Trissilein/Trispr_Flow_Lite/releases/download/engine-whisper-vulkan-v1.9.5/whisper-vulkan-win64.zip",
           "size": 15711052,
           "sha256": "1c19fe8700837a7d32b4e954e043b6916b21d27824d48c39409e26e00dca61e2",
           "unpack": "zip"
@@ -114,7 +114,7 @@
       "when": "module:refinement",
       "files": [
         {
-          "url": "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf",
+          "url": "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf",
           "size": 2740937888,
           "sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
           "unpack": "copy",
@@ -133,7 +133,7 @@
       "when": "module:refinement",
       "files": [
         {
-          "url": "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+          "url": "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
           "size": 1280835840,
           "sha256": "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
           "unpack": "copy",
@@ -152,7 +152,7 @@
       "when": "module:refinement",
       "files": [
         {
-          "url": "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf",
+          "url": "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-Q4_K_M.gguf",
           "size": 5680522464,
           "sha256": "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8",
           "unpack": "copy",
