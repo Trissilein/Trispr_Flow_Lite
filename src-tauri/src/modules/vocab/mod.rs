@@ -15,7 +15,6 @@
 //! `remove_rule`, `accept`, `reject`.
 
 mod learn;
-#[cfg(windows)]
 mod watch;
 mod words;
 
@@ -189,8 +188,8 @@ fn edit<T>(
 }
 
 fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
-    args.get(key)
-        .and_then(Value::as_str)
+    args[key]
+        .as_str()
         .ok_or_else(|| format!("{NAME}: '{key}' missing"))
 }
 
@@ -208,24 +207,16 @@ fn state(cfg: &Config) -> Value {
     })
 }
 
-fn targets(cfg: &Config) -> Vec<&str> {
-    cfg.rules.iter().map(|r| r.to.as_str()).collect()
-}
-
 /// The window after a paste. Only one at a time.
-#[cfg(windows)]
 static WINDOW: Mutex<Option<watch::Window>> = Mutex::new(None);
 
 /// End the running window: `learn` false drops what it saw.
 fn end_window(learn: bool) {
-    #[cfg(windows)]
     if let Some(w) = WINDOW.locked().take() {
         w.end(learn);
     }
-    let _ = learn;
 }
 
-#[cfg(windows)]
 fn start_window(ctx: &ModuleContext, pasted: String, target: Option<isize>) {
     end_window(false);
     let ctx = ctx.clone();
@@ -245,8 +236,6 @@ fn start_window(ctx: &ModuleContext, pasted: String, target: Option<isize>) {
     });
     *WINDOW.locked() = w;
 }
-#[cfg(not(windows))]
-fn start_window(_: &ModuleContext, _: String, _: Option<isize>) {}
 
 pub struct Vocab;
 
@@ -311,7 +300,8 @@ impl Module for Vocab {
 
     fn engine_prompt(&self, ctx: &ModuleContext) -> Option<String> {
         let cfg = config(ctx);
-        words::prompt(&cfg.terms, &targets(&cfg))
+        let targets: Vec<&str> = cfg.rules.iter().map(|r| r.to.as_str()).collect();
+        words::prompt(&cfg.terms, &targets)
     }
 
     fn command(&self, ctx: &ModuleContext, method: &str, args: Value) -> Result<Value, String> {

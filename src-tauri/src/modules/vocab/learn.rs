@@ -101,12 +101,9 @@ fn related(pasted: &str, field: &str) -> bool {
     let mut pool = words(field);
     let found = p
         .iter()
-        .filter(|w| match pool.iter().position(|x| x == *w) {
-            Some(i) => {
-                pool.swap_remove(i);
-                true
-            }
-            None => false,
+        .filter(|w| {
+            let at = pool.iter().position(|x| x == *w);
+            at.map(|i| pool.swap_remove(i)).is_some()
         })
         .count();
     found * 2 >= p.len()

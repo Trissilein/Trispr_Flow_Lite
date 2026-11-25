@@ -85,9 +85,7 @@ fn start_on(
 ) -> Option<Window> {
     let (tx, rx) = channel();
     let hook_tx = tx.clone();
-    std::thread::Builder::new()
-        .name("vocab-watch".into())
-        .spawn(move || run(target, idle, hook_tx, rx, done))
+    crate::core::spawn("vocab-watch", move || run(target, idle, hook_tx, rx, done))
         .map_err(|e| log::warn!("vocab: no watch thread: {e}"))
         .ok()?;
     Some(Window { tx })
@@ -136,17 +134,16 @@ fn run(
         }
     };
     drop(hook);
-    if let Some(reason) = outcome {
+    if outcome.is_some() {
         let last_read = (foreground() == Some(target))
             .then(|| read(ui.as_ref()))
             .flatten();
         obs.push(Obs::Final(last_read));
-        drop(ui);
-        unsafe { CoUninitialize() };
+    }
+    drop(ui);
+    unsafe { CoUninitialize() };
+    if let Some(reason) = outcome {
         done(obs, reason);
-    } else {
-        drop(ui);
-        unsafe { CoUninitialize() };
     }
 }
 
