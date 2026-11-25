@@ -48,6 +48,7 @@ pub struct Stats {
     pub ema_ms: f32,
 }
 
+#[derive(Default)]
 pub struct Session {
     /// Newest samples, at most twice the window.
     buf: Vec<f32>,
@@ -70,20 +71,8 @@ pub struct Session {
 impl Session {
     pub fn new(now_ms: u64) -> Self {
         Self {
-            buf: Vec::new(),
-            total: 0,
-            sent_total: 0,
-            block_sq: 0.0,
-            block_n: 0,
-            peak_rms: 0.0,
-            last_voice: None,
-            inflight: None,
             done_ms: now_ms,
-            errors: 0,
-            gave_up: false,
-            too_slow: false,
-            preview: Preview::default(),
-            stats: Stats::default(),
+            ..Self::default()
         }
     }
 
