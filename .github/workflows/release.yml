@@ -1,11 +1,16 @@
-# Builds the installer for a version tag, signs the updater artifact and uploads installer + latest.json to a
+# Builds the installer for a version tag, signs the update package and uploads installer + latest.json to a
 # DRAFT release. Publishing the draft (by hand, docs/RELEASING.md) is what makes the new version reach the
 # apps: they read https://github.com/<repo>/releases/latest/download/latest.json.
 #
 # Needs the repository secrets TAURI_SIGNING_PRIVATE_KEY (the content of the private key file) and
 # TAURI_SIGNING_PRIVATE_KEY_PASSWORD, which the owner sets himself (docs/RELEASING.md, step 3).
-# The installer is `npm run bundle:release` (the same as `npm run bundle` on a PC plus the update package): no dev-paths, all modules. The installer is not code
+# The installer is `npm run bundle` (the same as on a PC): no dev-paths, all modules. The installer is not code
 # signed (decision 3); only the update package is signed, with our own key, which the app checks.
+#
+# Order matters (docs/SECURITY-AUDIT-0.7.0.md, SEC7-2): npm ci, Vite, cargo build scripts and proc macros run
+# third-party code, so the build runs WITHOUT the signing key and WITHOUT the job token in .git/config
+# (`persist-credentials: false`). Only the one small step "Sign the update package" gets the key, and it runs
+# nothing but `tauri signer sign`. The job token reaches only the last step.
 name: Release
 
 on:
@@ -25,6 +30,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # later steps (npm ci scripts, build scripts) must not find the token in .git/config
 
       # A tag that does not match the files, a pubkey nobody filled in, or an engine pack that is not
       # published must stop here, not after the apps have been told to update.
@@ -63,11 +70,23 @@ jobs:
       - name: npm ci
         run: npm ci
 
-      # `bundle:release` = `bundle` plus createUpdaterArtifacts (tauri.release.conf.json). It is not in
-      # tauri.conf.json because with it every `tauri build` needs the private key, which a PC build of the
-      # installer (npm run bundle) does not have.
-      - name: Build and sign the installer
-        run: npm run bundle:release
+      # No key and no token in this step: it runs the third-party build code.
+      - name: Build the installer
+        run: npm run bundle
+
+      # The only step with the signing key. It runs the Tauri CLI that `npm ci` installed and nothing else.
+      # `--app-version` writes the version into the signature's trusted comment, which the app compares with the
+      # version in latest.json (`requireSignedVersion`); `tauri build` does that itself when it signs, by hand it must
+      # be passed. Output: <installer>.sig next to the installer.
+      - name: Sign the update package
+        shell: pwsh
+        run: |
+          $v = $env:GITHUB_REF_NAME.TrimStart("v")
+          $src = "src-tauri/target/installer/release/bundle/nsis/Trispr Flow Lite_${v}_x64-setup.exe"
+          if (-not (Test-Path $src)) { throw "Installer is missing: $src" }
+          npx --no-install tauri signer sign --app-version $v $src
+          if ($LASTEXITCODE -ne 0) { throw "tauri signer sign failed" }
+          if (-not (Test-Path "$src.sig")) { throw "tauri signer sign wrote no $src.sig" }
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
