@@ -4,6 +4,8 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.6.0 (2026-11-25)
+
 ### Security
 
 - History is encrypted on disk with Windows DPAPI (your account only, one line per dictation). An existing plain `history.jsonl` is encrypted once at the next start; lines that cannot be decrypted are kept in `history.jsonl.bad-<time>`. Exports stay plain text.
