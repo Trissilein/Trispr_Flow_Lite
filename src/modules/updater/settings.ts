@@ -147,8 +147,8 @@ function appRow(s: UpdaterStatus, checking: boolean, install: () => void): HTMLE
 function outcome(s: UpdaterStatus): string {
   const u = s.upstream;
   if (!u) return "Not checked yet";
-  const bad = [u.engine, u.runtime, s.app].find((v) => v?.state === "error");
-  if (bad) return `Check failed: ${bad.text.replace("Could not check: ", "")}`;
+  // Red only if nothing could be checked; a failed row says so in its own row.
+  if (u.engine.state === "error" && u.runtime.state === "error") return `Check failed: ${u.engine.text.replace("Could not check: ", "")}`;
   const n = [u.engine, u.runtime].filter((v) => v.state === "newer").length + +(s.app?.state === "newer") + s.components.filter((c) => c.state === "update" || c.state === "unsafe").length;
   return `Checked ${new Date(u.at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })} · ${n ? `${n} update${n > 1 ? "s" : ""} available` : "all current"}`;
 }

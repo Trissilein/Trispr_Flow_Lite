@@ -2752,6 +2752,13 @@ one"
             (bad.state, bad.text.as_str()),
             ("error", "Could not check: timed out")
         );
+        let none = selfupdate::verdict(Err(
+            "Could not fetch a valid release JSON from the remote".into()
+        ));
+        assert_eq!(
+            (none.state, none.text.as_str()),
+            ("unknown", "No app release published yet")
+        );
     }
 
     static ENV: Mutex<()> = Mutex::new(());

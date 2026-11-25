@@ -19,6 +19,13 @@ pub struct AppUpdate {
     update: Option<Update>,
 }
 
+fn is_unpublished(e: &str) -> bool {
+    let e = e.to_lowercase();
+    ["valid release json", "404", "not found"]
+        .iter()
+        .any(|k| e.contains(k))
+}
+
 pub(super) fn verdict(r: Result<Option<Update>, String>) -> AppUpdate {
     let (state, text, update) = match r {
         Ok(Some(u)) => ("newer", format!("App {} available", u.version), Some(u)),
@@ -27,6 +34,8 @@ pub(super) fn verdict(r: Result<Option<Update>, String>) -> AppUpdate {
             format!("App {} is current", env!("CARGO_PKG_VERSION")),
             None,
         ),
+        // No published release (404, private repo, no latest.json) is not a failure.
+        Err(e) if is_unpublished(&e) => ("unknown", "No app release published yet".into(), None),
         Err(e) => ("error", format!("Could not check: {e}"), None),
     };
     AppUpdate {

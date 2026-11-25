@@ -4,6 +4,8 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- Updates: no published app release now shows "No app release published yet" in the App row instead of a red "Check failed" at the top.
+
 ## 0.7.1 (2026-11-25)
 
 - Internal: smaller code, no behaviour change.
