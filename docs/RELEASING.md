@@ -41,10 +41,11 @@ whisper.cpp publishes no Windows Vulkan binary, so we build it.
 5. **Owner: run the workflow** (it needs your account; it takes about 10 minutes):
 
    ```powershell
-   gh workflow run engine-pack.yml -f whisper_tag=v1.9.5
+   gh workflow run engine-pack.yml -f whisper_tag=v1.9.5 -f whisper_commit=d1be6fde11ac6e0407606b4e42fe72d34add8037
    gh run watch
    ```
 
+   The build fetches whisper.cpp by that commit and stops if the tag no longer points at it. For another version, resolve the commit yourself and look at what changed upstream first: `git ls-remote https://github.com/ggml-org/whisper.cpp 'refs/tags/v1.9.5^{}'` (the line with `^{}` is the commit; v1.9.5 is `d1be6fde...`). The job token is given only to the first and the last step, not to the Vulkan SDK installer, CMake or the compiler.
    It installs the Vulkan SDK 1.4.363.0 (pinned by sha256), builds whisper.cpp with the same flags as the tested pack (MSVC, AVX2/FMA/F16C/BMI2, no OpenMP, shared libraries), starts `whisper-server --help` as a smoke test, zips the six files plus the whisper.cpp licence, and creates the **draft pre-release** `engine-whisper-vulkan-v1.9.5` with `whisper-vulkan-win64.zip` and `manifest-snippet.json`. The snippet is also printed in the run summary.
 6. **Owner: try the pack before anyone else gets it.** A draft's files cannot be downloaded without your login, so download it (`gh release download engine-whisper-vulkan-v1.9.5 -p whisper-vulkan-win64.zip`), unpack it into a folder and set `TFL_ENGINE_DIR` to it for a `npm run app` build, or put the zip's `file://` URL into a copy of the manifest and start the dev exe with `TFL_MANIFEST`. Dictate once on a PC with a GPU. The runner has none, so the workflow only proves that the server starts.
 7. **Owner: publish it, then flip the manifest.** Edit the draft on GitHub and click "Publish release" (it stays a pre-release; leave it so, see below). Then, in `components/manifest.json`, component `whisper-vulkan`: replace `version`, `min_safe_version`, `files`, `contents`, `upstream` and `build` with the content of `manifest-snippet.json`, and **remove `"available": false`** (or set it to `true`). Commit, merge to `main`. `release.yml` refuses to run while `available` is false or the old checksum is still there.

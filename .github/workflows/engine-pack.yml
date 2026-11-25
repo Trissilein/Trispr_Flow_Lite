@@ -11,6 +11,10 @@
 #
 # The release is a draft AND a pre-release on purpose: a pre-release can never become "latest", and
 # `releases/latest/download/latest.json` (the app updater endpoint) must keep pointing at the app release.
+#
+# Supply chain (docs/SECURITY-AUDIT-0.7.0.md, SEC7-3): whisper.cpp is fetched by commit, and the tag must still point
+# at that commit (a moved tag stops the run). The job token (`contents: write`) is set only on the two steps that run
+# `gh`; the Vulkan SDK installer, the whisper.cpp CMake scripts and the compiler never see it.
 name: Engine pack
 
 on:
@@ -20,6 +24,10 @@ on:
         description: "whisper.cpp release tag (for example v1.9.5)"
         required: true
         default: v1.9.5
+      whisper_commit:
+        description: "Full commit SHA of that tag (git ls-remote https://github.com/ggml-org/whisper.cpp 'refs/tags/<tag>^{}'). The build uses the commit, not the tag."
+        required: true
+        default: d1be6fde11ac6e0407606b4e42fe72d34add8037
 
 permissions:
   contents: write # creates the draft release
@@ -36,16 +44,19 @@ jobs:
     timeout-minutes: 60
     env:
       WHISPER_TAG: ${{ inputs.whisper_tag }}
+      WHISPER_COMMIT: ${{ inputs.whisper_commit }}
       RELEASE_TAG: engine-whisper-vulkan-${{ inputs.whisper_tag }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Check the tag and that the release does not exist yet
         shell: pwsh
         run: |
           if ($env:WHISPER_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw "whisper_tag must look like v1.9.5, got '$env:WHISPER_TAG'" }
+          if ($env:WHISPER_COMMIT -notmatch '^[0-9a-f]{40}$') { throw "whisper_commit must be the full 40-character SHA, got '$env:WHISPER_COMMIT'" }
           gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY *> $null
           if ($LASTEXITCODE -eq 0) { throw "Release $env:RELEASE_TAG exists. Delete the draft first, then run again." }
           $global:LASTEXITCODE = 0
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: Install the Vulkan SDK
         shell: pwsh
@@ -65,10 +76,20 @@ jobs:
       - name: Get whisper.cpp
         shell: pwsh
         run: |
-          git clone --depth 1 --branch $env:WHISPER_TAG https://github.com/ggml-org/whisper.cpp.git C:\w\s
-          if ($LASTEXITCODE -ne 0) { throw "git clone failed" }
+          $url = "https://github.com/ggml-org/whisper.cpp.git"
+          # The tag is only a label: it must still point at the commit that was reviewed (an annotated tag is peeled by ^{}).
+          $remote = git ls-remote $url "refs/tags/$env:WHISPER_TAG" "refs/tags/$env:WHISPER_TAG^{}"
+          if ($LASTEXITCODE -ne 0 -or -not $remote) { throw "git ls-remote found no tag $env:WHISPER_TAG" }
+          $tagSha = ($remote | Select-Object -Last 1).Split("`t")[0]
+          if ($tagSha -ne $env:WHISPER_COMMIT) { throw "Tag $env:WHISPER_TAG points at $tagSha now, expected $env:WHISPER_COMMIT. Check upstream, then pass the new commit." }
+          git init -q C:\w\s
+          if ($LASTEXITCODE -ne 0) { throw "git init failed" }
+          git -C C:\w\s fetch -q --depth 1 $url $env:WHISPER_COMMIT
+          if ($LASTEXITCODE -ne 0) { throw "git fetch of $env:WHISPER_COMMIT failed" }
+          git -C C:\w\s -c advice.detachedHead=false checkout -q FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "git checkout failed" }
           $sha = git -C C:\w\s rev-parse HEAD
-          "WHISPER_COMMIT=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if ($sha -ne $env:WHISPER_COMMIT) { throw "Checked out $sha, expected $env:WHISPER_COMMIT" }
           "whisper.cpp $env:WHISPER_TAG = $sha"
 
       - name: Build whisper-server with Vulkan
@@ -141,3 +162,5 @@ jobs:
             --title "Speech engine $env:WHISPER_TAG (Vulkan)" `
             --notes "whisper.cpp $env:WHISPER_TAG ($env:WHISPER_COMMIT), Vulkan SDK $env:VULKAN_SDK_VERSION, built by the Engine pack workflow. Not an app release: the app downloads this file after checking its size and sha256 from components/manifest.json."
           if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+        env:
+          GH_TOKEN: ${{ github.token }}
