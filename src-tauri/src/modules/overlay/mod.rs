@@ -202,31 +202,24 @@ impl Module for Overlay {
     }
 
     fn command(&self, ctx: &ModuleContext, method: &str, args: Value) -> Result<Value, String> {
-        match method {
-            "get_view" => Ok(serde_json::to_value(
-                VIEW.locked().clone().unwrap_or_else(View::hidden),
-            )
-            .unwrap_or(Value::Null)),
-            "drag" => {
-                send(Msg::Drag(args["phase"].as_bool()));
-                Ok(Value::Null)
+        // What the page asks of the worker; the test hooks answer here and send nothing.
+        let msg = match method {
+            "get_view" => {
+                let view = VIEW.locked().clone().unwrap_or_else(View::hidden);
+                return Ok(serde_json::to_value(view).unwrap_or(Value::Null));
             }
-            "width" => {
-                if let Some(w) = args["width"].as_u64() {
-                    send(Msg::Width(w.min(9999) as u32, args["done"] == true));
-                }
-                Ok(Value::Null)
-            }
+            "drag" => Some(Msg::Drag(args["phase"].as_bool())),
+            "width" => args["width"]
+                .as_u64()
+                .map(|w| Msg::Width(w.min(9999) as u32, args["done"] == true)),
             // Right-click on the overlay: the page says where, the menu and its changes stay in Rust.
             "menu" => {
                 let at = |k: &str| args[k].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
-                send(Msg::Menu(Some((at("x"), at("y")))));
-                Ok(Value::Null)
+                Some(Msg::Menu(Some((at("x"), at("y")))))
             }
             "move_mode" => {
                 let on = args.get("on").and_then(Value::as_bool).unwrap_or(true);
-                send(Msg::MoveMode(on));
-                Ok(Value::Null)
+                Some(Msg::MoveMode(on))
             }
             // The settings page while a slider or colour moves: a sample for a second, no move mode.
             // `what` "pulse": refining; otherwise a take (with live text when that is on), at `opacity` if given.
@@ -237,8 +230,7 @@ impl Module for Overlay {
                     Kind::Recording
                 };
                 let opacity = args["opacity"].as_u64().map(|v| v.min(100) as u8);
-                send(Msg::Preview(kind, opacity));
-                Ok(Value::Null)
+                Some(Msg::Preview(kind, opacity))
             }
             // Test hooks, off unless TFL_OVERLAY_TEST is set. `inject`: publish an
             // event as if the core had, to see every state without pressing keys.
@@ -246,15 +238,19 @@ impl Module for Overlay {
             "inject" if test_hooks() => {
                 let event = parse_event(&args).ok_or("unknown event")?;
                 ctx.bus.publish(event);
-                Ok(Value::Null)
+                None
             }
             "cursor" if test_hooks() => {
                 let at = |k: &str| args.get(k).and_then(Value::as_f64);
                 *TEST_CURSOR.locked() = at("x").zip(at("y"));
-                Ok(Value::Null)
+                None
             }
-            _ => Err(format!("overlay: unknown method '{method}'")),
+            _ => return Err(format!("overlay: unknown method '{method}'")),
+        };
+        if let Some(m) = msg {
+            send(m);
         }
+        Ok(Value::Null)
     }
 
     fn shutdown(&self, _ctx: &ModuleContext) {
@@ -607,24 +603,19 @@ impl Worker {
             .flatten()
             .and_then(|m| m.name().cloned());
         let list = self.window.available_monitors().unwrap_or_default();
+        let rect = |p: &PhysicalPosition<i32>, s: &PhysicalSize<u32>| Rect {
+            x: p.x,
+            y: p.y,
+            w: s.width as i32,
+            h: s.height as i32,
+        };
         list.iter()
             .map(|m| {
                 let name = m.name().cloned().unwrap_or_default();
-                let (p, s) = (m.position(), m.size());
                 let wa = m.work_area();
                 Mon {
-                    bounds: Rect {
-                        x: p.x,
-                        y: p.y,
-                        w: s.width as i32,
-                        h: s.height as i32,
-                    },
-                    work: Rect {
-                        x: wa.position.x,
-                        y: wa.position.y,
-                        w: wa.size.width as i32,
-                        h: wa.size.height as i32,
-                    },
+                    bounds: rect(m.position(), m.size()),
+                    work: rect(&wa.position, &wa.size),
                     scale: m.scale_factor(),
                     primary: primary.as_ref() == Some(&name),
                     name,
@@ -660,17 +651,14 @@ impl Worker {
         }
         let (min, max) = width_range(self.shown.lines);
         let width = width.clamp(min, max);
-        if self.shown.lines > 0 {
+        let key = if self.shown.lines > 0 {
             self.cfg.live_width = width;
+            "live_width"
         } else {
             self.cfg.card_width = Some(width);
-        }
+            "card_width"
+        };
         if done {
-            let key = if self.shown.lines > 0 {
-                "live_width"
-            } else {
-                "card_width"
-            };
             self.store(json!({ key: width }));
         }
         self.model.set_options(options(&self.cfg, self.live));
@@ -714,14 +702,12 @@ fn width_range(lines: u8) -> (u32, u32) {
 /// style when it shows the window or changes what clicks pass through (the tool window bit was
 /// lost for the interactive card), and a topmost window that was raised later (a video player,
 /// a borderless game, another tool's overlay) sits above ours until we ask again.
-#[cfg(windows)]
 fn pin(window: &WebviewWindow) {
     if let Ok(hwnd) = window.hwnd() {
         pin_hwnd(hwnd.0 as isize);
     }
 }
 
-#[cfg(windows)]
 fn pin_hwnd(hwnd: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
@@ -734,20 +720,10 @@ fn pin_hwnd(hwnd: isize) {
         if without_alt_tab(ex) != ex {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, without_alt_tab(ex));
         }
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
     }
 }
-
-#[cfg(not(windows))]
-fn pin(_: &WebviewWindow) {}
 
 /// True at most once per `every`: the first call, then again once `every` has passed.
 fn throttle(last: &mut Option<Instant>, now: Instant, every: Duration) -> bool {

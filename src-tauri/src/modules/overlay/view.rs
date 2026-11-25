@@ -236,10 +236,9 @@ impl View {
         } else {
             (m.w, m.h)
         };
+        // The rest (kind, text, opacity, flags) is the card's.
         Self {
-            kind,
             style,
-            text: text.into(),
             preview: note.into(),
             lines: u8::from(has_note),
             interactive: kind == Kind::Move,
@@ -247,10 +246,8 @@ impl View {
             h,
             min: m.min,
             max: m.max,
-            opacity: f64::from(OPACITY_DEFAULT) / 100.0,
-            centred: false,
-            still: false,
             origin: (w / 2.0, m.rest_y),
+            ..Self::card(kind, text, "", 0, live_width)
         }
     }
 
@@ -346,6 +343,21 @@ struct Flash {
     until: Option<Instant>,
 }
 
+impl Flash {
+    /// A message of one line, the same in every style.
+    fn line(kind: Kind, text: &str, duration: Duration) -> Self {
+        Self {
+            kind,
+            text: text.into(),
+            preview: String::new(),
+            lines: 0,
+            short: text.into(),
+            duration,
+            until: None,
+        }
+    }
+}
+
 pub struct Model {
     state: PipelineState,
     /// Last busy look, kept while the state is `Pasting`.
@@ -421,15 +433,8 @@ impl Model {
                 self.lines_seen = self.lines_seen.max(need.min(LIVE_MAX_LINES));
             }
             Event::Dropped { reason } => {
-                self.flash = Some(Flash {
-                    kind: Kind::Dropped,
-                    text: dropped_text(reason).into(),
-                    preview: String::new(),
-                    lines: 0,
-                    short: dropped_text(reason).into(),
-                    duration: DROPPED_FLASH,
-                    until: None,
-                });
+                let flash = Flash::line(Kind::Dropped, dropped_text(reason), DROPPED_FLASH);
+                self.flash = Some(flash);
             }
             Event::Error { stage, message } => {
                 self.flash = Some(error_flash(stage, message));
@@ -538,18 +543,14 @@ impl Model {
             PipelineState::Recording => {
                 // The text is kept even while the live transcript is off: it may still be
                 // switched off mid-take, and its "clear" event must not be lost.
-                if !self.opts.live || self.partial.trim().is_empty() {
-                    return plain(Kind::Recording, "Recording");
-                }
+                let live = self.opts.live && !self.partial.trim().is_empty();
+                let (note, lines) = if live {
+                    (&*self.partial, self.lines_seen.max(1))
+                } else {
+                    ("", 0)
+                };
                 // The meter styles ignore the line count.
-                return View::build(
-                    style,
-                    Kind::Recording,
-                    "Recording",
-                    &self.partial,
-                    self.lines_seen.max(1),
-                    w,
-                );
+                return View::build(style, Kind::Recording, "Recording", note, lines, w);
             }
             PipelineState::Transcribing => return plain(Kind::Transcribing, "Transcribing"),
             PipelineState::Refining => return plain(Kind::Refining, "Refining"),
@@ -557,30 +558,23 @@ impl Model {
             PipelineState::Idle => {}
         }
         if self.move_mode {
-            return if card && self.opts.live {
-                View::build(
-                    style,
-                    Kind::Move,
-                    "Drag to move",
-                    "Drag an edge to change the width.",
-                    2,
-                    w,
-                )
-            } else if card {
-                plain(Kind::Move, "Drag to move")
-            } else {
-                View::build(style, Kind::Move, "Drag to move", "Drag to move", 1, w)
+            let (note, lines) = match (card, self.opts.live) {
+                (true, true) => ("Drag an edge to change the width.", 2),
+                (true, false) => ("", 0),
+                _ => ("Drag to move", 1),
             };
+            return View::build(style, Kind::Move, "Drag to move", note, lines, w);
         }
         if let Some((kind, ..)) = self.sample {
             return self.sampled(kind);
         }
         if let Some(f) = &self.flash {
-            return if card {
-                View::build(style, f.kind, &f.text, &f.preview, f.lines, w)
+            let (note, lines) = if card {
+                (&f.preview, f.lines)
             } else {
-                View::build(style, f.kind, &f.text, &f.short, 1, w)
+                (&f.short, 1)
             };
+            return View::build(style, f.kind, &f.text, note, lines, w);
         }
         if self.opts.show_idle {
             return plain(Kind::Idle, "");
@@ -630,15 +624,7 @@ fn error_flash(stage: &str, message: &str) -> Flash {
     // Not an error: the take was pasted. A neutral note, like a dropped take, for as long as an error.
     if message == crate::core::pipeline::LIMIT_NOTE {
         let text = "Time limit reached, take pasted";
-        return Flash {
-            kind: Kind::Dropped,
-            text: text.into(),
-            preview: String::new(),
-            lines: 0,
-            short: text.into(),
-            duration: ERROR_FLASH,
-            until: None,
-        };
+        return Flash::line(Kind::Dropped, text, ERROR_FLASH);
     }
     let mut stage = stage.trim().to_string();
     if let Some(first) = stage.get(..1) {
@@ -651,15 +637,7 @@ fn error_flash(stage: &str, message: &str) -> Flash {
         format!("{stage}: {flat}")
     };
     if one.chars().count() <= ERROR_ONE_LINE {
-        return Flash {
-            kind: Kind::Error,
-            text: one.clone(),
-            preview: String::new(),
-            lines: 0,
-            short: one,
-            duration: ERROR_FLASH,
-            until: None,
-        };
+        return Flash::line(Kind::Error, &one, ERROR_FLASH);
     }
     let detail = cut_at(&flat, ERROR_DETAIL_CHARS);
     let lines = wrap_lines(&detail, ERROR_CARD_W).clamp(1, ERROR_MAX_LINES);

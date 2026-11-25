@@ -47,6 +47,7 @@ pub fn pick(id: &str, apply: impl FnOnce(Value)) -> bool {
 /// The menu for the settings as they are now. A switch shows only for a module in this build; History
 /// only while it is on. "Settings" and "History" reuse the tray's ids, so the tray's handler opens them.
 pub fn build(app: &AppHandle, s: &Settings) -> tauri::Result<Menu<Wry>> {
+    let item = |id: &str, label: &str| MenuItem::with_id(app, id, label, true, None::<&str>);
     let mut items: Vec<Box<dyn IsMenuItem<Wry>>> = Vec::new();
     for (m, label) in SWITCHES
         .into_iter()
@@ -54,14 +55,8 @@ pub fn build(app: &AppHandle, s: &Settings) -> tauri::Result<Menu<Wry>> {
     {
         let on = s.module_enabled(m, false);
         let id = format!("{SET}{m}={}", !on);
-        items.push(Box::new(CheckMenuItem::with_id(
-            app,
-            id,
-            label,
-            true,
-            on,
-            None::<&str>,
-        )?));
+        let check = CheckMenuItem::with_id(app, id, label, true, on, None::<&str>)?;
+        items.push(Box::new(check));
     }
     let steps = BOOST_STEPS
         .iter()
@@ -83,36 +78,17 @@ pub fn build(app: &AppHandle, s: &Settings) -> tauri::Result<Menu<Wry>> {
         &steps,
     )?));
     items.push(Box::new(PredefinedMenuItem::separator(app)?));
-    items.push(Box::new(MenuItem::with_id(
-        app,
-        MOVE,
-        "Move or resize",
-        true,
-        None::<&str>,
-    )?));
+    items.push(Box::new(item(MOVE, "Move or resize")?));
     if s.module_enabled("history", false) {
-        items.push(Box::new(MenuItem::with_id(
-            app,
-            "window:history",
-            "History",
-            true,
-            None::<&str>,
-        )?));
+        items.push(Box::new(item("window:history", "History")?));
     }
-    items.push(Box::new(MenuItem::with_id(
-        app,
-        "settings",
-        "Settings",
-        true,
-        None::<&str>,
-    )?));
+    items.push(Box::new(item("settings", "Settings")?));
     let refs: Vec<&dyn IsMenuItem<Wry>> = items.iter().map(|b| b.as_ref()).collect();
     Menu::with_items(app, &refs)
 }
 
 /// Shows `menu` at `at` and blocks until it closes. The right-click went to the WebView2 process, so muda's
 /// attempt to make the overlay the foreground window may be refused: `platform::popup_menu` copes.
-#[cfg(windows)]
 pub fn show(window: &WebviewWindow, menu: &Menu<Wry>, at: LogicalPosition<f64>) {
     let own = window.hwnd().map_or(0, |h| h.0 as isize);
     let on_main = |f: fn()| drop(window.run_on_main_thread(f));
@@ -120,11 +96,6 @@ pub fn show(window: &WebviewWindow, menu: &Menu<Wry>, at: LogicalPosition<f64>) 
         let _ = window.popup_menu_at(menu, at);
     });
     log::info!("overlay: menu closed; foreground before {before:#x} after {after:#x} overlay {own:#x} given back {restored}");
-}
-
-#[cfg(not(windows))]
-pub fn show(window: &WebviewWindow, menu: &Menu<Wry>, at: LogicalPosition<f64>) {
-    let _ = window.popup_menu_at(menu, at);
 }
 
 #[cfg(test)]
