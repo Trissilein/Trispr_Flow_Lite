@@ -4,7 +4,7 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
-## 0.7.5 (2026-11-25)
+## 0.7.6 (2026-11-25)
 
 - Installer: shows the MIT licence on a page (skipped for updates) and puts `LICENSE`, `README.md` and `THIRD_PARTY_NOTICES.md` next to the program.
 - Refinement models: Qwen3.5 4B (default) and Gemma 4 E2B (faster, half the video memory), both measured; the untested Qwen3.5 2B and 9B are gone from the list.
