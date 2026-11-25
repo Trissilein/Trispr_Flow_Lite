@@ -27,8 +27,9 @@ use config::Config;
 use presets::Kind;
 use serde_json::{json, Value};
 use server::{RunState, Server};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const NAME: &str = "refinement";
@@ -56,7 +57,7 @@ fn config(ctx: &ModuleContext) -> Config {
 /// Runtime and model: env, the user's setting, what the updater installed
 /// (asked every time, so a download or a cleared field counts at once and
 /// nothing is written into the settings), the development default.
-fn paths_with(cfg: &Config, ask: &dyn Fn(&str) -> Option<std::path::PathBuf>) -> config::Paths {
+fn paths_with(cfg: &Config, ask: &dyn Fn(&str) -> Option<PathBuf>) -> config::Paths {
     let mut p = config::resolve_paths(cfg);
     if !p.exe.is_file() {
         if let Some(d) = ask(KEY_SERVER_DIR) {
@@ -121,9 +122,8 @@ pub struct Refinement;
 
 /// "build 12569" from `llama-server --version` (about 70 ms), cached per exe;
 /// "unknown" when it does not say.
-fn llama_build(exe: &std::path::Path) -> String {
-    static CACHE: std::sync::Mutex<Option<(std::path::PathBuf, String)>> =
-        std::sync::Mutex::new(None);
+fn llama_build(exe: &Path) -> String {
+    static CACHE: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
     let mut c = CACHE.locked();
     if let Some((_, b)) = c.as_ref().filter(|(p, _)| p == exe) {
         return b.clone();
@@ -131,14 +131,15 @@ fn llama_build(exe: &std::path::Path) -> String {
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--version");
     crate::core::platform::hide_console(&mut cmd);
-    let out = cmd.output().map(|o| {
-        let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
-        s.push_str(&String::from_utf8_lossy(&o.stderr));
-        s
-    });
-    let build = out
+    let build = cmd
+        .output()
         .ok()
-        .and_then(|s| {
+        .and_then(|o| {
+            let s = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
             let i = s.find("build ")?;
             let n: String = s[i + 6..]
                 .chars()
@@ -179,13 +180,8 @@ fn run(ctx: &ModuleContext, cfg: &Config, text: &str, until: Instant) -> Result<
         .checked_duration_since(Instant::now())
         .filter(|d| *d >= Duration::from_millis(100))
         .ok_or("runtime start used up the deadline")?;
-    let answer = srv.request(
-        &conn,
-        &preset.prompt,
-        text,
-        config::max_tokens(text, preset.kind),
-        left,
-    )?;
+    let max = config::max_tokens(text, preset.kind);
+    let answer = srv.request(&conn, &preset.prompt, text, max, left)?;
     let output = guard::tidy(&answer);
     Ok(match guard::check_for(preset.kind, text, &output) {
         Ok(()) => Outcome::Accepted(output),
@@ -193,8 +189,10 @@ fn run(ctx: &ModuleContext, cfg: &Config, text: &str, until: Instant) -> Result<
     })
 }
 
-fn kind_word(kind: Kind) -> String {
-    format!("{kind:?}").to_lowercase()
+/// The preset and its kind, e.g. "Summary (rewrite)".
+fn label(p: &presets::Preset) -> String {
+    let kind = format!("{:?}", p.kind).to_lowercase();
+    format!("{} ({kind})", p.name)
 }
 
 /// The optional `kind` argument; `None` when absent or null.
@@ -219,10 +217,7 @@ fn status(ctx: &ModuleContext, cfg: &Config) -> Value {
         (None, RunState::Starting) => "starting",
         (None, RunState::Running) => "running",
     };
-    json!({
-        "state": state,
-        "error": error,
-    })
+    json!({ "state": state, "error": error })
 }
 
 impl Module for Refinement {
@@ -308,34 +303,25 @@ impl Module for Refinement {
         let cfg = config(ctx);
         let p = paths(ctx, &cfg);
         let build = p.exe.is_file().then(|| llama_build(&p.exe));
-        let preset = cfg.active();
         // Reserved label: the engine section shows it as the run state.
         let state = match server().state() {
             RunState::Running => "running",
             RunState::Starting => "starting",
             RunState::Stopped => "stopped",
         };
+        let runtime = build.map_or("not installed".into(), |b| format!("llama.cpp {b}"));
+        let model = self.model(ctx).unwrap_or_else(|| "none".into());
         vec![
             (super::INFO_STATE.into(), state.into()),
-            (
-                "Runtime".into(),
-                build.map_or("not installed".into(), |b| format!("llama.cpp {b}")),
-            ),
-            (
-                "Model".into(),
-                self.model(ctx).unwrap_or_else(|| "none".into()),
-            ),
-            (
-                "Preset".into(),
-                format!("{} ({})", preset.name, kind_word(preset.kind)),
-            ),
+            ("Runtime".into(), runtime),
+            ("Model".into(), model),
+            ("Preset".into(), label(&cfg.active())),
         ]
     }
 
     /// The active preset and its kind, e.g. "Summary (rewrite)".
     fn stage_detail(&self, ctx: &ModuleContext) -> Option<String> {
-        let p = config(ctx).active();
-        Some(format!("{} ({})", p.name, kind_word(p.kind)))
+        Some(label(&config(ctx).active()))
     }
 
     fn model(&self, ctx: &ModuleContext) -> Option<String> {
@@ -386,12 +372,8 @@ impl Module for Refinement {
                 };
                 edit(ctx, |c| {
                     let name = presets::free_name(&c.presets, blank("name", "New preset"));
-                    let new = presets::add(
-                        &mut c.presets,
-                        &name,
-                        blank("prompt", presets::PROMPT_MINIMAL),
-                        kind,
-                    )?;
+                    let prompt = blank("prompt", presets::PROMPT_MINIMAL);
+                    let new = presets::add(&mut c.presets, &name, prompt, kind)?;
                     c.preset = new.clone();
                     Ok(json!({ "id": new }))
                 })
@@ -475,11 +457,7 @@ impl Module for Refinement {
     /// A changed runtime folder must hold `llama-server.exe`, a changed model must be a `.gguf`.
     fn check_settings(&self, before: &Value, after: &Value) -> Result<(), (String, String)> {
         let changed = |k: &str| {
-            let v = |x: &Value| {
-                x.get(k)
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_string())
-            };
+            let v = |x: &Value| x[k].as_str().map(|s| s.trim().to_string());
             let new = v(after).filter(|s| !s.is_empty());
             (new != v(before).filter(|s| !s.is_empty()))
                 .then_some(new)
@@ -495,7 +473,7 @@ impl Module for Refinement {
         Ok(())
     }
 
-    fn resolve_path(&self, ctx: &ModuleContext, key: &str) -> Option<std::path::PathBuf> {
+    fn resolve_path(&self, ctx: &ModuleContext, key: &str) -> Option<PathBuf> {
         // Own view only (env, setting, dev default): asking back would loop.
         let p = config::resolve_paths(&config(ctx));
         match key {

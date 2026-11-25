@@ -122,37 +122,16 @@ const MAX_REWRITE_FACTOR: usize = 4;
 /// Openers of a chat reply ("Sure, here is ...") and sign-offs ("Let me know
 /// if ..."), as lower-case words. Only counted when the speaker did not say
 /// them: a dictation may well start with "Klar".
+#[rustfmt::skip]
 const CHAT_OPENERS: &[&str] = &[
-    "sure",
-    "certainly",
-    "of course",
-    "here is",
-    "here's",
-    "here are",
-    "i'm sorry",
-    "i am sorry",
-    "i cannot",
-    "i can't",
-    "as an ai",
-    "natürlich",
-    "gerne",
-    "selbstverständlich",
-    "hier ist",
-    "hier sind",
-    "entschuldigung",
-    "es tut mir leid",
-    "ich kann nicht",
-    "als ki",
+    "sure", "certainly", "of course", "here is", "here's", "here are", "i'm sorry", "i am sorry",
+    "i cannot", "i can't", "as an ai", "natürlich", "gerne", "selbstverständlich", "hier ist",
+    "hier sind", "entschuldigung", "es tut mir leid", "ich kann nicht", "als ki",
 ];
+#[rustfmt::skip]
 const CHAT_CLOSERS: &[&str] = &[
-    "let me know if",
-    "hope this helps",
-    "i hope this helps",
-    "feel free to ask",
-    "ich hoffe das hilft",
-    "sag bescheid",
-    "lass mich wissen",
-    "melde dich gerne",
+    "let me know if", "hope this helps", "i hope this helps", "feel free to ask",
+    "ich hoffe das hilft", "sag bescheid", "lass mich wissen", "melde dich gerne",
 ];
 
 fn chatty(input: &[String], output: &[String]) -> bool {

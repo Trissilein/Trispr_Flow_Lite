@@ -6,11 +6,9 @@
 
 use super::config::{self, Config, Paths};
 use crate::core::events::Event;
-use crate::core::{child, spawn, Lock};
+use crate::core::{child, platform, spawn, Lock};
 use crate::modules::ModuleContext;
 use serde_json::{json, Value};
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -93,13 +91,8 @@ impl Server {
 
     /// Remember a failure and tell the user once per distinct message.
     fn fail(&self, ctx: &ModuleContext, message: String) -> String {
-        let fresh = {
-            let mut g = self.lock();
-            let fresh = g.last_error.as_deref() != Some(message.as_str());
-            g.last_error = Some(message.clone());
-            fresh
-        };
-        if fresh {
+        let old = self.lock().last_error.replace(message.clone());
+        if old.as_deref() != Some(message.as_str()) {
             ctx.bus.publish(Event::Error {
                 stage: "refinement".into(),
                 message: message.clone(),
@@ -140,7 +133,7 @@ impl Server {
         config::check_paths(&paths).map_err(|e| self.fail(ctx, e))?;
         let conn = Conn {
             port: child::free_port(PREFERRED_PORT).map_err(|e| self.fail(ctx, e))?,
-            api_key: random_key(),
+            api_key: platform::random_token().map_err(|e| self.fail(ctx, e))?,
         };
         let log_path = ctx.data_dir.join("logs").join("llama-server.log");
         let mut cmd = Command::new(&paths.exe);
@@ -153,6 +146,7 @@ impl Server {
             .args(["--reasoning-budget", "0", "--no-webui"])
             .current_dir(paths.exe.parent().unwrap_or(Path::new(".")));
         let started = Instant::now();
+        let ms = || started.elapsed().as_millis();
         let child = child::spawn_logged(cmd, &log_path, "Refinement runtime")
             .map_err(|e| self.fail(ctx, e))?;
         let pid = child.id();
@@ -170,10 +164,7 @@ impl Server {
             child::owns_port(pid, port) && child::health_ok(port)
         })
         .map_err(|e| self.fail(ctx, e))?;
-        log::info!(
-            "refinement: listening after {} ms",
-            started.elapsed().as_millis()
-        );
+        log::info!("refinement: listening after {} ms", ms());
         // The first request compiles GPU kernels and caches the system prompt.
         if let Err(e) = chat(
             &conn,
@@ -189,10 +180,7 @@ impl Server {
                 return Err(self.fail(ctx, "Another program answers on the runtime's port.".into()));
             }
         }
-        log::info!(
-            "refinement: ready after {} ms",
-            started.elapsed().as_millis()
-        );
+        log::info!("refinement: ready after {} ms", ms());
         let generation = {
             let mut g = self.lock();
             if g.child.is_none() {
@@ -346,17 +334,6 @@ impl Server {
             self.stop();
         }
     }
-}
-
-/// Per-start key: other programs on this PC cannot use our model server.
-fn random_key() -> String {
-    let h = |salt: u64| {
-        let mut x = RandomState::new().build_hasher();
-        x.write_u64(salt);
-        x.write_u32(std::process::id());
-        x.finish()
-    };
-    format!("{:016x}{:016x}", h(1), h(2))
 }
 
 fn timed_out(t: &ureq::Transport) -> bool {
@@ -544,8 +521,8 @@ pub mod tests {
 
     #[test]
     fn keys_differ_and_ports_are_free() {
-        assert_ne!(random_key(), random_key());
-        assert_eq!(random_key().len(), 32);
+        assert_ne!(platform::random_token(), platform::random_token());
+        assert_eq!(platform::random_token().unwrap().len(), 32);
         let p = child::free_port(PREFERRED_PORT).unwrap();
         assert!(TcpListener::bind(("127.0.0.1", p)).is_ok());
     }
