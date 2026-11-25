@@ -79,16 +79,9 @@ fn read_older_months() {
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     };
-    if let Err(e) = std::thread::Builder::new()
-        .name("history-load".into())
-        .spawn(work)
-    {
+    if let Err(e) = crate::core::spawn("history-load", work) {
         log::warn!("history: cannot start the reading of older months: {e}");
     }
-}
-
-fn num(args: &Value, key: &str) -> Option<u64> {
-    args.get(key).and_then(Value::as_u64)
 }
 
 fn text<'a>(args: &'a Value, key: &str) -> &'a str {
@@ -105,7 +98,7 @@ fn export_to(
     off_min: i32,
 ) -> Result<Value, String> {
     if path
-        .as_ref()
+        .as_deref()
         .is_some_and(|p| is_network(&p.to_string_lossy()))
     {
         return Err(NETWORK_REFUSED.into());
@@ -131,8 +124,8 @@ fn export_to(
 }
 
 fn list(s: &Store, args: &Value) -> Value {
-    let limit = (num(args, "limit").unwrap_or(PAGE as u64) as usize).clamp(1, PAGE_MAX);
-    let offset = num(args, "offset").unwrap_or(0) as usize;
+    let limit = (args["limit"].as_u64().unwrap_or(PAGE as u64) as usize).clamp(1, PAGE_MAX);
+    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
     let (total, entries) = s.page(text(args, "query"), offset, limit);
     // The status is derived, never stored: the list adds it for the window.
     let entries: Vec<Value> = entries
@@ -250,16 +243,15 @@ impl Module for History {
         match method {
             "list" | "search" => Ok(list(s, &args)),
             "delete" => {
-                let id = num(&args, "id").ok_or("delete: id missing")?;
-                let deleted = s.delete(id)?;
-                Ok(json!({ "deleted": deleted }))
+                let id = args["id"].as_u64().ok_or("delete: id missing")?;
+                Ok(json!({ "deleted": s.delete(id)? }))
             }
             "clear" => Ok(json!({ "deleted": s.clear()? })),
             "delete_month" => Ok(json!({ "deleted": s.delete_month(text(&args, "month"))? })),
             "retention" => {
-                let keep = num(&args, "months").ok_or("retention: months missing")? as u32;
+                let keep = args["months"].as_u64().ok_or("retention: months missing")? as u32;
                 let gone = s.expired(keep, now_ms());
-                let sure = args.get("confirm").and_then(Value::as_bool) == Some(true);
+                let sure = args["confirm"] == true;
                 if !gone.is_empty() && !sure {
                     return Ok(json!({ "applied": false, "expired": gone }));
                 }
@@ -268,8 +260,9 @@ impl Module for History {
                 Ok(json!({ "applied": true, "removed": s.prune(keep, now_ms())? }))
             }
             "months" => {
-                let months = s.months().into_iter();
-                let months: Vec<Value> = months
+                let months: Vec<Value> = s
+                    .months()
+                    .into_iter()
                     .map(|(month, count, bytes)| json!({ "month": month, "count": count, "bytes": bytes }))
                     .collect();
                 Ok(json!({ "dir": s.dir().to_string_lossy(), "months": months }))
@@ -283,11 +276,7 @@ impl Module for History {
                     .map(str::to_owned)
                     .or_else(|| config(ctx).export_dir.filter(|d| !d.trim().is_empty()))
                     .map(PathBuf::from);
-                let off = args
-                    .get("tz_offset_min")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let off_min = off.clamp(-14 * 60, 14 * 60) as i32;
+                let off_min = args["tz_offset_min"].as_i64().unwrap_or(0).clamp(-840, 840) as i32;
                 let range = Some(text(&args, "range")).filter(|r| !r.is_empty());
                 let (from, to) = export::bounds(range.unwrap_or("all"), now_ms(), off_min)?;
                 let entries: Vec<_> = s
@@ -304,10 +293,7 @@ impl Module for History {
                     "" => Format::parse(&config(ctx).export_format),
                     f => Format::parse(f),
                 };
-                let with_original = args
-                    .get("with_original")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
+                let with_original = args["with_original"].as_bool().unwrap_or(true);
                 export_to(ctx, (entries, format, with_original), path, off_min)
             }
             _ => Err(format!("{NAME}: unknown method '{method}'")),

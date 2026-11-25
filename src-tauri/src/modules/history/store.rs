@@ -31,7 +31,8 @@ use crate::core::errors::io_message;
 use crate::core::platform;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::Write;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 /// The folder (under the data folder) with the month files.
@@ -94,11 +95,9 @@ pub struct Stage {
     pub module: String,
     /// `changed`, `unchanged`, `rejected`, `failed`, `timeout`, `skipped`.
     pub outcome: String,
-    #[serde(default)]
     pub reason: Option<String>,
     #[serde(default)]
     pub ms: u64,
-    #[serde(default)]
     pub model: Option<String>,
     /// What the stage ran with (the refinement preset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,23 +117,18 @@ pub struct Entry {
     /// Key held (or toggle on): the length of the take.
     #[serde(default)]
     pub duration_ms: u64,
-    #[serde(default)]
     pub language: Option<String>,
     /// Whisper's text.
     #[serde(default)]
     pub raw: String,
     /// After the rule-based cleanup.
-    #[serde(default)]
     pub cleaned: Option<String>,
     /// The final text: what was pasted, or would have been.
     pub text: String,
     #[serde(default)]
     pub stages: Vec<Stage>,
-    #[serde(default)]
     pub transcribe_ms: Option<u64>,
-    #[serde(default)]
     pub refine_ms: Option<u64>,
-    #[serde(default)]
     pub whisper_model: Option<String>,
     /// Engine restarts this take needed.
     #[serde(default)]
@@ -142,7 +136,6 @@ pub struct Entry {
     /// `pasted`, `cancelled`, `dropped`, `failed`; empty in the first format.
     #[serde(default)]
     pub outcome: String,
-    #[serde(default)]
     pub reason: Option<String>,
     #[serde(default)]
     pub pasted: bool,
@@ -225,8 +218,8 @@ pub struct Store {
     next_id: u64,
     /// Older months not read yet, oldest first (see `load_next`).
     backlog: Vec<String>,
-    /// Lines the disk has not taken yet: (is an entry, month, line), oldest first.
-    pending: Vec<(bool, String, String)>,
+    /// Lines the disk has not taken yet: (month, line), oldest first. Each is an entry.
+    pending: Vec<(String, String)>,
 }
 
 /// What loading found.
@@ -240,7 +233,7 @@ struct Loaded {
 
 /// A retry after a write that went half through can repeat a line: keep the last.
 fn dedupe(entries: &mut Vec<Entry>) {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     entries.reverse();
     entries.retain(|e| seen.insert(e.id));
     entries.reverse();
@@ -271,25 +264,22 @@ fn parse(bytes: &[u8]) -> Loaded {
     let mut undecryptable = 0;
     let ends_clean = bytes.is_empty() || bytes.ends_with(b"\n");
     let all: Vec<&str> = text.split('\n').map(str::trim).collect();
-    let count = all.len();
-    let mut plain = unseal_all(&all).into_iter();
-    for (i, line) in all.iter().enumerate() {
-        let unsealed = plain.next().flatten();
+    for (i, (line, unsealed)) in all.iter().zip(unseal_all(&all)).enumerate() {
         if line.is_empty() {
             continue;
         }
-        let json = if line.starts_with(PREFIX) {
-            match unsealed {
-                Some(j) => j,
-                None => {
-                    dirty = true;
-                    undecryptable += usize::from(ends_clean || i + 1 < count);
-                    continue;
-                }
+        // `unsealed` is `Some` only for an encrypted line that decrypted.
+        let json = match unsealed {
+            Some(j) => j,
+            None if line.starts_with(PREFIX) => {
+                dirty = true;
+                undecryptable += usize::from(ends_clean || i + 1 < all.len());
+                continue;
             }
-        } else {
-            dirty = true; // plain text: encrypted by the next rewrite
-            line.to_string()
+            None => {
+                dirty = true; // plain text: encrypted by the next rewrite
+                line.to_string()
+            }
         };
         let Ok(v) = serde_json::from_str::<Value>(&json) else {
             dirty = true;
@@ -325,9 +315,8 @@ fn parse(bytes: &[u8]) -> Loaded {
 fn lines(entries: &[&Entry]) -> Result<String, String> {
     let mut s = String::new();
     for e in entries {
-        s.push_str(&seal(
-            &serde_json::to_string(e).map_err(|e| e.to_string())?,
-        )?);
+        let json = serde_json::to_string(e).map_err(|e| e.to_string())?;
+        s.push_str(&seal(&json)?);
         s.push('\n');
     }
     Ok(s)
@@ -398,12 +387,12 @@ pub fn month_file(dir: &Path, month: &str) -> PathBuf {
     dir.join(format!("history-{month}-{name}.jsonl"))
 }
 
-/// The month files in `dir` as (month, path, old name), oldest month first. The
-/// old name is `2026-11.jsonl` (the first month-file version).
-fn month_files(dir: &Path) -> Result<Vec<(String, PathBuf, bool)>, String> {
+/// The month files in `dir` as (month, path), oldest month first, under the
+/// name of today and under the first one (`2026-11.jsonl`).
+fn month_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(io_message("history folder", &e)),
     };
     let mut found = Vec::new();
@@ -416,10 +405,8 @@ fn month_files(dir: &Path) -> Result<Vec<(String, PathBuf, bool)>, String> {
             .strip_prefix("history-")
             .and_then(|r| r.get(..7))
             .filter(|m| is_month(m) && month_file(dir, m) == f.path());
-        match new {
-            Some(m) => found.push((m.to_string(), f.path(), false)),
-            None if is_month(stem) => found.push((stem.to_string(), f.path(), true)),
-            None => {}
+        if let Some(m) = new.or(is_month(stem).then_some(stem)) {
+            found.push((m.to_string(), f.path()));
         }
     }
     found.sort();
@@ -436,7 +423,7 @@ fn month_names(dir: &Path) -> Result<Vec<String>, String> {
 fn read_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
     match std::fs::read(path) {
         Ok(b) => Ok(Some(b)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io_message("history read", &e)),
     }
 }
@@ -447,9 +434,7 @@ fn put(dir: &Path, month: &str, entries: &[&Entry]) -> Result<(), String> {
     let path = month_file(dir, month);
     if entries.is_empty() {
         return match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(io_message("history remove", &e))
-            }
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(io_message("history remove", &e)),
             _ => Ok(()),
         };
     }
@@ -480,6 +465,12 @@ fn append(path: &Path, buf: &str) -> Result<(), String> {
     let fresh = if last[0] == b'\n' { "" } else { "\n" };
     f.write_all(format!("{fresh}{buf}").as_bytes())
         .map_err(|e| io_message("history write", &e))
+}
+
+fn remove_logged(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path) {
+        log::warn!("history: cannot remove {} ({e})", path.display());
+    }
 }
 
 /// What one month's file (or files: new and old name) held.
@@ -540,17 +531,14 @@ impl Store {
         std::fs::create_dir_all(&dir).map_err(|e| io_message("history folder", &e))?;
         let cut = cutoff(keep_months, now_ms);
         let mut months = Vec::new();
-        for (m, path, _) in month_files(&dir)? {
+        for (m, path) in month_files(&dir)? {
             if cut.is_some_and(|c| is_old(&m, c)) {
-                if let Err(e) = std::fs::remove_file(&path) {
-                    log::warn!("history: cannot remove {} ({e})", path.display());
-                }
+                remove_logged(&path);
             } else if months.last() != Some(&m) {
                 months.push(m);
             }
         }
-        let (mut entries, mut redo, mut stale) =
-            (Vec::new(), std::collections::BTreeSet::new(), Vec::new());
+        let (mut entries, mut redo, mut stale) = (Vec::new(), BTreeSet::new(), Vec::new());
         let mut migrating = false;
         if let Some(bytes) = read_file(legacy)? {
             let l = parse(&bytes);
@@ -586,7 +574,7 @@ impl Store {
             backlog,
             pending: Vec::new(),
         };
-        let mut failed = std::collections::BTreeSet::new();
+        let mut failed = BTreeSet::new();
         for m in &redo {
             match put(&store.dir, m, &store.month_entries(m)) {
                 Err(e) if migrating => return Err(e),
@@ -598,9 +586,7 @@ impl Store {
             }
         }
         for (_, path) in stale.iter().filter(|(m, _)| !failed.contains(m)) {
-            if let Err(e) = std::fs::remove_file(path) {
-                log::warn!("history: cannot remove {} ({e})", path.display());
-            }
+            remove_logged(path);
         }
         if migrating {
             std::fs::remove_file(legacy).map_err(|e| io_message("history remove old file", &e))?;
@@ -654,7 +640,7 @@ impl Store {
         let Some(cut) = cutoff(keep_months, now_ms) else {
             return Vec::new();
         };
-        let mut all: std::collections::BTreeSet<String> = month_names(&self.dir)
+        let mut all: BTreeSet<String> = month_names(&self.dir)
             .unwrap_or_default()
             .into_iter()
             .collect();
@@ -671,30 +657,15 @@ impl Store {
         Ok(gone)
     }
 
-    /// Queue `line` and write everything that waits. On failure the lines
-    /// stay queued (at most `PENDING_MAX`).
-    fn append_line(&mut self, entry: bool, month: String, line: String) -> Result<(), String> {
-        self.pending.push((entry, month, line));
-        let over = self.pending.len().saturating_sub(PENDING_MAX);
-        self.pending.drain(..over);
-        self.write_pending()
-    }
-
     /// Try to write the waiting lines (also at shutdown: one last chance).
     pub fn write_pending(&mut self) -> Result<(), String> {
-        let months: std::collections::BTreeSet<String> =
-            self.pending.iter().map(|p| p.1.clone()).collect();
+        let months: BTreeSet<String> = self.pending.iter().map(|p| p.0.clone()).collect();
         let mut failed = Ok(());
         for m in months {
-            let of = |p: &&(bool, String, String)| p.1 == m;
-            let buf: String = self
-                .pending
-                .iter()
-                .filter(of)
-                .map(|p| format!("{}\n", p.2))
-                .collect();
+            let lines = self.pending.iter().filter(|p| p.0 == m);
+            let buf: String = lines.map(|p| format!("{}\n", p.1)).collect();
             match append(&month_file(&self.dir, &m), &buf) {
-                Ok(()) => self.pending.retain(|p| p.1 != m),
+                Ok(()) => self.pending.retain(|p| p.0 != m),
                 Err(e) => failed = failed.and(Err(e)),
             }
         }
@@ -703,7 +674,7 @@ impl Store {
 
     /// Dictations that are in memory but not yet in a file.
     pub fn unsaved(&self) -> usize {
-        self.pending.iter().filter(|p| p.0).count()
+        self.pending.len()
     }
 
     /// Add one dictation (its `id` is set here) to the file of its month. It
@@ -715,7 +686,12 @@ impl Store {
         let json = serde_json::to_string(&entry).map_err(|e| e.to_string());
         let month = month_of(entry.at_ms);
         self.entries.push(entry);
-        self.append_line(true, month, seal(&json?)?)
+        // Queue the line and write everything that waits. On failure the lines
+        // stay queued (at most `PENDING_MAX`).
+        self.pending.push((month, seal(&json?)?));
+        let over = self.pending.len().saturating_sub(PENDING_MAX);
+        self.pending.drain(..over);
+        self.write_pending()
     }
 
     /// Newest first. `query` is a case-insensitive substring of text or raw
@@ -753,7 +729,7 @@ impl Store {
         rest.retain(|e| e.id != id);
         put(&self.dir, &month, &rest)?;
         self.entries.remove(pos);
-        self.pending.retain(|p| p.1 != month); // the file now holds what memory holds
+        self.pending.retain(|p| p.0 != month); // the file now holds what memory holds
         Ok(true)
     }
 
@@ -766,14 +742,13 @@ impl Store {
         self.backlog.retain(|b| b != month);
         let before = self.entries.len();
         self.entries.retain(|e| month_of(e.at_ms) != month);
-        self.pending.retain(|p| p.1 != month);
+        self.pending.retain(|p| p.0 != month);
         Ok(before - self.entries.len())
     }
 
     /// Remove everything, month by month; returns how many entries went.
     pub fn clear(&mut self) -> Result<usize, String> {
-        let mut all: std::collections::BTreeSet<String> =
-            month_names(&self.dir)?.into_iter().collect();
+        let mut all: BTreeSet<String> = month_names(&self.dir)?.into_iter().collect();
         all.extend(self.entries.iter().map(|e| month_of(e.at_ms)));
         let mut n = 0;
         for m in all {
@@ -784,7 +759,7 @@ impl Store {
 
     /// (month, dictations in memory, bytes on disk), newest month first.
     pub fn months(&self) -> Vec<(String, usize, u64)> {
-        let mut by: std::collections::BTreeMap<String, usize> = Default::default();
+        let mut by: BTreeMap<String, usize> = Default::default();
         for e in &self.entries {
             *by.entry(month_of(e.at_ms)).or_default() += 1;
         }

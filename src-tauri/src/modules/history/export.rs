@@ -96,10 +96,6 @@ pub fn bounds(range: &str, now_ms: u64, off_min: i32) -> Result<(u64, u64), Stri
     }
 }
 
-fn secs(ms: u64) -> String {
-    format!("{:.1} s", ms as f64 / 1000.0)
-}
-
 /// `with_original`: add the texts that are not the final one under an entry (md,
 /// txt): Whisper's text where it differs, and a refinement proposal that the
 /// guard discarded. Both are earlier or rejected wordings of the same dictation,
@@ -135,7 +131,7 @@ pub fn render(entries: &[Entry], format: Format, off_min: i32, with_original: bo
             );
             for e in entries {
                 s.push_str(&format!("\n## {}\n\n", stamp(e.at_ms, off_min)));
-                let mut meta = vec![secs(e.duration_ms)];
+                let mut meta = vec![format!("{:.1} s", e.duration_ms as f64 / 1000.0)];
                 meta.extend(e.language.clone());
                 meta.push(e.status().full());
                 s.push_str(&format!("_{}_\n\n{}\n", meta.join(", "), e.text));
