@@ -34,6 +34,8 @@ interface Page {
   entries: Entry[];
   /** Dictations in the list that the history file does not hold yet (disk write failed). */
   unsaved: number;
+  /** Older months are still being read in the background: the list grows, look again soon. */
+  loading: boolean;
 }
 
 interface Months {
@@ -74,6 +76,7 @@ async function main(app: HTMLElement): Promise<void> {
   let items: Entry[] = [];
   let total = 0;
   let unsaved = 0;
+  let loading = false;
   let query = "";
   let selected: number | null = null;
   /** The entry the detail pane showed last: its scroll position is kept only for the same one. */
@@ -82,6 +85,7 @@ async function main(app: HTMLElement): Promise<void> {
   let seq = 0;
   let typing: number | undefined;
   let reload: number | undefined;
+  let again: number | undefined;
 
   // ---- bar: search, count, export
   const search = h("input", { type: "search", class: "text", placeholder: "Search your dictations", "aria-label": "Search your dictations" });
@@ -179,11 +183,44 @@ async function main(app: HTMLElement): Promise<void> {
   const monthRows = h("div", { class: "h-months" });
   const storageNote = h("span", { class: "hint", role: "status" });
   const openDir = h("button", { type: "button", class: "btn sub sm" }, "Open folder");
+  // The retention: whole months older than this are deleted at the start and when it changes (asks first).
+  const keepSel = h("select", { class: "select", id: "h-keep" });
+  options(keepSel, [["3", "3 months"], ["12", "12 months"], ["0", "Forever"]]);
+  let kept = Number(settings.modules["history"]?.["retention_months"] ?? 12);
+  if (![...keepSel.options].some((o) => o.value === String(kept))) options(keepSel, [[String(kept), `${kept} months`]]);
+  keepSel.value = String(kept);
+  const keepNote = h("span", { class: "hint" });
+  const keepAsk = h("div", { class: "h-line", hidden: true });
+  const showKeep = (): void => void (keepNote.textContent = kept ? `Keeps this month and the ${kept} before. Older months are deleted when the app starts or when you change this.` : "Nothing is deleted automatically.");
+  showKeep();
+  async function setKeep(months: number, confirm: boolean): Promise<void> {
+    try {
+      const r = await moduleCall<{ applied: boolean; expired?: string[] }>("history", "retention", { months, confirm });
+      if (r.applied) {
+        [kept, keepAsk.hidden] = [months, true];
+        showKeep();
+        return void (await load());
+      }
+      const yes = h("button", { type: "button", class: "btn danger sm" }, "Delete");
+      const no = h("button", { type: "button", class: "btn sub sm" }, "Keep them");
+      yes.addEventListener("click", () => void setKeep(months, true));
+      no.addEventListener("click", () => ((keepSel.value = String(kept)), (keepAsk.hidden = true)));
+      keepAsk.replaceChildren(h("span", {}, `Delete ${(r.expired ?? []).map(monthLabel).join(", ")}? This cannot be undone.`), yes, no);
+      keepAsk.hidden = false;
+      no.focus();
+    } catch (e) {
+      storageNote.textContent = errText(e);
+      keepSel.value = String(kept);
+    }
+  }
+  keepSel.addEventListener("change", () => void setKeep(Number(keepSel.value), false));
   const storage = h(
     "div",
     { class: "card h-export", hidden: true },
     h("p", { class: "hint h-line" }, "Your dictations are kept in one file per month, encrypted for your Windows account. Delete a month to free its space."),
     monthRows,
+    h("label", { class: "h-field h-line", htmlFor: "h-keep" }, "Keep dictations for", keepSel, keepNote),
+    keepAsk,
     h("div", { class: "h-line" }, openDir, storageNote),
   );
   let monthsDir = "";
@@ -287,7 +324,7 @@ async function main(app: HTMLElement): Promise<void> {
     const [top, detailTop] = [list.scrollTop, detail.scrollTop];
     warn.hidden = !unsaved;
     warn.textContent = unsaved ? `${unsaved} dictation${unsaved === 1 ? " is" : "s are"} not saved to the history file yet (disk full or file locked). They are saved with the next dictation.` : "";
-    count.textContent = failure ? "" : query.trim() ? `${total} found` : total ? `${total} dictation${total === 1 ? "" : "s"}` : "";
+    count.textContent = failure ? "" : (query.trim() ? `${total} found` : total ? `${total} dictation${total === 1 ? "" : "s"}` : "") + (loading ? " so far, reading older months…" : "");
     if (!current()) selected = wide.matches && items.length ? items[0].id : null;
     // Narrow: the list or the selected dictation, never both.
     body.dataset.view = !wide.matches && selected !== null ? "detail" : "list";
@@ -333,6 +370,9 @@ async function main(app: HTMLElement): Promise<void> {
       items = next ? [...items, ...page.entries] : page.entries;
       total = page.total;
       unsaved = page.unsaved;
+      loading = page.loading;
+      window.clearTimeout(again);
+      if (loading) again = window.setTimeout(() => void load(), 1000); // only while the start still reads
       failure = null;
       if (!storage.hidden) void loadMonths();
     } catch (e) {

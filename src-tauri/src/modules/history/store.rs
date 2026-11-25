@@ -84,7 +84,9 @@ fn unseal(line: &str) -> Option<String> {
     let blob = unb64(line.strip_prefix(PREFIX)?)?;
     String::from_utf8(platform::unprotect(&blob).ok()?).ok()
 }
-pub const DEFAULT_CAP: usize = 2000;
+/// Lines that wait for a disk that does not answer: a disk that is gone for good
+/// must not grow memory without end.
+const PENDING_MAX: usize = 10_000;
 
 /// What one text stage did (a `StageTrace` of the protocol).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -220,8 +222,9 @@ pub struct Store {
     dir: PathBuf,
     /// Oldest first.
     entries: Vec<Entry>,
-    cap: usize,
     next_id: u64,
+    /// Older months not read yet, oldest first (see `load_next`).
+    backlog: Vec<String>,
     /// Lines the disk has not taken yet: (is an entry, month, line), oldest first.
     pending: Vec<(bool, String, String)>,
 }
@@ -243,20 +246,40 @@ fn dedupe(entries: &mut Vec<Entry>) {
     entries.reverse();
 }
 
+/// `unseal` of every line, on up to 8 threads when there are many: a year of
+/// dictations is some 40,000 lines and DPAPI takes about 0.2 ms for each.
+fn unseal_all(lines: &[&str]) -> Vec<Option<String>> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    if lines.len() < 256 || threads < 2 {
+        return lines.iter().map(|l| unseal(l)).collect();
+    }
+    std::thread::scope(|sc| {
+        let work: Vec<_> = lines
+            .chunks(lines.len().div_ceil(threads))
+            .map(|c| sc.spawn(move || c.iter().map(|l| unseal(l)).collect::<Vec<_>>()))
+            .collect();
+        work.into_iter()
+            .flat_map(|w| w.join().unwrap_or_default())
+            .collect()
+    })
+}
+
 fn parse(bytes: &[u8]) -> Loaded {
     let text = String::from_utf8_lossy(bytes);
     let mut entries: Vec<Entry> = Vec::new();
     let mut dirty = false;
     let mut undecryptable = 0;
     let ends_clean = bytes.is_empty() || bytes.ends_with(b"\n");
-    let count = text.split('\n').count();
-    for (i, line) in text.split('\n').enumerate() {
-        let line = line.trim();
+    let all: Vec<&str> = text.split('\n').map(str::trim).collect();
+    let count = all.len();
+    let mut plain = unseal_all(&all).into_iter();
+    for (i, line) in all.iter().enumerate() {
+        let unsealed = plain.next().flatten();
         if line.is_empty() {
             continue;
         }
         let json = if line.starts_with(PREFIX) {
-            match unseal(line) {
+            match unsealed {
                 Some(j) => j,
                 None => {
                     dirty = true;
@@ -342,30 +365,71 @@ fn is_month(m: &str) -> bool {
         && b.iter()
             .enumerate()
             .all(|(i, c)| i == 4 || c.is_ascii_digit())
+        && (1..=12).contains(&m[5..7].parse::<u32>().unwrap_or(0))
 }
 
+/// Months since year 0 of a `YYYY-MM` name: months compare and subtract as numbers.
+fn month_index(m: &str) -> i64 {
+    let n = |r: std::ops::Range<usize>| m.get(r).and_then(|t| t.parse::<i64>().ok()).unwrap_or(0);
+    n(0..4) * 12 + n(5..7)
+}
+
+/// The first month index that is kept: this month and the `keep_months` before
+/// it, so a month stays until it is more than `keep_months` full months old.
+/// `None` (0): keep forever.
+/// Entries without a time (first format) sit in 1970-01; they are never "old".
+fn is_old(month: &str, cut: i64) -> bool {
+    month != "1970-01" && month_index(month) < cut
+}
+
+fn cutoff(keep_months: u32, now_ms: u64) -> Option<i64> {
+    (keep_months > 0).then(|| month_index(&month_of(now_ms)) - i64::from(keep_months))
+}
+
+const MONTH_NAMES: &str =
+    "January February March April May June July August September October November December";
+
+/// `history-2026-11-November.jsonl`: says what it is, sorts by date.
 pub fn month_file(dir: &Path, month: &str) -> PathBuf {
-    dir.join(format!("{month}.jsonl"))
+    let name = MONTH_NAMES
+        .split(' ')
+        .nth((month_index(month) - 1).rem_euclid(12) as usize);
+    let name = name.unwrap_or_default();
+    dir.join(format!("history-{month}-{name}.jsonl"))
 }
 
-/// The months that have a file, oldest first.
-fn month_names(dir: &Path) -> Result<Vec<String>, String> {
+/// The month files in `dir` as (month, path, old name), oldest month first. The
+/// old name is `2026-11.jsonl` (the first month-file version).
+fn month_files(dir: &Path) -> Result<Vec<(String, PathBuf, bool)>, String> {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(io_message("history folder", &e)),
     };
-    let mut names: Vec<String> = rd
-        .flatten()
-        .filter_map(|f| {
-            f.file_name()
-                .to_str()?
-                .strip_suffix(".jsonl")
-                .map(String::from)
-        })
-        .filter(|m| is_month(m))
-        .collect();
-    names.sort();
+    let mut found = Vec::new();
+    for f in rd.flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        let Some(stem) = name.strip_suffix(".jsonl") else {
+            continue;
+        };
+        let new = stem
+            .strip_prefix("history-")
+            .and_then(|r| r.get(..7))
+            .filter(|m| is_month(m) && month_file(dir, m) == f.path());
+        match new {
+            Some(m) => found.push((m.to_string(), f.path(), false)),
+            None if is_month(stem) => found.push((stem.to_string(), f.path(), true)),
+            None => {}
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// The months that have a file, oldest first.
+fn month_names(dir: &Path) -> Result<Vec<String>, String> {
+    let mut names: Vec<String> = month_files(dir)?.into_iter().map(|f| f.0).collect();
+    names.dedup();
     Ok(names)
 }
 
@@ -418,18 +482,75 @@ fn append(path: &Path, buf: &str) -> Result<(), String> {
         .map_err(|e| io_message("history write", &e))
 }
 
+/// What one month's file (or files: new and old name) held.
+struct MonthLoad {
+    entries: Vec<Entry>,
+    /// The month needs a rewrite (plain or damaged lines, a name that was merged).
+    redo: bool,
+    /// Old-name files to remove once the month is rewritten under the new name.
+    stale: Vec<PathBuf>,
+}
+
+/// Read a month. A file with the old name `2026-11.jsonl` is renamed (no rewrite)
+/// unless the new name exists as well: then both are merged by id.
+fn read_month(dir: &Path, month: &str) -> Result<MonthLoad, String> {
+    let (new, old) = (month_file(dir, month), dir.join(format!("{month}.jsonl")));
+    let mut out = MonthLoad {
+        entries: Vec::new(),
+        redo: false,
+        stale: Vec::new(),
+    };
+    for path in [&new, &old] {
+        let Some(bytes) = read_file(path)? else {
+            continue;
+        };
+        let l = parse(&bytes);
+        out.entries.extend(l.entries);
+        if l.dirty && (l.undecryptable == 0 || keep_aside(path)) {
+            out.redo = true;
+        }
+        if path == &old && (new.exists() || std::fs::rename(&old, &new).is_err()) {
+            out.redo = true;
+            out.stale.push(old.clone());
+        }
+    }
+    dedupe(&mut out.entries);
+    Ok(out)
+}
+
 impl Store {
-    /// Load every month file under `dir` (missing is fine), drop the oldest
-    /// over `cap`, and tidy the files that need it. A file that cannot be read
-    /// is an error: rewriting it would destroy what is there. A `legacy` single
-    /// file (of older versions) is split into month files by the time of each entry
-    /// and removed only after all of them are written; on any failure it stays
-    /// as it is and the next start tries again (entries already written are
-    /// found and merged by id).
-    pub fn open(dir: PathBuf, legacy: &Path, cap: usize) -> Result<Store, String> {
-        let cap = cap.max(1);
+    /// Open the month files under `dir` (missing is fine). Months older than
+    /// `keep_months` (see `cutoff`) are removed without being read. The newest
+    /// month is read now, the older ones one by one with `load_next` (a year
+    /// is some 40,000 lines and DPAPI decrypts about 0.2 ms each: reading them
+    /// all would hold the start for seconds). Files that need it are tidied
+    /// (plain lines encrypted, damaged lines kept in a `.bad` copy). A file that
+    /// cannot be read is an error: rewriting it would destroy what is there.
+    ///
+    /// A `legacy` single file (of older versions) is split into month files by
+    /// the time of each entry, all months read at once, and removed only after
+    /// all of them are written; on any failure it stays as it is and the next
+    /// start tries again (entries already written are found and merged by id).
+    pub fn open(
+        dir: PathBuf,
+        legacy: &Path,
+        keep_months: u32,
+        now_ms: u64,
+    ) -> Result<Store, String> {
         std::fs::create_dir_all(&dir).map_err(|e| io_message("history folder", &e))?;
-        let (mut entries, mut redo) = (Vec::new(), std::collections::BTreeSet::new());
+        let cut = cutoff(keep_months, now_ms);
+        let mut months = Vec::new();
+        for (m, path, _) in month_files(&dir)? {
+            if cut.is_some_and(|c| is_old(&m, c)) {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    log::warn!("history: cannot remove {} ({e})", path.display());
+                }
+            } else if months.last() != Some(&m) {
+                months.push(m);
+            }
+        }
+        let (mut entries, mut redo, mut stale) =
+            (Vec::new(), std::collections::BTreeSet::new(), Vec::new());
         let mut migrating = false;
         if let Some(bytes) = read_file(legacy)? {
             let l = parse(&bytes);
@@ -439,34 +560,46 @@ impl Store {
             redo.extend(l.entries.iter().map(|e| month_of(e.at_ms)));
             (entries, migrating) = (l.entries, true);
         }
-        for m in month_names(&dir)? {
-            let path = month_file(&dir, &m);
-            let Some(bytes) = read_file(&path)? else {
-                continue;
-            };
-            let l = parse(&bytes);
+        let mut backlog = months.clone();
+        let now_read = if migrating { backlog.len() } else { 1 };
+        let read: Vec<String> = backlog.split_off(backlog.len().saturating_sub(now_read));
+        for m in &read {
+            let l = read_month(&dir, m)?;
             entries.extend(l.entries);
-            if l.dirty && (l.undecryptable == 0 || keep_aside(&path)) {
-                redo.insert(m);
+            if l.redo {
+                redo.insert(m.clone());
             }
+            stale.extend(l.stale.into_iter().map(|p| (m.clone(), p)));
         }
         dedupe(&mut entries);
         entries.sort_by_cached_key(|e| month_of(e.at_ms)); // stable: the order inside a month stays
-        let over = entries.len().saturating_sub(cap);
-        redo.extend(entries.drain(..over).map(|e| month_of(e.at_ms)));
+        if let Some(c) = cut {
+            let old = |e: &Entry| is_old(&month_of(e.at_ms), c);
+            redo.extend(entries.iter().filter(|e| old(e)).map(|e| month_of(e.at_ms)));
+            entries.retain(|e| !old(e));
+        }
         let next_id = entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
         let store = Store {
             dir,
             entries,
-            cap,
             next_id,
+            backlog,
             pending: Vec::new(),
         };
+        let mut failed = std::collections::BTreeSet::new();
         for m in &redo {
             match put(&store.dir, m, &store.month_entries(m)) {
                 Err(e) if migrating => return Err(e),
-                Err(e) => log::warn!("history: {e}; file stays as it is"),
+                Err(e) => {
+                    log::warn!("history: {e}; file stays as it is");
+                    failed.insert(m.clone());
+                }
                 Ok(()) => {}
+            }
+        }
+        for (_, path) in stale.iter().filter(|(m, _)| !failed.contains(m)) {
+            if let Err(e) = std::fs::remove_file(path) {
+                log::warn!("history: cannot remove {} ({e})", path.display());
             }
         }
         if migrating {
@@ -474,6 +607,36 @@ impl Store {
             log::info!("history: split into month files in {}", store.dir.display());
         }
         Ok(store)
+    }
+
+    /// Older months are still being read (the list is not complete yet).
+    pub fn loading(&self) -> bool {
+        !self.backlog.is_empty()
+    }
+
+    /// Read the next older month and put it in front; false when none is left.
+    /// A month that cannot be read is skipped for this run (and left alone).
+    pub fn load_next(&mut self) -> bool {
+        let Some(m) = self.backlog.pop() else {
+            return false;
+        };
+        let loaded = read_month(&self.dir, &m).and_then(|l| {
+            if l.redo {
+                put(&self.dir, &m, &l.entries.iter().collect::<Vec<_>>())?;
+                l.stale.iter().for_each(|p| drop(std::fs::remove_file(p)));
+            }
+            Ok(l.entries)
+        });
+        match loaded {
+            Ok(es) => {
+                self.next_id = self
+                    .next_id
+                    .max(es.iter().map(|e| e.id).max().unwrap_or(0) + 1);
+                self.entries.splice(0..0, es);
+            }
+            Err(e) => log::warn!("history: {m}: {e}; skipped in this run"),
+        }
+        self.loading()
     }
 
     fn month_entries(&self, month: &str) -> Vec<&Entry> {
@@ -485,23 +648,34 @@ impl Store {
         &self.dir
     }
 
-    pub fn set_cap(&mut self, cap: usize) {
-        self.cap = cap.max(1);
-        self.trim();
+    /// The months a retention of `keep_months` would remove (oldest first), whether
+    /// they are in memory or only have a file.
+    pub fn expired(&self, keep_months: u32, now_ms: u64) -> Vec<String> {
+        let Some(cut) = cutoff(keep_months, now_ms) else {
+            return Vec::new();
+        };
+        let mut all: std::collections::BTreeSet<String> = month_names(&self.dir)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        all.extend(self.entries.iter().map(|e| month_of(e.at_ms)));
+        all.into_iter().filter(|m| is_old(m, cut)).collect()
     }
 
-    /// Only memory: the files shrink at the next start or delete.
-    fn trim(&mut self) {
-        let over = self.entries.len().saturating_sub(self.cap);
-        self.entries.drain(..over);
+    /// Remove the expired months (their files); returns them.
+    pub fn prune(&mut self, keep_months: u32, now_ms: u64) -> Result<Vec<String>, String> {
+        let gone = self.expired(keep_months, now_ms);
+        for m in &gone {
+            self.delete_month(m)?;
+        }
+        Ok(gone)
     }
 
     /// Queue `line` and write everything that waits. On failure the lines
-    /// stay queued (at most `2 * cap`: a disk that is gone for good must not
-    /// grow memory without end).
+    /// stay queued (at most `PENDING_MAX`).
     fn append_line(&mut self, entry: bool, month: String, line: String) -> Result<(), String> {
         self.pending.push((entry, month, line));
-        let over = self.pending.len().saturating_sub(self.cap * 2);
+        let over = self.pending.len().saturating_sub(PENDING_MAX);
         self.pending.drain(..over);
         self.write_pending()
     }
@@ -541,7 +715,6 @@ impl Store {
         let json = serde_json::to_string(&entry).map_err(|e| e.to_string());
         let month = month_of(entry.at_ms);
         self.entries.push(entry);
-        self.trim();
         self.append_line(true, month, seal(&json?)?)
     }
 
@@ -590,6 +763,7 @@ impl Store {
             return Err(format!("history: '{month}' is not a month"));
         }
         put(&self.dir, month, &[])?;
+        self.backlog.retain(|b| b != month);
         let before = self.entries.len();
         self.entries.retain(|e| month_of(e.at_ms) != month);
         self.pending.retain(|p| p.1 != month);
@@ -639,8 +813,16 @@ mod tests {
         d
     }
 
-    fn open(d: &Path, cap: usize) -> Store {
-        Store::open(d.join(DIR), &d.join(LEGACY), cap).unwrap()
+    /// Everything is kept (retention 0 = forever).
+    fn open(d: &Path) -> Store {
+        keep(d, 0, 0)
+    }
+
+    /// Open and read the older months too (what the background reading does).
+    fn keep(d: &Path, keep_months: u32, now_ms: u64) -> Store {
+        let mut s = Store::open(d.join(DIR), &d.join(LEGACY), keep_months, now_ms).unwrap();
+        while s.load_next() {}
+        s
     }
 
     /// The month file of the entries `entry()` makes (time 1970-01); its folder exists.
@@ -680,12 +862,12 @@ mod tests {
     #[test]
     fn missing_file_is_empty_and_survives_restart() {
         let d = dir("restart");
-        let mut s = open(&d, 10);
+        let mut s = open(&d);
         assert_eq!(s.len(), 0);
         add(&mut s, 1, "eins");
         s.add(entry(2, "zwei", "cancelled")).unwrap();
         drop(s);
-        let s = open(&d, 10);
+        let s = open(&d);
         let (total, page) = s.page("", 0, 10);
         assert_eq!(total, 2);
         assert_eq!(page[0].text, "zwei"); // newest first
@@ -709,12 +891,12 @@ mod tests {
         content.push_str(&good(6, "b"));
         content.push_str("{\"id\":6,\"at_ms\":9,\"te"); // torn last line, no newline
         std::fs::write(&p, content).unwrap();
-        let mut s = open(&d, 10);
+        let mut s = open(&d);
         assert_eq!(s.len(), 2);
         add(&mut s, 1, "c");
         drop(s);
         // the repair made the file clean: three good lines, nothing torn in front of the new one
-        let s = open(&d, 10);
+        let s = open(&d);
         let ids: Vec<u64> = s.all().iter().map(|e| e.id).collect();
         assert_eq!(ids, vec![5, 6, 7]);
         let text = std::fs::read_to_string(&p).unwrap();
@@ -729,36 +911,13 @@ mod tests {
         bytes.extend_from_slice(&[0xff, 0xfe, b'\n']);
         bytes.extend_from_slice(b"{\"id\":2,\"text\":\"auch\"}\n");
         std::fs::write(&p, bytes).unwrap();
-        assert_eq!(open(&d, 10).len(), 2);
-    }
-
-    #[test]
-    fn cap_drops_the_oldest_at_start_and_in_memory() {
-        let d = dir("cap");
-        let p = mf(&d);
-        let mut s = open(&d, 3);
-        for i in 1..=5 {
-            add(&mut s, i, &format!("t{i}"));
-        }
-        assert_eq!(s.len(), 3);
-        assert_eq!(s.page("", 0, 10).1[2].text, "t3");
-        // the file still holds all five until the next start
-        assert_eq!(std::fs::read_to_string(&p).unwrap().lines().count(), 5);
-        drop(s);
-        let s = open(&d, 3);
-        assert_eq!(s.len(), 3);
-        assert_eq!(std::fs::read_to_string(&p).unwrap().lines().count(), 3);
-        // lowering the cap at run time trims memory
-        let mut s = open(&d, 3);
-        s.set_cap(1);
-        assert_eq!(s.page("", 0, 10).1[0].text, "t5");
-        assert_eq!(s.len(), 1);
+        assert_eq!(open(&d).len(), 2);
     }
 
     #[test]
     fn search_ignores_case_and_handles_umlauts() {
         let d = dir("search");
-        let mut s = open(&d, 10);
+        let mut s = open(&d);
         add(&mut s, 1, "Das Wetter ist schön");
         add(&mut s, 2, "ÄRGER im Büro");
         add(&mut s, 3, "nichts davon");
@@ -773,7 +932,7 @@ mod tests {
     #[test]
     fn pages_are_newest_first_and_counted() {
         let d = dir("pages");
-        let mut s = open(&d, 100);
+        let mut s = open(&d);
         for i in 1..=7 {
             add(&mut s, i, &format!("t{i}"));
         }
@@ -789,7 +948,7 @@ mod tests {
     #[test]
     fn delete_removes_one_and_survives_restart() {
         let d = dir("delete");
-        let mut s = open(&d, 10);
+        let mut s = open(&d);
         add(&mut s, 1, "a");
         add(&mut s, 2, "b");
         add(&mut s, 3, "c");
@@ -798,7 +957,7 @@ mod tests {
         assert!(!s.delete(id).unwrap());
         assert_eq!(s.len(), 2);
         drop(s);
-        let s = open(&d, 10);
+        let s = open(&d);
         assert_eq!(s.page("", 0, 10).1.len(), 2);
         assert_eq!(s.page("b", 0, 10).0, 0);
     }
@@ -807,14 +966,14 @@ mod tests {
     fn clear_empties_memory_and_file() {
         let d = dir("clear");
         let p = mf(&d);
-        let mut s = open(&d, 10);
+        let mut s = open(&d);
         add(&mut s, 1, "a");
         add(&mut s, 2, "b");
         assert_eq!(s.clear().unwrap(), 2);
         assert_eq!(s.len(), 0);
         assert!(!p.exists(), "no month file is left");
         add(&mut s, 3, "c");
-        assert_eq!(open(&d, 10).len(), 1);
+        assert_eq!(open(&d).len(), 1);
     }
 
     #[test]
@@ -822,17 +981,17 @@ mod tests {
         // a directory where a file should be: read fails with something other than NotFound
         let d = dir("unreadable");
         std::fs::create_dir_all(d.join(LEGACY)).unwrap();
-        assert!(Store::open(d.join(DIR), &d.join(LEGACY), 10).is_err());
+        assert!(Store::open(d.join(DIR), &d.join(LEGACY), 0, 0).is_err());
         let d = dir("unreadable2");
         std::fs::create_dir_all(month_file(&d.join(DIR), "2026-11")).unwrap();
-        assert!(Store::open(d.join(DIR), &d.join(LEGACY), 10).is_err());
+        assert!(Store::open(d.join(DIR), &d.join(LEGACY), 0, 0).is_err());
     }
 
     #[test]
     fn lines_that_could_not_be_written_wait_and_follow_in_order() {
         let d = dir("pending");
         let p = mf(&d);
-        let mut s = open(&d, 10);
+        let mut s = open(&d);
         add(&mut s, 1, "eins");
         let kept = d.join("kept.jsonl");
         std::fs::rename(&p, &kept).unwrap();
@@ -849,7 +1008,7 @@ mod tests {
         add(&mut s, 4, "vier");
         assert_eq!(s.unsaved(), 0);
         drop(s);
-        let s = open(&d, 10);
+        let s = open(&d);
         let t: Vec<_> = s.all().iter().map(|e| e.text.as_str()).collect();
         assert_eq!(t, ["eins", "zwei", "drei", "vier"]);
         assert_eq!(s.all()[2].outcome, "dropped");
@@ -865,7 +1024,7 @@ mod tests {
         };
         // a write that went half through and was retried
         std::fs::write(&p, format!("{}{}{}{}", line(1), line(2), line(1), line(2))).unwrap();
-        let mut s = open(&d, 10);
+        let mut s = open(&d);
         assert_eq!(s.len(), 2);
         assert_eq!(
             std::fs::read_to_string(&p).unwrap().lines().count(),
@@ -899,7 +1058,7 @@ mod tests {
             old(2, "zwei")
         );
         std::fs::write(&p, content).unwrap();
-        let mut s = open(&d, 10);
+        let mut s = open(&d);
         let all = s.all().to_vec();
         assert_eq!((all.len(), all[0].pasted, all[1].pasted), (2, true, false));
         assert_eq!(all[0].outcome, "");
@@ -910,14 +1069,14 @@ mod tests {
         // new entries follow the old ones
         add(&mut s, 3, "drei");
         drop(s);
-        let s = open(&d, 10);
+        let s = open(&d);
         assert_eq!(s.all().iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2, 3]);
     }
 
     #[test]
     fn a_new_entry_keeps_every_field_through_the_file() {
         let d = dir("fields");
-        let mut s = open(&d, 10);
+        let mut s = open(&d);
         let mut e = entry(1, "Hallo Welt.", "pasted");
         e.cleaned = Some("Hallo äh Welt.".into());
         e.stages = vec![Stage {
@@ -932,7 +1091,7 @@ mod tests {
         e.whisper_model = Some("ggml-large-v3-turbo.bin".into());
         s.add(e.clone()).unwrap();
         drop(s);
-        let got = open(&d, 10).all()[0].clone();
+        let got = open(&d).all()[0].clone();
         e.id = got.id;
         e.pasted = true;
         assert_eq!(got, e);
@@ -967,7 +1126,7 @@ mod tests {
     fn the_file_holds_no_plain_text_and_round_trips() {
         let d = dir("crypt");
         let p = mf(&d);
-        let mut s = open(&d, 10);
+        let mut s = open(&d);
         add(&mut s, 1, "Geheimer Satz eins");
         add(&mut s, 2, "Zwei äöü");
         drop(s);
@@ -976,7 +1135,7 @@ mod tests {
         assert!(!text.contains("Geheim") && !text.contains("raw") && !text.contains('{'));
         assert!(text.lines().all(|l| l.starts_with(PREFIX)));
         assert_eq!(text.lines().count(), 2);
-        let s = open(&d, 10);
+        let s = open(&d);
         let t: Vec<_> = s.all().iter().map(|e| e.text.as_str()).collect();
         assert_eq!(t, ["Geheimer Satz eins", "Zwei äöü"]);
         assert!(asides(&d).is_empty());
@@ -994,7 +1153,7 @@ mod tests {
             format!("{}{}", plain(1, "alt eins"), plain(2, "alt zwei")),
         )
         .unwrap();
-        let mut s = open(&d, 10);
+        let mut s = open(&d);
         assert_eq!(s.len(), 2);
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(!text.contains("alt") && text.lines().all(|l| l.starts_with(PREFIX)));
@@ -1002,7 +1161,7 @@ mod tests {
         assert!(asides(&d).is_empty(), "nothing failed, nothing to keep");
         add(&mut s, 3, "neu");
         drop(s);
-        let s = open(&d, 10);
+        let s = open(&d);
         assert_eq!(s.all().iter().map(|e| e.id).collect::<Vec<_>>(), [1, 2, 3]);
         assert_eq!(s.all()[0].text, "alt eins");
     }
@@ -1078,16 +1237,77 @@ mod tests {
             "2026_11",
             "abcd-ef",
             "2026-11.jsonl",
+            "2026-00",
+            "2026-13",
         ] {
             assert!(!is_month(bad), "{bad}");
         }
     }
 
     #[test]
+    fn month_files_are_named_for_what_they_hold() {
+        let dir = Path::new("h");
+        let name = |m: &str| {
+            month_file(dir, m)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert_eq!(name("2026-11"), "history-2026-11-November.jsonl");
+        assert_eq!(name("2026-01"), "history-2026-01-January.jsonl");
+        assert_eq!(name("2027-12"), "history-2027-12-December.jsonl");
+        assert_eq!(name("1970-01"), "history-1970-01-January.jsonl");
+    }
+
+    #[test]
+    fn files_with_the_first_names_are_renamed_at_start() {
+        let d = dir("rename");
+        legacy_fixture(&d);
+        drop(open(&d));
+        let md = month_dir(&d);
+        // the first version called them 2026-10.jsonl: put two back under that name
+        let (oct, nov) = (month_file(&md, "2026-10"), month_file(&md, "2026-11"));
+        std::fs::rename(&oct, md.join("2026-10.jsonl")).unwrap();
+        // November exists under both names: the old one holds a line the new one lacks
+        let extra = at(NOV + 9000, "nur im alten");
+        let line = seal(&serde_json::to_string(&Entry { id: 9, ..extra }).unwrap()).unwrap();
+        std::fs::copy(&nov, md.join("2026-11.jsonl")).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(md.join("2026-11.jsonl"))
+            .unwrap();
+        f.write_all(format!("{line}\n").as_bytes()).unwrap();
+        drop(f);
+        let before_oct = std::fs::read_to_string(md.join("2026-10.jsonl")).unwrap();
+        let s = open(&d);
+        assert_eq!(s.len(), 7, "nothing lost, nothing doubled");
+        assert_eq!(files(&d), ["2026-09", "2026-10", "2026-11"]);
+        assert!(!md.join("2026-10.jsonl").exists() && !md.join("2026-11.jsonl").exists());
+        assert_eq!(
+            std::fs::read_to_string(&oct).unwrap(),
+            before_oct,
+            "renamed, not rewritten"
+        );
+        assert_eq!(
+            text_of(&d, "2026-11").lines().count(),
+            3,
+            "merged into the new name"
+        );
+        // only the new names are left in the folder
+        let names: Vec<_> = std::fs::read_dir(&md)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| n.starts_with("history-")), "{names:?}");
+    }
+
+    #[test]
     fn a_single_file_is_split_into_months_and_removed() {
         let d = dir("split");
         let legacy = legacy_fixture(&d);
-        let mut s = open(&d, 100);
+        let mut s = open(&d);
         assert!(
             !legacy.exists(),
             "removed after all month files are written"
@@ -1104,7 +1324,12 @@ mod tests {
                 "{m}: encrypted"
             );
         }
-        assert!(asides(&d).is_empty() && !month_dir(&d).join("2026-10.jsonl.tmp").exists());
+        assert!(
+            asides(&d).is_empty()
+                && !month_file(&month_dir(&d), "2026-10")
+                    .with_extension("jsonl.tmp")
+                    .exists()
+        );
         let months: Vec<_> = s.months().iter().map(|m| (m.0.clone(), m.1)).collect();
         assert_eq!(
             months,
@@ -1119,9 +1344,67 @@ mod tests {
         assert_eq!(s.all().last().unwrap().id, 7);
         drop(s);
         // a second start finds the same and makes no copy
-        let s = open(&d, 100);
+        let s = open(&d);
         assert_eq!(s.len(), 7);
         assert!(asides(&d).is_empty());
+    }
+
+    /// Two entries in each of September, October and November, ids 1 to 6 in time order.
+    fn three_months(d: &Path) {
+        let mut s = open(d);
+        for (n, ms) in [
+            (1, SEP),
+            (2, SEP + 1000),
+            (3, OCT),
+            (4, OCT + 1000),
+            (5, NOV),
+            (6, NOV + 1000),
+        ] {
+            s.add(at(ms, &format!("t{n}"))).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_the_newest_month_is_read_at_start_the_rest_follows_newest_first() {
+        let d = dir("lazy");
+        three_months(&d);
+        let mut s = Store::open(d.join(DIR), &d.join(LEGACY), 0, 0).unwrap();
+        let texts = |s: &Store| s.all().iter().map(|e| e.text.clone()).collect::<Vec<_>>();
+        assert_eq!(texts(&s), ["t5", "t6"], "November only");
+        assert!(s.loading());
+        // a dictation arriving meanwhile gets an id above everything and is kept
+        s.add(at(NOV + 9000, "jetzt")).unwrap();
+        assert!(s.load_next(), "October read, September left");
+        assert_eq!(texts(&s), ["t3", "t4", "t5", "t6", "jetzt"]);
+        assert!(!s.load_next(), "September read, nothing left");
+        assert_eq!(texts(&s), ["t1", "t2", "t3", "t4", "t5", "t6", "jetzt"]);
+        assert!(!s.loading());
+        assert_eq!(s.all().last().unwrap().id, 7);
+        assert!(!s.load_next(), "nothing to do when everything is read");
+        // a month that is not read yet can be deleted: file gone, never loaded
+        drop(s);
+        let mut s = Store::open(d.join(DIR), &d.join(LEGACY), 0, 0).unwrap();
+        assert_eq!(s.delete_month("2026-10").unwrap(), 0);
+        assert!(!s.load_next(), "only September was left");
+        assert_eq!(texts(&s), ["t1", "t2", "t5", "t6", "jetzt"]);
+        assert_eq!(files(&d), ["2026-09", "2026-11"]);
+    }
+
+    #[test]
+    fn a_damaged_older_month_is_tidied_when_it_is_read() {
+        let d = dir("lazybad");
+        legacy_fixture(&d);
+        drop(open(&d));
+        let sep = month_file(&month_dir(&d), "2026-09");
+        let mut text = std::fs::read_to_string(&sep).unwrap();
+        text.push_str(&format!("{PREFIX}{}\n", b64(b"not a dpapi blob")));
+        std::fs::write(&sep, &text).unwrap();
+        let mut s = Store::open(d.join(DIR), &d.join(LEGACY), 0, 0).unwrap();
+        assert!(asides(&d).is_empty(), "September is not read yet");
+        while s.load_next() {}
+        assert_eq!(s.len(), 6);
+        assert_eq!(asides(&d).len(), 1);
+        assert_eq!(text_of(&d, "2026-09").lines().count(), 2);
     }
 
     #[test]
@@ -1130,13 +1413,13 @@ mod tests {
         let legacy = legacy_fixture(&d);
         let original = std::fs::read(&legacy).unwrap();
         // the temp file of October cannot be written: a folder is in its place
-        let block = month_dir(&d).join("2026-10.jsonl.tmp");
+        let block = month_file(&month_dir(&d), "2026-10").with_extension("jsonl.tmp");
         std::fs::create_dir_all(&block).unwrap();
-        assert!(Store::open(month_dir(&d), &legacy, 100).is_err());
+        assert!(Store::open(month_dir(&d), &legacy, 0, 0).is_err());
         assert_eq!(std::fs::read(&legacy).unwrap(), original, "untouched");
         std::fs::remove_dir(&block).unwrap();
         // September was written by the failed run; the second run merges, nothing doubles
-        let s = open(&d, 100);
+        let s = open(&d);
         assert_eq!(s.len(), 6);
         assert!(!legacy.exists());
         assert_eq!(files(&d), ["2026-09", "2026-10", "2026-11"]);
@@ -1150,7 +1433,7 @@ mod tests {
         let mut text = std::fs::read_to_string(&legacy).unwrap();
         text.push_str(&format!("{PREFIX}{}\n", b64(b"not a dpapi blob")));
         std::fs::write(&legacy, &text).unwrap();
-        let s = open(&d, 100);
+        let s = open(&d);
         assert_eq!(s.len(), 6);
         let kept = asides(&d);
         assert_eq!(kept.len(), 1);
@@ -1162,13 +1445,13 @@ mod tests {
     fn an_entry_is_appended_to_the_file_of_its_month_only() {
         let d = dir("append");
         legacy_fixture(&d);
-        drop(open(&d, 100));
+        drop(open(&d));
         let before = (
             text_of(&d, "2026-09"),
             text_of(&d, "2026-10"),
             text_of(&d, "2026-11"),
         );
-        let mut s = open(&d, 100);
+        let mut s = open(&d);
         s.add(at(NOV + 5000, "neu im November")).unwrap();
         assert_eq!(text_of(&d, "2026-09"), before.0);
         assert_eq!(text_of(&d, "2026-10"), before.1);
@@ -1179,14 +1462,14 @@ mod tests {
         assert_eq!(files(&d), ["2026-09", "2026-10", "2026-11", "2026-12"]);
         assert_eq!(text_of(&d, "2026-11"), nov);
         drop(s);
-        assert_eq!(open(&d, 100).len(), 8);
+        assert_eq!(open(&d).len(), 8);
     }
 
     #[test]
     fn deleting_an_entry_rewrites_only_its_month() {
         let d = dir("delmonth1");
         legacy_fixture(&d);
-        let mut s = open(&d, 100);
+        let mut s = open(&d);
         let before = (
             text_of(&d, "2026-09"),
             text_of(&d, "2026-10"),
@@ -1203,14 +1486,14 @@ mod tests {
         assert!(s.delete(id).unwrap());
         assert_eq!(files(&d), ["2026-09", "2026-11"]);
         drop(s);
-        assert_eq!(open(&d, 100).len(), 4);
+        assert_eq!(open(&d).len(), 4);
     }
 
     #[test]
     fn a_month_can_be_deleted_and_nothing_else_is() {
         let d = dir("delmonth2");
         legacy_fixture(&d);
-        let mut s = open(&d, 100);
+        let mut s = open(&d);
         let (sep, nov) = (text_of(&d, "2026-09"), text_of(&d, "2026-11"));
         assert_eq!(s.delete_month("2026-10").unwrap(), 2);
         assert_eq!(files(&d), ["2026-09", "2026-11"]);
@@ -1228,28 +1511,89 @@ mod tests {
             "sizes come from the files"
         );
         drop(s);
-        assert_eq!(open(&d, 100).len(), 4);
+        assert_eq!(open(&d).len(), 4);
         // clear removes every month file
-        let mut s = open(&d, 100);
+        let mut s = open(&d);
         assert_eq!(s.clear().unwrap(), 4);
         assert!(files(&d).is_empty() && s.months().is_empty());
     }
 
     #[test]
-    fn the_cap_drops_the_oldest_across_months_and_their_files() {
-        let d = dir("capmonths");
+    fn months_older_than_the_retention_are_removed_at_start() {
+        let d = dir("retention");
+        legacy_fixture(&d); // September, October, November 2026 (now: 24 November)
+                            // 12 months: nothing goes; 0: forever
+        for k in [12, 0] {
+            drop(keep(&d, k, NOV));
+            assert_eq!(files(&d), ["2026-09", "2026-10", "2026-11"], "keep {k}");
+        }
+        let (oct, nov) = (text_of(&d, "2026-10"), text_of(&d, "2026-11"));
+        // 1 month: this month and the one before; September goes, its file with it
+        let s = keep(&d, 1, NOV);
+        assert_eq!(files(&d), ["2026-10", "2026-11"]);
+        assert_eq!(s.len(), 4);
+        assert_eq!(
+            (text_of(&d, "2026-10"), text_of(&d, "2026-11")),
+            (oct, nov),
+            "kept files untouched"
+        );
+        assert!(asides(&d).is_empty());
+        // the boundary is by month: 1 December, 1 month = November stays, October goes
+        let dec = NOV + 7 * 86_400_000;
+        assert_eq!(month_of(dec), "2026-12");
+        drop(s);
+        let s = keep(&d, 1, dec);
+        assert_eq!(files(&d), ["2026-11"]);
+        assert_eq!(s.len(), 2);
+    }
+
+    #[test]
+    fn the_retention_applies_while_the_split_runs_too() {
+        let d = dir("retention-split");
         legacy_fixture(&d);
-        let s = open(&d, 3);
-        let t: Vec<_> = s.all().iter().map(|e| e.text.as_str()).collect();
-        assert_eq!(t, ["t6", "t3", "t5"]);
-        assert_eq!(files(&d), ["2026-10", "2026-11"], "September is gone");
-        assert_eq!(text_of(&d, "2026-10").lines().count(), 1);
+        let s = keep(&d, 1, NOV);
+        assert_eq!(
+            files(&d),
+            ["2026-10", "2026-11"],
+            "September is never written"
+        );
+        assert_eq!(s.len(), 4);
+        assert!(!d.join(LEGACY).exists());
+    }
+
+    #[test]
+    fn expired_months_are_listed_and_pruned_on_request() {
+        let d = dir("prune");
+        legacy_fixture(&d);
+        let mut s = open(&d);
+        assert!(s.expired(0, NOV).is_empty(), "forever expires nothing");
+        assert!(s.expired(12, NOV).is_empty());
+        assert_eq!(s.expired(1, NOV), ["2026-09"]);
+        assert_eq!(s.expired(0, NOV + 1), Vec::<String>::new());
+        let nov = text_of(&d, "2026-11");
+        assert_eq!(s.expired(1, NOV + 10 * 86_400_000), ["2026-09", "2026-10"]);
+        // listing changes nothing
+        assert_eq!(files(&d).len(), 3);
+        assert_eq!(s.prune(1, NOV).unwrap(), ["2026-09"]);
+        assert_eq!(files(&d), ["2026-10", "2026-11"]);
+        assert_eq!(s.len(), 4);
+        assert_eq!(text_of(&d, "2026-11"), nov);
+        assert!(
+            s.prune(1, NOV).unwrap().is_empty(),
+            "nothing left to remove"
+        );
+        // entries without a time (1970-01) never expire
+        std::fs::write(month_file(&month_dir(&d), "1970-01"), "").unwrap();
+        assert!(!s.expired(1, NOV).contains(&"1970-01".to_string()));
+        // a month that only has a file (not in memory) is listed too
+        std::fs::write(month_file(&month_dir(&d), "2025-01"), "").unwrap();
+        assert_eq!(s.expired(12, NOV), ["2025-01"]);
     }
 
     #[test]
     fn a_torn_end_of_a_month_file_gets_a_newline_before_the_next_line() {
         let d = dir("tornappend");
-        let mut s = open(&d, 10);
+        let mut s = open(&d);
         s.add(at(NOV, "eins")).unwrap();
         let p = month_file(&month_dir(&d), "2026-11");
         let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
@@ -1259,14 +1603,14 @@ mod tests {
         let text = std::fs::read_to_string(&p).unwrap();
         assert_eq!(text.lines().count(), 3);
         drop(s);
-        assert_eq!(open(&d, 10).len(), 2);
+        assert_eq!(open(&d).len(), 2);
     }
 
     #[test]
     fn a_line_that_does_not_decrypt_is_kept_aside_not_deleted() {
         let d = dir("badline");
         let p = mf(&d);
-        let mut s = open(&d, 10);
+        let mut s = open(&d);
         for i in 1..=3 {
             add(&mut s, i, &format!("t{i}"));
         }
@@ -1277,7 +1621,7 @@ mod tests {
         lines.push("dp1:@@@".into());
         std::fs::write(&p, lines.join("\n") + "\n").unwrap();
         let damaged = std::fs::read_to_string(&p).unwrap();
-        let s = open(&d, 10);
+        let s = open(&d);
         let t: Vec<_> = s.all().iter().map(|e| e.text.as_str()).collect();
         assert_eq!(t, ["t1", "t3"]);
         let kept = asides(&d);
@@ -1286,7 +1630,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&p).unwrap().lines().count(), 2);
         drop(s);
         // clean now: the next start makes no second copy
-        open(&d, 10);
+        open(&d);
         assert_eq!(asides(&d).len(), 1);
     }
 
@@ -1294,14 +1638,14 @@ mod tests {
     fn a_torn_last_line_is_not_a_failed_decryption() {
         let d = dir("torn");
         let p = mf(&d);
-        let mut s = open(&d, 10);
+        let mut s = open(&d);
         add(&mut s, 1, "eins");
         add(&mut s, 2, "zwei");
         drop(s);
         let mut text = std::fs::read_to_string(&p).unwrap();
         text.truncate(text.len() - 20); // a crash in the middle of the last line
         std::fs::write(&p, text).unwrap();
-        let s = open(&d, 10);
+        let s = open(&d);
         assert_eq!(s.len(), 1);
         assert!(asides(&d).is_empty());
     }
@@ -1310,7 +1654,7 @@ mod tests {
     fn a_deleted_entry_is_gone_from_the_encrypted_file() {
         let d = dir("deleteenc");
         let p = mf(&d);
-        let mut s = open(&d, 10);
+        let mut s = open(&d);
         add(&mut s, 1, "bleibt");
         add(&mut s, 2, "geht");
         let before = std::fs::read_to_string(&p).unwrap();
@@ -1324,9 +1668,64 @@ mod tests {
             "the line of the entry is gone"
         );
         drop(s);
-        let s = open(&d, 10);
+        let s = open(&d);
         assert_eq!(s.page("geht", 0, 10).0, 0);
         assert_eq!(s.page("bleibt", 0, 10).0, 1);
+    }
+
+    /// A year at the owner's rate (about 35,000 dictations): how long the start takes.
+    /// Not run by default: `cargo test --release a_year -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn a_year_of_history_opens_fast() {
+        let d = dir("year");
+        std::fs::create_dir_all(d.join(DIR)).unwrap();
+        let first = 1_765_800_000_000u64; // 2025-12-15
+        let (months, per) = (12u64, 3334u64);
+        let t = std::time::Instant::now();
+        for i in 0..months {
+            let base = first + i * 2_629_800_000;
+            let es: Vec<Entry> = (0..per)
+                .map(|j| Entry {
+                    id: i * per + j + 1,
+                    at_ms: base + j * 60_000,
+                    duration_ms: 4200,
+                    language: Some("de".into()),
+                    raw: "ähm das ist ein ziemlich langer Beispielsatz den ich gerade diktiert habe damit der Eintrag so groß wird wie ein echter".into(),
+                    cleaned: Some("das ist ein ziemlich langer Beispielsatz den ich gerade diktiert habe damit der Eintrag so groß wird wie ein echter".into()),
+                    text: "Das ist ein ziemlich langer Beispielsatz, den ich gerade diktiert habe, damit der Eintrag so groß wird wie ein echter.".into(),
+                    stages: vec![stage("refinement", "changed", None)],
+                    transcribe_ms: Some(300),
+                    refine_ms: Some(400),
+                    whisper_model: Some("ggml-large-v3-turbo.bin".into()),
+                    outcome: "pasted".into(),
+                    pasted: true,
+                    ..Entry::default()
+                })
+                .collect();
+            let refs: Vec<&Entry> = es.iter().collect();
+            put(&d.join(DIR), &month_of(base), &refs).unwrap();
+        }
+        println!("fixture written in {:?}", t.elapsed());
+        let bytes: u64 = month_names(&d.join(DIR))
+            .unwrap()
+            .iter()
+            .map(|m| {
+                std::fs::metadata(month_file(&d.join(DIR), m))
+                    .unwrap()
+                    .len()
+            })
+            .sum();
+        let now = first + 11 * 2_629_800_000 + 20 * 86_400_000;
+        for run in 1..=2 {
+            let t = std::time::Instant::now();
+            let mut s = Store::open(d.join(DIR), &d.join(LEGACY), 12, now).unwrap();
+            let first = t.elapsed();
+            let n = s.len();
+            while s.load_next() {}
+            println!("open #{run}: newest month {first:?} ({n} entries), all {:?} ({} entries, {} files, {} KB)", t.elapsed(), s.len(), files(&d).len(), bytes / 1024);
+            assert!(s.len() as u64 >= months * per - per);
+        }
     }
 
     #[test]

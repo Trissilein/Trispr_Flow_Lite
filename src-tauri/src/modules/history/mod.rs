@@ -5,7 +5,8 @@
 //! has its own window (page `window.html`, opened from the tray).
 //!
 //! `module_call` methods: `list` (alias `search`), `delete`, `clear`, `export`,
-//! `months` (the folder and what each month file holds), `delete_month`.
+//! `months` (the folder and what each month file holds), `delete_month`,
+//! `retention` (how many months are kept; older month files are removed).
 
 mod export;
 mod store;
@@ -22,7 +23,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use store::{Store, DEFAULT_CAP, DIR, LEGACY};
+use store::{Store, DIR, LEGACY};
 
 const NAME: &str = "history";
 const PAGE: usize = 50;
@@ -34,8 +35,9 @@ struct Config {
     enabled: bool,
     /// `txt`, `md` or `json`: what the window offers first.
     export_format: String,
-    /// Oldest entries fall out beyond this. Not in the UI.
-    max_entries: usize,
+    /// Months kept besides the current one; older month files are removed at the
+    /// start and when this changes. 0 = forever. The select in the Storage panel.
+    retention_months: u32,
     /// The export folder chosen in the window; none = Documents.
     export_dir: Option<String>,
 }
@@ -45,16 +47,14 @@ impl Default for Config {
         Config {
             enabled: true,
             export_format: "md".into(),
-            max_entries: DEFAULT_CAP,
+            retention_months: 12,
             export_dir: None,
         }
     }
 }
 
 fn config(ctx: &ModuleContext) -> Config {
-    let mut c: Config = ctx.settings.get().module_config(NAME);
-    c.max_entries = c.max_entries.clamp(10, 100_000);
-    c
+    ctx.settings.get().module_config(NAME)
 }
 
 /// `Module` has no per-instance state in the registry, so the open file lives here.
@@ -67,6 +67,25 @@ fn store() -> MutexGuard<'static, Option<Store>> {
 }
 
 pub struct History;
+
+/// The newest month is read at the start; this reads the older ones in the
+/// background, one at a time (the lock is free in between), newest first. It ends
+/// when none is left or the module is shut down.
+fn read_older_months() {
+    let work = || loop {
+        let more = store().as_mut().map(Store::load_next); // the lock is free again after this line
+        if more != Some(true) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("history-load".into())
+        .spawn(work)
+    {
+        log::warn!("history: cannot start the reading of older months: {e}");
+    }
+}
 
 fn num(args: &Value, key: &str) -> Option<u64> {
     args.get(key).and_then(Value::as_u64)
@@ -125,7 +144,7 @@ fn list(s: &Store, args: &Value) -> Value {
             Some(v)
         })
         .collect();
-    json!({ "total": total, "entries": entries, "unsaved": s.unsaved() })
+    json!({ "total": total, "entries": entries, "unsaved": s.unsaved(), "loading": s.loading() })
 }
 
 /// The protocol of one take as a history entry; `None` for a take without text
@@ -178,8 +197,13 @@ impl Module for History {
 
     fn init(&self, ctx: &ModuleContext) -> Result<(), String> {
         let legacy = ctx.data_dir.join(LEGACY);
-        let s = Store::open(ctx.data_dir.join(DIR), &legacy, config(ctx).max_entries)?;
+        let keep = config(ctx).retention_months;
+        let s = Store::open(ctx.data_dir.join(DIR), &legacy, keep, now_ms())?;
+        let more = s.loading();
         *store() = Some(s);
+        if more {
+            read_older_months();
+        }
         Ok(())
     }
 
@@ -199,14 +223,7 @@ impl Module for History {
             _ => None,
         };
         let writes = entry.is_some();
-        let result = match (event, entry) {
-            (_, Some(entry)) => s.add(entry),
-            (Event::SettingsChanged, _) => {
-                s.set_cap(config(ctx).max_entries);
-                Ok(())
-            }
-            _ => Ok(()),
-        };
+        let result = entry.map_or(Ok(()), |e| s.add(e));
         let clean = s.unsaved() == 0;
         drop(guard);
         if !writes {
@@ -239,12 +256,26 @@ impl Module for History {
             }
             "clear" => Ok(json!({ "deleted": s.clear()? })),
             "delete_month" => Ok(json!({ "deleted": s.delete_month(text(&args, "month"))? })),
+            "retention" => {
+                let keep = num(&args, "months").ok_or("retention: months missing")? as u32;
+                let gone = s.expired(keep, now_ms());
+                let sure = args.get("confirm").and_then(Value::as_bool) == Some(true);
+                if !gone.is_empty() && !sure {
+                    return Ok(json!({ "applied": false, "expired": gone }));
+                }
+                ctx.settings
+                    .edit_module(NAME, |_| Ok(((), json!({ "retention_months": keep }))))?;
+                Ok(json!({ "applied": true, "removed": s.prune(keep, now_ms())? }))
+            }
             "months" => {
                 let months = s.months().into_iter();
                 let months: Vec<Value> = months
                     .map(|(month, count, bytes)| json!({ "month": month, "count": count, "bytes": bytes }))
                     .collect();
                 Ok(json!({ "dir": s.dir().to_string_lossy(), "months": months }))
+            }
+            "export" if s.loading() => {
+                Err("History is still loading older dictations. Try again in a moment.".into())
             }
             "export" => {
                 let path = Some(text(&args, "path").trim())
@@ -341,6 +372,17 @@ mod tests {
             outcome: "pasted",
             ..Dictation::default()
         }
+    }
+
+    /// Wait until the older months are read (they are read in the background).
+    fn settled(c: &ModuleContext) {
+        for _ in 0..500 {
+            if call(c, "list", Value::Null)["loading"] == false {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("history still loading");
     }
 
     fn feed(c: &ModuleContext, d: Dictation) {
@@ -584,16 +626,85 @@ mod tests {
     }
 
     #[test]
-    fn cap_comes_from_the_setting() {
+    fn the_retention_comes_from_the_setting_and_an_old_cap_is_ignored() {
         let _t = TURN.locked();
-        let c = ctx("cap", json!({"max_entries": 10}));
+        let day = 86_400_000;
+        let old_entries = |c: &ModuleContext| {
+            for (n, age) in [(1, 400 * day), (2, 130 * day), (3, 0)] {
+                let mut d = done(n, "r", &format!("t{n}"));
+                d.at_ms = now_ms() - age;
+                feed(c, d);
+            }
+        };
+        // default: 12 months; an old `max_entries` in the file does nothing
+        let c = ctx("keep12", json!({"max_entries": 1}));
         History.init(&c).unwrap();
-        for i in 1..=14 {
-            feed(&c, done(i, "r", &format!("t{i}")));
+        old_entries(&c);
+        assert_eq!(call(&c, "list", Value::Null)["total"], 3);
+        History.shutdown(&c);
+        History.init(&c).unwrap();
+        settled(&c);
+        assert_eq!(
+            call(&c, "list", Value::Null)["total"],
+            2,
+            "the 400-day-old month goes at the start"
+        );
+        History.shutdown(&c);
+        // forever keeps everything; 3 months keeps this month and 3 before: the 130-day-old one goes too
+        let c = ctx("keep0", json!({"retention_months": 0}));
+        History.init(&c).unwrap();
+        old_entries(&c);
+        History.shutdown(&c);
+        History.init(&c).unwrap();
+        settled(&c);
+        assert_eq!(call(&c, "list", Value::Null)["total"], 3);
+        History.shutdown(&c);
+        let c = ctx("keep3", json!({"retention_months": 3}));
+        History.init(&c).unwrap();
+        old_entries(&c);
+        History.shutdown(&c);
+        History.init(&c).unwrap();
+        settled(&c);
+        assert_eq!(call(&c, "list", Value::Null)["total"], 1);
+        History.shutdown(&c);
+    }
+
+    #[test]
+    fn the_select_asks_before_it_removes_months_and_saves_the_choice() {
+        let _t = TURN.locked();
+        let day = 86_400_000;
+        let c = ctx("select", json!({"retention_months": 0}));
+        History.init(&c).unwrap();
+        for (n, age) in [(1, 400 * day), (2, 130 * day), (3, 0)] {
+            let mut d = done(n, "r", &format!("t{n}"));
+            d.at_ms = now_ms() - age;
+            feed(&c, d);
         }
-        let v = call(&c, "list", json!({"limit": 500}));
-        assert_eq!(v["total"], 10);
-        assert_eq!(v["entries"][9]["text"], "t5");
+        let saved = |c: &ModuleContext| {
+            c.settings
+                .get()
+                .module_config::<Config>(NAME)
+                .retention_months
+        };
+        // would remove two months (400 and 130 days old): nothing happens until it is confirmed
+        let v = call(&c, "retention", json!({"months": 3}));
+        assert_eq!(v["applied"], false);
+        assert_eq!(v["expired"].as_array().unwrap().len(), 2, "{v}");
+        assert_eq!(saved(&c), 0);
+        assert_eq!(call(&c, "list", Value::Null)["total"], 3);
+        // confirmed: saved, months removed
+        let v = call(&c, "retention", json!({"months": 3, "confirm": true}));
+        assert_eq!(v["applied"], true);
+        assert_eq!(v["removed"].as_array().unwrap().len(), 2);
+        assert_eq!(saved(&c), 3);
+        assert_eq!(call(&c, "list", Value::Null)["total"], 1);
+        // a change that removes nothing needs no confirmation (also: longer, forever)
+        for keep in [12, 0, 3] {
+            let v = call(&c, "retention", json!({"months": keep}));
+            assert_eq!(v["applied"], true);
+            assert_eq!(saved(&c), keep);
+        }
+        assert!(History.command(&c, "retention", Value::Null).is_err());
         History.shutdown(&c);
     }
 

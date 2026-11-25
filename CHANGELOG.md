@@ -6,13 +6,14 @@ All user-visible changes. Newest first.
 
 ### Added
 
-- History, "Storage…": one line per month on disk with its size and a Delete (asks first), and "Open folder". Removing old dictations no longer means editing one big file.
+- History, "Storage…": the months on disk with size and a Delete (asks first), "Open folder", and "Keep dictations for" (3 months, 12 months or forever; default 12 months). Removing old dictations no longer means editing one big file.
 - Settings, Engine, Updates: the app updates itself. "Check now" (and the tray entry) also looks at the GitHub releases and shows "App x.y.z available" with "Install and restart". It asks only when you click, never at the start or on a timer; the update package is signed with our key and the app refuses one it cannot verify. The installer is not code signed. Release steps for the owner: `docs/RELEASING.md`; workflows `engine-pack.yml` (speech engine pack, built from a whisper.cpp tag) and `release.yml` (installer, signed update, draft release).
 
 ### Changed
 
 - The model download links in the manifest name a Hugging Face commit instead of the `main` branch (sizes and checksums unchanged, compared with Hugging Face's own metadata), so a changed upstream file cannot reach the app unnoticed.
-- History is stored as one file per month (`history6-11.jsonl` in the data folder, same encryption, month by UTC time). The old single `history.jsonl` is split once at the next start and removed only after every month file is written; if anything fails it stays as it is. Deleting a dictation rewrites only its month; the limit of 2,000 dictations still applies across all months.
+- History is stored as one file per month (`history\history-2026-11-November.jsonl` in the data folder, same encryption, month by UTC time). The old single `history.jsonl` is split once at the next start and removed only after every month file is written; if anything fails it stays as it is. Deleting a dictation rewrites only its month.
+- History keeps whole months, no longer the last 2,000 dictations: this month and the 12 before it by default (3 months or forever in the Storage panel). Older month files are deleted when the app starts, or when you change the setting (after asking). The old `max_entries` setting is ignored.
 - `README.md` for end users; `THIRD_PARTY_NOTICES.md` checked against what the build links and downloads (generated list: `docs/THIRD_PARTY_CRATES.md`).
 
 ## 0.6.0 (2026-11-25)
