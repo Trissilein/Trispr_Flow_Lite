@@ -30,7 +30,7 @@ The app looks for a new version only when you click "Check now" in Settings, Eng
 
    ```powershell
    Get-Content -Raw "$env:USERPROFILE\.tauri\trispr-flow-lite.key" | gh secret set TAURI_SIGNING_PRIVATE_KEY
-   gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD     # prompts; type the password there
+   Read-Host "Key password" -MaskInput | gh secret set TAURI_KEY_PASSWORD   # GitHub refused the longer name TAURI_SIGNING_PRIVATE_KEY_PASSWORD with HTTP 500 after the repo was recreated (2026-11-25)
    ```
 4. **Owner (or an agent, the key is public): paste the public key.** Open `trispr-flow-lite.key.pub`, copy its whole content (one line) and replace the placeholder `REPLACE_WITH_UPDATER_PUBLIC_KEY ...` in `src-tauri/tauri.conf.json`, `plugins.updater.pubkey`. Commit. `release.yml` stops with an error while the placeholder is there.
 

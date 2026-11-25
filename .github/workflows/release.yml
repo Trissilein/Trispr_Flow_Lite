@@ -3,7 +3,7 @@
 # apps: they read https://github.com/<repo>/releases/latest/download/latest.json.
 #
 # Needs the repository secrets TAURI_SIGNING_PRIVATE_KEY (the content of the private key file) and
-# TAURI_SIGNING_PRIVATE_KEY_PASSWORD, which the owner sets himself (docs/RELEASING.md, step 3).
+# TAURI_KEY_PASSWORD (GitHub refused the longer name after the repository was recreated), which the owner sets himself (docs/RELEASING.md, step 3).
 # The installer is `npm run bundle` (the same as on a PC): no dev-paths, all modules. The installer is not code
 # signed (decision 3); only the update package is signed, with our own key, which the app checks.
 #
@@ -89,7 +89,7 @@ jobs:
           if (-not (Test-Path "$src.sig")) { throw "tauri signer sign wrote no $src.sig" }
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
 
       # GitHub turns spaces in asset names into dots, so the installer gets a name without spaces.
       - name: Write latest.json and checksums
