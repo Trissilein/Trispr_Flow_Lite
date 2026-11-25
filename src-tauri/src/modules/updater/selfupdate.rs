@@ -21,9 +21,7 @@ pub struct AppUpdate {
 
 fn is_unpublished(e: &str) -> bool {
     let e = e.to_lowercase();
-    ["valid release json", "404", "not found"]
-        .iter()
-        .any(|k| e.contains(k))
+    ["valid release json", "404"].iter().any(|k| e.contains(k))
 }
 
 pub(super) fn verdict(r: Result<Option<Update>, String>) -> AppUpdate {
