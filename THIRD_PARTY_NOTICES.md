@@ -82,10 +82,9 @@ The installer contains none of these. The app downloads them from the user's cli
 | Whisper small (`ggml-small.bin`) | 1 | 488 MB | same | same |
 | Whisper tiny (`ggml-tiny.bin`) | 1 | 78 MB | same | same |
 | Qwen3.5 4B, Q4_K_M GGUF (unsloth), default refinement model | 1 | 2,741 MB | Apache-2.0 | https://huggingface.co/unsloth/Qwen3.5-4B-GGUF (`license: apache-2.0`); upstream https://huggingface.co/Qwen/Qwen3.5-4B (`license: apache-2.0`) |
-| Qwen3.5 2B, Q4_K_M GGUF (unsloth) | 1 | 1,281 MB | Apache-2.0 | https://huggingface.co/unsloth/Qwen3.5-2B-GGUF (`license: apache-2.0`) |
-| Qwen3.5 9B, Q4_K_M GGUF (unsloth) | 1 | 5,681 MB | Apache-2.0 | https://huggingface.co/unsloth/Qwen3.5-9B-GGUF (`license: apache-2.0`) |
+| Gemma 4 E2B, QAT Q4_0 GGUF (Google) | 1 | 3,350 MB | Apache-2.0 | https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf (`license: apache-2.0`) |
 
-The catalogue is exactly this list: four speech models and three refinement models (`components/manifest.json`, checked 2026-11-25). Gemma and other models from earlier measurements are not offered by the app and are not listed.
+The catalogue is exactly this list: four speech models and two refinement models (`components/manifest.json`, checked 2026-11-25). Other models from earlier measurements are not offered by the app and are not listed.
 
 "Check now" asks only GitHub for a newer version of the app itself (the signed installer, `releases/latest/download/latest.json`). whisper.cpp and llama.cpp reach the app only inside our own releases and pinned manifest.
 

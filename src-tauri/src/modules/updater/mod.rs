@@ -1498,7 +1498,7 @@ one"
         let mut st = State::default();
         let big = fake_model(&l, &mut st, "whisper-model-large-v3-turbo");
         let tiny = fake_model(&l, &mut st, "whisper-model-tiny");
-        let qwen2 = fake_model(&l, &mut st, "refine-model-qwen3.5-2b");
+        let e2b = fake_model(&l, &mut st, "refine-model-gemma-4-e2b");
         let c = ctx(&d);
         assert_eq!(Updater.resolve_path(&c, "model_path"), Some(big.clone()));
         Updater
@@ -1528,9 +1528,9 @@ one"
             )
             .unwrap();
         Updater
-            .command(&c, "use", json!({"id": "refine-model-qwen3.5-2b"}))
+            .command(&c, "use", json!({"id": "refine-model-gemma-4-e2b"}))
             .unwrap();
-        assert_eq!(Updater.resolve_path(&c, key), Some(qwen2));
+        assert_eq!(Updater.resolve_path(&c, key), Some(e2b));
         assert_eq!(set(&c), None, "nothing is written for a module either");
         Updater
             .command(&c, "use", json!({"id": "refine-model-qwen3.5-4b"}))
@@ -1555,14 +1555,14 @@ one"
         };
         // 2B downloaded and unpacked, waiting for activation: installed, not used.
         let mut st = State::default();
-        fake_model(&l, &mut st, "refine-model-qwen3.5-2b");
+        fake_model(&l, &mut st, "refine-model-gemma-4-e2b");
         st.active.clear();
         st.pending
-            .insert("refine-model-qwen3.5-2b".into(), "1".into());
+            .insert("refine-model-gemma-4-e2b".into(), "1".into());
         l.save(&st).unwrap();
         let m = embedded();
         activate_pending(&c, &m, &l, true);
-        assert_eq!(l.load().active["refine-model-qwen3.5-2b"].version, "1");
+        assert_eq!(l.load().active["refine-model-gemma-4-e2b"].version, "1");
         let v = serde_json::to_value(c.settings.get()).unwrap();
         assert_eq!(install::get_path(&v, "modules.refinement.model_path"), None);
         // The user's own file, then "use" 2B: the own file stays and is reported.
@@ -1573,19 +1573,19 @@ one"
             )
             .unwrap();
         Updater
-            .command(&c, "use", json!({"id": "refine-model-qwen3.5-2b"}))
+            .command(&c, "use", json!({"id": "refine-model-gemma-4-e2b"}))
             .unwrap();
         let v = serde_json::to_value(c.settings.get()).unwrap();
         let set = install::get_path(&v, "modules.refinement.model_path").cloned();
         assert_eq!(set, Some(json!(own.display().to_string())));
-        let e = model_entry(&c, "refine-model-qwen3.5-2b");
+        let e = model_entry(&c, "refine-model-gemma-4-e2b");
         assert_eq!(
             (e["used"].clone(), e["own"].clone()),
             (json!(true), json!(own.display().to_string()))
         );
         assert_eq!(
             e["page"],
-            "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/blob/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf"
+            "https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf/blob/675cff42a74c774d6cb76f76d8eacb49b48c9b93/gemma-4-E2B_q4_0-it.gguf"
         );
     }
 
@@ -1815,10 +1815,10 @@ one"
         let needed = mk(&sha("whisper-model-large-v3-turbo"));
         let tiny = mk(&sha("whisper-model-tiny"));
         let stray = mk(&"a".repeat(64));
-        let pending = mk(&sha("refine-model-qwen3.5-2b"));
+        let pending = mk(&sha("refine-model-gemma-4-e2b"));
         l.edit(|st| {
             st.pending
-                .insert("refine-model-qwen3.5-2b".into(), "1".into())
+                .insert("refine-model-gemma-4-e2b".into(), "1".into())
         })
         .unwrap();
         // The state file must exist as written, or nothing is cleaned.
@@ -1859,10 +1859,10 @@ one"
         let l = Layout::new(&d);
         let mut st = State::default();
         fake_model(&l, &mut st, "refine-model-qwen3.5-4b");
-        let two = fake_model(&l, &mut st, "refine-model-qwen3.5-2b");
+        let two = fake_model(&l, &mut st, "refine-model-gemma-4-e2b");
         let c = refine_ctx(&d);
         let del = |c: &ModuleContext| {
-            Updater.command(c, "delete", json!({"id": "refine-model-qwen3.5-2b"}))
+            Updater.command(c, "delete", json!({"id": "refine-model-gemma-4-e2b"}))
         };
         // A pick that failed half way: the setting still names the 2B file.
         c.settings
@@ -1886,10 +1886,10 @@ one"
             .open(&two)
             .unwrap();
         assert!(del(&c).is_err());
-        assert!(l.load().active.contains_key("refine-model-qwen3.5-2b"));
+        assert!(l.load().active.contains_key("refine-model-gemma-4-e2b"));
         drop(held);
         del(&c).unwrap();
-        assert!(!two.exists() && !l.load().active.contains_key("refine-model-qwen3.5-2b"));
+        assert!(!two.exists() && !l.load().active.contains_key("refine-model-gemma-4-e2b"));
     }
 
     /// The check and the delete are one step under the state lock: a pick
@@ -1962,25 +1962,25 @@ one"
         let l = Layout::new(&d);
         let mut st = State::default();
         fake_model(&l, &mut st, "refine-model-qwen3.5-4b");
-        fake_model(&l, &mut st, "refine-model-qwen3.5-2b");
+        fake_model(&l, &mut st, "refine-model-gemma-4-e2b");
         let c = core_ctx(&d);
         let p = c.pipeline().unwrap();
         p.start_take();
         wait_for_state(&c, false);
         let e = Updater
-            .command(&c, "use", json!({"id": "refine-model-qwen3.5-2b"}))
+            .command(&c, "use", json!({"id": "refine-model-gemma-4-e2b"}))
             .unwrap_err();
         assert!(e.contains("Dictation is running"), "{e}");
         p.cancel_take();
         wait_for_state(&c, true);
         Updater
-            .command(&c, "use", json!({"id": "refine-model-qwen3.5-2b"}))
+            .command(&c, "use", json!({"id": "refine-model-gemma-4-e2b"}))
             .unwrap();
         assert!(l
             .load()
             .chosen
             .values()
-            .any(|v| v == "refine-model-qwen3.5-2b"));
+            .any(|v| v == "refine-model-gemma-4-e2b"));
     }
 
     const LLAMA: &str = "llama-server-vulkan";

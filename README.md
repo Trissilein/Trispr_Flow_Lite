@@ -33,7 +33,7 @@ The settings window opens by itself and shows "Setup needed". One click on "Down
 
 Everything is checked against a checksum and kept under `%LOCALAPPDATA%\TrisprFlowLite`. TODO: the engine pack is not published yet, so the download cannot work until it is.
 
-Other speech models (Engine section): large-v3 turbo q8 (874 MB), small (488 MB, for weak graphics cards), tiny (78 MB). Refinement models, only if you switch refinement on: Qwen3.5 4B (2.7 GB, default), 2B (1.3 GB), 9B (5.7 GB), plus the llama.cpp runtime (39 MB). Nothing is downloaded until you click.
+Other speech models (Engine section): large-v3 turbo q8 (874 MB), small (488 MB, for weak graphics cards), tiny (78 MB). Refinement models, only if you switch refinement on: Qwen3.5 4B (2.7 GB, default, best at spoken corrections) or Gemma 4 E2B (3.3 GB, faster, half the video memory), plus the llama.cpp runtime (39 MB). Nothing is downloaded until you click.
 
 The first-run card also asks for your hotkey and whether to use refinement, and checks the microphone.
 

@@ -4,6 +4,10 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.5 (2026-11-25)
+
+- Refinement models: Qwen3.5 4B (default) and Gemma 4 E2B (faster, half the video memory), both measured; the untested Qwen3.5 2B and 9B are gone from the list.
+
 ## 0.7.4 (2026-11-25)
 
 - Updates: the section is one row: "Trispr Flow Lite <version>", a status chip ("✓ Up to date", "↑ <version> available", "– No release yet", "⚠ Check failed", details in the tooltip), "Install and restart" when a newer app is there, and "Check now". The rows for speech model, speech engine, refinement model and refinement runtime are gone from it.
