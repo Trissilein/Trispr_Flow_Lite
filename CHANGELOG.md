@@ -4,6 +4,8 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- Internal: smaller code, no behaviour change.
+
 ## 0.7.0 (2026-11-25)
 
 ### Added
