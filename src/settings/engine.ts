@@ -1,7 +1,6 @@
-// Engine section: what technology runs (speech engine and version, backend, the facts each module reports).
-// Which model is in use is the picker's business (updater module, file name in its row); memory is in the
-// footer strip. The two time limits and the speech engine folder and model file sit in the closed "Advanced"
-// fold (the only place to set them); Updates (a module) docks after it.
+// Engine section: what technology runs (speech engine and version, backend, model, the facts each module reports).
+// The model list and the engine pack line come from the updater module (`into`); memory is in the footer strip.
+// The two time limits and the speech engine folder and model file sit in the closed "Advanced" fold (the only place to set them); Updates (a module) docks after it.
 import { engineInfo, pickFile, pickFolder } from "../core/ipc";
 import type { EngineReport } from "../core/types";
 import { frontendModules } from "../modules";
@@ -87,8 +86,7 @@ export function engineGroup(): Engine {
     facts.replaceChildren(
       engine.el,
       state.el,
-      // With the model picker the file name is in its row; without it (no updater) the fact stays.
-      ...(el.querySelector(".md") ? [] : [model.el]),
+      model.el,
       ...r.modules.flatMap((m) => {
         const title = frontendModules.find((f) => f.name === m.module)?.title ?? titleCase(m.module);
         const rows = m.items.filter((i) => i.label.toLowerCase() !== "model").map((i) => {

@@ -198,6 +198,9 @@ async function main(): Promise<void> {
   for (const { info, mod } of mods.filter((m) => !m.mod?.section)) {
     placed.push({ id: info.name, title: mod?.title ?? titleCase(info.name), el: await moduleBlock(info, mod, false), order: mod?.order ?? 500 });
   }
+  for (const { mod } of mods) {
+    for (const [id, build] of Object.entries(mod?.into ?? {})) placed.find((p) => p.id === id)?.el.append(await build().catch(() => h("span")));
+  }
   for (const { info, mod } of mods.filter((m) => m.mod?.section)) {
     const target = placed.find((p) => p.id === mod!.section);
     const block = await moduleBlock(info, mod, !!target);

@@ -1,4 +1,4 @@
-// The models of the Updates fold: inside the "Speech model" and "Refinement model" expanders a table, one row per
+// The model lists of the Engine and Refinement sections (a fold each, added by the updater module): a table, one row per
 // model: name and note, size, state, one action (Download, or Use) and Source / Delete (a file of the user's own:
 // Open folder). The model in use has no Use and no Delete; Delete asks a second click and only removes what the app
 // downloaded. A pick takes effect with the next dictation. The list is `components/manifest.json` (entries with

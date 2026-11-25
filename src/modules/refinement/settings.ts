@@ -7,7 +7,7 @@ import type { FrontendModule } from "../index";
 import { engineInfo, moduleCall, onAppEvent, pickFile, pickFolder, updateSettings } from "../../core/ipc";
 import { row } from "../../settings/controls";
 import { diffTags, wordDiff } from "../../ui/diff";
-import { button, errText, fold, h, linkTo } from "../../ui/dom";
+import { button, errText, fold, h } from "../../ui/dom";
 import "./refinement.css";
 
 type Kind = "clean" | "grammar" | "rewrite";
@@ -96,9 +96,9 @@ function fileBox(key: "server_dir" | "model_path", name: string, hint: string, p
   const browse = button("Browse…", () => pick().then((p) => (p ? ((input.value = p), commit(p)) : undefined)));
   return {
     el: h("div", { class: "row stack" }, h("div", {}, h("p", { class: "label" }, name), h("p", { class: "hint" }, hint), inUse), h("div", { class: "pathfield" }, h("div", { class: "path-in" }, input, ok), browse), err),
-    /** What runs right now and where it comes from; `more` is a link to the place that changes it. */
-    use(text: string, more?: HTMLElement): void {
-      inUse.replaceChildren(`In use: ${text}`, ...(more ? [" · ", more] : []));
+    /** What runs right now and where it comes from. */
+    use(text: string): void {
+      inUse.textContent = `In use: ${text}`;
     },
     set(v: string | null): void {
       stored = v ?? "";
@@ -215,7 +215,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     const get = (label: string): string => items.find((i) => i.label === label)?.value ?? "unknown";
     const picked = upd?.models.find((m) => m.group === "modules.refinement.model_path" && m.used);
     runtimeFile.use(`${get("Runtime")} · ${state?.server_dir ? "your own folder" : "default"}`);
-    modelFile.use(`${get("Model")} · ${state?.model_path ? "your own file" : picked && !picked.default ? "picked in Engine" : "default"}`, state?.model_path || !picked ? undefined : linkTo("Pick in Engine", "engine"));
+    modelFile.use(`${get("Model")} · ${state?.model_path ? "your own file" : picked && !picked.default ? "picked in the model list" : "default"}`);
   }
   filesFold.details.addEventListener("toggle", () => filesFold.details.open && void paintUse());
 

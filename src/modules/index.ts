@@ -47,6 +47,8 @@ export interface FrontendModule {
    * updater's "setup needed" card). Resolves true when the card is shown.
    */
   mountSetup?(host: HTMLElement): Promise<boolean>;
+  /** Blocks this module puts into other sections, by section id, after that section: the updater's engine and runtime line and model list. */
+  into?: Record<string, () => Promise<HTMLElement>>;
 }
 
 export const frontendModules: FrontendModule[] = [

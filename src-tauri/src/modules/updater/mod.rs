@@ -12,9 +12,10 @@
 //! engine is stopped: on the engine's stop event, or at once when the user asked
 //! (then the idle engine is stopped first).
 //!
-//! `module_call` methods, the version lists, the app's own update (`selfupdate.rs`, only on a click) and the
-//! developer hooks (`dev-paths` builds only): docs/ARCHITECTURE.md ("updater"). A release build follows only the
-//! manifest inside the exe; every download is pinned by size and sha256 in it.
+//! `module_call` methods, the app's own update (`selfupdate.rs`, only on a click) and the developer hooks
+//! (`dev-paths` builds only): docs/ARCHITECTURE.md ("updater"). A release build follows only the manifest inside the
+//! exe; every download is pinned by size and sha256 in it. The engine and the runtime are always the build the
+//! manifest ships; no version choice.
 
 mod fetch;
 mod install;
@@ -40,8 +41,8 @@ const NAME: &str = "updater";
 const DAY_MS: u64 = 24 * 3600 * 1000;
 /// Frontend channel for status and progress.
 const EVENT: &str = "tfl:updater";
-/// A component bigger than this is never downloaded without the user's
-/// click on Download, also not when a module that needs it is switched on.
+/// A component bigger than this is never downloaded on its own, also not when a module that needs it is
+/// switched on: the model list's Download or the setup card's click starts it.
 const LARGE: u64 = 200 * 1024 * 1024;
 
 /// What enabled modules (not this one) say they already have for a settings
@@ -271,8 +272,6 @@ fn plan(m: &Manifest, st: &State, l: &Layout, s: &Settings, vulkan: bool, ask: A
                 match &installed {
                     Some(v) if *v == c.version => "current",
                     Some(v) if compare_versions(v, &c.min_safe_version).is_lt() => "unsafe",
-                    // Picked by hand in the version list: no automatic update replaces it.
-                    Some(v) if st.chosen.get(&c.id) == Some(v) => "current",
                     Some(_) if c.available => "update",
                     Some(_) => "current",
                     None => match external_path(c, l, s, ask) {
@@ -314,24 +313,16 @@ enum Take {
     Auto,
     /// The setup card's click: the missing setup components, any size.
     Setup,
-    /// The Updates click: everything over `LARGE` that is not setup.
-    Consent,
 }
 
 /// What a run takes. `asked`: a version that failed its self-test is tried
-/// again only when the user asked. The two click scopes are what the buttons
-/// name: `status` sums the same lists, so no download over `LARGE` happens
-/// without a click that names it.
+/// again only when the user asked. No download over `LARGE` happens without a click that names it (setup card,
+/// model list).
 fn picked(items: &[Item], take: Take, asked: bool) -> Vec<&Item> {
     items
         .iter()
         .filter(|i| match take {
             Take::Setup => i.when == "always" && i.state == "missing",
-            Take::Consent => {
-                i.size > LARGE
-                    && matches!(i.state, "missing" | "update" | "unsafe")
-                    && !(i.when == "always" && i.state == "missing")
-            }
             Take::Auto => {
                 i.size <= LARGE
                     && match i.state {
@@ -393,14 +384,10 @@ enum Job {
     CheckNow,
     /// "Download" on the setup card: the missing setup components, only those.
     Setup,
-    /// "Download" in the Updates section: what is over 200 MB and not setup.
-    Install,
     /// Only switch in what is pending.
     Activate,
     /// "Install and restart": the app's own update.
     AppInstall,
-    /// "Install" in a version list: that version, downloaded and tested, not switched in.
-    Version(Box<Component>),
 }
 
 fn spawn(ctx: &ModuleContext, job: Job) {
@@ -428,14 +415,6 @@ fn run(ctx: &ModuleContext, job: Job) {
         }
         return;
     }
-    if let Job::Version(c) = &job {
-        let title = format!("{} {}", c.title, c.version);
-        let fresh = Live::start("downloading", title.clone());
-        set_live(ctx, true, |x| *x = fresh);
-        let r = install_version(ctx, c)
-            .map(|()| format!("{title} passed its self-test. Use switches to it."));
-        return set_live(ctx, true, |x| (x.note, x.error) = (r.clone().ok(), r.err()));
-    }
     let l = Layout::new(&ctx.data_dir);
     let mut st = l.load();
     if job != Job::Activate {
@@ -460,7 +439,6 @@ fn run(ctx: &ModuleContext, job: Job) {
         Job::Activate => Vec::new(),
         Job::Fetch(id) => vec![id.clone()],
         Job::Setup => to_install(&items, Take::Setup, true),
-        Job::Install => to_install(&items, Take::Consent, true),
         _ => to_install(&items, Take::Auto, job != Job::Check),
     };
     for c in m.components.iter().filter(|c| todo.contains(&c.id)) {
@@ -488,7 +466,7 @@ fn run(ctx: &ModuleContext, job: Job) {
         }
     }
     activate_pending(ctx, &m, &l, job != Job::Check && job != Job::Activate);
-    if job == Job::Setup || job == Job::Install || job == Job::CheckNow {
+    if job == Job::Setup || job == Job::CheckNow {
         log::info!("updater: done");
     }
 }
@@ -627,9 +605,6 @@ fn status(ctx: &ModuleContext) -> Value {
         ctx.bus.stages(),
     ))
     .is_err();
-    // Needed, not here, and only downloaded after a click (over 200 MB).
-    let consent = picked(&items, Take::Consent, false);
-    let consent_size: u64 = consent.iter().map(|i| i.size).sum();
     let setup: Vec<&Item> = items
         .iter()
         .filter(|i| i.when == "always" && !matches!(i.state, "current" | "external" | "off"))
@@ -638,14 +613,7 @@ fn status(ctx: &ModuleContext) -> Value {
         .iter()
         .map(|i| i.size)
         .sum();
-    let line = match consent.first() {
-        Some(i) if live.phase == "idle" && live.error.is_none() && !setup_needed => format!(
-            "{} needs a download ({:.1} GB). Click Download to get it.",
-            i.title,
-            consent_size as f64 / 1e9
-        ),
-        _ => status_line(&live, setup_needed, &setup, &items),
-    };
+    let line = status_line(&live, setup_needed, &setup, &items);
     json!({
         "line": line,
         "busy": rt().busy.load(Ordering::Relaxed),
@@ -653,9 +621,7 @@ fn status(ctx: &ModuleContext) -> Value {
         "setup_needed": setup_needed,
         "setup_ready": setup_needed && !setup.is_empty() && setup.iter().all(|i| i.state == "missing" || i.state == "pending"),
         "setup_size": setup_size,
-        "consent_size": consent_size,
         "models": models(&m, &st, &l, &s, &|k| ctx.resolve_path(k)),
-        "versions": versions(&m, &st, &l, &s, &|k| ctx.resolve_path(k)),
         "components": items,
         "app": &*rt().app.locked(),
         "version": env!("CARGO_PKG_VERSION"),
@@ -750,10 +716,10 @@ fn pick_model(ctx: &ModuleContext, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A swap of what fills `key` may happen now: the speech engine is stopped for its own files (an idle one at
+/// A swap of what fills `key` may happen now: the speech engine is stopped for its model (an idle one at
 /// once); refinement needs no engine stop (its server follows the path), only no dictation.
 fn may_swap(ctx: &ModuleContext, key: &str) -> Result<(), String> {
-    let ok = if matches!(key, "model_path" | "engine_dir") {
+    let ok = if key == "model_path" {
         swap_allowed(ctx, true)
     } else {
         ctx.pipeline()
@@ -761,100 +727,6 @@ fn may_swap(ctx: &ModuleContext, key: &str) -> Result<(), String> {
     };
     ok.then_some(())
         .ok_or_else(|| "Dictation is running; try again when it is done.".into())
-}
-
-/// A component with a version list (no model choice): the engine or the runtime.
-fn versioned<'a>(m: &'a Manifest, id: &str) -> Result<&'a Component, String> {
-    let mut all = m.components.iter();
-    all.find(|c| c.id == id && c.choice.is_none())
-        .ok_or_else(|| "unknown component".into())
-}
-
-/// Download (size and sha256 pinned in the manifest), unpack into its own version folder and run the self-test. A
-/// failed test deletes the folder; the version in use stays. Nothing is switched.
-fn install_version(ctx: &ModuleContext, c: &Component) -> Result<(), String> {
-    let l = Layout::new(&ctx.data_dir);
-    let dir = install::prepare(c, &l, &rt().cancel, &mut |done, total| {
-        set_live(ctx, false, |x| (x.done, x.total) = (done, total))
-    })?;
-    set_live(ctx, true, |x| x.phase = "testing");
-    let (m, _) = current_manifest();
-    let model = |key: &str| model_for_test(ctx, &m, &l, key);
-    install::test(c, &dir, &model, &ctx.data_dir.join("logs"))
-}
-
-/// "Use" in a version list: a tested version on this PC becomes the one in use and stays picked. A running
-/// refinement server stops on the settings event (its paths changed); the speech engine is stopped first.
-fn use_version(ctx: &ModuleContext, id: &str, version: &str) -> Result<(), String> {
-    let l = Layout::new(&ctx.data_dir);
-    let (m, _) = current_manifest();
-    let c = versioned(&m, id)?;
-    l.checked_dir(id, version)
-        .ok_or_else(|| format!("{version} is not installed."))?;
-    may_swap(ctx, c.provides.first().map_or("", |p| p.setting.as_str()))?;
-    l.edit(|st| st.chosen.insert(id.into(), version.into()))?;
-    let at = Component {
-        version: version.into(),
-        ..c.clone()
-    };
-    install::activate(&at, &l, &ctx.settings, true)?;
-    ctx.bus.publish(Event::SettingsChanged);
-    Ok(())
-}
-
-/// One line of a version list.
-#[derive(Serialize)]
-struct Row {
-    version: String,
-    size: u64,
-    /// `used`, `installed`, `available` (Install), `listed` (not published yet).
-    state: &'static str,
-    /// The build of the built-in manifest.
-    tested: bool,
-}
-
-/// What is on this PC, newest first, and the manifest's own build (tested with this app). `external`: an outside
-/// folder serves it, no version is in use.
-fn version_rows(c: &Component, st: &State, l: &Layout, external: bool) -> Vec<Row> {
-    let active = st.active.get(&c.id).map(|a| a.version.as_str());
-    let mut rows: Vec<Row> = l
-        .versions(&c.id)
-        .into_iter()
-        .map(|v| Row {
-            size: install::size_of(&l.version_dir(&c.id, &v)),
-            state: if !external && active == Some(v.as_str()) {
-                "used"
-            } else {
-                "installed"
-            },
-            tested: v == c.version,
-            version: v,
-        })
-        .collect();
-    if !rows.iter().any(|r| r.version == c.version) {
-        let state = if c.available { "available" } else { "listed" };
-        let (version, size) = (c.version.clone(), c.size());
-        rows.push(Row {
-            version,
-            size,
-            state,
-            tested: true,
-        });
-    }
-    rows.sort_by(|a, b| compare_versions(&b.version, &a.version));
-    rows
-}
-
-/// The version lists of the engine and the runtime for `status`.
-fn versions(m: &Manifest, st: &State, l: &Layout, s: &Settings, ask: Ask) -> Vec<Value> {
-    m.components
-        .iter()
-        .filter(|c| c.choice.is_none())
-        .map(|c| {
-            let external = external_path(c, l, s, ask).is_some();
-            json!({ "id": c.id, "title": c.title, "rows": version_rows(c, st, l, external) })
-        })
-        .collect()
 }
 
 fn status_line(live: &Live, setup_needed: bool, setup: &[&Item], items: &[Item]) -> String {
@@ -1022,8 +894,6 @@ impl Module for Updater {
                 .iter()
                 .find(|c| c.id == id && c.group().is_some())
         };
-        // A version list sends a version with the id; it is only looked up (`version_component`, `checked_dir`).
-        let version = args.get("version").and_then(Value::as_str);
         match method {
             "status" => {}
             "check" => spawn(ctx, Job::CheckNow),
@@ -1036,35 +906,8 @@ impl Module for Updater {
                 spawn(ctx, Job::CheckNow)
             }
             "setup" => spawn(ctx, Job::Setup),
-            "install" => spawn(ctx, Job::Install),
             "app_install" => spawn(ctx, Job::AppInstall),
             "cancel" => rt().cancel.store(true, Ordering::Relaxed),
-            "download" if version.is_some() => {
-                // Only the build that ships with this app (the UI sends id and version, both looked up here).
-                let c = versioned(&m, id()?)?;
-                if version != Some(c.version.as_str()) || !c.available {
-                    return Err("Only the build that comes with this app can be installed.".into());
-                }
-                let c = c.clone();
-                // A runtime without its model cannot be tested: say so before the download.
-                if let Some(key) = install::needs_model(&c) {
-                    if model_for_test(ctx, &m, &l, key).is_none() {
-                        return Err(format!(
-                            "{} needs its model for the self-test; install the model first.",
-                            c.title
-                        ));
-                    }
-                }
-                spawn(ctx, Job::Version(Box::new(c)));
-            }
-            "use" if version.is_some() => use_version(ctx, id()?, version.unwrap_or_default())?,
-            "delete" if version.is_some() => {
-                let id = id()?;
-                if rt().busy.load(Ordering::Relaxed) || versioned(&m, id).is_err() {
-                    return Err("This version cannot be deleted now.".into());
-                }
-                install::remove_version(&l, id, version.unwrap_or_default())?;
-            }
             // The model picker: only on a click, only a listed model that is not here yet.
             "download" => {
                 let id = id()?;
@@ -1235,14 +1078,10 @@ mod tests {
             to_install(&items, Take::Auto, false),
             vec!["engine", "llama"]
         );
-        // Over 200 MB: only with the Download click, also for a module.
+        // Over 200 MB: never on its own, also not for a module (the model list's Download does it).
         let mut big = item("refine-model", "missing", "module:refinement");
         big.size = 2_740_937_888;
         assert!(to_install(std::slice::from_ref(&big), Take::Auto, true).is_empty());
-        assert_eq!(
-            to_install(std::slice::from_ref(&big), Take::Consent, true),
-            vec!["refine-model"]
-        );
         assert_eq!(
             to_install(&items, Take::Setup, true),
             vec!["model"],
@@ -1609,7 +1448,7 @@ one"
             .insert("refinement".into(), json!({"enabled": true}));
         let g = true; // a Vulkan loader is there
         let items = plan(&m, &State::default(), &l, &s, g, &|_| None);
-        let todo: Vec<String> = [Take::Auto, Take::Setup, Take::Consent]
+        let todo: Vec<String> = [Take::Auto, Take::Setup]
             .into_iter()
             .flat_map(|t| to_install(&items, t, true))
             .collect();
@@ -1849,9 +1688,8 @@ one"
         }
     }
 
-    /// No download over 200 MB without a click that names it: the setup card's
-    /// click takes exactly what its number sums up (nothing of a module), the
-    /// Updates click exactly what its number sums up, a check nothing big.
+    /// No download over 200 MB without a click that names it: the setup card's click takes exactly what its
+    /// number sums up (nothing of a module), a check nothing big, and the status carries the same sum.
     #[test]
     fn each_button_takes_what_it_names() {
         let mut model = item("model", "missing", "always");
@@ -1867,51 +1705,21 @@ one"
         let items = vec![model, engine, refine, llama, newer];
         let ids = |t| to_install(&items, t, true);
         assert_eq!(ids(Take::Setup), vec!["model", "engine"]);
-        assert_eq!(ids(Take::Consent), vec!["refine-model", "model2"]);
         assert_eq!(ids(Take::Auto), vec!["llama"]);
-        let sum = |t| picked(&items, t, true).iter().map(|i| i.size).sum::<u64>();
-        assert_eq!(
-            sum(Take::Setup),
-            1_615_000_000,
-            "the card says this and takes this"
-        );
-        // Every item over the limit is named by exactly one click.
-        for i in items.iter().filter(|i| i.size > LARGE) {
-            let by = [Take::Setup, Take::Consent]
-                .into_iter()
-                .filter(|t| picked(&items, *t, true).contains(&i))
-                .count();
-            assert_eq!(by, 1, "{}", i.id);
-        }
-    }
-
-    /// The status carries those same sums.
-    #[test]
-    fn status_sums_are_the_clicks() {
+        let sum = picked(&items, Take::Setup, true)
+            .iter()
+            .map(|i| i.size)
+            .sum::<u64>();
+        assert_eq!(sum, 1_615_000_000, "the card says this and takes this");
         let d = fetch::tests::tmp("sums");
-        let c = refine_ctx(&d);
-        let s = Updater.command(&c, "status", Value::Null).unwrap();
-        let m = embedded();
-        let size = |id: &str| -> u64 {
-            m.components
-                .iter()
-                .find(|c| c.id == id)
-                .map(|c| c.files.iter().map(|f| f.size).sum())
-                .unwrap()
-        };
+        let s = Updater
+            .command(&refine_ctx(&d), "status", Value::Null)
+            .unwrap();
         // Where the build PC serves the model itself, no setup is listed.
         if s["setup_needed"] == true {
-            let n = s["setup_size"].as_u64().unwrap();
-            assert!(
-                n == 0
-                    || n < size("refine-model-qwen3.5-4b") + size("whisper-model-large-v3-turbo")
-            );
+            assert!(s["setup_size"].as_u64().unwrap() < 4_400_000_000);
         }
-        assert_eq!(
-            s["consent_size"].as_u64().unwrap(),
-            size("refine-model-qwen3.5-4b"),
-            "the refinement model waits for the Updates click"
-        );
+        assert!(s.get("consent_size").is_none() && s.get("versions").is_none());
     }
 
     /// An installer build with refinement on and no model yet: the runtime is
@@ -2186,243 +1994,9 @@ one"
         }
     }
 
-    /// Refinement on, with a model file for the runtime's self-test.
-    fn runtime_ctx(d: &std::path::Path) -> ModuleContext {
-        let model = d.join("m.gguf");
-        std::fs::write(&model, b"gguf").unwrap();
-        let c = refine_ctx(d);
-        let set = json!({"modules": {"refinement": {"model_path": model}}});
-        c.settings.update(&set, |_| Ok(())).unwrap();
-        c
-    }
-
-    /// The runtime at version `tag` with a zip served locally; `sha` is what the pin claims.
-    fn served(tag: &str, zip: &[u8], sha: String) -> (Component, fetch::tests::Server) {
-        let srv = fetch::tests::serve(zip.to_vec(), None, true);
-        let file = manifest::FileRef {
-            url: srv.url.clone(),
-            size: zip.len() as u64,
-            sha256: sha,
-            unpack: "zip".into(),
-            name: None,
-        };
-        let c = embedded()
-            .components
-            .into_iter()
-            .find(|c| c.id == LLAMA)
-            .unwrap();
-        let c = Component {
-            version: tag.into(),
-            files: vec![file],
-            contents: Vec::new(),
-            ..c
-        };
-        (c, srv)
-    }
-
-    /// Only the build that comes with the app can be installed; no other id or version.
-    #[test]
-    fn only_the_tested_build_can_be_installed() {
-        let d = fetch::tests::tmp("tag-refused");
-        let c = runtime_ctx(&d);
-        for (id, v) in [
-            (LLAMA, "b12671"),
-            (LLAMA, "../x"),
-            ("whisper-model-tiny", "1"),
-            ("nope", "b12569"),
-        ] {
-            let e = Updater.command(&c, "download", json!({"id": id, "version": v}));
-            assert!(e.is_err(), "{id} {v}");
-        }
-        assert!(!d.join("components").join(LLAMA).exists());
-    }
-
-    /// A zip whose sha256 is not the release's digest is deleted; nothing is left and the version in use stays.
-    #[test]
-    fn a_wrong_digest_is_refused_and_leaves_nothing() {
-        let d = fetch::tests::tmp("wrong-digest");
-        let l = Layout::new(&d);
-        let c = runtime_ctx(&d);
-        fake_version(&l, "b1");
-        l.edit(|st| {
-            st.active.insert(
-                LLAMA.into(),
-                install::Active {
-                    version: "b1".into(),
-                },
-            )
-        })
-        .unwrap();
-        let zip = install::tests::zip_bytes(&[("llama-server.exe", b"real")]);
-        let (comp, _srv) = served("b2", &zip, fetch::tests::sha(b"something else"));
-        let e = install_version(&c, &comp).unwrap_err();
-        assert!(e.contains("checksum mismatch"), "{e}");
-        assert_eq!(l.versions(LLAMA), ["b1"]);
-        let left: Vec<_> = std::fs::read_dir(l.root.join(LLAMA))
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name())
-            .collect();
-        assert_eq!(left, ["b1"], "no staging, no folder");
-        assert!(
-            !l.root.join("downloads").read_dir().unwrap().any(|_| true),
-            "no part"
-        );
-        assert_eq!(l.load().active[LLAMA].version, "b1");
-    }
-
-    /// A runtime that cannot start fails its self-test: its folder goes, the active version stays, nothing switches.
-    #[test]
-    fn a_failed_self_test_keeps_the_version_in_use() {
-        let d = fetch::tests::tmp("version-selftest");
-        let l = Layout::new(&d);
-        let c = runtime_ctx(&d);
-        fake_version(&l, "b1");
-        l.edit(|st| {
-            st.active.insert(
-                LLAMA.into(),
-                install::Active {
-                    version: "b1".into(),
-                },
-            )
-        })
-        .unwrap();
-        let zip = install::tests::zip_bytes(&[("llama-server.exe", b"not a program")]);
-        let (comp, _srv) = served("b2", &zip, fetch::tests::sha(&zip));
-        let e = install_version(&c, &comp).unwrap_err();
-        assert!(
-            e.contains("failed its self-test, the version in use stays"),
-            "{e}"
-        );
-        assert_eq!(l.versions(LLAMA), ["b1"]);
-        assert!(!l.version_dir(LLAMA, "b2").exists());
-        assert_eq!(
-            Updater.resolve_path(&c, "modules.refinement.server_dir"),
-            Some(l.version_dir(LLAMA, "b1"))
-        );
-        // Without a model nothing can be tested: refused before any download.
-        let bare = refine_ctx(&fetch::tests::tmp("version-nomodel"));
-        let e = Updater.command(&bare, "download", json!({"id": LLAMA, "version": "b12569"}));
-        assert!(e.unwrap_err().contains("needs its model"));
-    }
-
-    /// Use switches between tested versions and the pick holds against the manifest; Delete never takes the one in
-    /// use, nor anything that is not an installed version.
-    #[test]
-    fn switch_and_delete_rules() {
-        let d = fetch::tests::tmp("switch");
-        let l = Layout::new(&d);
-        let c = runtime_ctx(&d);
-        for v in ["b20000", "b20001"] {
-            fake_version(&l, v);
-        }
-        l.edit(|st| {
-            st.active.insert(
-                LLAMA.into(),
-                install::Active {
-                    version: "b20000".into(),
-                },
-            )
-        })
-        .unwrap();
-        let call =
-            |method: &str, v: &str| Updater.command(&c, method, json!({"id": LLAMA, "version": v}));
-        let key = "modules.refinement.server_dir";
-        let state = || {
-            let items = plan(&embedded(), &l.load(), &l, &c.settings.get(), true, &|_| {
-                None
-            });
-            items.iter().find(|i| i.id == LLAMA).unwrap().state
-        };
-        assert_eq!(state(), "update", "not picked: the manifest's build is due");
-        call("use", "b20001").unwrap();
-        assert_eq!(
-            Updater.resolve_path(&c, key),
-            Some(l.version_dir(LLAMA, "b20001"))
-        );
-        assert_eq!(state(), "current", "picked by hand: no automatic update");
-        assert!(call("delete", "b20001").unwrap_err().contains("in use"));
-        assert!(
-            call("use", "b9").is_err()
-                && call("use", "..").is_err()
-                && call("delete", "..").is_err()
-        );
-        let rows = &Updater.command(&c, "status", Value::Null).unwrap()["versions"];
-        let runtime = rows
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["id"] == LLAMA)
-            .unwrap();
-        let states: Vec<String> = runtime["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| format!("{} {}", r["version"], r["state"]))
-            .collect();
-        assert_eq!(
-            states,
-            [
-                r#""b20001" "used""#,
-                r#""b20000" "installed""#,
-                r#""b12569" "available""#
-            ]
-        );
-        call("use", "b20000").unwrap();
-        call("delete", "b20001").unwrap();
-        assert_eq!(l.versions(LLAMA), ["b20000"]);
-        assert_eq!(
-            Updater.resolve_path(&c, key),
-            Some(l.version_dir(LLAMA, "b20000"))
-        );
-        assert!(call("delete", "b20001").is_err(), "gone");
-        // A model has no version list: delete with a version is refused.
-        let e = Updater.command(
-            &c,
-            "delete",
-            json!({"id": "whisper-model-tiny", "version": "1"}),
-        );
-        assert!(e.is_err());
-    }
-
-    /// The list is what is on this PC plus the manifest's build when it is not here, newest first.
-    #[test]
-    fn the_version_list_has_what_is_here_and_the_tested_build() {
-        let d = fetch::tests::tmp("rows");
-        let l = Layout::new(&d);
-        let m = embedded();
-        let c = m.components.iter().find(|c| c.id == LLAMA).unwrap();
-        let mut st = State::default();
-        let rows = |st: &State, external| -> Vec<_> {
-            version_rows(c, st, &l, external)
-                .into_iter()
-                .map(|r| (r.version, r.state, r.tested))
-                .collect()
-        };
-        assert_eq!(rows(&st, false), [(c.version.clone(), "available", true)]);
-        fake_version(&l, "b12569");
-        fake_version(&l, "b12671");
-        st.active.insert(
-            LLAMA.into(),
-            install::Active {
-                version: "b12569".into(),
-            },
-        );
-        assert_eq!(
-            rows(&st, false),
-            [
-                ("b12671".to_string(), "installed", false),
-                ("b12569".to_string(), "used", true)
-            ]
-        );
-        assert!(
-            rows(&st, true).iter().all(|r| r.1 != "used"),
-            "own folder serves"
-        );
-    }
-
-    /// state.json files of 0.4.0 (one version) and of 0.2.0 (`previous`, `opt_in`, `last_sequence`) load as they
-    /// are; a previous version still on disk shows up as installed.
+    /// state.json files of 0.4.0 (one version), of 0.2.0 (`previous`, `opt_in`, `last_sequence`) and of 0.7.0 to
+    /// 0.7.2 (a runtime version picked by hand) load as they are. A version picked by hand is ignored: the
+    /// build of the manifest is due, and the other version folders stay on disk.
     #[test]
     fn old_state_files_load() {
         for (name, text) in [
@@ -2446,12 +2020,67 @@ one"
             assert_eq!(st.active[LLAMA].version, "b12569", "{name}");
             assert!(st.last_check_ms > 0, "{name}");
             reconcile(&ctx(&d));
-            let m = embedded();
-            let c = m.components.iter().find(|c| c.id == LLAMA).unwrap();
-            let rows = version_rows(c, &l.load(), &l, false);
-            let got: Vec<_> = rows.iter().map(|r| (r.version.as_str(), r.state)).collect();
-            assert_eq!(got, [("b12569", "used"), ("b12500", "installed")], "{name}");
+            assert_eq!(
+                install::tests::versions(&l, LLAMA),
+                ["b12500", "b12569"],
+                "{name}"
+            );
         }
+    }
+
+    /// Old state of 0.7.0 to 0.7.2: version b12671 picked by hand and in use, the manifest's b12569 not the active
+    /// one. The runtime follows the manifest again (an update is due), and nothing is deleted.
+    #[test]
+    fn a_version_picked_by_hand_falls_back_to_the_manifest_build() {
+        let d = fetch::tests::tmp("state-picked");
+        let l = Layout::new(&d);
+        for v in ["b12569", "b12671"] {
+            fake_version(&l, v);
+        }
+        std::fs::write(
+            l.root.join("state.json"),
+            include_str!("fixtures/state-picked.json"),
+        )
+        .unwrap();
+        let (st, rebuilt) = l.load_checked();
+        assert!(!rebuilt && !l.root.join("state.json.bad").exists());
+        assert_eq!(st.active[LLAMA].version, "b12671");
+        let mut s = Settings::default();
+        s.modules
+            .insert("refinement".into(), json!({"enabled": true}));
+        let m = embedded();
+        let due = |st: &State| {
+            plan(&m, st, &l, &s, true, &|_| None)
+                .into_iter()
+                .find(|i| i.id == LLAMA)
+                .unwrap()
+        };
+        assert_eq!(due(&st).state, "update", "the pick no longer holds");
+        // The run takes the manifest build: it is on disk and tested, so it is switched in without a download.
+        l.edit(|st| st.pending.insert(LLAMA.into(), "b12569".into()))
+            .unwrap();
+        let c = refine_ctx(&d);
+        let model = d.join("m.gguf");
+        std::fs::write(&model, b"gguf").unwrap();
+        c.settings
+            .update(
+                &json!({"modules": {"refinement": {"model_path": model}}}),
+                |_| Ok(()),
+            )
+            .unwrap();
+        activate_pending(&c, &m, &l, true);
+        let st = l.load();
+        assert_eq!(st.active[LLAMA].version, "b12569");
+        assert_eq!(due(&st).state, "current");
+        assert_eq!(
+            install::tests::versions(&l, LLAMA),
+            ["b12569", "b12671"],
+            "the other folder stays"
+        );
+        assert_eq!(
+            Updater.resolve_path(&c, "modules.refinement.server_dir"),
+            Some(l.version_dir(LLAMA, "b12569"))
+        );
     }
 
     /// The app's own update is looked up only after a click: not at the start, not by the daily check, not by

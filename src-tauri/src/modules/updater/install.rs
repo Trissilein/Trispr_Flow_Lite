@@ -15,7 +15,7 @@
 //! settings it provides, then `state.json` (tmp + rename) as the commit; until
 //! then it stays pending. A failed self-test deletes the new folder and leaves
 //! the active one. Models keep only the active version; the engine and the
-//! runtime keep every tested version until the user deletes it.
+//! runtime leave other tested versions on disk untouched (no UI lists or deletes them any more).
 
 use super::fetch;
 use super::manifest::{safe_name, Component, SelfTest};
@@ -55,8 +55,8 @@ pub struct State {
     /// Versions whose self-test failed (id -> version): not fetched again
     /// automatically, only when the user asks or the manifest moves on.
     pub failed: BTreeMap<String, String>,
-    /// The model the user picked per setting (setting -> id); none: the default.
-    /// And the version picked by hand per component (id -> version): no automatic update replaces it.
+    /// The model the user picked per setting (setting -> id); none: the default. Older files also hold a version
+    /// picked by hand per engine or runtime (id -> version): it is read and ignored, the manifest's build wins.
     pub chosen: BTreeMap<String, String>,
 }
 
@@ -202,13 +202,6 @@ impl Layout {
         let real = dir.canonicalize().ok()?;
         let root = self.root.canonicalize().ok()?;
         (real.starts_with(&root) && real.join(TESTED).is_file()).then_some(dir)
-    }
-    /// The tested versions of `id` on this PC (`checked_dir`).
-    pub fn versions(&self, id: &str) -> Vec<String> {
-        entries(&self.root.join(id))
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|v| self.checked_dir(id, v).is_some())
-            .collect()
     }
     pub fn owns(&self, p: &Path) -> bool {
         p.starts_with(&self.root)
@@ -553,7 +546,7 @@ fn inside(root: &Path, p: &Path) -> bool {
 }
 
 /// Delete versions other than the active one (`keep_tested`: other tested versions stay too) and leftovers of
-/// interrupted runs. A folder in use stays until next time. A link (junction) that leads out of the components
+/// interrupted runs. Engine and runtime keep theirs: nothing of the user's is deleted. A folder in use stays until next time. A link (junction) that leads out of the components
 /// folder is left alone.
 pub fn cleanup(l: &Layout, id: &str, st: &State, keep_tested: bool) {
     if !inside(&l.root, &l.root.join(id)) {
@@ -577,38 +570,6 @@ pub fn cleanup(l: &Layout, id: &str, st: &State, keep_tested: bool) {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
-}
-
-/// Size of a folder with everything in it.
-pub fn size_of(dir: &Path) -> u64 {
-    entries(dir)
-        .map(|e| match e.file_type() {
-            Ok(t) if t.is_dir() => size_of(&e.path()),
-            _ => e.metadata().map(|m| m.len()).unwrap_or(0),
-        })
-        .sum()
-}
-
-/// Delete one tested version of `id`, never the active one. The folder is renamed first: a program that runs from
-/// it or a file open in it makes the rename fail, so nothing is half deleted. Only inside the components folder.
-pub fn remove_version(l: &Layout, id: &str, version: &str) -> Result<(), String> {
-    let _g = l.guard();
-    if l.load()
-        .active
-        .get(id)
-        .is_some_and(|a| a.version == version)
-    {
-        return Err("The version in use cannot be deleted.".into());
-    }
-    let dir = l
-        .checked_dir(id, version)
-        .ok_or_else(|| format!("{version} is not installed."))?;
-    let gone = l.root.join(id).join(format!("{version}.deleting"));
-    std::fs::rename(&dir, &gone)
-        .map_err(|_| format!("{version} is in use by a running program; try again in a moment."))?;
-    // Without its marker a leftover is never listed and the next cleanup takes it.
-    let _ = std::fs::remove_file(gone.join(TESTED));
-    std::fs::remove_dir_all(&gone).map_err(|e| e.to_string())
 }
 
 /// Download parts that no component waits for: a cancelled download of
@@ -703,6 +664,16 @@ pub(crate) mod tests {
         c
     }
 
+    /// The tested versions of `id` on this PC.
+    pub(crate) fn versions(l: &Layout, id: &str) -> Vec<String> {
+        let mut v: Vec<String> = entries(&l.root.join(id))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|v| l.checked_dir(id, v).is_some())
+            .collect();
+        v.sort();
+        v
+    }
+
     fn store() -> SettingsStore {
         SettingsStore::in_memory(Settings::default())
     }
@@ -770,17 +741,17 @@ pub(crate) mod tests {
             }
         );
         assert_eq!(
-            l.versions("eng").len(),
+            versions(&l, "eng").len(),
             3,
             "an engine keeps its tested versions"
         );
         std::fs::create_dir_all(l.root.join("eng/0.9.staging")).unwrap();
         cleanup(&l, "eng", &st, true);
-        assert_eq!(l.versions("eng").len(), 3);
+        assert_eq!(versions(&l, "eng").len(), 3);
         assert!(!l.root.join("eng/0.9.staging").exists(), "leftovers go");
         cleanup(&l, "eng", &st, false);
         assert_eq!(
-            l.versions("eng"),
+            versions(&l, "eng"),
             ["1.2"],
             "a model keeps only the active one"
         );
@@ -788,49 +759,6 @@ pub(crate) mod tests {
             !l.root.join("downloads").read_dir().unwrap().any(|_| true),
             "parts removed"
         );
-    }
-
-    /// One version goes, never the active one, never half: a file open in it keeps it whole.
-    #[test]
-    fn a_version_is_deleted_whole_or_not_at_all() {
-        let data = tmp("delversion");
-        let l = Layout::new(&data);
-        for v in ["b1", "b2"] {
-            let dir = l.version_dir("llama", v);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join(TESTED), b"ok").unwrap();
-            std::fs::write(dir.join("llama-server.exe"), b"x").unwrap();
-            std::fs::write(dir.join("ggml.dll"), b"x").unwrap();
-        }
-        let active = |v: &str| State {
-            active: [("llama".to_string(), Active { version: v.into() })].into(),
-            ..State::default()
-        };
-        l.save(&active("b2")).unwrap();
-        assert!(remove_version(&l, "llama", "b2")
-            .unwrap_err()
-            .contains("in use"));
-        assert!(
-            remove_version(&l, "llama", "b9").is_err()
-                && remove_version(&l, "llama", "..").is_err()
-        );
-        use std::os::windows::fs::OpenOptionsExt;
-        let held = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(l.version_dir("llama", "b1").join("llama-server.exe"))
-            .unwrap();
-        assert!(remove_version(&l, "llama", "b1")
-            .unwrap_err()
-            .contains("running program"));
-        assert!(
-            l.version_dir("llama", "b1").join("ggml.dll").is_file(),
-            "nothing half deleted"
-        );
-        drop(held);
-        remove_version(&l, "llama", "b1").unwrap();
-        assert_eq!(l.versions("llama"), ["b2"]);
-        assert!(!l.root.join("llama/b1.deleting").exists());
     }
 
     #[test]
