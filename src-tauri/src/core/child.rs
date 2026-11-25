@@ -4,7 +4,6 @@
 //! last log lines for an error message, and llama-server's health check.
 
 use crate::core::{errors, platform};
-use std::io::Read;
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -72,10 +71,7 @@ pub fn spawn_logged(mut cmd: Command, log: &Path, name: &str) -> Result<Child, S
 
 /// The last three non-empty lines of a log file, joined with " | ".
 pub fn log_tail(path: &Path) -> String {
-    let mut s = String::new();
-    if let Ok(mut f) = std::fs::File::open(path) {
-        let _ = f.read_to_string(&mut s);
-    }
+    let s = std::fs::read_to_string(path).unwrap_or_default();
     let lines: Vec<&str> = s.lines().filter(|l| !l.trim().is_empty()).collect();
     lines[lines.len().saturating_sub(3)..].join(" | ")
 }

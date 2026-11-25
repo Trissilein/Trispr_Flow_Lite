@@ -78,7 +78,7 @@ pub fn register_pair(
             )
         })
     });
-    if let Err(e) = attempt {
+    attempt.inspect_err(|_| {
         host.unregister_all();
         if let Some((ptt, toggle)) = old {
             for (combo, kind) in [(ptt, Kind::Ptt), (toggle, Kind::Toggle)] {
@@ -88,9 +88,7 @@ pub fn register_pair(
                 }
             }
         }
-        return Err(e);
-    }
-    Ok(())
+    })
 }
 
 /// The plugin; press and release go to the pipeline.

@@ -135,9 +135,8 @@ pub fn tolerant_from_value<T: DeserializeOwned + Serialize>(base: T, input: &Val
     let Some(obj) = input.as_object() else {
         return base;
     };
-    let mut current = match serde_json::to_value(&base) {
-        Ok(v) => v,
-        Err(_) => return base,
+    let Ok(mut current) = serde_json::to_value(&base) else {
+        return base;
     };
     for (key, value) in obj {
         let mut candidate = current.clone();

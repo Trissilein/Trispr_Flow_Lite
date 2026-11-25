@@ -299,32 +299,25 @@ impl Engine {
     pub fn ensure_running(self: &Arc<Self>, settings: &Settings) -> Result<String, String> {
         let paths = self.paths(settings);
         let mut g = self.lock();
-        loop {
-            match g.phase {
-                Phase::Starting => {
-                    g = self.wake.wait(g).unwrap_or_else(|e| e.into_inner());
-                    continue;
-                }
-                Phase::Running => {
-                    let alive = g
-                        .child
-                        .as_mut()
-                        .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
-                    if alive && g.paths.as_ref() == Some(&paths) {
-                        g.last_used = Some(Instant::now());
-                        return Ok(g.base.clone());
-                    }
-                    if alive {
-                        log::info!("engine: restarting (paths changed)");
-                    } else {
-                        log::warn!("engine: the server is gone, starting it again");
-                        g.crashed = true;
-                    }
-                    Self::kill(&mut g);
-                }
-                Phase::Stopped => {}
+        while g.phase == Phase::Starting {
+            g = self.wake.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        if g.phase == Phase::Running {
+            let alive = g
+                .child
+                .as_mut()
+                .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+            if alive && g.paths.as_ref() == Some(&paths) {
+                g.last_used = Some(Instant::now());
+                return Ok(g.base.clone());
             }
-            break;
+            if alive {
+                log::info!("engine: restarting (paths changed)");
+            } else {
+                log::warn!("engine: the server is gone, starting it again");
+                g.crashed = true;
+            }
+            Self::kill(&mut g);
         }
         check_paths(&paths)?;
         let port = child::free_port(PREFERRED_PORT)?;
@@ -707,17 +700,14 @@ pub fn post_inference(
         )
         .send_bytes(&body);
     // English sentences for the user; library and system text only to the log.
-    let value: serde_json::Value = match response {
-        Ok(r) => r.into_json().map_err(|e| {
-            log::warn!("engine: unreadable answer: {e}");
-            "the speech engine sent an unreadable answer".to_string()
-        })?,
-        Err(e) => {
-            log::warn!("engine: request failed: {e}");
-            let why = errors::http_reason(&e);
-            return Err(format!("speech engine request failed: {why}"));
-        }
-    };
+    let reply = response.map_err(|e| {
+        log::warn!("engine: request failed: {e}");
+        format!("speech engine request failed: {}", errors::http_reason(&e))
+    })?;
+    let value: serde_json::Value = reply.into_json().map_err(|e| {
+        log::warn!("engine: unreadable answer: {e}");
+        "the speech engine sent an unreadable answer".to_string()
+    })?;
     let mut t = parse_answer(&value)?;
     if t.language.is_none() && language != "auto" {
         t.language = Some(language.to_string());
