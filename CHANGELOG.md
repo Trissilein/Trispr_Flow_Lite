@@ -4,6 +4,8 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.0 (2026-11-25)
+
 ### Added
 
 - History, "Storage…": the months on disk with size and a Delete (asks first), "Open folder", and "Keep dictations for" (3 months, 12 months or forever; default 12 months). Removing old dictations no longer means editing one big file.

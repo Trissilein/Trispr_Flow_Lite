@@ -4816,7 +4816,7 @@ dependencies = [
 
 [[package]]
 name = "trispr-flow-lite"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "cpal",
  "global-hotkey",
