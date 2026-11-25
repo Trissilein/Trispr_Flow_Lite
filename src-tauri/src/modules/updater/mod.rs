@@ -1120,8 +1120,8 @@ mod tests {
         if !crate::core::engine::resolve_paths(&s).exe.is_file() {
             assert_eq!(
                 st("whisper-vulkan"),
-                "unavailable",
-                "engine pack not published yet"
+                "missing",
+                "engine pack is published, not installed"
             );
         }
         assert_eq!(
@@ -1304,7 +1304,14 @@ one"
         assert_eq!(Updater.info(&with(&dir))[0].1, "1.9.5", "installed pack");
         let tested =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../spikes/rt195/vulkan");
-        if tested.join("whisper-server.exe").is_file() {
+        // Only a folder holding the exact build the manifest names is a "tested build".
+        let sum = fetch::sha256_file(&tested.join("whisper-server.exe"), &AtomicBool::new(false));
+        if sum.is_ok_and(|s| {
+            embedded()
+                .components
+                .iter()
+                .any(|c| c.contents.iter().any(|x| x.sha256 == s))
+        }) {
             assert_eq!(Updater.info(&with(&tested))[0].1, "1.9.5 (tested build)");
         }
     }

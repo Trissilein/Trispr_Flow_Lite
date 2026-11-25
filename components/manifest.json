@@ -82,29 +82,28 @@
       "title": "Speech engine",
       "version": "1.9.5",
       "min_safe_version": "1.9.5",
-      "available": false,
       "when": "always",
       "requires": { "vulkan": true },
       "files": [
         {
           "url": "https://github.com/Trissilein/Trispr_Flow_Lite/releases/download/engine-whisper-vulkan-v1.9.5/whisper-vulkan-win64.zip",
-          "size": 15711052,
-          "sha256": "1c19fe8700837a7d32b4e954e043b6916b21d27824d48c39409e26e00dca61e2",
+          "size": 15472514,
+          "sha256": "5d99d3b792d1f4505f5065c954b6d123182bc3cee96f0de70fda6e79ca48939f",
           "unpack": "zip"
         }
       ],
       "contents": [
-        { "name": "ggml-base.dll", "size": 694272, "sha256": "6c530029fc78da651fa1ee97c0201aa07e2c18d7e357cec48b112f9c4b1b1452" },
-        { "name": "ggml-cpu.dll", "size": 1008640, "sha256": "44dcb76fa1b12fe0d3c5d61c29ec0fa8b039031ff89250a2a01cc17076c2708d" },
-        { "name": "ggml-vulkan.dll", "size": 45303808, "sha256": "605f3cdbc2a78c740e0a120b238a5b816665cf8e620beab15ce3e8c567f97e2f" },
-        { "name": "ggml.dll", "size": 62976, "sha256": "498a5cf3ac7d8babd96486f0601fea8528f0b27962a538e457a667956d827957" },
-        { "name": "whisper-server.exe", "size": 726016, "sha256": "7db24624cee5457bed2270bac6a358a9ee57c6eedb129de4a5525f2794092fbc" },
-        { "name": "whisper.dll", "size": 1370112, "sha256": "d1ac28f895ca64e4b590e7a8bb4330d41c4c9155692fc80384184debe0991a1a" }
+        { "name": "ggml-base.dll", "size": 703488, "sha256": "4c07ca9021baec26938f6daa0c2911141603bb6a5ba31d6ca1095a686066c8ce" },
+        { "name": "ggml-cpu.dll", "size": 1033728, "sha256": "e562dab0a630461c19dad050aa3c1454d214d1cc83d42f24697cebcd7c770866" },
+        { "name": "ggml-vulkan.dll", "size": 45285376, "sha256": "27de71708c2b238efb79dcb4007f8fcb3781bd23f278a29e15375bcc9397128f" },
+        { "name": "ggml.dll", "size": 64000, "sha256": "83e201d305b069e482b18fd92d4ca938aaec4f60637ffd092814a8850def884a" },
+        { "name": "whisper-server.exe", "size": 745984, "sha256": "9fd7b44c479b9ededf2cf100485270c23b65a54dada901baa2554cd5f371b6bf" },
+        { "name": "whisper.dll", "size": 1315328, "sha256": "5d06bb3d1667c08b965fc0877155c5f173dba59c94a25c6a952131c476e225ff" }
       ],
       "provides": [{ "setting": "engine_dir", "path": "" }],
       "selftest": { "kind": "whisper_server", "exe": "whisper-server.exe", "model_setting": "model_path" },
       "upstream": { "kind": "github", "repo": "ggml-org/whisper.cpp", "version": "v1.9.5" },
-      "build": { "whisper_cpp_version": "v1.9.5", "compiler": "MSVC 19.51", "cpu_baseline": "AVX2/FMA/F16C/BMI2", "vulkan_sdk": "1.4.363.0" }
+      "build": { "whisper_cpp_version": "v1.9.5", "whisper_cpp_commit": "d1be6fde11ac6e0407606b4e42fe72d34add8037", "compiler": "MSVC 19.52.37029.0", "cpu_baseline": "AVX2/FMA/F16C/BMI2", "vulkan_sdk": "1.4.363.0" }
     },
     {
       "id": "refine-model-qwen3.5-4b",
