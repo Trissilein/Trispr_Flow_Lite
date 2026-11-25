@@ -4,6 +4,10 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+### Changed
+
+- `README.md` for end users; `THIRD_PARTY_NOTICES.md` checked against what the build links and downloads (generated list: `docs/THIRD_PARTY_CRATES.md`).
+
 ## 0.6.0 (2026-11-25)
 
 ### Security
