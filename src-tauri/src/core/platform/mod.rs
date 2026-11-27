@@ -81,12 +81,22 @@ pub fn private_bytes(entries: &[usize]) -> u64 {
     entries.iter().filter(|e| *e & (1 << 8) == 0).count() as u64 * 4096
 }
 
-/// Copy of the clipboard. `complete` is false when a format could not be
-/// copied; such a snapshot must never be restored (restore empties first).
+/// Copy of the clipboard. What could not be copied is in `missing`; a
+/// restore still puts back what was copied (Explorer's delay-rendered formats
+/// often cannot be read, the path and the text next to them can).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClipboardSnapshot {
     pub formats: Vec<(u32, Vec<u8>)>,
-    pub complete: bool,
+    /// Formats the clipboard listed, OLE plumbing not counted.
+    pub listed: usize,
+    /// Listed formats not copied, with why: "handle", "null", "size", "lock".
+    pub missing: Vec<(u32, &'static str)>,
+}
+
+impl ClipboardSnapshot {
+    pub fn complete(&self) -> bool {
+        self.missing.is_empty()
+    }
 }
 
 /// Windows formats held as GDI handles, not HGLOBAL; they cannot be copied.
@@ -96,13 +106,23 @@ const CF_PALETTE: u32 = 9;
 const CF_DIB: u32 = 8;
 const CF_DIBV5: u32 = 17;
 
-/// A snapshot is complete when every listed format was copied, except
-/// bitmap and palette, which Windows synthesizes again from a copied DIB.
-pub fn snapshot_complete(listed: &[u32], copied: &[u32]) -> bool {
+/// OLE's bookkeeping formats; they point into the source app's live data
+/// object, so restoring them is wrong and they never count as missing.
+pub fn is_ole_plumbing(name: &str) -> bool {
+    matches!(name, "DataObject" | "Ole Private Data")
+}
+
+/// Bitmap and palette are not missing when a DIB was copied: Windows
+/// synthesizes them again from it.
+pub fn without_synthesized(
+    missing: Vec<(u32, &'static str)>,
+    copied: &[u32],
+) -> Vec<(u32, &'static str)> {
     let has_dib = copied.contains(&CF_DIB) || copied.contains(&CF_DIBV5);
-    listed
-        .iter()
-        .all(|f| copied.contains(f) || (has_dib && matches!(*f, CF_BITMAP | CF_PALETTE)))
+    missing
+        .into_iter()
+        .filter(|(f, _)| !(has_dib && matches!(*f, CF_BITMAP | CF_PALETTE)))
+        .collect()
 }
 
 /// Ctrl+V is sent as Ctrl down, V down, V up, Ctrl up. When Windows accepted
@@ -153,16 +173,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn complete_only_when_every_format_was_copied() {
-        assert!(snapshot_complete(&[13, 1, 7], &[13, 1, 7]));
-        // Text fine, but a metafile (handle) was listed: incomplete.
-        assert!(!snapshot_complete(&[13, 14], &[13]));
-        // GetClipboardData failed or the size cap was hit for one format.
-        assert!(!snapshot_complete(&[13, 49_000], &[13]));
-        // Bitmap and palette come back from the DIB.
-        assert!(snapshot_complete(&[8, 2, 9, 17], &[8, 17]));
-        assert!(!snapshot_complete(&[2], &[]));
-        assert!(snapshot_complete(&[], &[]));
+    fn bitmap_and_palette_are_not_missing_when_a_dib_was_copied() {
+        let missing = vec![(2, "handle"), (9, "handle"), (49_000, "null")];
+        assert_eq!(
+            without_synthesized(missing.clone(), &[8, 17]),
+            vec![(49_000, "null")]
+        );
+        assert_eq!(without_synthesized(missing.clone(), &[13]), missing);
+        assert!(without_synthesized(vec![(2, "handle")], &[17]).is_empty());
+    }
+
+    #[test]
+    fn ole_plumbing_is_dropped_files_and_text_are_kept() {
+        assert!(is_ole_plumbing("DataObject"));
+        assert!(is_ole_plumbing("Ole Private Data"));
+        // CF_HDROP (15) and CF_UNICODETEXT (13) have no registered name.
+        assert!(!is_ole_plumbing(""));
+        assert!(!is_ole_plumbing("Shell IDList Array"));
+        assert!(!is_ole_plumbing("PNG"));
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! One paste path: snapshot the clipboard, put the text, Ctrl+V, restore
 //! after 350 ms (the target reads the clipboard asynchronously). While a
 //! restore is pending, the next paste reuses that original instead of
-//! snapshotting our text. An incomplete snapshot is never restored (a
-//! restore empties the clipboard first); the dictated text then stays.
+//! snapshotting our text. A snapshot that missed formats (Explorer's
+//! delay-rendered ones) is still restored with what was copied; only when
+//! nothing could be copied the dictated text stays.
 
 use crate::core::platform::{self, ClipboardSnapshot};
 use crate::core::{spawn, Lock};
@@ -67,6 +68,17 @@ impl<C: Clip> Paster<C> {
         })
     }
 
+    /// Restore and log the outcome (ids and names only, never content).
+    fn restore(&self, snapshot: ClipboardSnapshot) {
+        let n = snapshot.formats.len();
+        let missing = (!snapshot.complete()).then(|| platform::describe_formats(&snapshot.missing));
+        match (self.clip.restore(snapshot), missing) {
+            (Ok(()), None) => log::debug!("paste: restored {n} formats"),
+            (Ok(()), Some(m)) => log::info!("paste: restored {n} formats, not copied [{m}]"),
+            (Err(e), _) => log::warn!("paste: restore failed: {e}"),
+        }
+    }
+
     /// Returns the window the text went to, if known.
     pub fn paste(self: &Arc<Self>, text: &str) -> Result<Option<isize>, String> {
         if !self.clip.wait_modifiers_released() {
@@ -77,11 +89,11 @@ impl<C: Clip> Paster<C> {
         let original = match pending.take() {
             Some((_, snapshot)) => Some(snapshot),
             None => match self.clip.snapshot() {
-                Ok(s) if s.complete => Some(s),
-                Ok(_) => {
-                    log::warn!("paste: clipboard holds formats that cannot be copied; it will keep the dictated text");
+                Ok(s) if s.formats.is_empty() && !s.missing.is_empty() => {
+                    log::warn!("paste: nothing on the clipboard could be copied; it will keep the dictated text");
                     None
                 }
+                Ok(s) => Some(s),
                 Err(e) => {
                     log::warn!(
                         "paste: no clipboard snapshot ({e}); it will keep the dictated text"
@@ -97,9 +109,7 @@ impl<C: Clip> Paster<C> {
             .and_then(|()| self.clip.send_paste());
         if let Err(e) = sent {
             if let Some(o) = original {
-                if let Err(r) = self.clip.restore(o) {
-                    log::warn!("paste: clipboard restore failed: {r}");
-                }
+                self.restore(o);
             }
             return Err(e);
         }
@@ -112,12 +122,14 @@ impl<C: Clip> Paster<C> {
         let me = self.clone();
         let restore = move || {
             std::thread::sleep(me.delay);
+            // Held during the restore (it retries while the clipboard is
+            // busy): a paste meanwhile then snapshots the restored original.
             let mut pending = me.pending.locked();
             if pending.as_ref().is_some_and(|(g, _)| *g == generation) {
                 let (_, snapshot) = pending.take().expect("checked");
-                if let Err(e) = me.clip.restore(snapshot) {
-                    log::warn!("paste: clipboard restore failed: {e}");
-                }
+                me.restore(snapshot);
+            } else {
+                log::debug!("paste: restore skipped: newer paste");
             }
         };
         if let Err(e) = spawn("clipboard-restore", restore) {
@@ -139,12 +151,15 @@ pub fn paste(text: &str) -> Result<Option<isize>, String> {
 mod tests {
     use super::*;
 
-    /// Clipboard holding one text; snapshot and restore copy it.
+    type Formats = Vec<(u32, Vec<u8>)>;
+
+    /// Clipboard with some readable formats and some listed but unreadable
+    /// ones; snapshot and restore copy the readable ones.
     #[derive(Default)]
     struct Fake {
-        text: Mutex<String>,
+        formats: Mutex<Formats>,
+        unreadable: Mutex<Vec<(u32, &'static str)>>,
         snapshot_fails: bool,
-        incomplete: bool,
         paste_fails: bool,
         restores: Mutex<usize>,
     }
@@ -157,13 +172,17 @@ mod tests {
             if self.snapshot_fails {
                 return Err("busy".into());
             }
+            let formats = self.formats.lock().unwrap().clone();
+            let missing = self.unreadable.lock().unwrap().clone();
             Ok(ClipboardSnapshot {
-                formats: vec![(13, self.text.lock().unwrap().clone().into_bytes())],
-                complete: !self.incomplete,
+                listed: formats.len() + missing.len(),
+                formats,
+                missing,
             })
         }
         fn set_text(&self, text: &str) -> Result<(), String> {
-            *self.text.lock().unwrap() = text.into();
+            *self.formats.lock().unwrap() = vec![(13, text.as_bytes().to_vec())];
+            self.unreadable.lock().unwrap().clear();
             Ok(())
         }
         fn send_paste(&self) -> Result<(), String> {
@@ -175,18 +194,30 @@ mod tests {
         }
         fn restore(&self, s: ClipboardSnapshot) -> Result<(), String> {
             *self.restores.lock().unwrap() += 1;
-            *self.text.lock().unwrap() = String::from_utf8(s.formats[0].1.clone()).unwrap();
+            *self.formats.lock().unwrap() = s.formats;
             Ok(())
         }
     }
 
+    /// The user's clipboard is one text, "user".
     fn fake(f: Fake) -> Arc<Paster<Fake>> {
-        *f.text.lock().unwrap() = "user".into();
+        *f.formats.lock().unwrap() = vec![(13, b"user".to_vec())];
+        Paster::new(f, Duration::from_millis(60))
+    }
+
+    /// A clipboard of `formats` plus unreadable ones.
+    fn holding(formats: Formats, unreadable: Vec<(u32, &'static str)>) -> Arc<Paster<Fake>> {
+        let f = Fake::default();
+        *f.formats.lock().unwrap() = formats;
+        *f.unreadable.lock().unwrap() = unreadable;
         Paster::new(f, Duration::from_millis(60))
     }
 
     fn text(p: &Paster<Fake>) -> String {
-        p.clip.text.lock().unwrap().clone()
+        let formats = p.clip.formats.lock().unwrap();
+        let text = formats.iter().find(|(f, _)| *f == 13);
+        text.map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default()
     }
 
     #[test]
@@ -222,14 +253,44 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_snapshot_is_never_restored() {
-        let p = fake(Fake {
-            incomplete: true,
-            ..Fake::default()
-        });
+    fn nothing_copied_is_never_restored() {
+        let p = holding(vec![], vec![(49_000, "null"), (14, "handle")]);
         p.paste("one").unwrap();
         std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(text(&p), "one");
         assert_eq!(*p.clip.restores.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn explorer_copy_with_unreadable_format_restores_the_readable_ones() {
+        // CF_UNICODETEXT 13, CF_TEXT 1, CF_OEMTEXT 7, CF_LOCALE 16, CF_HDROP
+        // 15, "Shell IDList Array"; one delay-rendered format returned NULL.
+        let original: Formats = vec![
+            (13, b"C\0:\0".to_vec()),
+            (1, b"C:".to_vec()),
+            (7, b"C:".to_vec()),
+            (16, vec![7, 4, 0, 0]),
+            (15, b"hdrop".to_vec()),
+            (49_161, b"shell-ida".to_vec()),
+        ];
+        let p = holding(original.clone(), vec![(49_300, "null")]);
+        p.paste("dictated").unwrap();
+        assert_eq!(text(&p), "dictated");
+        std::thread::sleep(Duration::from_millis(200));
+        let back = p.clip.formats.lock().unwrap().clone();
+        assert_eq!(back, original);
+        assert!(!back.iter().any(|(_, b)| b == b"dictated"));
+        assert_eq!(*p.clip.restores.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn an_image_comes_back_even_with_an_unreadable_format() {
+        // CF_DIB 8, CF_DIBV5 17, registered "PNG"; bitmap is synthesized.
+        let original: Formats = vec![(8, vec![1; 64]), (17, vec![2; 64]), (49_400, vec![3; 64])];
+        let p = holding(original.clone(), vec![(49_300, "null")]);
+        p.paste("dictated").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(*p.clip.formats.lock().unwrap(), original);
     }
 
     #[test]
@@ -255,9 +316,8 @@ mod tests {
     fn clipboard_text_carries_the_do_not_record_formats() {
         let _one_at_a_time = CLIPBOARD.locked();
         let original = platform::clipboard_snapshot().unwrap();
-        if !original.complete {
-            println!("skipped: the clipboard holds formats that cannot be restored");
-            return;
+        if !original.complete() {
+            println!("partial restore: not copied {:?}", original.missing);
         }
         platform::clipboard_set_text("dictated").unwrap();
         let get = platform::test_clipboard::get_named;
@@ -270,7 +330,7 @@ mod tests {
         assert!(monitor.is_some(), "monitor exclusion missing");
         assert_eq!(history.as_deref(), Some(&[0u8, 0, 0, 0][..]), "history");
         assert_eq!(cloud.as_deref(), Some(&[0u8, 0, 0, 0][..]), "cloud");
-        // The restore is exact: the user's formats and nothing of ours.
+        // The restore is exact for what was copied, and nothing of ours.
         let back = platform::clipboard_snapshot().unwrap();
         assert_eq!(back.formats, original.formats);
     }
@@ -283,7 +343,7 @@ mod tests {
         let original = platform::clipboard_snapshot().unwrap();
         platform::clipboard_set_text("before äöü").unwrap();
         let snap = platform::clipboard_snapshot().unwrap();
-        assert!(snap.complete);
+        assert!(snap.complete());
         platform::clipboard_set_text("dictated").unwrap();
         assert_eq!(
             platform::test_clipboard::get_text().as_deref(),
@@ -294,8 +354,6 @@ mod tests {
             platform::test_clipboard::get_text().as_deref(),
             Some("before äöü")
         );
-        if original.complete {
-            platform::clipboard_restore(original).unwrap();
-        }
+        platform::clipboard_restore(original).unwrap();
     }
 }

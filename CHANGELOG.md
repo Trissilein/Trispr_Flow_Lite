@@ -4,6 +4,7 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- The clipboard comes back after pasting when it held a file or a path copied in Explorer.
 - Installer: the "Whisper models folder" page now comes after the install location (Welcome, Licence, Install location, Whisper models folder, Install, Finish) instead of before Welcome; done with a copy of Tauri's NSIS template (`src-tauri/installer/installer.nsi`, one added line).
 
 ## 0.7.8 (2026-11-27)

@@ -2,7 +2,8 @@
 //! snapshot and restore, Ctrl+V through SendInput, console for the self-test.
 
 use super::{
-    release_after_partial_paste, snapshot_complete, ClipboardSnapshot, Key, HANDLE_FORMATS,
+    is_ole_plumbing, release_after_partial_paste, without_synthesized, ClipboardSnapshot, Key,
+    HANDLE_FORMATS,
 };
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
@@ -11,8 +12,8 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    GetClipboardFormatNameW, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -240,18 +241,21 @@ pub fn tcp_listeners(port: u16) -> Vec<u32> {
 // ------------------------------------------------------------------- clipboard
 
 const SNAPSHOT_LIMIT: usize = 64 * 1024 * 1024;
+const BRIEF: Duration = Duration::from_secs(1);
+/// A restore waits longer: the user's content is at stake.
+const RESTORE_WAIT: Duration = Duration::from_secs(3);
 
 struct OpenGuard;
 
 impl OpenGuard {
-    /// Other apps hold the clipboard briefly; retry for up to one second.
-    fn open() -> Result<Self, String> {
+    /// Other apps hold the clipboard briefly; retry for up to `wait`.
+    fn open(wait: Duration) -> Result<Self, String> {
         let start = Instant::now();
         loop {
             if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
                 return Ok(Self);
             }
-            if start.elapsed() > Duration::from_secs(1) {
+            if start.elapsed() > wait {
                 return Err("clipboard is busy".into());
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -265,11 +269,28 @@ impl Drop for OpenGuard {
     }
 }
 
-/// Copy every HGLOBAL format. `complete` says whether a restore is safe.
+/// The registered name of a format; empty for the predefined ones.
+fn format_name(format: u32) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClipboardFormatNameW(format, buf.as_mut_ptr(), 128) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// `15 "Name": why, ...` for the log: ids, names and reasons, never content.
+pub fn describe_formats(formats: &[(u32, &str)]) -> String {
+    let one = |(id, why): &(u32, &str)| match format_name(*id).as_str() {
+        "" => format!("{id}: {why}"),
+        name => format!("{id} \"{name}\": {why}"),
+    };
+    formats.iter().map(one).collect::<Vec<_>>().join(", ")
+}
+
+/// Copy every HGLOBAL format; `missing` says what could not be copied and why.
 pub fn clipboard_snapshot() -> Result<ClipboardSnapshot, String> {
-    let _guard = OpenGuard::open()?;
-    let mut listed = Vec::new();
+    let guard = OpenGuard::open(BRIEF)?;
+    let mut listed = 0;
     let mut formats = Vec::new();
+    let mut missing = Vec::new();
     let mut total = 0usize;
     let mut format = 0u32;
     loop {
@@ -277,21 +298,28 @@ pub fn clipboard_snapshot() -> Result<ClipboardSnapshot, String> {
         if format == 0 {
             break;
         }
-        listed.push(format);
+        if format >= 0xC000 && is_ole_plumbing(&format_name(format)) {
+            continue;
+        }
+        listed += 1;
         if HANDLE_FORMATS.contains(&format) {
+            missing.push((format, "handle"));
             continue;
         }
         unsafe {
             let h = GetClipboardData(format) as HGLOBAL;
             if h.is_null() {
+                missing.push((format, "null"));
                 continue;
             }
             let size = GlobalSize(h);
             if size == 0 || total + size > SNAPSHOT_LIMIT {
+                missing.push((format, "size"));
                 continue;
             }
             let p = GlobalLock(h) as *const u8;
             if p.is_null() {
+                missing.push((format, "lock"));
                 continue;
             }
             formats.push((format, std::slice::from_raw_parts(p, size).to_vec()));
@@ -299,10 +327,18 @@ pub fn clipboard_snapshot() -> Result<ClipboardSnapshot, String> {
             total += size;
         }
     }
+    drop(guard);
     let copied: Vec<u32> = formats.iter().map(|(f, _)| *f).collect();
+    let missing = without_synthesized(missing, &copied);
+    log::debug!(
+        "clipboard: snapshot: {listed} listed, {} copied, missing [{}]",
+        formats.len(),
+        describe_formats(&missing)
+    );
     Ok(ClipboardSnapshot {
-        complete: snapshot_complete(&listed, &copied),
         formats,
+        listed,
+        missing,
     })
 }
 
@@ -345,13 +381,13 @@ impl Drop for Global {
 
 /// Replace the clipboard with `formats`. All memory is prepared before the
 /// clipboard is emptied, so an allocation failure leaves it untouched.
-fn write_formats(formats: &[(u32, Vec<u8>)]) -> Result<(), String> {
+fn write_formats(formats: &[(u32, Vec<u8>)], wait: Duration) -> Result<(), String> {
     let mut prepared = Vec::with_capacity(formats.len());
     for (format, bytes) in formats {
         let g = Global::new(bytes).ok_or("out of memory for the clipboard")?;
         prepared.push((*format, g));
     }
-    let _guard = OpenGuard::open()?;
+    let _guard = OpenGuard::open(wait)?;
     if unsafe { EmptyClipboard() } == 0 {
         return Err("could not empty the clipboard".into());
     }
@@ -366,12 +402,9 @@ fn write_formats(formats: &[(u32, Vec<u8>)]) -> Result<(), String> {
     }
 }
 
-/// Only a complete snapshot is restored; see `ClipboardSnapshot::complete`.
+/// Puts back what the snapshot copied, also when it is incomplete.
 pub fn clipboard_restore(snapshot: ClipboardSnapshot) -> Result<(), String> {
-    if !snapshot.complete {
-        return Err("snapshot incomplete, not restored".into());
-    }
-    write_formats(&snapshot.formats)
+    write_formats(&snapshot.formats, RESTORE_WAIT)
 }
 
 /// The dictated text, marked "do not record": Win+V history, Cloud Clipboard
@@ -392,7 +425,7 @@ pub fn clipboard_set_text(text: &str) -> Result<(), String> {
             id => formats.push((id, vec![0; 4])),
         }
     }
-    write_formats(&formats)
+    write_formats(&formats, BRIEF)
 }
 
 // ---------------------------------------------------------------------- input
@@ -750,7 +783,7 @@ pub mod test_clipboard {
     use super::*;
 
     pub fn get_text() -> Option<String> {
-        let _guard = OpenGuard::open().ok()?;
+        let _guard = OpenGuard::open(BRIEF).ok()?;
         unsafe {
             let h = GetClipboardData(CF_UNICODETEXT as u32) as HGLOBAL;
             if h.is_null() {
@@ -772,7 +805,7 @@ pub mod test_clipboard {
     /// The bytes of a registered format (`None`: not on the clipboard).
     pub fn get_named(name: &str) -> Option<Vec<u8>> {
         use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
-        let _guard = OpenGuard::open().ok()?;
+        let _guard = OpenGuard::open(BRIEF).ok()?;
         unsafe {
             let h = GetClipboardData(RegisterClipboardFormatW(wide(name).as_ptr())) as HGLOBAL;
             if h.is_null() {
