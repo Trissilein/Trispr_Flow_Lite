@@ -1,7 +1,85 @@
-; Uninstall: the box on the confirm page ("Also remove my history, vocabulary, settings and models", off by
-; default, never set by a silent or passive uninstall) already makes Tauri remove the folders named after the
-; identifier (WebView profile; Tauri's template uses RmDir /r there, a link in that folder is unlikely). This adds the
-; app's own data folder, which has another name.
+; Models folder page: the first page of the installer (hooks are included above Tauri's pages, so it cannot sit
+; later). One text field with the default already in it, a Browse button; most people click Next. Skipped by a
+; passive (self-update) install, which keeps the folder in the app's settings. A silent install takes
+; /MODELSDIR=<folder> or the default. Nothing is created here: the app does it (`--setup --dir`).
+!include nsDialogs.nsh
+!include LogicLib.nsh
+
+Var ModelsDir
+Var ModelsDirText
+
+Page custom ModelsPage ModelsPageLeave
+
+Function ModelsPage
+  ${GetOptions} $CMDLINE "/P" $R0
+  ${IfNot} ${Errors}
+    Abort
+  ${EndIf}
+  !insertmacro MUI_HEADER_TEXT "Models folder" "Where the speech engine and the speech models are kept."
+  ${If} $ModelsDir == ""
+    StrCpy $ModelsDir "$LOCALAPPDATA\TrisprFlowLite\components"
+  ${EndIf}
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateLabel} 0 0 100% 50u "Trispr Flow Lite downloads its speech engine and speech model$\r$\n(about 1.7 GB) after the installation and keeps them in this folder.$\r$\nMost people just click Next.$\r$\n$\r$\nDo you already have speech models on this PC? Choose the folder$\r$\nthat holds them: they are found and used where they are."
+  Pop $0
+  ${NSD_CreateText} 0 60u 76% 12u "$ModelsDir"
+  Pop $ModelsDirText
+  ${NSD_CreateBrowseButton} 79% 59u 21% 14u "Browse..."
+  Pop $0
+  ${NSD_OnClick} $0 ModelsBrowse
+  nsDialogs::Show
+FunctionEnd
+
+Function ModelsBrowse
+  nsDialogs::SelectFolderDialog "Choose the folder for the speech engine and models" "$ModelsDir"
+  Pop $0
+  ${If} $0 != error
+    ${NSD_SetText} $ModelsDirText $0
+  ${EndIf}
+FunctionEnd
+
+Function ModelsPageLeave
+  ${NSD_GetText} $ModelsDirText $ModelsDir
+FunctionEnd
+
+; After the files are copied: the app downloads and checks what it needs (`--setup`, no window; its progress lines
+; land in the details view). A missing network or a failed download never fails the installation: the app finishes
+; it from its Setup page.
+!macro NSIS_HOOK_POSTINSTALL
+  SetShellVarContext current
+  ${If} $ModelsDir == ""
+    ${GetOptions} $CMDLINE "/MODELSDIR=" $ModelsDir
+  ${EndIf}
+  StrCpy $R1 ""
+  ; The default needs no argument (and must not undo a folder chosen in the app earlier).
+  ${If} $ModelsDir == "$LOCALAPPDATA\TrisprFlowLite\components"
+    StrCpy $ModelsDir ""
+  ${EndIf}
+  ${If} $ModelsDir != ""
+    ; A trailing backslash would escape the closing quote of the argument.
+    StrCpy $R2 $ModelsDir 1 -1
+    ${If} $R2 == "\"
+      StrCpy $ModelsDir "$ModelsDir\"
+    ${EndIf}
+    StrCpy $R1 ' --dir "$ModelsDir"'
+  ${EndIf}
+  DetailPrint "Downloading the speech engine and model. This can take a few minutes."
+  nsExec::ExecToLog '"$INSTDIR\${MAINBINARYNAME}.exe" --setup$R1'
+  Pop $0
+  ${If} $0 != 0
+    DetailPrint "Setup is not finished (code $0). The app finishes it from its Setup page."
+  ${EndIf}
+!macroend
+
+; Uninstall: the box on the confirm page ("Also remove my history, settings and downloaded models (not a folder you
+; chose)", off by default, never set by a silent or passive uninstall) already makes Tauri remove the folders named
+; after the identifier (WebView profile; Tauri's template uses RmDir /r there, a link in that folder is unlikely).
+; This adds the app's own data folder, which has another name. A models folder the user chose lies outside it (the
+; app refuses a folder inside its data folder) and is never touched.
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1
