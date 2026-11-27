@@ -155,6 +155,51 @@ pub fn backup_now(data: &Path) {
     }
 }
 
+/// First start of a dev build: COPY `settings.json`, `history\` and `logs\` of the installed app's folder `from` into
+/// the dev folder `to`, which must not exist yet (an existing one, or no `from`, changes nothing). Never moves,
+/// deletes or overwrites. The lines are for the log, which starts after this. A failure is a line, never fatal.
+pub fn seed_dev(from: &Path, to: &Path) -> Vec<String> {
+    if to.exists() || !from.is_dir() {
+        return vec![];
+    }
+    if let Err(e) = std::fs::create_dir_all(to) {
+        return vec![format!("dev data: cannot create {}: {e}", to.display())];
+    }
+    let (mut lines, mut total) = (vec![], 0);
+    for name in ["settings.json", "history", "logs"] {
+        let src = from.join(name);
+        if src.exists() {
+            let files = copy_tree(&src, &to.join(name), &mut lines);
+            lines.push(format!("dev data: copied {name} ({files} files)"));
+            total += files;
+        }
+    }
+    lines.push(format!(
+        "dev data: {total} files copied from {} to {}; the source is untouched",
+        from.display(),
+        to.display()
+    ));
+    lines
+}
+
+/// Copy a file or folder; a file that fails adds a line and the rest goes on. Returns the files copied.
+fn copy_tree(src: &Path, dst: &Path, lines: &mut Vec<String>) -> usize {
+    let done = if src.is_file() {
+        std::fs::copy(src, dst).map(|_| 1)
+    } else {
+        std::fs::create_dir_all(dst).map(|()| {
+            let items = std::fs::read_dir(src).into_iter().flatten().flatten();
+            items
+                .map(|f| copy_tree(&f.path(), &dst.join(f.file_name()), lines))
+                .sum()
+        })
+    };
+    done.unwrap_or_else(|e| {
+        lines.push(format!("dev data: {}: {e}", src.display()));
+        0
+    })
+}
+
 static HELD: OnceLock<File> = OnceLock::new();
 
 /// Keep `app.lock` open (no sharing) until the process ends. False when another process has it.
@@ -296,5 +341,47 @@ mod tests {
         );
         drop(f);
         assert!(!app_running(&d));
+    }
+
+    /// First dev start: the three items are copied byte-identical, the source stays as it was, and a second start
+    /// (folder exists) or a missing source does nothing.
+    #[test]
+    fn dev_folder_is_seeded_by_copy_once_and_the_source_stays() {
+        let root = std::env::temp_dir().join(format!("tfl-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (from, to) = (root.join("TrisprFlowLite"), root.join("TrisprFlowLite-dev"));
+        std::fs::create_dir_all(from.join("history")).unwrap();
+        std::fs::create_dir_all(from.join("logs")).unwrap();
+        std::fs::create_dir_all(from.join("components")).unwrap();
+        let files = [
+            ("settings.json", "{\"a\":1}"),
+            ("history/h-2026-11.jsonl", "one\ntwo\n"),
+            ("logs/app.log", "log"),
+            ("components/model.bin", "big"),
+        ];
+        for (name, text) in files {
+            std::fs::write(from.join(name), text).unwrap();
+        }
+        let lines = seed_dev(&from, &to);
+        assert_eq!(lines.len(), 4, "one per item plus the summary: {lines:?}");
+        assert!(lines[3].contains("3 files"));
+        for (name, text) in &files[..3] {
+            assert_eq!(std::fs::read_to_string(to.join(name)).unwrap(), *text);
+        }
+        assert!(!to.join("components").exists(), "only the three items");
+        for (name, text) in files {
+            assert_eq!(std::fs::read_to_string(from.join(name)).unwrap(), text);
+        }
+        // a second start: the dev folder exists, nothing is copied or overwritten
+        std::fs::write(to.join("settings.json"), "mine").unwrap();
+        assert!(seed_dev(&from, &to).is_empty());
+        assert_eq!(
+            std::fs::read_to_string(to.join("settings.json")).unwrap(),
+            "mine"
+        );
+        // no installed app: nothing, and no dev folder made
+        let other = root.join("other-dev");
+        assert!(seed_dev(&root.join("missing"), &other).is_empty() && !other.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
