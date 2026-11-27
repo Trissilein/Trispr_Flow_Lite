@@ -429,6 +429,8 @@ enum Job {
     /// "Check and repair": every installed component against the manifest and its self-test; what fails is fetched
     /// again.
     Repair,
+    /// "Copy into this folder": what is used where it is, outside the models folder, is copied into it.
+    Copy,
     /// Look in a folder for what the user already has. `true`: it becomes the models folder.
     Folder(PathBuf, bool),
 }
@@ -462,7 +464,7 @@ fn run(ctx: &ModuleContext, job: Job) {
     if job == Job::Repair {
         crate::core::guard::backup_now(&ctx.data_dir); // before anything of this run writes
     }
-    if matches!(job, Job::Setup | Job::Repair) {
+    if matches!(job, Job::Setup | Job::Repair | Job::Copy) {
         *rt().probe.locked() = None; // what the last look said is settled by this run
     }
     if job != Job::Activate {
@@ -482,6 +484,10 @@ fn run(ctx: &ModuleContext, job: Job) {
     if let Job::Folder(dir, apply) = &job {
         folder(ctx, &m, dir, *apply);
         ctx.bus.publish(Event::TrayChanged);
+        return;
+    }
+    if job == Job::Copy {
+        copy_in(ctx, &m, &l);
         return;
     }
     let repaired = (job == Job::Repair).then(|| repair(ctx, &m, &l));
@@ -590,11 +596,11 @@ fn repair(ctx: &ModuleContext, m: &Manifest, l: &Layout) -> Option<Vec<String>> 
     Some(fixed)
 }
 
-/// Look in `dir` for what the user already has; the answer waits in `rt().probe`. `apply`: `dir` becomes the models
-/// folder (an empty path is the default one). What lives elsewhere is forgotten, its files stay where they are; what
-/// the probe found is used in place. The downloads of what is still missing are the next run (Setup).
+/// Look in `dir`; the table of what is there waits in `rt().probe`. `apply`: `dir` becomes the models folder (empty: the
+/// default one); what the probe found is used in place, what is installed elsewhere stays in use there. Downloads: Setup.
 fn folder(ctx: &ModuleContext, m: &Manifest, dir: &Path, apply: bool) {
     let fail = |e: String| set_live(ctx, true, |x| x.error = Some(e));
+    *rt().probe.locked() = None; // a failed look leaves no answer of an older one
     let default = Layout::new(&ctx.data_dir).root;
     let dir = if dir.as_os_str().is_empty() {
         default.clone()
@@ -628,21 +634,12 @@ fn folder(ctx: &ModuleContext, m: &Manifest, dir: &Path, apply: bool) {
     set_live(ctx, true, |x| {
         x.phase = "idle";
         x.title.clear();
-        x.note = (!found.is_empty()).then(|| {
-            format!(
-                "Found {} existing file(s) in {}: used where they are.",
-                found.len(),
-                dir.display()
-            )
-        });
+        x.note = (!found.is_empty()).then(|| format!("Found {} existing file(s).", found.len()));
     });
+    let (before, s) = (layout(ctx), ctx.settings.get());
+    let rows = rows(m, &before.load(), &before, &before.at(&dir), &s, &found);
     if apply {
-        let before = layout(ctx);
-        let value = if dir == default {
-            Value::Null
-        } else {
-            json!(dir.display().to_string())
-        };
+        let value = (dir != default).then(|| dir.display().to_string());
         if let Err(e) = ctx
             .settings
             .edit_module(NAME, |_| Ok(((), json!({ "models_dir": value }))))
@@ -651,58 +648,131 @@ fn folder(ctx: &ModuleContext, m: &Manifest, dir: &Path, apply: bool) {
         }
         let l = layout(ctx);
         let _ = l.edit(|st| {
-            for id in st.active.keys().cloned().collect::<Vec<_>>() {
-                let at = before.active_dir(st, &id);
-                if !at.as_ref().is_some_and(|p| p.starts_with(&l.root)) {
-                    log::info!(
-                        "updater: {id}: {} is not used any more (left in place)",
-                        at.map_or_else(String::new, |p| p.display().to_string())
-                    );
-                    st.active.remove(&id);
-                    st.found.remove(&id);
-                }
-            }
             for c in &m.components {
-                if let (false, Some((_, p))) = (
-                    st.active.contains_key(&c.id),
-                    found.iter().find(|(id, _)| *id == c.id),
-                ) {
-                    st.active.insert(
-                        c.id.clone(),
-                        install::Active {
-                            version: c.version.clone(),
-                        },
-                    );
-                    st.found.insert(c.id.clone(), p.display().to_string());
+                let here = before.active_dir(st, &c.id);
+                if here.as_ref().is_some_and(|p| p.starts_with(&l.root)) {
+                    let version = st.active.get(&c.id).map(|a| a.version.as_str());
+                    if version.and_then(|v| l.checked_dir(&c.id, v)).is_some() {
+                        st.found.remove(&c.id);
+                    }
+                    continue;
                 }
+                let hit = found
+                    .iter()
+                    .find(|(id, _)| *id == c.id)
+                    .map(|(_, p)| p.clone());
+                if hit.is_some() {
+                    let version = c.version.clone();
+                    st.active.insert(c.id.clone(), install::Active { version });
+                }
+                match hit.or_else(|| here.map(|p| place(c, st, p))) {
+                    Some(p) => st.found.insert(c.id.clone(), p.display().to_string()),
+                    None => st.active.remove(&c.id).and(st.found.remove(&c.id)),
+                };
             }
         });
         ctx.bus.publish(Event::SettingsChanged); // windows that show the engine facts read them again
     }
-    let (l, s) = (layout(ctx), ctx.settings.get());
-    let st = l.load();
-    let here = |c: &Component| {
-        l.active_dir(&st, &c.id)
-            .is_some_and(|p| p.starts_with(&dir))
-    };
-    let missing: Vec<&Component> = m
-        .components
+    *rt().probe.locked() =
+        Some(json!({ "dir": dir.display().to_string(), "apply": apply, "rows": rows }));
+}
+
+/// Where `c` is inside `dir`: its file (a model) or folder, as found or as installed.
+fn place(c: &Component, st: &State, dir: PathBuf) -> PathBuf {
+    let file = c.provides.first().map(|p| &p.path);
+    file.filter(|p| !p.is_empty() && !st.found.contains_key(&c.id))
+        .map_or_else(|| dir.clone(), |p| dir.join(p))
+}
+
+/// The probe table of `at.root`, a row per needed or found component: `installed` (active inside it), `found`, `kept`
+/// (installed in `cur`, the folder used until now, stays in use there), `download` (`new`: its kind subfolder is created).
+fn rows(
+    m: &Manifest,
+    st: &State,
+    cur: &Layout,
+    at: &Layout,
+    s: &Settings,
+    found: &[(String, PathBuf)],
+) -> Vec<Value> {
+    m.components
         .iter()
-        .filter(|c| needed(m, c, &st, &s) && !here(c) && !found.iter().any(|(id, _)| *id == c.id))
-        .collect();
-    let title = |id: &str| {
-        m.components
-            .iter()
-            .find(|c| c.id == id)
-            .map(|c| c.title.clone())
-    };
-    *rt().probe.locked() = Some(json!({
-        "dir": dir.display().to_string(),
-        "apply": apply,
-        "found": found.iter().map(|(id, p)| json!({ "title": title(id), "path": p.display().to_string() })).collect::<Vec<_>>(),
-        "missing": missing.iter().map(|c| json!({ "title": c.title, "size": c.size() })).collect::<Vec<_>>(),
-        "download": missing.iter().map(|c| c.size()).sum::<u64>(),
-    }));
+        .filter_map(|c| {
+            let hit = found.iter().find(|(id, _)| *id == c.id);
+            if hit.is_none() && !needed(m, c, st, s) {
+                return None;
+            }
+            let (state, path, new) = match (cur.active_dir(st, &c.id), hit) {
+                (Some(d), _) if d.starts_with(&at.root) => ("installed", place(c, st, d), false),
+                (_, Some((_, p))) => ("found", p.clone(), false),
+                (Some(d), _) => ("kept", place(c, st, d), false),
+                _ => {
+                    let new = !at.id_dir(&c.id).parent().is_some_and(Path::exists);
+                    ("download", at.version_dir(&c.id, &c.version), new)
+                }
+            };
+            Some(json!({ "name": c.choice.as_ref().map_or(format!("{} {}", c.title, c.version), |x| x.name.clone()), "state": state, "path": path.display().to_string(), "size": c.size(), "new": new }))
+        })
+        .collect()
+}
+
+/// "Copy into this folder": what is used where it is outside the models folder is copied into it, checked against the
+/// manifest and switched to like a download. The old files are never touched.
+fn copy_in(ctx: &ModuleContext, m: &Manifest, l: &Layout) {
+    let found = l.load().found;
+    for c in &m.components {
+        let src = match found.get(&c.id) {
+            Some(p) if !Path::new(p).starts_with(&l.root) => PathBuf::from(p),
+            _ => continue,
+        };
+        set_live(ctx, true, |x| {
+            (x.phase, x.title, x.done, x.total) = ("downloading", c.title.clone(), 0, c.size())
+        });
+        let dir = l.version_dir(&c.id, &c.version);
+        match copy_one(c, &src, l, &dir)
+            .and_then(|()| l.edit(|st| st.pending.insert(c.id.clone(), c.version.clone())))
+        {
+            Ok(_) => log::info!(
+                "updater: {}: copied {} -> {}",
+                c.id,
+                src.display(),
+                dir.display()
+            ),
+            Err(e) => set_live(ctx, true, |x| x.error = Some(format!("{}: {e}", c.title))),
+        }
+    }
+    activate_pending(ctx, m, l, true);
+}
+
+/// The files of `c` from `src` into `dir`, through a staging folder.
+fn copy_one(c: &Component, src: &Path, l: &Layout, dir: &Path) -> Result<(), String> {
+    if dir.is_dir() {
+        return Ok(()); // a copy that waits for its model
+    }
+    let staging = l.id_dir(&c.id).join(format!("{}.staging", c.version));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    let mut names = c
+        .files
+        .iter()
+        .filter_map(|f| f.name.as_ref())
+        .chain(c.contents.iter().map(|x| &x.name));
+    let r = names
+        .try_for_each(|n| {
+            let from = if src.is_file() {
+                src.to_path_buf()
+            } else {
+                src.join(n)
+            };
+            std::fs::copy(&from, staging.join(n))
+                .map(drop)
+                .map_err(|e| format!("{}: {e}", from.display()))
+        })
+        .and_then(|()| install::verify(c, &staging, &rt().cancel, true))
+        .and_then(|()| std::fs::rename(&staging, dir).map_err(|e| e.to_string()));
+    if r.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    r
 }
 
 /// `--find-models [--dir <folder>]` (the installer, hidden): one line `<model>|<folder>` for the best place that
@@ -1282,6 +1352,7 @@ impl Module for Updater {
             }
             "app_install" => spawn(ctx, Job::AppInstall),
             "repair" => spawn(ctx, Job::Repair),
+            "copy" => spawn(ctx, Job::Copy),
             // A folder to look in (`look`, nothing changes; an empty path clears the answer) or to use (`folder`).
             "look" | "folder" => {
                 let dir = args.get("dir").and_then(Value::as_str).map(|d| d.trim());
@@ -2586,8 +2657,122 @@ one"
         );
     }
 
+    /// The probe table: one row per needed component, `found` / `installed` / `kept` / `download`, with the exact
+    /// place, and whether a subfolder is created.
+    #[test]
+    fn probe_rows_say_where_each_component_is_or_goes() {
+        let d = fetch::tests::tmp("rows");
+        let mine = d.join("mine");
+        let m = Manifest {
+            schema: 1,
+            components: ["a", "b", "c", "d"]
+                .map(|n| model_component(&format!("whisper-model-{n}"), n.as_bytes()))
+                .to_vec(),
+        };
+        let (cur, s) = (Layout::new(&d), Settings::default());
+        let at = cur.at(&mine);
+        let ours = |l: &Layout, id: &str| {
+            let dir = l.version_dir(id, "1");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(".tfl-tested"), b"ok").unwrap();
+            dir
+        };
+        let active = |st: &mut State, id: &str| {
+            st.active.insert(
+                id.into(),
+                install::Active {
+                    version: "1".into(),
+                },
+            );
+        };
+        let mut st = State::default();
+        let b = ours(&cur, "whisper-model-b");
+        active(&mut st, "whisper-model-b");
+        let hit = [("whisper-model-a".to_string(), mine.join("x.bin"))];
+        let got = rows(&m, &st, &cur, &at, &s, &hit);
+        let col = |k: &str| got.iter().map(|x| x[k].clone()).collect::<Vec<_>>();
+        assert_eq!(col("state"), ["found", "kept", "download", "download"]);
+        assert_eq!(
+            col("name")[0],
+            "whisper-model-a 1",
+            "no choice: title and version"
+        );
+        assert_eq!(got[0]["path"], mine.join("x.bin").display().to_string());
+        assert_eq!(got[1]["path"], b.join("model.bin").display().to_string());
+        let target = at.version_dir("whisper-model-c", "1");
+        assert_eq!(got[2]["path"], target.display().to_string());
+        assert_eq!(
+            (got[2]["new"].as_bool(), got[2]["size"].as_u64()),
+            (Some(true), Some(1))
+        );
+        // The kind folder exists already: no new subfolder.
+        std::fs::create_dir_all(mine.join("speech-models")).unwrap();
+        assert_eq!(rows(&m, &st, &cur, &at, &s, &hit)[2]["new"], false);
+        // Installed inside the folder that is looked at (the folder in use is that one).
+        let mut st = State::default();
+        let inside = ours(&at, "whisper-model-d");
+        active(&mut st, "whisper-model-d");
+        let got = rows(&m, &st, &at, &at, &s, &[]);
+        assert_eq!(got[3]["state"], "installed");
+        assert_eq!(
+            got[3]["path"],
+            inside.join("model.bin").display().to_string()
+        );
+    }
+
+    /// "Copy into this folder": copied into the layout of the new folder, checked, switched to; the old folder is
+    /// not touched. A source that does not match the manifest is not copied.
+    #[test]
+    fn copy_into_the_folder_checks_and_leaves_the_old_files() {
+        let d = fetch::tests::tmp("copy");
+        let (old, new) = (d.join("old"), d.join("new"));
+        let good = user_model(&old, "g.bin", b"model G");
+        let bad = user_model(&old, "x.bin", b"broken");
+        let m = Manifest {
+            schema: 1,
+            components: vec![
+                model_component("whisper-model-g", b"model G"),
+                model_component("whisper-model-x", b"model X"),
+            ],
+        };
+        let c = ctx(&d.join("data"));
+        let to = json!({ "models_dir": new.display().to_string() });
+        c.settings.edit_module(NAME, |_| Ok(((), to))).unwrap();
+        let l = layout(&c);
+        let mut st = State::default();
+        for (id, p) in [("whisper-model-g", &good), ("whisper-model-x", &bad)] {
+            st.active.insert(
+                id.into(),
+                install::Active {
+                    version: "1".into(),
+                },
+            );
+            st.found.insert(id.into(), p.display().to_string());
+        }
+        l.save(&st).unwrap();
+        copy_in(&c, &m, &l);
+        let st = l.load();
+        let copy = l.version_dir("whisper-model-g", "1");
+        assert_eq!(std::fs::read(copy.join("model.bin")).unwrap(), b"model G");
+        assert!(!st.found.contains_key("whisper-model-g"));
+        assert_eq!(
+            l.active_dir(&st, "whisper-model-g"),
+            Some(copy),
+            "switched to the copy"
+        );
+        assert!(good.is_file() && bad.is_file(), "the old files stay");
+        assert_eq!(
+            st.found["whisper-model-x"],
+            bad.display().to_string(),
+            "still used where it is"
+        );
+        assert!(!l.id_dir("whisper-model-x").join("1.staging").exists());
+        assert!(!l.version_dir("whisper-model-x", "1").exists());
+        *rt().live.locked() = Live::default(); // the runtime is shared by all tests
+    }
+
     /// The folder of the user: found by size and sha256 whatever the file is called, used in place, nothing written
-    /// into it; elsewhere installed components are forgotten, their files stay; the default folder comes back.
+    /// into it; what is installed elsewhere stays in use there; the default folder comes back.
     #[test]
     fn a_folder_of_the_user_is_probed_and_used_in_place() {
         let d = fetch::tests::tmp("folder");
@@ -2608,6 +2793,7 @@ one"
         let ours = l0.version_dir("whisper-model-b", "1");
         std::fs::create_dir_all(&ours).unwrap();
         std::fs::write(ours.join(".tfl-tested"), b"ok").unwrap();
+        std::fs::write(ours.join("model.bin"), b"other model").unwrap();
         st.active.insert(
             "whisper-model-b".into(),
             install::Active {
@@ -2621,10 +2807,11 @@ one"
         assert_eq!(l.root, mine);
         assert_eq!(st.found["whisper-model-a"], file.display().to_string());
         assert_eq!(l.active_dir(&st, "whisper-model-a"), Some(file.clone()));
-        assert!(
-            !st.active.contains_key("whisper-model-b"),
-            "what lives elsewhere is not used from here"
-        );
+        // What is installed in the folder used until now stays in use there: not dropped, not downloaded again.
+        let kept = ours.join("model.bin");
+        assert!(st.active.contains_key("whisper-model-b"));
+        assert_eq!(st.found["whisper-model-b"], kept.display().to_string());
+        assert_eq!(l.active_dir(&st, "whisper-model-b"), Some(kept.clone()));
         assert!(ours.join(".tfl-tested").is_file(), "and its files stay");
         let comps: Vec<&Component> = m.components.iter().collect();
         assert_eq!(
@@ -2632,13 +2819,13 @@ one"
             Some(file.clone())
         );
         let probe = rt().probe.locked().clone().unwrap();
-        assert_eq!(
-            (
-                probe["found"].as_array().unwrap().len(),
-                probe["download"].as_u64()
-            ),
-            (1, Some(11))
-        );
+        let states: Vec<_> = probe["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["state"].as_str().unwrap())
+            .collect();
+        assert_eq!(states, ["found", "kept"], "nothing to download");
         assert_eq!(
             std::fs::read(&file).unwrap(),
             b"speech model",
@@ -2652,7 +2839,11 @@ one"
         // Back to the default folder: the setting goes, the file of the user stays.
         folder(&c, &m, Path::new(""), true);
         assert_eq!(install::models_dir(&c.settings.get()), None);
-        assert!(layout(&c).load().found.is_empty() && file.is_file());
+        let found = layout(&c).load().found;
+        assert!(
+            found.keys().eq(["whisper-model-a"]) && file.is_file(),
+            "A is kept where it is; B is ours again, no longer found"
+        );
         // The app's own data folder is no models folder: removing the data would delete it.
         folder(&c, &m, &data.join("sub"), true);
         assert!(rt()

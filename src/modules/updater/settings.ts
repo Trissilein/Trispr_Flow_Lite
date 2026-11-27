@@ -4,7 +4,7 @@
 // runtime are the build that comes with the app. `componentBlock` is what the module adds to the Engine and
 // Refinement sections: one line for the engine or runtime (what is installed, chip, Open folder) and the model
 // list. `mountSetupCard` is the Setup page ("setup needed" -> Download -> progress), shown only while something is missing; `storageCard`
-// is the models folder and "Check and repair", on that page and in About. No timer: the section listens to `tfl:updater`, which the module sends on every change and at
+// is the models folder (probe table, Copy) and "Check and repair": the block `models` of the Storage section. No timer: the section listens to `tfl:updater`, which the module sends on every change and at
 // most four times a second while downloading.
 import { listen } from "@tauri-apps/api/event";
 import { moduleCall, openPath, pickFolder } from "../../core/ipc";
@@ -12,6 +12,7 @@ import { row } from "../../settings/controls";
 import { button, errText, fold, h } from "../../ui/dom";
 import type { FrontendModule } from "../index";
 import { modelTable, type Model } from "./models";
+import { gb, place, status, summary, type ProbeRow } from "./probe";
 import "./updater.css";
 
 type ItemState =
@@ -39,7 +40,7 @@ export interface UpdaterStatus {
   /** The folder the components live in, and the last look into a folder (null before one). */
   models_dir: string;
   log_dir: string;
-  probe: { dir: string; apply: boolean; found: { title: string; path: string }[]; missing: { title: string; size: number }[]; download: number } | null;
+  probe: { dir: string; apply: boolean; rows: ProbeRow[] } | null;
   /** What a setup download fetches, by title: only what is missing. */
   setup_names: string[];
   components: Item[];
@@ -72,7 +73,7 @@ const call = (method: string, args: unknown = null) => moduleCall<UpdaterStatus>
 /** Status pushes from Rust; `fn` gets every new status. */
 export const onStatus = (fn: (s: UpdaterStatus) => void): void => void listen<UpdaterStatus>("tfl:updater", (e) => fn(e.payload));
 
-export const gb = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`);
+export { gb };
 
 /** Progress bar plus text; hidden unless a download or test runs. */
 function progress(): { node: HTMLElement; show(s: UpdaterStatus): void } {
@@ -210,9 +211,10 @@ let reload: (() => Promise<void>) | undefined;
 /**
  * Where the components live and the repair line: the models folder (Choose folder looks in it first: what it finds is
  * used where it is, what is missing is downloaded), "Check and repair", and the outcome of the last of them.
- * `errors`: show the last failure here (the Setup card shows its own).
+ * A look shows one row per component (found, installed, kept where it is, download); the result of an earlier repair
+ * goes while it shows.
  */
-function storageCard(errors: boolean): HTMLElement {
+function storageCard(): HTMLElement {
   const bar = progress();
   const found = h("div", { class: "pad up", hidden: true });
   const note = h("p", { class: "hint" });
@@ -224,7 +226,8 @@ function storageCard(errors: boolean): HTMLElement {
   const bad = (e: unknown): void => void ((err = errText(e)), last && paint(last));
   const pick = button("Choose folder", () => pickFolder("Folder for the speech engine and models").then((d) => (d ? call("look", { dir: d }).then(done, bad) : undefined)), "btn sub sm");
   const repair = button("Check and repair", () => call("repair").then(done, bad), "btn sub sm");
-  const list = (a: { title: string }[]): string => a.map((x) => x.title).join(", ");
+  const table = (rows: ProbeRow[]): HTMLElement =>
+    h("table", { class: "pr-table" }, h("thead", {}, h("tr", {}, ...["Component", "Status", "Where"].map((c) => h("th", {}, c)))), h("tbody", {}, ...rows.map((r) => h("tr", { class: r.state === "download" ? "pr-get" : "pr-ok" }, h("td", {}, r.name), h("td", {}, status(r)), h("td", { class: "mono" }, place(r))))));
 
   function paint(s: UpdaterStatus): void {
     last = s;
@@ -236,23 +239,27 @@ function storageCard(errors: boolean): HTMLElement {
       const here = p.apply ? "Using" : "Looked in";
       const use = button("Use this folder", () => call("folder", { dir: p.dir }).then(done, bad), "btn sm");
       const close = button(p.apply ? "Close" : "Cancel", () => call("look", { dir: "" }).then(done, bad), "btn sub sm");
+      const copy = button("Copy into this folder", () => call("copy").then(done, bad), "btn sub sm");
+      copy.title = "Copies what is kept elsewhere into this folder, checks it and uses the copy. The old files stay.";
       found.replaceChildren(
-        h("p", { class: "hint" }, `${here} ${p.dir}. ${p.found.length ? `Found and used where they are: ${list(p.found)}.` : "Nothing found."} ${p.missing.length ? `To download: ${list(p.missing)} (${gb(p.download)}).` : "Nothing to download."}`),
-        h("div", { class: "up-actions" }, close, ...(p.apply ? [] : [use])),
+        h("p", { class: "hint" }, `${here} ${p.dir}`),
+        table(p.rows),
+        h("p", { class: "hint" }, summary(p.rows)),
+        h("div", { class: "up-actions" }, close, ...(p.apply ? (p.rows.some((r) => r.state === "kept") ? [copy] : []) : [use])),
       );
     }
     bar.show(s);
-    const e = s.busy ? "" : (err || (errors ? (s.live.error ?? "") : ""));
+    const e = s.busy ? "" : (err || (p ? "" : (s.live.error ?? "")));
     fail.textContent = e;
     fail.hidden = logs.hidden = !e;
-    note.textContent = s.busy || e ? "" : (s.live.note ?? "");
+    note.textContent = s.busy || e || p ? "" : (s.live.note ?? "");
   }
   const folder = row("Models folder", "", pick, undefined, "The speech engine and the models, one subfolder each. Choose a folder that already holds models: they are found and used where they are.");
   const where = h("span", { class: "mono" });
   folder.el.querySelector(".hint")!.prepend(where);
   const card = h(
     "section",
-    { class: "card" },
+    { class: "card", "data-slot": "models" },
     folder.el,
     found,
     row("Check and repair", "Every file against its checksum, then the engine test.", repair, undefined, "Downloads again what fails. Your settings, history and vocabulary are never touched.").el,
@@ -279,9 +286,9 @@ export async function mountSetupCard(host: HTMLElement, onNeeded: (needed: boole
   const text = h("p", { class: "hint" });
   const bar = progress();
   const go = button("Download", () => call("setup").then(render), "btn");
-  // A failed download stays on the card with its cause, "Try again" and the way to the Engine section.
+  // A failed download stays on the card with its cause, "Try again" and the way to Storage.
   const fail = h("p", { class: "err", role: "alert" });
-  const engine = button("Open Engine settings", () => document.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section: "engine" } })));
+  const storage = button("Open storage", () => document.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section: "storage" } })));
 
   function render(n: UpdaterStatus): void {
     s = n;
@@ -289,7 +296,7 @@ export async function mountSetupCard(host: HTMLElement, onNeeded: (needed: boole
     if (!n.setup_needed) {
       title.textContent = "Ready";
       text.textContent = "Everything is installed. Hold the dictation key and speak.";
-      go.hidden = engine.hidden = fail.hidden = true;
+      go.hidden = fail.hidden = storage.hidden = true;
       bar.node.hidden = true;
       return;
     }
@@ -298,13 +305,14 @@ export async function mountSetupCard(host: HTMLElement, onNeeded: (needed: boole
     text.textContent = n.setup_ready ? `${names} ${n.setup_names.length > 1 ? "are" : "is"} missing. One download of ${gb(n.setup_size)}, kept in ${n.models_dir}.` : n.line;
     const err = n.busy ? "" : (n.live.error ?? "");
     fail.textContent = err;
-    fail.hidden = engine.hidden = !err;
+    fail.hidden = !err;
+    storage.hidden = false;
     go.textContent = err ? "Try again" : "Download";
     go.hidden = !n.setup_ready || n.busy;
     bar.show(n);
   }
 
-  host.append(h("section", { class: "card pad up" }, title, text, fail, bar.node, h("div", { class: "up-actions" }, engine, go)), storageCard(false));
+  host.append(h("section", { class: "card pad up" }, title, text, fail, bar.node, h("div", { class: "up-actions" }, storage, go)));
   render(s);
   onStatus(render);
   return s.setup_needed;
@@ -319,5 +327,5 @@ export const updater: FrontendModule = {
   mountSettings,
   onEnabledChange: (on) => on && void reload?.(),
   mountSetup: mountSetupCard,
-  into: { engine: () => componentBlock("speech"), refinement: () => componentBlock("refinement"), about: async () => storageCard(true) },
+  into: { engine: () => componentBlock("speech"), refinement: () => componentBlock("refinement"), storage: async () => storageCard() },
 };

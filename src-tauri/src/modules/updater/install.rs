@@ -115,6 +115,7 @@ fn kind(id: &str) -> &'static str {
     }
 }
 
+#[derive(Clone)]
 pub struct Layout {
     /// The models folder: where downloads and new versions go.
     pub root: PathBuf,
@@ -146,6 +147,13 @@ impl Layout {
         let mut l = Self::new(data_dir);
         l.root = models_dir(s).unwrap_or_else(|| l.old.clone());
         l
+    }
+    /// The same with another models folder.
+    pub fn at(&self, root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            ..self.clone()
+        }
     }
     pub fn id_dir(&self, id: &str) -> PathBuf {
         self.root.join(kind(id)).join(id)
