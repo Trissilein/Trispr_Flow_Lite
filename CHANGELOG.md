@@ -4,6 +4,8 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.8 (2026-11-27)
+
 - Setup, rebuilt: the installer has a first page "Models folder" (the default is filled in, most people click Next) and afterwards downloads the speech engine and the speech model itself, with progress in its details view and checksums verified; no network or a failed download never fails the installation, the app finishes it from its Setup page.
 - Models folder: the engine and the models are kept in one folder you can choose (in the installer, or later under Setup or About, "Choose folder"), one subfolder each. A folder you choose is searched first (a few levels deep, local drives only): models and the engine pack you already have are recognised by size and checksum, whatever they are called, and used where they are; only what is missing is downloaded, the old folder is never touched. Components of an earlier install in the default folder keep working without a download.
 - Setup page: appears only while something is missing (the speech engine, the speech model, and with refinement on its runtime and model), disappears when complete and is back when something goes missing.
