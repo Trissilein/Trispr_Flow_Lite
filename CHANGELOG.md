@@ -4,6 +4,14 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- Setup, rebuilt: the installer has a first page "Models folder" (the default is filled in, most people click Next) and afterwards downloads the speech engine and the speech model itself, with progress in its details view and checksums verified; no network or a failed download never fails the installation, the app finishes it from its Setup page.
+- Models folder: the engine and the models are kept in one folder you can choose (in the installer, or later under Setup or About, "Choose folder"), one subfolder each. A folder you choose is searched first (a few levels deep, local drives only): models and the engine pack you already have are recognised by size and checksum, whatever they are called, and used where they are; only what is missing is downloaded, the old folder is never touched. Components of an earlier install in the default folder keep working without a download.
+- Setup page: appears only while something is missing (the speech engine, the speech model, and with refinement on its runtime and model), disappears when complete and is back when something goes missing.
+- About: "Check and repair" (also reachable when Setup is hidden) checks every component's files against their checksums and runs the engine test, downloads again what fails and shows the cause with "Open log folder" when it still fails. It never touches settings, history or vocabulary.
+- The log (`app.log`) names source and target of every component action: downloaded, found, left in place, removed, checked.
+- Uninstall with "remove my data" never deletes a models folder you chose.
+- Cancelling a download is no longer shown as an error.
+
 - Setup and errors: the setup card names only what is missing (an installed model no longer reads "engine and model"); a failed download stays visible with its cause in plain words, "Try again" and "Open Engine settings"; the settings open on Setup at every start until setup is complete, and the tray offers "Download speech engine (15 MB)" meanwhile. Clicking the red overlay opens the settings (Setup, or About), and About shows one fix next to the last error (Open setup, Restart engine and Open log folder, or the section that fixes it).
 
 ## 0.7.7 (2026-11-27)

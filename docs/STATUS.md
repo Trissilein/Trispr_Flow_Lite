@@ -4,6 +4,10 @@ This file is the handover between sessions and machines. Read it first. Update i
 
 Last update: 2026-11-24 afternoon, home PC. Version 0.5.3: fixes on top of 0.5.0 (R7), nothing released.
 
+## Setup rework (2026-11-27, on `build/mvp-1`, not released)
+
+Built from `.agents/SETUP-BRIEF.md`: installer page "Models folder" and `--setup` (the installer downloads engine and model with the app's own code), per-kind folders in a chosen models folder, probing a folder for what is already there (used in place), a Setup page that exists only while setup is incomplete, "Check and repair" in About, a log line with source and target for every component action. Details: `docs/ARCHITECTURE.md`, "Setup, models folder and repair". Proof and gaps are in the task report: the installer itself was never run (it installs per user into `%LOCALAPPDATA%\Programs` and shares the data folder with a running install); the hook was compiled inside the generated installer script and run in a harness, the real download from GitHub and Hugging Face was not run (the engine pack 404s while the repository is private).
+
 ## Handover (read this first)
 
 State at HEAD of `build/mvp-1`: version 0.5.3 (never released; `CHANGELOG.md` has 0.5.1 to 0.5.3 on top of 0.5.0, "Unreleased" is empty). `npm run check` exit 0: 480 Rust tests with default features (14 ignored), 160 without modules (4 ignored), 65 frontend tests. `npm run budget`: Rust 16,163 of 16,600, TypeScript 3,675 of 4,000, CSS 714 of 800. `out\trispr-flow-lite-dev.exe` is 0.5.3 (e68f280); `out\trispr-flow-lite-dev-next.exe` is 0.5.2; `out\Trispr Flow Lite_0.2.0_x64-setup.exe` is a stale 0.2.0 installer.

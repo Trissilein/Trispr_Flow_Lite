@@ -54,7 +54,9 @@ Models and the runtime are downloaded only when you click, with size and source 
 2. Run it. Windows SmartScreen may warn, because the installer is not code-signed (this is free software and will stay unsigned). Choose "More info", then "Run anyway".
 3. As an administrator you can install for all users (Program Files); otherwise it installs for your account only.
 
-The installer is about 2.6 MB. The speech engine and the models are not inside it.
+The installer is about 2.6 MB. The speech engine and the models are not inside it: at the end of the installation the app downloads the engine and the default speech model (about 1.7 GB, checksums verified, progress in the installer window). Without a network the installation still succeeds; open the settings later and click "Download" on the Setup page.
+
+**Models folder.** The first installer page asks where the engine and the models are kept; the default (`%LOCALAPPDATA%\TrisprFlowLite\components`) is filled in, so most people click Next. Inside it each kind has its own subfolder (`speech-engine`, `speech-models`, `refinement-runtime`, `refinement-models`). Choose the folder that already holds your models, for example `D:\AIModels`: the app searches it (a few levels deep, local drives only, never a network path), recognises models and the engine pack by size and checksum whatever they are called, and uses them where they are; only what is missing is downloaded. Later: Setup page or About, "Choose folder". The old folder is never touched. **Check and repair** (About) checks every file against its checksum and runs the engine test, and downloads again what fails; it never touches your settings, history or vocabulary.
 
 ## First start
 
@@ -142,7 +144,7 @@ Qwen3.5 4B is the default with Minimal. Gemma 4 E2B suits graphics cards with 6 
 
 ## Uninstall
 
-Use "Apps" in Windows Settings or the uninstaller. It asks "Also remove my history, vocabulary, settings and models"; the box is off by default, so your data stays. Tick it to remove `%LOCALAPPDATA%\TrisprFlowLite` and the WebView profile `%LOCALAPPDATA%\com.trispr.flow.lite`. A silent uninstall never removes your data.
+Use "Apps" in Windows Settings or the uninstaller. It asks "Also remove my history, settings and downloaded models (not a folder you chose)"; the box is off by default, so your data stays. Tick it to remove `%LOCALAPPDATA%\TrisprFlowLite` (with the default models folder) and the WebView profile `%LOCALAPPDATA%\com.trispr.flow.lite`. A models folder you chose yourself is never deleted. A silent uninstall never removes your data.
 
 ## Build from source
 
