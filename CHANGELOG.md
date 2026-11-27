@@ -4,6 +4,8 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- Setup and errors: the setup card names only what is missing (an installed model no longer reads "engine and model"); a failed download stays visible with its cause in plain words, "Try again" and "Open Engine settings"; the settings open on Setup at every start until setup is complete, and the tray offers "Download speech engine (15 MB)" meanwhile. Clicking the red overlay opens the settings (Setup, or About), and About shows one fix next to the last error (Open setup, Restart engine and Open log folder, or the section that fixes it).
+
 ## 0.7.7 (2026-11-27)
 
 - About: new "Legal" section with privacy, your responsibility for other people's speech, no warranty, and links to the licence and third-party notices.

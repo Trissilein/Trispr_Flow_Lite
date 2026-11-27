@@ -107,11 +107,20 @@ pub fn resolve_paths(s: &Settings) -> EnginePaths {
 
 /// One clear sentence when something is missing.
 pub fn check_paths(p: &EnginePaths) -> Result<(), String> {
-    if p.exe.as_os_str().is_empty() || p.model.as_os_str().is_empty() {
-        return Err(
-            "Setup needed: the speech engine and model are not installed. Open settings to download them."
-                .into(),
-        );
+    // Name only what is missing (an installed model with no engine is not "engine and model").
+    match (p.exe.as_os_str().is_empty(), p.model.as_os_str().is_empty()) {
+        (true, true) => {
+            return Err(
+                "Speech engine and model not installed. Open the settings to download them.".into(),
+            )
+        }
+        (true, false) => {
+            return Err("Speech engine not installed. Open the settings to download it.".into())
+        }
+        (false, true) => {
+            return Err("Speech model not installed. Open the settings to download it.".into())
+        }
+        _ => {}
     }
     if !p.exe.is_file() {
         return Err(format!(
@@ -1109,12 +1118,16 @@ Connection: close
         // Nothing exists: the first one, so the message names it.
         assert_eq!(pick([None, Some(gone.clone())], |p| p.exists()), gone);
         assert_eq!(pick([None, None], |p| p.exists()), PathBuf::new());
-        assert!(check_paths(&EnginePaths {
-            exe: PathBuf::new(),
-            model: PathBuf::new()
-        })
-        .unwrap_err()
-        .starts_with("Setup needed"));
+        let missing = |exe: &str, model: &str| {
+            check_paths(&EnginePaths {
+                exe: exe.into(),
+                model: model.into(),
+            })
+            .unwrap_err()
+        };
+        assert!(missing("", "").starts_with("Speech engine and model not installed"));
+        assert!(missing("", "m.bin").starts_with("Speech engine not installed"));
+        assert!(missing("x.exe", "").starts_with("Speech model not installed"));
     }
 
     /// The installed component (a module's answer) comes between the
@@ -1167,7 +1180,7 @@ Connection: close
             return;
         }
         let e = check_paths(&resolve_paths(&Settings::default())).unwrap_err();
-        assert!(e.starts_with("Setup needed"), "{e}");
+        assert!(e.contains("not installed"), "{e}");
     }
 
     #[test]

@@ -2,10 +2,11 @@
 // saved at once. Each section shows what is needed day to day; everything else sits in closed folds.
 import "../core/base.css";
 import "./settings.css";
-import { getStatus, moduleCall, onAppEvent, holdHotkeys, openModuleWindow } from "../core/ipc";
+import { listen } from "@tauri-apps/api/event";
+import { freeMemory, getStatus, moduleCall, onAppEvent, holdHotkeys, openModuleWindow, openPath } from "../core/ipc";
 import type { AppEvent, MicMode, ModuleInfo, Status } from "../core/types";
 import { frontendModules, type FrontendModule } from "../modules";
-import { errText, fold, h, titleCase } from "../ui/dom";
+import { button, errText, fold, h, titleCase } from "../ui/dom";
 import { mountFooter } from "../ui/footer";
 import { mountHeader } from "../ui/header";
 import { applyLook } from "../ui/theme";
@@ -130,9 +131,23 @@ function appearanceGroup(): HTMLElement {
 
 function aboutGroup(status: Status): { el: HTMLElement; setError(msg: string | null): void } {
   const last = h("span", { class: "val mono" });
+  const lastRow = h("div", { class: "row-control" });
+  const goto = (section: string) => (): void => void document.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section } }));
+  const sm = (text: string, run: () => unknown): HTMLElement => button(text, run, "btn sub sm");
+  const logs = sm("Open log folder", () => openPath(`${status.data_dir}\\logs`));
+  const SECTION: Record<string, string> = { refinement: "refinement", microphone: "microphone", recording: "microphone", hotkey: "dictation" };
+  /** One concrete action per kind of error: the section that fixes it; for the speech engine a restart and its log. */
+  const fixes = (msg: string): HTMLElement[] => {
+    const stage = msg.split(":")[0];
+    if (stage === "transcription" && msg.includes("not installed")) return [sm("Open setup", goto("welcome"))];
+    if (stage === "transcription") return [sm("Restart engine", () => freeMemory().then(() => setLast(null))), logs];
+    const to = SECTION[stage];
+    return [to ? sm(`Open ${to} settings`, goto(to)) : logs];
+  };
   const setLast = (msg: string | null): void => {
     last.textContent = msg ?? "None";
     last.classList.toggle("bad", !!msg);
+    lastRow.replaceChildren(last, ...(msg ? fixes(msg) : []));
   };
   setLast(status.last_error);
   const info = (label: string, value: HTMLElement): HTMLElement => h("div", { class: "row" }, h("p", { class: "label" }, label), h("div", { class: "row-control" }, value));
@@ -150,7 +165,7 @@ function aboutGroup(status: Status): { el: HTMLElement; setError(msg: string | n
     ),
   );
   return {
-    el: group("About", card(info("Version", h("span", { class: "val" }, status.version)), info("Data folder", h("span", { class: "mono", title: status.data_dir }, status.data_dir)), info("Last error", last)), card(legal.el)),
+    el: group("About", card(info("Version", h("span", { class: "val" }, status.version)), info("Data folder", h("span", { class: "mono", title: status.data_dir }, status.data_dir)), h("div", { class: "row" }, h("p", { class: "label" }, "Last error"), lastRow)), card(legal.el)),
     setError: setLast,
   };
 }
@@ -252,6 +267,14 @@ async function main(): Promise<void> {
     const fold = foldKey ? document.querySelector<HTMLDetailsElement>(`[data-fold="${foldKey}"]`) : null;
     if (fold) ((fold.open = true), fold.scrollIntoView({ block: "nearest" }));
   });
+  // Asked from outside (a click on the overlay's error): `#section` of a new window, `tfl:goto` to an open one.
+  // While setup is incomplete nothing else helps: Setup wins.
+  const ask = (section: string): void => {
+    const to = setupNeeded ? "welcome" : section;
+    if (document.getElementById(`tab-${to}`)) document.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section: to } }));
+  };
+  ask(location.hash.slice(1));
+  void listen<string>("tfl:goto", (e) => ask(e.payload));
   document.dispatchEvent(new Event("tfl:ready")); // a module that wanted to jump somewhere while loading may now
 }
 

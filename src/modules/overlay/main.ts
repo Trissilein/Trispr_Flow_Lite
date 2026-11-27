@@ -108,7 +108,7 @@ function render(v: View): void {
   hal.hidden = card || v.kind === "hidden";
   const box = card ? pill : hal;
   box.dataset.kind = v.kind;
-  box.toggleAttribute("data-drag", v.interactive);
+  box.toggleAttribute("data-drag", v.interactive && v.kind !== "error"); // an error takes a click, not a drag
   box.toggleAttribute("data-centred", v.centred);
   // Move mode is chrome, always opaque (the Done button, the frame, the hint); the meter inside shows the chosen opacity.
   // A variable, not `opacity` itself: overlay.css lifts a card under the pointer to full.
@@ -199,6 +199,7 @@ let travel = 0;
 const resize = (done: boolean): void => call("width", { width: edgeWidth(edge.width, edge.side, travel), done });
 for (const el of [pill, hal]) {
   el.addEventListener("pointerdown", (e) => {
+    if (e.button === 0 && view?.kind === "error") return void moduleCall("overlay", "settings").catch(() => {}); // the settings that fix it
     if (e.button !== 0 || !el.hasAttribute("data-drag") || (e.target as HTMLElement).closest("button")) return;
     const grip = view?.kind === "move" && el === pill && (e.clientX < GRIP || e.clientX >= innerWidth - GRIP);
     el.setPointerCapture(e.pointerId);

@@ -153,9 +153,10 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> tauri::Result<()> {
     });
     apply_autostart(s.autostart);
     register_or_report(app, &core);
+    // First start, or setup still incomplete: the settings window opens on the first-run or Setup card.
+    let setup = crate::core::engine::check_paths(&core.engine.paths(&s)).is_err();
     app.manage(core);
-    // First start: the settings window shows the first-run card.
-    if !s.first_run_done {
+    if !s.first_run_done || setup {
         open_settings_window(app);
     }
     log::info!("ready");
@@ -367,14 +368,16 @@ fn setup_tray(
 }
 
 pub fn open_settings_window(app: &AppHandle) {
+    open_settings_at(app, "");
+}
+
+/// Open the settings on `section` (a section id, "" = the first one): in the URL of a new window, as the
+/// `tfl:goto` event to an open one. The page shows Setup instead while setup is incomplete.
+pub fn open_settings_at(app: &AppHandle, section: &str) {
     let size = ((880.0, 640.0), (720.0, 480.0));
-    let Some(w) = window::open(
-        app,
-        "settings",
-        "settings/index.html",
-        "Trispr Flow Lite",
-        size,
-    ) else {
+    let url = format!("settings/index.html#{section}");
+    let Some(w) = window::open(app, "settings", &url, "Trispr Flow Lite", size) else {
+        let _ = app.emit_to("settings", "tfl:goto", section);
         return;
     };
     // Hotkeys paused for recording a new combination come back on close.

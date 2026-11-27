@@ -468,6 +468,7 @@ fn run(ctx: &ModuleContext, job: Job) {
     activate_pending(ctx, &m, &l, job != Job::Check && job != Job::Activate);
     if job == Job::Setup || job == Job::CheckNow {
         log::info!("updater: done");
+        ctx.bus.publish(Event::TrayChanged); // the tray's setup entry goes or stays
     }
 }
 
@@ -621,6 +622,8 @@ fn status(ctx: &ModuleContext) -> Value {
         "setup_needed": setup_needed,
         "setup_ready": setup_needed && !setup.is_empty() && setup.iter().all(|i| i.state == "missing" || i.state == "pending"),
         "setup_size": setup_size,
+        // What the setup card names: only what is missing ("Speech engine", not "engine and model").
+        "setup_names": picked(&items, Take::Setup, false).iter().map(|i| &i.title).collect::<Vec<_>>(),
         "models": models(&m, &st, &l, &s, &|k| ctx.resolve_path(k)),
         "components": items,
         "app": &*rt().app.locked(),
@@ -752,7 +755,8 @@ fn status_line(live: &Live, setup_needed: bool, setup: &[&Item], items: &[Item])
         if setup.iter().any(|i| i.state == "unavailable") {
             return "Setup needed: the speech engine is not published for download yet. Set its folder by hand.".into();
         }
-        return "Setup needed: the speech engine and model are not installed.".into();
+        let what: Vec<&str> = setup.iter().map(|i| i.title.as_str()).collect();
+        return format!("Setup needed: {} not installed.", what.join(" and "));
     }
     if let Some(i) = items.iter().find(|i| i.state == "pending") {
         return format!(
@@ -905,7 +909,13 @@ impl Module for Updater {
                 }
                 spawn(ctx, Job::CheckNow)
             }
-            "setup" => spawn(ctx, Job::Setup),
+            // The setup card's click; the tray's also opens the settings, where the card shows progress and errors.
+            "setup" => {
+                if let (Some(app), true) = (&ctx.app, args["open"] == true) {
+                    crate::app::open_settings_window(app);
+                }
+                spawn(ctx, Job::Setup)
+            }
             "app_install" => spawn(ctx, Job::AppInstall),
             "cancel" => rt().cancel.store(true, Ordering::Relaxed),
             // The model picker: only on a click, only a listed model that is not here yet.
@@ -993,13 +1003,40 @@ impl Module for Updater {
             .unwrap_or_default()
     }
 
-    fn tray_items(&self, _ctx: &ModuleContext) -> Vec<super::TrayItem> {
-        vec![super::TrayItem {
-            label: "Check for updates".into(),
+    fn tray_items(&self, ctx: &ModuleContext) -> Vec<super::TrayItem> {
+        // While setup is incomplete the tray offers it: the one thing that makes dictation work.
+        let s = if ctx.app.is_some() {
+            status(ctx)
+        } else {
+            Value::Null
+        };
+        let names: Vec<String> = s["setup_names"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_lowercase))
+            .collect();
+        let size = s["setup_size"].as_u64().unwrap_or(0) as f64;
+        let size = if size >= 1e9 {
+            format!("{:.1} GB", size / 1e9)
+        } else {
+            format!("{} MB", (size / 1e6).round().max(1.0))
+        };
+        let setup = (s["setup_ready"] == true).then(|| super::TrayItem {
+            label: format!("Download {} ({size})", names.join(" and ")),
             checked: None,
-            method: "show".into(),
-            args: Value::Null,
-        }]
+            method: "setup".into(),
+            args: json!({ "open": true }),
+        });
+        setup
+            .into_iter()
+            .chain([super::TrayItem {
+                label: "Check for updates".into(),
+                checked: None,
+                method: "show".into(),
+                args: Value::Null,
+            }])
+            .collect()
     }
 }
 

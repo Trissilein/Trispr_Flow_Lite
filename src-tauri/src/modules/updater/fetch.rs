@@ -145,10 +145,13 @@ pub fn download(
     let got = sha256_file(part, cancel)?;
     if got != f.sha256 {
         let _ = std::fs::remove_file(part);
-        return Err(format!(
-            "checksum mismatch (expected {}, got {got}); download deleted",
+        log::warn!(
+            "updater: checksum mismatch: expected {}, got {got}",
             f.sha256
-        ));
+        );
+        return Err(
+            "The download was damaged (checksum mismatch) and was deleted. Try again.".into(),
+        );
     }
     Ok(())
 }
@@ -165,7 +168,7 @@ fn open(url: &str, from: u64, size: u64) -> Result<(Box<dyn Read + Send>, u64), 
             .map_err(|e| e.to_string())?;
         return Ok((Box::new(file), from));
     }
-    let r = get(url, from).map_err(|e| format!("download failed: {e}"))?;
+    let r = get(url, from)?;
     let start = if r.status() == 206 {
         let ok = r
             .header("Content-Range")
@@ -207,9 +210,14 @@ fn get(url: &str, from: u64) -> Result<ureq::Response, String> {
         if from > 0 {
             req = req.set("Range", &format!("bytes={from}-"));
         }
-        let r = req.call().map_err(|e| match e {
-            ureq::Error::Status(code, _) => format!("HTTP {code}"),
-            e => e.to_string(),
+        // The cause in plain words; the full error goes to the log.
+        let r = req.call().map_err(|e| {
+            log::warn!("updater: {e}");
+            match e {
+                ureq::Error::Status(404, _) => "The download is not available (HTTP 404). Check your internet connection or try again later.".to_string(),
+                ureq::Error::Status(code, _) => format!("The server refused the download (HTTP {code}). Try again later."),
+                e => format!("No connection to the download server ({}). Check your internet connection.", crate::core::errors::http_reason(&e)),
+            }
         })?;
         if !(300..400).contains(&r.status()) {
             return Ok(r);

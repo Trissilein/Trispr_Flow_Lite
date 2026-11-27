@@ -221,6 +221,14 @@ impl Module for Overlay {
                 let at = |k: &str| args[k].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
                 Some(Msg::Menu(Some((at("x"), at("y")))))
             }
+            // A click on an error: the settings at About, where the last error sits with its fix
+            // (the page shows Setup instead while setup is incomplete).
+            "settings" => {
+                if let Some(app) = &ctx.app {
+                    crate::app::open_settings_at(app, "about");
+                }
+                None
+            }
             "move_mode" => {
                 let on = args.get("on").and_then(Value::as_bool).unwrap_or(true);
                 Some(Msg::MoveMode(on))

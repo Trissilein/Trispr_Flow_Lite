@@ -241,7 +241,8 @@ impl View {
             style,
             preview: note.into(),
             lines: u8::from(has_note),
-            interactive: kind == Kind::Move,
+            // An error takes a click: it opens the settings where it is fixed.
+            interactive: matches!(kind, Kind::Move | Kind::Error),
             w,
             h,
             min: m.min,
@@ -273,7 +274,7 @@ impl View {
             text: text.into(),
             preview: preview.into(),
             lines: lines as u8,
-            interactive: grip,
+            interactive: grip || kind == Kind::Error,
             w,
             h,
             min: 0.0,
@@ -613,7 +614,7 @@ fn cut_at(s: &str, max: usize) -> String {
         return s.to_string();
     }
     let cut: String = s.chars().take(max - 1).collect();
-    format!("{}…", cut.trim_end())
+    format!("{}…", cut.trim_end_matches([' ', '.']))
 }
 
 /// Short errors are one line ("Microphone: no input device"). Long ones get a
@@ -828,7 +829,7 @@ mod tests {
         assert_eq!(v.preview, msg, "short enough: nothing cut");
         assert_eq!(v.lines, 2);
         assert_eq!(v.size(), (360.0, 32.0 + 2.0 * 16.0 + 8.0));
-        assert!(!v.interactive);
+        assert!(v.interactive, "a click opens the settings");
     }
 
     #[test]

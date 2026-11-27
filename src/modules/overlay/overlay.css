@@ -83,6 +83,9 @@ body {
 .pill[data-drag] {
   cursor: grab;
 }
+[data-kind="error"] {
+  cursor: pointer;
+}
 [data-drag] .grip {
   display: block;
 }

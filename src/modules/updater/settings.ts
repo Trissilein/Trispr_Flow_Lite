@@ -36,6 +36,8 @@ export interface UpdaterStatus {
   setup_needed: boolean;
   setup_ready: boolean;
   setup_size: number;
+  /** What a setup download fetches, by title: only what is missing. */
+  setup_names: string[];
   components: Item[];
   /** The model picker's entries (manifest components with `choice`). */
   models: Model[];
@@ -218,22 +220,30 @@ export async function mountSetupCard(host: HTMLElement): Promise<boolean> {
   const text = h("p", { class: "hint" });
   const bar = progress();
   const go = button("Download", () => call("setup").then(render), "btn");
+  // A failed download stays on the card with its cause, "Try again" and the way to the Engine section.
+  const fail = h("p", { class: "err", role: "alert" });
+  const engine = button("Open Engine settings", () => document.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section: "engine" } })));
 
   function render(n: UpdaterStatus): void {
     s = n;
     if (!n.setup_needed) {
       title.textContent = "Ready";
       text.textContent = "Speech engine and model are installed. Hold the dictation key and speak.";
-      go.hidden = true;
+      go.hidden = engine.hidden = fail.hidden = true;
       bar.node.hidden = true;
       return;
     }
-    text.textContent = n.setup_ready ? `Speech engine and model are missing. One download of ${gb(n.setup_size)}, all kept on this PC.` : n.line;
+    const names = n.setup_names.map((t, i) => (i ? t.toLowerCase() : t)).join(" and ");
+    text.textContent = n.setup_ready ? `${names} ${n.setup_names.length > 1 ? "are" : "is"} missing. One download of ${gb(n.setup_size)}, kept on this PC.` : n.line;
+    const err = n.busy ? "" : (n.live.error ?? "");
+    fail.textContent = err;
+    fail.hidden = engine.hidden = !err;
+    go.textContent = err ? "Try again" : "Download";
     go.hidden = !n.setup_ready || n.busy;
     bar.show(n);
   }
 
-  host.append(h("section", { class: "card pad up" }, title, text, bar.node, h("div", { class: "up-actions" }, go)));
+  host.append(h("section", { class: "card pad up" }, title, text, fail, bar.node, h("div", { class: "up-actions" }, engine, go)));
   render(s);
   onStatus(render);
   return true;
