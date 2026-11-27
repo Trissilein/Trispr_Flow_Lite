@@ -4,7 +4,7 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
-- Storage: under Models folder a table "In use" shows, for the speech engine, the speech model, the refinement runtime and the refinement model, the path really used (links and junctions resolved to their target, e.g. `… → D:AIModels…`), where it comes from (models folder, found, own path, development path) and whether it is there. Every path under Advanced says "In use: <path>". The empty line under Check and repair is gone.
+- Storage: under Models folder a table "In use" shows, for the speech engine, the speech model, the refinement runtime and the refinement model, the path really used (links and junctions resolved to their target, e.g. `… → D:\AIModels\…`), where it comes from (models folder, found, own path, development path) and whether it is there. Every path under Advanced says "In use: <path>". The empty line under Check and repair is gone.
 
 ## 0.7.11 (2026-11-27)
 
