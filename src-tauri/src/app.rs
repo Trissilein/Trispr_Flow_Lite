@@ -9,6 +9,7 @@ use crate::core::pipeline::{Deps, Pipeline, PipelineState};
 use crate::core::settings::{Settings, SettingsStore};
 use crate::core::{
     data_dir, guard, logging, paste, paths, platform, settings, spawn, window, CoreHandles, Lock,
+    DEV_DIR, DIR,
 };
 use crate::modules::{self, ModuleContext, Registry, TrayItem};
 use serde_json::{json, Value};
@@ -42,7 +43,14 @@ pub fn audio_config(s: &Settings) -> AudioConfig {
 
 pub fn run() {
     let data_dir = data_dir();
+    // First start of a developer build: copy from the installed app's folder. Before the log opens (it makes the folder).
+    let seeded = if data_dir.file_name().is_some_and(|n| n == DEV_DIR) {
+        guard::seed_dev(&data_dir.with_file_name(DIR), &data_dir)
+    } else {
+        vec![]
+    };
     logging::init(&data_dir.join("logs"));
+    seeded.iter().for_each(|l| log::info!("{l}"));
     log::info!("Trispr Flow Lite {} starting", env!("CARGO_PKG_VERSION"));
     let builder = tauri::Builder::default()
         // A second start opens settings; `--quit` ends the running app cleanly.
