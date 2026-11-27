@@ -61,3 +61,15 @@ The owner lost his data today: dev build and installed app shared `%LOCALAPPDATA
     Entscheidungen: <max 5, one sentence each>
     Offen/Risiko: <max 3 or "keine">
     Nicht getan (bewusst): <...>
+
+## Findings (2026-11-27, after the wave)
+
+- A session hook blocks Edit/Write outside the session's start worktree: a subagent working in another worktree
+  switches with `EnterWorktree(path)` first.
+- `` `${dir}\logs` `` in a template literal drops the backslash (`\l` is not an escape): write `\logs`. Happened in Storage.
+- Screenshot recipe that worked: dev-paths build with `TAURI_CONFIG={"identifier":"com.trispr.flow.lite.<tag>"}` and
+  own `CARGO_TARGET_DIR`; launch it with `LOCALAPPDATA`, `TFL_DATA_DIR`, `WEBVIEW2_USER_DATA_FOLDER` in the scratchpad,
+  CDP via `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`, `TFL_WINDOW_POS` on DISPLAY2, hidden; a second start of the same exe
+  with the same env opens the settings window. `module_call updater look {dir}` only reads, so probing `D:\AIModels` is safe.
+- Probe in a folder while settings carry own `engine_dir`/`model_path`: the table still lists those components as
+  downloads into the new folder (own paths are not counted as present). Open question for the owner.
