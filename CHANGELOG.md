@@ -4,6 +4,8 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.11 (2026-11-27)
+
 - Settings: new section "Storage" with every folder in one place: data folder, models folder (Choose folder, Check and repair), export folder for History exports, backups (where, how many), log folder, settings export and import, and under Advanced your own engine, speech model, refinement runtime and refinement model paths. Engine and Refinement now show only the model choice and status, About only version, last error and legal; the Setup page links to Storage; the History window shows the export folder and no longer chooses it.
 - Models folder: the result of looking into a folder is a table, one row per component (status found, installed, kept where it is, or download with its size; and the exact path where it is or will go, with a note when a new subfolder is made) plus a summary ("Nothing to download" or "2 downloads, 69 MB"). Switching folders keeps what is installed in the previous one in use instead of downloading it again; "Copy into this folder" copies it over (checksums verified, the old files stay). The old Check and repair line no longer stays under a new result.
 - Development builds (`npm run app`, `trispr-flow-lite-dev.exe`) keep their data in `%LOCALAPPDATA%TrisprFlowLite-dev` with their own app identifier, so an installed release and its uninstaller never touch them and both run side by side; the first start copies settings, history and logs from the installed app (never moves them).

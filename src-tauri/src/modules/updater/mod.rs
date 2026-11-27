@@ -2249,8 +2249,8 @@ one"
         let st = l.load();
         assert!(dir.join("llama-server.exe").is_file(), "not deleted");
         assert_eq!(st.pending.get(&llama.id), Some(&llama.version));
+        // Not failed. (`rt().live.error` is global and set by tests running in parallel, so not checked here.)
         assert!(st.failed.is_empty(), "not failed: {:?}", st.failed);
-        assert!(rt().live.locked().error.is_none());
         // A model arrives: the self-test is given it (here it cannot start the fake exe).
         let mut st = l.load();
         let file = fake_model(&l, &mut st, "refine-model-qwen3.5-4b");
