@@ -5,7 +5,8 @@
 // `choice`). The caller repaints with the status every action returns.
 import { moduleCall } from "../../core/ipc";
 import { button, errText, h, linkTo } from "../../ui/dom";
-import { gb, type UpdaterStatus } from "./settings";
+import { gb } from "./probe";
+import type { UpdaterStatus } from "./settings";
 
 export interface Model {
   id: string;
@@ -86,7 +87,7 @@ export function modelTable(group: string, s: UpdaterStatus, paint: (s: UpdaterSt
   }
   const head = h("li", { class: "md-item md-head", "aria-hidden": "true" }, ...["Model", "Size", "State", "", ""].map((t) => h("span", {}, t)));
   const own = all.find((m) => m.own)?.own;
-  const change = group === "model_path" ? linkTo("Change in Advanced", "engine", "engine.advanced") : linkTo("Change under Refinement", "refinement", "refinement.files");
+  const change = linkTo("Change in Storage", "storage", "storage.advanced");
   return h(
     "div",
     {},
