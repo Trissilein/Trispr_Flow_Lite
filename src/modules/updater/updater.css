@@ -22,5 +22,6 @@
 .pr-table th { text-align: left; font-weight: 400; color: var(--muted); font-size: 12px; }
 .pr-table th, .pr-table td { padding: var(--s2) var(--s3); border-top: 1px solid var(--line); vertical-align: top; }
 .pr-table td.mono { overflow-wrap: anywhere; }
+.pr-table td:nth-child(2) { white-space: nowrap; }
 .pr-ok td { color: var(--muted); }
 .pr-get td { color: var(--text); font-weight: 700; }

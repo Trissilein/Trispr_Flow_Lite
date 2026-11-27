@@ -165,8 +165,8 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   cancel.addEventListener("click", () => openEditor(null));
 
   // ---- files ----
-  const runtimeFile = fileBox("server_dir", "Runtime folder (llama-server)", "The program that runs the model. Empty uses the installed one.", () => pickFolder("Refinement runtime folder"));
-  const modelFile = fileBox("model_path", "Model file (.gguf)", "The language model that tidies your text. Empty uses the picked one.", () => pickFile([{ name: "GGUF model", extensions: ["gguf"] }], "Refinement model"));
+  const runtimeFile = fileBox("server_dir", "Refinement runtime folder", "llama-server, which runs the model. Empty uses the installed one.", () => pickFolder("Refinement runtime folder"));
+  const modelFile = fileBox("model_path", "Refinement model file", "The .gguf model that tidies your text. Empty uses the picked one.", () => pickFile([{ name: "GGUF model", extensions: ["gguf"] }], "Refinement model"));
   files = h("div", { "data-slot": "advanced" }, runtimeFile.el, modelFile.el);
   /** What is in use right now and where it comes from. */
   async function paintUse(): Promise<void> {
