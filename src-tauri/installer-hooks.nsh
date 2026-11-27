@@ -13,6 +13,7 @@ Var ModelsNoteLbl
 Var FindArgs
 Var FindOk
 Var ModelsPick
+Var ModelsFound
 
 ; Asks the app's own exe where Whisper models already are (`--find-models`, no window; it is on the page before the
 ; files are installed, so FindModelsExtract in installer.nsi unpacks a copy into $PLUGINSDIR first). In: $FindArgs
@@ -76,6 +77,7 @@ Function ModelsPage
     StrCpy $FindArgs ""
     Call FindModels
     ${If} $R2 != ""
+      StrCpy $ModelsFound $R2
       StrCpy $ModelsNote "Found $R1 in $R2. Choose Browse to use it."
     ${EndIf}
   ${EndIf}
@@ -97,8 +99,8 @@ Function ModelsPage
 FunctionEnd
 
 Function ModelsBrowse
-  ; Starts at the top ("This PC", all drives), not inside the default folder.
-  nsDialogs::SelectFolderDialog "Choose the folder for the Whisper engine and models" ""
+  ; Starts in the folder where models were found, else at the top ("This PC", all drives).
+  nsDialogs::SelectFolderDialog "Choose the folder for the Whisper engine and models" "$ModelsFound"
   Pop $0
   ${If} $0 != error
     ${NSD_SetText} $ModelsDirText $0
@@ -113,7 +115,7 @@ Function ModelsBrowse
     StrCpy $FindArgs ' --dir "$ModelsPick"'
     Call FindModels
     ${If} $R2 != ""
-      ${NSD_SetText} $ModelsNoteLbl "Found $R1 in $R2: nothing to download."
+      ${NSD_SetText} $ModelsNoteLbl "Found $R1 in $R2. Only the speech engine (15 MB) is downloaded."
     ${ElseIf} $FindOk = 1
       ${NSD_SetText} $ModelsNoteLbl "No Whisper model here: about 1.6 GB will be downloaded into it."
     ${Else}
@@ -150,10 +152,7 @@ FunctionEnd
   ${EndIf}
   DetailPrint "Downloading the speech engine and model. This can take a few minutes."
   nsExec::ExecToLog '"$INSTDIR\${MAINBINARYNAME}.exe" --setup$R1'
-  Pop $0
-  ${If} $0 != 0
-    DetailPrint "Setup is not finished (code $0). The app finishes it from its Setup page."
-  ${EndIf}
+  Pop $0 ; a failure was already printed by --setup; the app finishes it from its Setup page
 !macroend
 
 ; Uninstall: the box on the confirm page ("Also remove my history, settings and downloaded models (not a folder you

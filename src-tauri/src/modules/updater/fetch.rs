@@ -214,9 +214,17 @@ fn get(url: &str, from: u64) -> Result<ureq::Response, String> {
         let r = req.call().map_err(|e| {
             log::warn!("updater: {e}");
             match e {
-                ureq::Error::Status(404, _) => "The download is not available (HTTP 404). Check your internet connection or try again later.".to_string(),
-                ureq::Error::Status(code, _) => format!("The server refused the download (HTTP {code}). Try again later."),
-                e => format!("No connection to the download server ({}). Check your internet connection.", crate::core::errors::http_reason(&e)),
+                ureq::Error::Status(404, _) => {
+                    "The file is not available on the server (HTTP 404). Try again later."
+                        .to_string()
+                }
+                ureq::Error::Status(code, _) => {
+                    format!("The server refused the download (HTTP {code}). Try again later.")
+                }
+                e => format!(
+                    "No connection to the download server ({}). Check your internet connection.",
+                    crate::core::errors::http_reason(&e)
+                ),
             }
         })?;
         if !(300..400).contains(&r.status()) {
