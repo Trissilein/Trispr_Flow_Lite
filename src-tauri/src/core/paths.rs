@@ -93,6 +93,7 @@ pub struct PathInUse {
 impl PathInUse {
     pub fn new(label: &'static str, path: &Path, source: Source, present: bool) -> Self {
         let named = !path.as_os_str().is_empty();
+        let path = &normalize(path); // a dev path is `<crate>/../spikes/...`
         PathInUse {
             label,
             path: named.then(|| path.display().to_string()),
