@@ -16,6 +16,7 @@ import { hotkeyRow } from "./hotkey";
 import { engineGroup, type Engine } from "./engine";
 import { deviceRow, feedLevel, levelMeter, refreshMic } from "./mic";
 import { bodyState } from "./rules";
+import { transferCard } from "./transfer";
 import { buildShell, type Link, type Section, type Shell } from "./shell";
 import { bind, errorSlot, reload, save, setError, settings } from "./store";
 
@@ -165,7 +166,7 @@ function aboutGroup(status: Status): { el: HTMLElement; setError(msg: string | n
     ),
   );
   return {
-    el: group("About", card(info("Version", h("span", { class: "val" }, status.version)), info("Data folder", h("span", { class: "mono", title: status.data_dir }, status.data_dir)), h("div", { class: "row" }, h("p", { class: "label" }, "Last error"), lastRow)), card(legal.el)),
+    el: group("About", card(info("Version", h("span", { class: "val" }, status.version)), info("Data folder", h("span", { class: "mono", title: status.data_dir }, status.data_dir)), h("div", { class: "row" }, h("p", { class: "label" }, "Last error"), lastRow)), transferCard(), card(legal.el)),
     setError: setLast,
   };
 }

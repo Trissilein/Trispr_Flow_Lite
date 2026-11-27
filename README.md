@@ -144,7 +144,14 @@ Qwen3.5 4B is the default with Minimal. Gemma 4 E2B suits graphics cards with 6 
 
 ## Uninstall
 
-Use "Apps" in Windows Settings or the uninstaller. It asks "Also remove my history, settings and downloaded models (not a folder you chose)"; the box is off by default, so your data stays. Tick it to remove `%LOCALAPPDATA%\TrisprFlowLite` (with the default models folder) and the WebView profile `%LOCALAPPDATA%\com.trispr.flow.lite`. A models folder you chose yourself is never deleted. A silent uninstall never removes your data.
+Use "Apps" in Windows Settings or the uninstaller. It asks "Also remove my history, settings and downloaded models (not a folder you chose)"; the box is off by default, so your data stays. Tick it and the data goes to the **Recycle Bin**, not into nothing: `%LOCALAPPDATA%\TrisprFlowLite` (with the default models folder; `settings.json` and `history\` as their own items), its backup folder `%LOCALAPPDATA%\TrisprFlowLite.backup` and the WebView profile `%LOCALAPPDATA%\com.trispr.flow.lite`. Restore them from the Recycle Bin. (Windows deletes for good only when the Bin is switched off for that drive or an item is bigger than the Bin.) A models folder you chose yourself is never deleted. A silent uninstall never removes your data. Installing a new version over an old one (the installer's "upgrade" page) never asks and never removes your data.
+
+## Backup, export and import
+
+- **Automatic backup.** When the app starts, and before "Check and repair" and the installer's setup step write anything, a copy of `settings.json` and `history\` is made in `%LOCALAPPDATA%\TrisprFlowLite.backup\<date-time>\`, next to the data folder and not inside it. The newest 5 are kept (plus the fullest one, so a wiped state cannot push out the last good copy); nothing is copied when nothing changed. To restore, close the app and copy the files of a backup folder back into `%LOCALAPPDATA%\TrisprFlowLite`.
+- **Export and import settings.** Settings, About: "Export settings" saves everything (vocabulary included) as one JSON file in a folder you choose; "Import settings" reads such a file, shows what it holds and applies it only after you click Apply. A broken file is refused and changes nothing; folders and files that do not exist on this PC are left out.
+- **History import.** History window, "Import…": merges an export of this app (format JSON) into your history; dictations already there (same time and text) are skipped.
+- If the history folder disappears while the app runs, it is made again from memory with the next dictation (the log says "history folder vanished, rewritten"); months that were not read yet come back only from the backup.
 
 ## Build from source
 

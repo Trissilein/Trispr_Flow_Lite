@@ -4,6 +4,10 @@ This file is the handover between sessions and machines. Read it first. Update i
 
 Last update: 2026-11-24 afternoon, home PC. Version 0.5.3: fixes on top of 0.5.0 (R7), nothing released.
 
+## Data-loss guardrails (2026-11-27, on `build/mvp-1`, not released)
+
+After an upgrade erased a user's data: the reinstall page always runs the old uninstaller with `/UPDATE /P`; "remove my data" moves the folders to the Recycle Bin; automatic backup in `%LOCALAPPDATA%\TrisprFlowLite.backup` (5 kept); `--setup` writes only the models folder and never under a running app; the history folder is made again when it vanishes; export and import for settings and history. Details and test names: `docs/ARCHITECTURE.md`, "Data-loss guardrails". Not proven: the installer and the uninstaller were never run (rule: not on a PC with a real install); the NSIS text is checked as text and the PowerShell command on a scratch profile. Owner's last step: install over an older version once, and uninstall once with the box ticked, then look in the Recycle Bin.
+
 ## Setup rework (2026-11-27, on `build/mvp-1`, not released)
 
 Built from `.agents/SETUP-BRIEF.md`: installer page "Models folder" and `--setup` (the installer downloads engine and model with the app's own code), per-kind folders in a chosen models folder, probing a folder for what is already there (used in place), a Setup page that exists only while setup is incomplete, "Check and repair" in About, a log line with source and target for every component action. Details: `docs/ARCHITECTURE.md`, "Setup, models folder and repair". Proof and gaps are in the task report: the installer itself was never run (it installs per user into `%LOCALAPPDATA%\Programs` and shares the data folder with a running install); the hook was compiled inside the generated installer script and run in a harness, the real download from GitHub and Hugging Face was not run (the engine pack 404s while the repository is private).

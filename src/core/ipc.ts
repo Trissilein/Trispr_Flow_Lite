@@ -54,6 +54,12 @@ export const freeMemory = () => invoke<SystemStats>("free_memory");
 /** Speech engine and module technology (versions, backend, models, running). */
 export const engineInfo = () => invoke<EngineReport>("engine_info");
 
+/** Export all settings as a new file in `dir` (the folder dialog gives it); the path of the file. */
+export const exportSettings = (dir: string) => invoke<string>("export_settings", { dir });
+
+/** Import a settings export: `commit` false only reads it and says what it holds (`summary`); true applies it. */
+export const importSettings = (path: string, commit: boolean) => invoke<{ summary: string; skipped: number; committed: boolean }>("import_settings", { path, commit });
+
 /** Show an existing folder in Explorer. Rejects anything that is not a folder. */
 export const openPath = (path: string) => invoke<void>("open_path", { path });
 

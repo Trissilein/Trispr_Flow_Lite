@@ -4,6 +4,12 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- Data safety: installing a new version over an old one never opens the old uninstaller's "remove my data" box any more (it deleted a user's history and settings after an upgrade); "Also remove my history, settings and downloaded models" now moves the folders to the Recycle Bin instead of deleting them.
+- A backup of your settings and history is made when the app starts (and before Check and repair and the installer's setup step) in `%LOCALAPPDATA%\TrisprFlowLite.backup`; the newest 5 are kept.
+- The installer's setup step no longer rewrites settings.json (only the models folder, and not at all while the app runs), so it cannot overwrite your vocabulary.
+- History: if the history folder disappears while the app runs, it is made again with all months from memory. New: History, "Import…" (an export in JSON, merged without duplicates).
+- Settings, About: "Export settings" and "Import settings" (all settings and your vocabulary as one file; import shows what is inside and asks before it applies).
+
 ## 0.7.10 (2026-11-27)
 
 - Installer: the "Whisper models folder" page pre-selects the folder where you already keep Whisper models (a quick look at a short list of places: the default folder, the old Trispr Flow, `AIModels` and `models` on local drives, `.cache\whisper`, `GIT\*\models`; never a full disk scan or a network drive) and says "Found <model> in <folder>."; after Browse it checks the chosen folder and its subfolders and says what is found there or that about 1.6 GB will be downloaded. New hidden command `--find-models`.
