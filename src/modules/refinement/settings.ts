@@ -1,11 +1,11 @@
 // Refinement in the settings window. The host draws the title and the switch; this adds the preset list
 // ("Active: <name>" on top, the list at full height up to 7 entries, then it scrolls with the active one in
 // view; on hover or focus each row shows its actions: Edit and Delete for own presets, Copy for built-in
-// ones), "New preset", the editor (only for own presets), the active prompt to read, and a closed fold for the
-// files. Then the status and the sample test.
+// ones), "New preset", the editor (only for own presets), the active prompt to read, then the status and the sample
+// test. The runtime folder and model file are set in Storage, Advanced (`into.storage`, slot "advanced").
 import type { FrontendModule } from "../index";
-import { engineInfo, moduleCall, onAppEvent, pickFile, pickFolder, updateSettings } from "../../core/ipc";
-import { row } from "../../settings/controls";
+import { engineInfo, moduleCall, onAppEvent, pickFile, pickFolder } from "../../core/ipc";
+import { pathRow, row } from "../../settings/controls";
 import { diffTags, wordDiff } from "../../ui/diff";
 import { button, errText, fold, h } from "../../ui/dom";
 import "./refinement.css";
@@ -60,52 +60,12 @@ const KIND_HINT: Record<Kind, string> = {
 /** Clean is the normal case and gets no tag; the other kinds get a neutral one. */
 const kindTag = (p: Preset): HTMLElement | null => (p.kind === "clean" ? null : h("span", { class: "tag", title: KIND_HINT[p.kind] }, p.kind === "rewrite" ? "Rewrite" : "Grammar"));
 
-/** A path field that saves on Enter or its Save button (inside the field), with Browse. */
-function fileBox(key: "server_dir" | "model_path", name: string, hint: string, pick: () => Promise<string | null>) {
-  const input = h("input", { type: "text", class: "text", placeholder: "Default", "aria-label": name, spellcheck: false, autocomplete: "off" });
-  const ok = h("button", { type: "button", class: "btn sub sm", "aria-label": `Save ${name}` }, "Save");
-  const err = h("p", { class: "err", role: "alert", hidden: true });
-  let stored = "";
-  let edited = false;
-  let saved = false;
-  const paint = (): void => {
-    const dirty = input.value.trim() !== stored;
-    ok.dataset.state = saved ? "saved" : dirty ? "dirty" : "idle";
-    ok.textContent = saved ? "Saved" : "Save";
-    ok.disabled = !dirty && !saved;
-  };
-  const commit = async (value: string): Promise<void> => {
-    const v = value.trim();
-    if (v === stored) return;
-    try {
-      await updateSettings({ modules: { refinement: { [key]: v || null } } });
-    } catch (e) {
-      return void ((err.textContent = errText(e)), (err.hidden = false));
-    }
-    (err.hidden = true), (stored = v), (edited = false), (saved = true);
-    paint();
-    setTimeout(() => ((saved = false), paint()), 1500);
-  };
-  input.addEventListener("input", () => ((edited = true), paint()));
-  input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") void commit(input.value);
-    else if (e.key === "Escape" && edited) ((edited = false), (input.value = stored), paint());
-  });
-  ok.addEventListener("click", () => void commit(input.value));
+/** A path row of Storage, Advanced, with a line for what runs right now and where it comes from. */
+function fileBox(key: string, name: string, hint: string, pick: () => Promise<string | null>) {
+  const r = pathRow(`modules.refinement.${key}`, name, hint, pick);
   const inUse = h("p", { class: "hint" });
-  const browse = button("Browse…", () => pick().then((p) => (p ? ((input.value = p), commit(p)) : undefined)));
-  return {
-    el: h("div", { class: "row stack" }, h("div", {}, h("p", { class: "label" }, name), h("p", { class: "hint" }, hint), inUse), h("div", { class: "pathfield" }, h("div", { class: "path-in" }, input, ok), browse), err),
-    /** What runs right now and where it comes from. */
-    use(text: string): void {
-      inUse.textContent = `In use: ${text}`;
-    },
-    set(v: string | null): void {
-      stored = v ?? "";
-      if (!edited) input.value = stored;
-      paint();
-    },
-  };
+  r.el.querySelector(".row-text")!.append(inUse);
+  return { el: r.el, use: (text: string): void => void (inUse.textContent = `In use: ${text}`) };
 }
 
 async function mountSettings(host: HTMLElement): Promise<void> {
@@ -207,8 +167,8 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   // ---- files ----
   const runtimeFile = fileBox("server_dir", "Runtime folder (llama-server)", "The program that runs the model. Empty uses the installed one.", () => pickFolder("Refinement runtime folder"));
   const modelFile = fileBox("model_path", "Model file (.gguf)", "The language model that tidies your text. Empty uses the picked one.", () => pickFile([{ name: "GGUF model", extensions: ["gguf"] }], "Refinement model"));
-  const filesFold = fold({ key: "refinement.files", title: "Runtime and model files", note: "What runs now, and your own paths" }, runtimeFile.el, modelFile.el);
-  /** What is in use right now and where it comes from; read only while the fold is open. */
+  files = h("div", { "data-slot": "advanced" }, runtimeFile.el, modelFile.el);
+  /** What is in use right now and where it comes from. */
   async function paintUse(): Promise<void> {
     const [info, upd] = await Promise.all([engineInfo().catch(() => null), moduleCall<{ models: { group: string; used: boolean; default: boolean }[] }>("updater", "status").catch(() => null)]);
     const items = info?.modules.find((m) => m.module === "refinement")?.items ?? [];
@@ -217,7 +177,6 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     runtimeFile.use(`${get("Runtime")} · ${state?.server_dir ? "your own folder" : "default"}`);
     modelFile.use(`${get("Model")} · ${state?.model_path ? "your own file" : picked && !picked.default ? "picked in the model list" : "default"}`);
   }
-  filesFold.details.addEventListener("toggle", () => filesFold.details.open && void paintUse());
 
   // ---- test ----
   const status = h("span", {});
@@ -272,9 +231,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     }
     paintList(state);
     paintStatus(state.status);
-    runtimeFile.set(state.server_dir);
-    modelFile.set(state.model_path);
-    if (filesFold.details.open) void paintUse();
+    void paintUse();
     const active = state.presets.find((p) => p.id === state!.active);
     readPrompt.textContent = active?.prompt ?? "";
     promptFold.setNote(active ? `What “${active.name}” asks the model` : "");
@@ -287,7 +244,6 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     h("div", { class: "pad rf-top" }, activeLine, list, h("div", { class: "rf-bar" }, newBtn), listErr),
     editor,
     promptFold.el,
-    filesFold.el,
     tryRow.el,
     out,
   );
@@ -301,6 +257,8 @@ async function mountSettings(host: HTMLElement): Promise<void> {
 }
 
 let refreshSection: (() => Promise<void>) | undefined;
+/** The path rows, built by `mountSettings` (which the settings window awaits before it asks `into`). */
+let files: HTMLElement | undefined;
 
 export const refinement: FrontendModule = {
   name: "refinement",
@@ -309,4 +267,5 @@ export const refinement: FrontendModule = {
   description: "Tidies or rewrites your text with a local model.",
   mountSettings,
   onEnabledChange: (on) => on && void refreshSection?.(),
+  into: { storage: async () => files ?? h("span") },
 };

@@ -92,6 +92,19 @@ fn size(dir: &Path) -> u64 {
         .sum()
 }
 
+/// The finished backups in `root` (not the ones still being written), oldest first.
+pub fn backups(root: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|f| f.path())
+        .filter(|p| p.is_dir() && !p.extension().is_some_and(|e| e == "tmp"))
+        .collect();
+    v.sort();
+    v
+}
+
 /// Copy `settings.json` and `history\` to a new backup folder; `Ok(None)` when there is nothing to copy or nothing
 /// changed. Failure is reported, never fatal: a backup that cannot be made must not stop the app.
 pub fn backup(data: &Path, now_ms: u64) -> Result<Option<PathBuf>, String> {
@@ -100,14 +113,7 @@ pub fn backup(data: &Path, now_ms: u64) -> Result<Option<PathBuf>, String> {
         return Ok(None);
     }
     let root = backup_dir(data);
-    let mut done: Vec<PathBuf> = std::fs::read_dir(&root)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|f| f.path())
-        .filter(|p| p.is_dir() && !p.extension().is_some_and(|e| e == "tmp"))
-        .collect();
-    done.sort();
+    let mut done = backups(&root);
     let sig = signature(&files);
     if done
         .last()

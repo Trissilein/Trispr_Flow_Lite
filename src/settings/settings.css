@@ -22,7 +22,7 @@ h3 { font-size: 16px; font-weight: 500; }
 .pane { flex: 1; min-width: 0; padding: var(--s5) var(--s4); overflow-y: auto; scrollbar-width: thin; scrollbar-gutter: stable both-edges; }
 .group { display: flex; flex-direction: column; gap: var(--s3); }
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
-.card > * + *, .module-body > * + *, .fold-body > * + * { border-top: 1px solid var(--line); }
+.card > * + *, .module-body > * + *, .fold-body > * + *, .fold-body [data-slot] > * + * { border-top: 1px solid var(--line); }
 
 /* ---- rows ---- */
 .row { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: var(--s2) var(--s5); padding: var(--s3) var(--s4); }
@@ -35,7 +35,8 @@ h3 { font-size: 16px; font-weight: 500; }
 .err { grid-column: 1 / -1; color: var(--danger); }
 .link { padding: 0; border: 0; background: none; color: var(--accent-ink); font: inherit; text-decoration: underline; cursor: pointer; }
 .val { font-variant-numeric: tabular-nums; }
-.mono { font-family: var(--mono); font-size: 12px; }
+.mono { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+[data-slot]:empty { display: none; }
 .bad { color: var(--danger); }
 
 /* ---- the one disclosure: title, a half sentence, chevron; a switch may sit in the title line ---- */

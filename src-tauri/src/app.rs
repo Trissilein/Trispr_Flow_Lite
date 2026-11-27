@@ -491,10 +491,12 @@ pub(crate) async fn update_settings(
 
 #[tauri::command]
 fn get_status(core: State<'_, Arc<Core>>) -> Value {
+    let bak = guard::backup_dir(&core.data_dir);
     json!({
         "version": env!("CARGO_PKG_VERSION"), "state": core.pipeline.state(),
         "engine_running": core.engine.is_running(), "last_error": *core.last_error.locked(),
         "data_dir": paths::normalize(&core.data_dir).display().to_string(),
+        "backups": { "dir": paths::normalize(&bak).display().to_string(), "count": guard::backups(&bak).len() },
         "modules": core.registry.infos(),
         "microphone": core.capture.mic_info(), "stats": core.pipeline.stats(),
         "last": core.pipeline.last(),

@@ -16,7 +16,7 @@ import { hotkeyRow } from "./hotkey";
 import { engineGroup, type Engine } from "./engine";
 import { deviceRow, feedLevel, levelMeter, refreshMic } from "./mic";
 import { bodyState } from "./rules";
-import { transferCard } from "./transfer";
+import { storageGroup } from "./storage";
 import { buildShell, type Link, type Section, type Shell } from "./shell";
 import { bind, errorSlot, reload, save, setError, settings } from "./store";
 
@@ -166,7 +166,7 @@ function aboutGroup(status: Status): { el: HTMLElement; setError(msg: string | n
     ),
   );
   return {
-    el: group("About", card(info("Version", h("span", { class: "val" }, status.version)), info("Data folder", h("span", { class: "mono", title: status.data_dir }, status.data_dir)), h("div", { class: "row" }, h("p", { class: "label" }, "Last error"), lastRow)), transferCard(), card(legal.el)),
+    el: group("About", card(info("Version", h("span", { class: "val" }, status.version)), h("div", { class: "row" }, h("p", { class: "label" }, "Last error"), lastRow)), card(legal.el)),
     setError: setLast,
   };
 }
@@ -218,6 +218,7 @@ async function main(): Promise<void> {
     { id: "microphone", title: "Microphone", el: micGroup(), order: 20 },
     { id: "engine", title: "Engine", el: engine.el, order: 900 },
     { id: "appearance", title: "Appearance", el: appearanceGroup(), order: 910 },
+    { id: "storage", title: "Storage", el: storageGroup(status), order: 915 },
     { id: "about", title: "About", el: about.el, order: 920 },
   ];
   const known = new Map(frontendModules.map((m) => [m.name, m]));
@@ -228,7 +229,12 @@ async function main(): Promise<void> {
     placed.push({ id: info.name, title: mod?.title ?? titleCase(info.name), el: await moduleBlock(info, mod, false), order: mod?.order ?? 500 });
   }
   for (const { mod } of mods) {
-    for (const [id, build] of Object.entries(mod?.into ?? {})) placed.find((p) => p.id === id)?.el.append(await build().catch(() => h("span")));
+    for (const [id, build] of Object.entries(mod?.into ?? {})) {
+      const into = placed.find((p) => p.id === id)?.el;
+      const block = await build().catch(() => h("span"));
+      // A block with `dataset.slot` goes into that slot of the section; the core never names a module.
+      (into?.querySelector(`[data-slot="${block.dataset.slot}"]`) ?? into)?.append(block);
+    }
   }
   for (const { info, mod } of mods.filter((m) => m.mod?.section)) {
     const target = placed.find((p) => p.id === mod!.section);

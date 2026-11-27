@@ -44,7 +44,7 @@ Models and the runtime are downloaded only when you click, with size and source 
 
 - Windows 11, 64-bit. Windows 10 is not supported (Microsoft ended its support).
 - A graphics card with a Vulkan driver (NVIDIA, AMD or Intel). The app checks for `vulkan-1.dll` before it offers the speech engine.
-- No CPU-only mode and none planned: without Vulkan the app cannot dictate. A CUDA build of whisper-server can be set as the engine folder in Engine, Advanced; that is unsupported and at your own risk.
+- No CPU-only mode and none planned: without Vulkan the app cannot dictate. A CUDA build of whisper-server can be set as the engine folder in Storage, Advanced; that is unsupported and at your own risk.
 - Disk and graphics memory: the default speech model is 1.6 GB on disk and takes about 1.9 GB of graphics memory while it is loaded (measured with Vulkan, large-v3 turbo). Refinement (optional) adds a model of 2.7 or 3.3 GB on disk and, at the app's context size of 4096, about 3.5 GB of graphics memory (Qwen3.5 4B) or 1.6 GB (Gemma 4 E2B). So dictation plus refinement needs roughly 3.5 to 5.5 GB of free graphics memory; measured on an RTX 5070 Ti with 16 GB, see [docs/TECH-CHECK.md](docs/TECH-CHECK.md).
 - A microphone.
 
@@ -149,7 +149,7 @@ Use "Apps" in Windows Settings or the uninstaller. It asks "Also remove my histo
 ## Backup, export and import
 
 - **Automatic backup.** When the app starts, and before "Check and repair" and the installer's setup step write anything, a copy of `settings.json` and `history\` is made in `%LOCALAPPDATA%\TrisprFlowLite.backup\<date-time>\`, next to the data folder and not inside it. The newest 5 are kept (plus the fullest one, so a wiped state cannot push out the last good copy); nothing is copied when nothing changed. To restore, close the app and copy the files of a backup folder back into `%LOCALAPPDATA%\TrisprFlowLite`.
-- **Export and import settings.** Settings, About: "Export settings" saves everything (vocabulary included) as one JSON file in a folder you choose; "Import settings" reads such a file, shows what it holds and applies it only after you click Apply. A broken file is refused and changes nothing; folders and files that do not exist on this PC are left out.
+- **Export and import settings.** Settings, Storage: "Export settings" saves everything (vocabulary included) as one JSON file in a folder you choose; "Import settings" reads such a file, shows what it holds and applies it only after you click Apply. A broken file is refused and changes nothing; folders and files that do not exist on this PC are left out.
 - **History import.** History window, "Import…": merges an export of this app (format JSON) into your history; dictations already there (same time and text) are skipped.
 - If the history folder disappears while the app runs, it is made again from memory with the next dictation (the log says "history folder vanished, rewritten"); months that were not read yet come back only from the backup.
 

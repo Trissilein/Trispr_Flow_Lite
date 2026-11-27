@@ -52,6 +52,8 @@ export interface Status {
   state: PipelineState;
   last_error: string | null;
   data_dir: string;
+  /** The backup folder (`<data folder>.backup`) and how many backups it holds. */
+  backups: { dir: string; count: number };
   /** Modules compiled into this build. A module missing here was removed at build time. */
   modules: ModuleInfo[];
   /** `silent`: open for over half a second and every sample was 0. */

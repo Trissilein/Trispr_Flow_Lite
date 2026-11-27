@@ -1,10 +1,10 @@
-// About, "Your settings": export all settings (vocabulary included) as one file, import such a file. Import first
+// Storage: export all settings (vocabulary included) as one file, import such a file. Import first
 // shows what the file holds and changes nothing until "Apply"; a file that is not an export is refused with the reason.
 import { exportSettings, importSettings, openPath, pickFile, pickFolder } from "../core/ipc";
 import { button, errText } from "../ui/dom";
-import { card, row } from "./controls";
+import { row } from "./controls";
 
-export function transferCard(): HTMLElement {
+export function transferRows(): HTMLElement[] {
   const idle = "Reads a file made by Export. Nothing changes until you apply it.";
   const outBtn = button("Export…", async () => {
     out.error(null);
@@ -50,5 +50,5 @@ export function transferCard(): HTMLElement {
     inHint.textContent = text;
     inCell.replaceChildren(inBtn);
   };
-  return card(out.el, into.el);
+  return [out.el, into.el];
 }

@@ -1,11 +1,11 @@
 // Engine section: what technology runs (speech engine and version, backend, model, the facts each module reports).
 // The model list and the engine pack line come from the updater module (`into`); memory is in the footer strip.
-// The two time limits and the speech engine folder and model file sit in the closed "Advanced" fold (the only place to set them); Updates (a module) docks after it.
-import { engineInfo, pickFile, pickFolder } from "../core/ipc";
+// The two time limits sit in the closed "Advanced" fold; Updates (a module) docks after it. Paths are in Storage.
+import { engineInfo } from "../core/ipc";
 import type { EngineReport } from "../core/types";
 import { frontendModules } from "../modules";
 import { fold, h, titleCase } from "../ui/dom";
-import { card, group, pathField, row, select, uid } from "./controls";
+import { card, group, row, select, uid } from "./controls";
 
 const IDLE_OPTIONS: [string, string][] = [
   ["60", "1 minute"],
@@ -56,18 +56,10 @@ export function engineGroup(): Engine {
   const model = fact("Speech model", "Loaded by the engine.");
   const facts = card(engine.el, state.el);
 
-  const modelFilters = [{ name: "Whisper model", extensions: ["bin"] }];
-  const stack = (label: string, hint: string, field: HTMLElement, key: string): HTMLElement => {
-    const r = row(label, hint, field, key).el;
-    r.classList.add("stack");
-    return r;
-  };
   const advanced = fold(
-    { key: "engine.advanced", title: "Advanced", note: "Time limits, engine folder, model file" },
+    { key: "engine.advanced", title: "Advanced", note: "Time limits" },
     row("Stop after idle", "Frees graphics memory after this time without dictation.", select("engine_idle_timeout_s", IDLE_OPTIONS, String, Number, (v) => `${Math.round(Number(v) / 60)} minutes`), "engine_idle_timeout_s").el,
     row("Longest recording", "Applies to every mode. When it is reached, the recording ends like a key release, is still transcribed and pasted, and you hear a short sound.", select("max_take_s", TAKE_OPTIONS, String, Number, (v) => `${v} seconds`), "max_take_s").el,
-    stack("Engine folder", "The speech engine (whisper-server). Empty uses the default.", pathField("engine_dir", "engine folder", "Default", pickFolder), "engine_dir"),
-    stack("Model file", "The Whisper speech model (.bin). Empty uses the picked one.", pathField("model_path", "model file", "Default", () => pickFile(modelFilters)), "model_path"),
   );
   const el = group("Engine", facts, card(advanced.el));
 

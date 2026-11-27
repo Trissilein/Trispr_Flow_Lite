@@ -5,8 +5,8 @@
 import "../../core/base.css";
 import "../../settings/settings.css";
 import "./history.css";
-import { getSettings, moduleCall, onAppEvent, openPath, pickFile, pickFolder, updateSettings } from "../../core/ipc";
-import type { AppEvent, StageTrace } from "../../core/types";
+import { getSettings, moduleCall, onAppEvent, openPath, pickFile, updateSettings } from "../../core/ipc";
+import type { AppEvent, Settings, StageTrace } from "../../core/types";
 import { diffTags, wordDiff } from "../../ui/diff";
 import { errText, h } from "../../ui/dom";
 import { mountFooter } from "../../ui/footer";
@@ -108,16 +108,10 @@ async function main(app: HTMLElement): Promise<void> {
   const folder = h("button", { type: "button", class: "btn sub sm", hidden: true }, "Open folder");
   const result = h("p", { class: "hint", role: "status" });
   let exportDir = "";
-  /** The folder chosen for exports; null = Documents. Kept in `modules.history.export_dir`. */
-  let saveDir = typeof settings.modules["history"]?.["export_dir"] === "string" ? String(settings.modules["history"]["export_dir"]) : null;
-  const dest = h("span", { class: "hint" });
-  const choose = h("button", { type: "button", class: "btn sub sm" }, "Choose folder…");
-  const reset = h("button", { type: "button", class: "btn sub sm" }, "Use Documents");
-  const showDest = (): void => {
-    dest.textContent = saveDir ?? "Your Documents folder";
-    reset.hidden = !saveDir;
-  };
-  showDest();
+  /** The export folder (`modules.history.export_dir`, null = Documents) is chosen in Settings, Storage; here it is only shown. */
+  const dest = h("span", { class: "hint", title: "Change it in Settings, under Storage." });
+  const showDest = (s: Settings): void => void (dest.textContent = String(s.modules["history"]?.["export_dir"] || "Your Documents folder"));
+  showDest(settings);
   const field = (label: string, id: string, control: HTMLElement) => h("label", { class: "h-field", htmlFor: id }, label, control);
   const panel = h(
     "form",
@@ -125,7 +119,7 @@ async function main(app: HTMLElement): Promise<void> {
     field("Period", "h-range", range),
     field("Format", "h-format", format),
     h("label", { class: "h-field" }, original, "Include original text"),
-    h("div", { class: "h-line" }, h("span", {}, "Save to"), dest, choose, reset),
+    h("div", { class: "h-line" }, h("span", {}, "Save to"), dest),
     h("div", { class: "h-line" }, doExport, result, folder),
   );
   const syncOriginal = (): void => {
@@ -137,22 +131,6 @@ async function main(app: HTMLElement): Promise<void> {
     void updateSettings({ modules: { history: { export_format: format.value } } }).catch(() => {});
   });
   syncOriginal();
-  const saveFolder = async (dir: string | null): Promise<void> => {
-    try {
-      await updateSettings({ modules: { history: { export_dir: dir } } });
-      saveDir = dir;
-      showDest();
-    } catch (e) {
-      result.textContent = errText(e);
-    }
-  };
-  choose.addEventListener("click", () =>
-    pickFolder("Folder for the export").then(
-      (dir) => (dir ? saveFolder(dir) : undefined),
-      (e) => (result.textContent = `The folder dialog did not open: ${errText(e)}`),
-    ),
-  );
-  reset.addEventListener("click", () => void saveFolder(null));
   exportBtn.addEventListener("click", () => {
     panel.hidden = !panel.hidden;
     exportBtn.setAttribute("aria-expanded", String(!panel.hidden));
@@ -461,7 +439,7 @@ async function main(app: HTMLElement): Promise<void> {
   wide.addEventListener("change", () => select(wide.matches ? selected : null));
 
   await onAppEvent((e: AppEvent) => {
-    if (e.type === "settings_changed") return void getSettings().then(applyLook);
+    if (e.type === "settings_changed") return void getSettings().then((s) => (applyLook(s), showDest(s)));
     // The module writes on its own thread: give it a moment, once per event.
     if (e.type === "dictation_done" || (e.type === "error" && e.stage === "history")) {
       window.clearTimeout(reload);
