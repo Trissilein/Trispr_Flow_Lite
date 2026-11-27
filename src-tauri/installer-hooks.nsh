@@ -16,8 +16,11 @@ Function ModelsPage
     Abort
   ${EndIf}
   !insertmacro MUI_HEADER_TEXT "Models folder" "Where the speech engine and the speech models are kept."
+  ; The user's own folder from the environment: $LOCALAPPDATA follows the shell context, which is "all users" here
+  ; (it gave C:\ProgramData), while the app always uses the user's folder.
+  ReadEnvStr $R9 LOCALAPPDATA
   ${If} $ModelsDir == ""
-    StrCpy $ModelsDir "$LOCALAPPDATA\TrisprFlowLite\components"
+    StrCpy $ModelsDir "$R9\TrisprFlowLite\components"
   ${EndIf}
   nsDialogs::Create 1018
   Pop $0
@@ -56,7 +59,8 @@ FunctionEnd
   ${EndIf}
   StrCpy $R1 ""
   ; The default needs no argument (and must not undo a folder chosen in the app earlier).
-  ${If} $ModelsDir == "$LOCALAPPDATA\TrisprFlowLite\components"
+  ReadEnvStr $R9 LOCALAPPDATA
+  ${If} $ModelsDir == "$R9\TrisprFlowLite\components"
     StrCpy $ModelsDir ""
   ${EndIf}
   ${If} $ModelsDir != ""
