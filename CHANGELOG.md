@@ -4,11 +4,14 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- Settings: new section "Storage" with every folder in one place: data folder, models folder (Choose folder, Check and repair), export folder for History exports, backups (where, how many), log folder, settings export and import, and under Advanced your own engine, speech model, refinement runtime and refinement model paths. Engine and Refinement now show only the model choice and status, About only version, last error and legal; the Setup page links to Storage; the History window shows the export folder and no longer chooses it.
+- Models folder: the result of looking into a folder is a table, one row per component (status found, installed, kept where it is, or download with its size; and the exact path where it is or will go, with a note when a new subfolder is made) plus a summary ("Nothing to download" or "2 downloads, 69 MB"). Switching folders keeps what is installed in the previous one in use instead of downloading it again; "Copy into this folder" copies it over (checksums verified, the old files stay). The old Check and repair line no longer stays under a new result.
+- Development builds (`npm run app`, `trispr-flow-lite-dev.exe`) keep their data in `%LOCALAPPDATA%TrisprFlowLite-dev` with their own app identifier, so an installed release and its uninstaller never touch them and both run side by side; the first start copies settings, history and logs from the installed app (never moves them).
 - Data safety: installing a new version over an old one never opens the old uninstaller's "remove my data" box any more (it deleted a user's history and settings after an upgrade); "Also remove my history, settings and downloaded models" now moves the folders to the Recycle Bin instead of deleting them.
 - A backup of your settings and history is made when the app starts (and before Check and repair and the installer's setup step) in `%LOCALAPPDATA%\TrisprFlowLite.backup`; the newest 5 are kept.
 - The installer's setup step no longer rewrites settings.json (only the models folder, and not at all while the app runs), so it cannot overwrite your vocabulary.
 - History: if the history folder disappears while the app runs, it is made again with all months from memory. New: History, "Import…" (an export in JSON, merged without duplicates).
-- Settings, About: "Export settings" and "Import settings" (all settings and your vocabulary as one file; import shows what is inside and asks before it applies).
+- Settings, Storage: "Export settings" and "Import settings" (all settings and your vocabulary as one file; import shows what is inside and asks before it applies).
 
 ## 0.7.10 (2026-11-27)
 
