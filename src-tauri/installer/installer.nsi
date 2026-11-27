@@ -1,9 +1,13 @@
 ; Trispr Flow Lite custom NSIS template (bundle.windows.nsis.template).
 ; Source: tauri-bundler 2.10.4 (the version @tauri-apps/cli 2.12.4 embeds), src/bundle/windows/nsis/installer.nsi.
-; TWO changes vs. the original: (2) `Function FindModelsExtract` after the defines (unpacks the exe for the models-folder search); (1) the line `Page custom ModelsPage ModelsPageLeave` right after
+; FOUR changes vs. the original: (2) `Function FindModelsExtract` after the defines (unpacks the exe for the models-folder search); (1) the line `Page custom ModelsPage ModelsPageLeave` right after
 ; `!insertmacro MUI_PAGE_DIRECTORY` (page order: Welcome > Licence > Install location > Whisper models folder >
 ; Install > Finish). ModelsPage itself is defined in ../installer-hooks.nsh and skips itself in passive mode.
-; Re-copy on Tauri updates: take the new tauri-bundler's installer.nsi and re-add both.
+; (3) `PageLeaveReinstall`: the old uninstaller always gets ` /UPDATE /P` (the original added them only in update or
+; passive mode, so an upgrade through the reinstall page showed the uninstaller's "remove my data" box).
+; (4) `Section Uninstall`: the two `RmDir /r` lines for the WebView folders are gone; NSIS_HOOK_POSTUNINSTALL moves them
+; (and the data folder) to the Recycle Bin instead. tools/check-installer.mjs guards (3) and (4).
+; Re-copy on Tauri updates: take the new tauri-bundler's installer.nsi and re-add all four.
 
 Unicode true
 ManifestDPIAware true
@@ -386,8 +390,10 @@ Function PageLeaveReinstall
     ${Else}
       ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
       ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
-      ${IfThen} $UpdateMode = 1 ${|} StrCpy $R1 "$R1 /UPDATE" ${|} ; append /UPDATE
-      ${IfThen} $PassiveMode = 1 ${|} StrCpy $R1 "$R1 /P" ${|} ; append /P
+      ; Always /UPDATE /P, whatever this installer's own mode: a reinstall or upgrade through this page must never open
+      ; the old uninstaller's page with "Also remove my history, settings and downloaded models" (ticked by mistake it
+      ; erased the user's data: 2026-11-27). /UPDATE keeps data, shortcuts and the Run entry; /P skips that page.
+      StrCpy $R1 "$R1 /UPDATE /P"
       StrCpy $R1 "$R1 _?=$4" ; append uninstall directory
       ExecWait '$R1' $0
     ${EndIf}
@@ -939,9 +945,8 @@ Section Uninstall
     DeleteRegKey /ifempty HKCU "${MANUPRODUCTKEY}"
     DeleteRegKey /ifempty HKCU "${MANUKEY}"
 
-    SetShellVarContext current
-    RmDir /r "$APPDATA\${BUNDLEID}"
-    RmDir /r "$LOCALAPPDATA\${BUNDLEID}"
+    ; The WebView profile folders named after the identifier go to the Recycle Bin together with the app's data
+    ; folder, in NSIS_HOOK_POSTUNINSTALL (installer-hooks.nsh): no recursive delete of user data here.
   ${EndIf}
 
   !ifmacrodef NSIS_HOOK_POSTUNINSTALL

@@ -155,19 +155,21 @@ FunctionEnd
   Pop $0 ; a failure was already printed by --setup; the app finishes it from its Setup page
 !macroend
 
+
 ; Uninstall: the box on the confirm page ("Also remove my history, settings and downloaded models (not a folder you
-; chose)", off by default, never set by a silent or passive uninstall) already makes Tauri remove the folders named
-; after the identifier (WebView profile; Tauri's template uses RmDir /r there, a link in that folder is unlikely).
-; This adds the app's own data folder, which has another name. A models folder the user chose lies outside it (the
-; app refuses a folder inside its data folder) and is never touched.
+; chose)", off by default, never set by a silent, passive or update uninstall) makes this move the app's data to the
+; RECYCLE BIN, not delete it: the folder `%LOCALAPPDATA%\TrisprFlowLite` (settings.json and history\ first, as their own
+; items, so they survive even when the rest is too big for the Bin), its `.backup` sibling and the WebView profile
+; folders named after the identifier (the template's own `RmDir /r` for those is removed, see installer.nsi change 4).
+; PowerShell with VisualBasic's FileSystem, which is SHFileOperation with FOF_ALLOWUNDO | FOF_NOCONFIRMATION |
+; FOF_SILENT: no console (nsExec), no dialog. A folder moves as one item, so a junction inside it stays a link and what
+; it points to is never touched (tested 2026-11-27). Windows deletes for good only when the Bin is off for that drive or
+; the item is bigger than the Bin; a models folder the user chose lies outside and is never touched. The paths come from
+; the environment of the process ($$ is a literal dollar for NSIS): %LOCALAPPDATA% is the user's, as the app uses it.
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1
-    SetShellVarContext current
-    ; Not `RmDir /r`: it follows junctions and symlinks and would delete what a link inside the folder points to
-    ; (a model store on another drive, or, in an all-users uninstall run as administrator, a protected folder).
-    ; `rd /s` removes a link, never its target. nsExec runs it without a console window.
-    nsExec::Exec '"$SYSDIR\cmd.exe" /d /c rd /s /q "$LOCALAPPDATA\TrisprFlowLite"'
+    nsExec::Exec `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$o='OnlyErrorDialogs'; $$r='SendToRecycleBin'; Add-Type -AssemblyName Microsoft.VisualBasic; $$fs=[Microsoft.VisualBasic.FileIO.FileSystem]; $$d=$$env:LOCALAPPDATA+'\TrisprFlowLite'; if (Test-Path -LiteralPath ($$d+'\settings.json')) { $$fs::DeleteFile($$d+'\settings.json',$$o,$$r) }; foreach ($$p in ($$d+'\history'),$$d,($$d+'.backup'),($$env:LOCALAPPDATA+'\${BUNDLEID}'),($$env:APPDATA+'\${BUNDLEID}')) { if (Test-Path -LiteralPath $$p) { $$fs::DeleteDirectory($$p,$$o,$$r) } }"`
     Pop $0
   ${EndIf}
 !macroend
