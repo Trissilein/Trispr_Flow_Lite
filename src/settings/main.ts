@@ -2,7 +2,7 @@
 // saved at once. Each section shows what is needed day to day; everything else sits in closed folds.
 import "../core/base.css";
 import "./settings.css";
-import { getStatus, onAppEvent, holdHotkeys, openModuleWindow } from "../core/ipc";
+import { getStatus, moduleCall, onAppEvent, holdHotkeys, openModuleWindow } from "../core/ipc";
 import type { AppEvent, MicMode, ModuleInfo, Status } from "../core/types";
 import { frontendModules, type FrontendModule } from "../modules";
 import { errText, fold, h, titleCase } from "../ui/dom";
@@ -136,8 +136,21 @@ function aboutGroup(status: Status): { el: HTMLElement; setError(msg: string | n
   };
   setLast(status.last_error);
   const info = (label: string, value: HTMLElement): HTMLElement => h("div", { class: "row" }, h("p", { class: "label" }, label), h("div", { class: "row-control" }, value));
+  // The webview cannot open a link itself; the updater module opens the two files of the repository on GitHub (the files next to the exe would need a command that opens files).
+  const docErr = h("span", { class: "err" });
+  const link = (text: string, file: string): HTMLElement =>
+    h("button", { type: "button", class: "link", onclick: () => void moduleCall("updater", "doc", { file }).then(() => (docErr.textContent = ""), (e) => (docErr.textContent = errText(e))) }, text);
+  const legal = fold(
+    { key: "about.legal", title: "Legal", note: "Privacy, your responsibility, licence" },
+    h("div", { class: "row stack legal" },
+      h("p", {}, h("b", {}, "Privacy. "), "Dictation, history, vocabulary and settings stay on this PC; the history is encrypted with Windows for your account. The app connects to the internet only when you click: Check now (GitHub, latest.json) and downloads of the engine pack, models or an app update (GitHub, Hugging Face). Those services see your IP address. No telemetry, no account."),
+      h("p", {}, h("b", {}, "Your responsibility. "), "Hands-free types what it hears, including other people in calls or videos. Get their consent where the law requires it, for example when recording or transcribing a conversation."),
+      h("p", {}, h("b", {}, "No warranty. "), "Free software under the MIT licence, provided \"as is\"."),
+      h("p", {}, link("Licence", "LICENSE"), " · ", link("Third-party notices", "THIRD_PARTY_NOTICES.md"), " ", docErr),
+    ),
+  );
   return {
-    el: group("About", card(info("Version", h("span", { class: "val" }, status.version)), info("Data folder", h("span", { class: "mono", title: status.data_dir }, status.data_dir)), info("Last error", last))),
+    el: group("About", card(info("Version", h("span", { class: "val" }, status.version)), info("Data folder", h("span", { class: "mono", title: status.data_dir }, status.data_dir)), info("Last error", last)), card(legal.el)),
     setError: setLast,
   };
 }

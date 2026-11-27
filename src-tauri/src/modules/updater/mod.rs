@@ -951,6 +951,15 @@ impl Module for Updater {
                 let c = model(id()?).ok_or("unknown model")?;
                 crate::core::platform::open_url(&source_page(&c.files[0].url))?;
             }
+            // About, Legal: the two licence files of the repository, by name (no free URL).
+            "doc" => {
+                let f = args.get("file").and_then(Value::as_str);
+                let f = f.filter(|f| ["LICENSE", "THIRD_PARTY_NOTICES.md"].contains(f));
+                let f = f.ok_or("unknown document")?;
+                crate::core::platform::open_url(&format!(
+                    "https://github.com/Trissilein/Trispr_Flow_Lite/blob/main/{f}"
+                ))?;
+            }
             _ => return Err(format!("{NAME}: unknown method '{method}'")),
         }
         Ok(status(ctx))

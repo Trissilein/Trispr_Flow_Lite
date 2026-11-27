@@ -119,3 +119,4 @@ fieldset.module-body:disabled :disabled { opacity: 1; }
   .side { flex-direction: row; width: auto; padding: var(--s2) var(--s4); border-right: 0; border-bottom: 1px solid var(--line); overflow: auto hidden; }
   .side .ext { margin: 0 0 0 auto; }
 }
+.legal p { margin: 0 0 8px; max-width: 70ch; } .legal p:last-child { margin: 0; }
