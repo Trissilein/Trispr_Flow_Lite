@@ -59,7 +59,8 @@
           "English": "installer-english.nsh"
         },
         "installerIcon": "icons/icon.ico",
-        "installerHooks": "installer-hooks.nsh"
+        "installerHooks": "installer-hooks.nsh",
+        "template": "installer/installer.nsi"
       }
     }
   }

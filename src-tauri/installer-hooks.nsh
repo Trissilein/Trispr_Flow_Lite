@@ -1,5 +1,6 @@
-; Models folder page: the first page of the installer (hooks are included above Tauri's pages, so it cannot sit
-; later). One text field with the default already in it, a Browse button; most people click Next. Skipped by a
+; Models folder page, shown right after the install location (the `Page custom ModelsPage ModelsPageLeave` line lives in
+; installer/installer.nsi: hooks are included above Tauri's own pages, so a Page line here would come first). One text
+; field with the default already in it, a Browse button; most people click Next. Skipped by a
 ; passive (self-update) install, which keeps the folder in the app's settings. A silent install takes
 ; /MODELSDIR=<folder> or the default. Nothing is created here: the app does it (`--setup --dir`).
 !include nsDialogs.nsh
@@ -7,8 +8,6 @@
 
 Var ModelsDir
 Var ModelsDirText
-
-Page custom ModelsPage ModelsPageLeave
 
 Function ModelsPage
   ${GetOptions} $CMDLINE "/P" $R0

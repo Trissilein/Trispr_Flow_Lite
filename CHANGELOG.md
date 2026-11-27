@@ -4,6 +4,8 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- Installer: the "Whisper models folder" page now comes after the install location (Welcome, Licence, Install location, Whisper models folder, Install, Finish) instead of before Welcome; done with a copy of Tauri's NSIS template (`src-tauri/installer/installer.nsi`, one added line).
+
 ## 0.7.8 (2026-11-27)
 
 - Setup, rebuilt: the installer has a first page "Models folder" (the default is filled in, most people click Next) and afterwards downloads the speech engine and the speech model itself, with progress in its details view and checksums verified; no network or a failed download never fails the installation, the app finishes it from its Setup page.
