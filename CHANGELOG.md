@@ -4,6 +4,8 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.10 (2026-11-27)
+
 - Installer: the "Whisper models folder" page pre-selects the folder where you already keep Whisper models (a quick look at a short list of places: the default folder, the old Trispr Flow, `AIModels` and `models` on local drives, `.cache\whisper`, `GIT\*\models`; never a full disk scan or a network drive) and says "Found <model> in <folder>."; after Browse it checks the chosen folder and its subfolders and says what is found there or that about 1.6 GB will be downloaded. New hidden command `--find-models`.
 
 ## 0.7.9 (2026-11-27)
