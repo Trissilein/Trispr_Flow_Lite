@@ -132,6 +132,7 @@ Qwen3.5 4B is the default with Minimal. Gemma 4 E2B suits graphics cards with 6 
 ## Privacy
 
 - Speech recognition and refinement run on your PC. The engines listen only on `127.0.0.1`.
+- Hands-free types what it hears, including other people in calls or videos. Get their consent where the law requires it, for example when recording or transcribing a conversation.
 - The app contacts the network only in these cases, all started by you:
   - "Download" of the engine, a model or the refinement runtime (github.com and huggingface.co).
   - Updates is one row: this version, a status chip, "Install and restart" when a newer app is there, and "Check now" (also the tray entry), which asks GitHub for a newer app version. The speech engine and the refinement runtime come only with app updates; the Engine and Refinement sections show which build runs and list the models.

@@ -4,6 +4,10 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.7 (2026-11-27)
+
+- About: new "Legal" section with privacy, your responsibility for other people's speech, no warranty, and links to the licence and third-party notices.
+
 ## 0.7.6 (2026-11-25)
 
 - Installer: shows the MIT licence on a page (skipped for updates) and puts `LICENSE`, `README.md` and `THIRD_PARTY_NOTICES.md` next to the program.
