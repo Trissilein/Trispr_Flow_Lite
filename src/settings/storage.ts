@@ -32,7 +32,7 @@ export function storageGroup(status: Status): HTMLElement {
     slot("export"),
     card(
       folderRow("Backups", dir, "A copy of settings and history is made when the app starts. The newest five and the fullest one stay.", "Open folder", ` · ${count ? `${count} kept` : "none yet"}`, !count),
-      folderRow("Logs", `${status.data_dir}\logs`, "What the app and the engines wrote; useful when something fails.", "Open log folder"),
+      folderRow("Logs", `${status.data_dir}\\logs`, "What the app and the engines wrote; useful when something fails.", "Open log folder"),
       ...transferRows(),
     ),
     card(advanced.el),
