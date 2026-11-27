@@ -29,5 +29,10 @@ fn main() {
     if args.get(1).is_some_and(|a| a == "--setup") {
         std::process::exit(modules::updater::setup_cli(&args[2..]));
     }
+    // The installer runs this hidden before its models page: where the user already keeps Whisper models.
+    #[cfg(feature = "updater")]
+    if args.get(1).is_some_and(|a| a == "--find-models") {
+        std::process::exit(modules::updater::find_models_cli(&args[2..]));
+    }
     app::run();
 }

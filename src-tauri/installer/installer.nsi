@@ -1,9 +1,9 @@
 ; Trispr Flow Lite custom NSIS template (bundle.windows.nsis.template).
 ; Source: tauri-bundler 2.10.4 (the version @tauri-apps/cli 2.12.4 embeds), src/bundle/windows/nsis/installer.nsi.
-; ONE change vs. the original: the line `Page custom ModelsPage ModelsPageLeave` right after
+; TWO changes vs. the original: (2) `Function FindModelsExtract` after the defines (unpacks the exe for the models-folder search); (1) the line `Page custom ModelsPage ModelsPageLeave` right after
 ; `!insertmacro MUI_PAGE_DIRECTORY` (page order: Welcome > Licence > Install location > Whisper models folder >
 ; Install > Finish). ModelsPage itself is defined in ../installer-hooks.nsh and skips itself in passive mode.
-; Re-copy on Tauri updates: take the new tauri-bundler's installer.nsi and re-add that one line.
+; Re-copy on Tauri updates: take the new tauri-bundler's installer.nsi and re-add both.
 
 Unicode true
 ManifestDPIAware true
@@ -60,6 +60,14 @@ ${StrLoc}
 !define MAINBINARYNAME "{{main_binary_name}}"
 !define MAINBINARYSRCPATH "{{main_binary_path}}"
 !define BUNDLEID "{{bundle_id}}"
+; Used by FindModels in installer-hooks.nsh (the models page runs before the files are installed). MAINBINARYSRCPATH
+; is defined only here, below the hooks include, hence the function lives here.
+Function FindModelsExtract
+  InitPluginsDir
+  ${IfNot} ${FileExists} "$PLUGINSDIR\tfl-find.exe"
+    File "/oname=$PLUGINSDIR\tfl-find.exe" "${MAINBINARYSRCPATH}"
+  ${EndIf}
+FunctionEnd
 !define COPYRIGHT "{{copyright}}"
 !define OUTFILE "{{out_file}}"
 !define ARCH "{{arch}}"

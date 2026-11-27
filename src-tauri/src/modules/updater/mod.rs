@@ -702,6 +702,41 @@ fn folder(ctx: &ModuleContext, m: &Manifest, dir: &Path, apply: bool) {
     }));
 }
 
+/// `--find-models [--dir <folder>]` (the installer, hidden): one line `<model>|<folder>` for the best place that
+/// holds a speech model of the manifest, or nothing. Only paths and model names. Always exit 0; 3 s at most.
+pub fn find_models_cli(args: &[String]) -> i32 {
+    const SECS: u64 = 3;
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(SECS));
+        flag.store(true, Ordering::Relaxed);
+    });
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(SECS);
+    let models: Vec<_> = current_manifest()
+        .0
+        .components
+        .into_iter()
+        .filter(|c| c.available && c.group() == Some("model_path"))
+        .collect();
+    let dir = args
+        .iter()
+        .position(|a| a == "--dir")
+        .and_then(|i| args.get(i + 1));
+    let places = match dir.map(|d| d.trim()).filter(|d| !d.is_empty()) {
+        Some(d) => vec![PathBuf::from(d)],
+        None => {
+            let env = |k| std::env::var_os(k).map(PathBuf::from).unwrap_or_default();
+            let drives = crate::core::platform::fixed_drives();
+            probe::places(&env("LOCALAPPDATA"), &env("USERPROFILE"), &drives)
+        }
+    };
+    if let Some(f) = probe::find_models(&models, &places, until, &cancel) {
+        let _ = writeln!(std::io::stdout(), "{}|{}", f.model, f.dir.display());
+    }
+    0
+}
+
 /// `--setup [--dir <folder>]`, run by the installer without a window: the models folder if one is given, then
 /// everything that is missing, one line per step on stdout. Exit code 0: setup is complete.
 pub fn setup_cli(args: &[String]) -> i32 {

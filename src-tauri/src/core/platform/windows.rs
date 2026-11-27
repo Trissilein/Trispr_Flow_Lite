@@ -596,6 +596,23 @@ pub fn remote_drive(p: &std::path::Path) -> bool {
     unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
 }
 
+/// The local fixed drives (`C:\`, `D:\`...), never network, removable or optical ones.
+pub fn fixed_drives() -> Vec<std::path::PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    const DRIVE_FIXED: u32 = 3;
+    // SAFETY: plain queries; the root is NUL-terminated and lives through the call.
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask >> i & 1 == 1)
+        .map(|i| format!("{}:\\", (b'A' + i) as char))
+        .filter(|r| {
+            let w: Vec<u16> = r.encode_utf16().chain([0]).collect();
+            unsafe { GetDriveTypeW(w.as_ptr()) == DRIVE_FIXED }
+        })
+        .map(Into::into)
+        .collect()
+}
+
 /// Open an `https://` page in the default browser. Anything else is refused.
 pub fn open_url(url: &str) -> Result<(), String> {
     if !super::is_web_page(url) {

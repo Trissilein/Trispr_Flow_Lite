@@ -8,6 +8,58 @@
 
 Var ModelsDir
 Var ModelsDirText
+Var ModelsNote
+Var ModelsNoteLbl
+Var FindArgs
+Var FindOk
+Var ModelsPick
+
+; Asks the app's own exe where Whisper models already are (`--find-models`, no window; it is on the page before the
+; files are installed, so FindModelsExtract in installer.nsi unpacks a copy into $PLUGINSDIR first). In: $FindArgs
+; (empty = the likely places, ` --dir "<folder>"` = that folder). Out: $R1 model name, $R2 folder (both empty when
+; nothing was found), $FindOk 1 when the helper ran to the end. At most 4 s (the helper stops itself after 3);
+; on any error nothing is found and the page keeps its default.
+Function FindModels
+  StrCpy $R1 ""
+  StrCpy $R2 ""
+  StrCpy $FindOk 0
+  Call FindModelsExtract
+  nsExec::ExecToStack /TIMEOUT=4000 '"$PLUGINSDIR\tfl-find.exe" --find-models$FindArgs'
+  Pop $0
+  Pop $1
+  ${If} $0 != 0
+    Return
+  ${EndIf}
+  StrCpy $FindOk 1
+  ; The line is `<model>|<folder>`, then a line break.
+  StrCpy $3 0
+  ${Do}
+    StrCpy $4 $1 1 $3
+    ${If} $4 == ""
+      Return
+    ${EndIf}
+    ${If} $4 == "|"
+      ${Break}
+    ${EndIf}
+    IntOp $3 $3 + 1
+  ${Loop}
+  StrCpy $R1 $1 $3
+  IntOp $3 $3 + 1
+  StrCpy $R2 $1 "" $3
+  ${Do}
+    StrCpy $4 $R2 1 -1
+    ${If} $4 != "$\r"
+    ${AndIf} $4 != "$\n"
+    ${Break}
+    ${EndIf}
+    StrCpy $R2 $R2 -1
+  ${Loop}
+  ; A garbled path (non-ASCII output) or a vanished folder is no result.
+  ${IfNot} ${FileExists} "$R2\*.*"
+    StrCpy $R1 ""
+    StrCpy $R2 ""
+  ${EndIf}
+FunctionEnd
 
 Function ModelsPage
   ${GetOptions} $CMDLINE "/P" $R0
@@ -20,6 +72,13 @@ Function ModelsPage
   ReadEnvStr $R9 LOCALAPPDATA
   ${If} $ModelsDir == ""
     StrCpy $ModelsDir "$R9\TrisprFlowLite\components"
+    ; First visit: pre-select the folder where Whisper models already are.
+    StrCpy $FindArgs ""
+    Call FindModels
+    ${If} $R2 != ""
+      StrCpy $ModelsDir $R2
+      StrCpy $ModelsNote "Found $R1 in $R2."
+    ${EndIf}
   ${EndIf}
   nsDialogs::Create 1018
   Pop $0
@@ -33,6 +92,8 @@ Function ModelsPage
   ${NSD_CreateBrowseButton} 79% 59u 21% 14u "Browse..."
   Pop $0
   ${NSD_OnClick} $0 ModelsBrowse
+  ${NSD_CreateLabel} 0 76u 100% 24u "$ModelsNote"
+  Pop $ModelsNoteLbl
   nsDialogs::Show
 FunctionEnd
 
@@ -41,6 +102,23 @@ Function ModelsBrowse
   Pop $0
   ${If} $0 != error
     ${NSD_SetText} $ModelsDirText $0
+    ; The Windows folder dialog cannot be hooked while browsing: checked right after OK. A rough parent folder is
+    ; enough, its subfolders are searched; the models folder stays the one picked.
+    ${NSD_SetText} $ModelsNoteLbl "Checking this folder..."
+    StrCpy $ModelsPick $0
+    StrCpy $2 $0 1 -1
+    ${If} $2 == "\"
+      StrCpy $ModelsPick "$0\"
+    ${EndIf}
+    StrCpy $FindArgs ' --dir "$ModelsPick"'
+    Call FindModels
+    ${If} $R2 != ""
+      ${NSD_SetText} $ModelsNoteLbl "Found $R1 in $R2: nothing to download."
+    ${ElseIf} $FindOk = 1
+      ${NSD_SetText} $ModelsNoteLbl "No Whisper model here: about 1.6 GB will be downloaded into it."
+    ${Else}
+      ${NSD_SetText} $ModelsNoteLbl ""
+    ${EndIf}
   ${EndIf}
 FunctionEnd
 
