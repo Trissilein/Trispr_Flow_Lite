@@ -19,6 +19,8 @@
     "allow-system-stats",
     "allow-free-memory",
     "allow-engine-info",
+    "allow-export-settings",
+    "allow-import-settings",
     "allow-open-path",
     "allow-open-module-window",
     "core:event:allow-listen",

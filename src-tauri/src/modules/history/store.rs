@@ -198,6 +198,15 @@ pub struct Store {
     pending: Vec<(String, String)>,
 }
 
+/// What `Store::import` found (and, when it wrote, did).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Imported {
+    pub added: usize,
+    pub duplicates: usize,
+    /// Older than the retention: the next start would delete them.
+    pub expired: usize,
+}
+
 /// What loading found.
 struct Loaded {
     entries: Vec<Entry>,
@@ -653,8 +662,30 @@ impl Store {
         Ok(gone)
     }
 
-    /// Try to write the waiting lines (also at shutdown: one last chance).
+    /// The history folder is gone (deleted, an uninstall, a sync tool): make it again and write every month from
+    /// memory, so what the list shows is on disk again. Months that were never read (older ones, still in `backlog`)
+    /// are not in memory and cannot come back; the backup folder has them (`core::guard`).
+    fn heal(&mut self) -> Result<(), String> {
+        std::fs::create_dir_all(&self.dir).map_err(|e| io_message("history folder", &e))?;
+        let months: BTreeSet<String> = self.entries.iter().map(|e| month_of(e.at_ms)).collect();
+        for m in &months {
+            put(&self.dir, m, &self.month_entries(m))?;
+        }
+        self.pending.clear(); // every waiting line is an entry in memory, now in its file
+        log::warn!(
+            "history folder vanished, rewritten ({} months, {} dictations, {} older months were not read and are lost)",
+            months.len(),
+            self.entries.len(),
+            self.backlog.len()
+        );
+        Ok(())
+    }
+
+    /// Try to write the waiting lines (also at shutdown: one last chance). A missing folder is made again first.
     pub fn write_pending(&mut self) -> Result<(), String> {
+        if !self.pending.is_empty() && !self.dir.exists() {
+            return self.heal();
+        }
         let months: BTreeSet<String> = self.pending.iter().map(|p| p.0.clone()).collect();
         let mut failed = Ok(());
         for m in months {
@@ -727,6 +758,57 @@ impl Store {
         self.entries.remove(pos);
         self.pending.retain(|p| p.0 != month); // the file now holds what memory holds
         Ok(true)
+    }
+
+    /// Merge the dictations of an export of this app. Already here (same time and same text) or older than the
+    /// retention: left out. `write` false only counts. The month files are written before memory changes; a failure
+    /// changes nothing. The new ones get new ids. Older months must be read first (else duplicates are not seen).
+    pub fn import(
+        &mut self,
+        items: Vec<Entry>,
+        (keep_months, now_ms): (u32, u64),
+        write: bool,
+    ) -> Result<Imported, String> {
+        if self.loading() {
+            return Err("History is still loading older dictations. Try again in a moment.".into());
+        }
+        let cut = cutoff(keep_months, now_ms);
+        let mut seen: HashSet<(u64, String)> = self
+            .entries
+            .iter()
+            .map(|e| (e.at_ms, e.text.clone()))
+            .collect();
+        let mut out = Imported::default();
+        let mut fresh = Vec::new();
+        for e in items {
+            if cut.is_some_and(|c| is_old(&month_of(e.at_ms), c)) {
+                out.expired += 1;
+            } else if seen.insert((e.at_ms, e.text.clone())) {
+                fresh.push(e);
+            } else {
+                out.duplicates += 1;
+            }
+        }
+        out.added = fresh.len();
+        if fresh.is_empty() || !write {
+            return Ok(out);
+        }
+        let months: BTreeSet<String> = fresh.iter().map(|e| month_of(e.at_ms)).collect();
+        let mut all = self.entries.clone();
+        for mut e in fresh {
+            e.id = self.next_id;
+            self.next_id += 1;
+            all.push(e);
+        }
+        all.sort_by_key(|e| e.at_ms); // stable: dictations of the same time keep their order
+        std::fs::create_dir_all(&self.dir).map_err(|e| io_message("history folder", &e))?;
+        for m in &months {
+            let of: Vec<&Entry> = all.iter().filter(|e| month_of(e.at_ms) == *m).collect();
+            put(&self.dir, m, &of)?;
+        }
+        self.entries = all;
+        self.pending.retain(|p| !months.contains(&p.0)); // those months are written whole
+        Ok(out)
     }
 
     /// Remove a whole month (its file); returns how many entries went.
@@ -1808,5 +1890,99 @@ mod tests {
             failed.status().full(),
             "Not pasted: connection refused by the target"
         );
+    }
+
+    /// 2026-11-21 12:30:15 UTC.
+    const T: u64 = 1_795_264_215_000;
+
+    /// A dictation `days` before T.
+    fn old(days: u64, text: &str) -> Entry {
+        Entry {
+            at_ms: T - days * 86_400_000,
+            raw: text.into(),
+            text: text.into(),
+            outcome: "pasted".into(),
+            ..Entry::default()
+        }
+    }
+
+    fn counts(s: &Store) -> Vec<(String, usize)> {
+        s.months().into_iter().map(|m| (m.0, m.1)).collect()
+    }
+
+    /// The folder is deleted while the app runs (an uninstall, a sync tool): the next write makes it again and puts
+    /// every month back from memory; nothing waits in `pending`.
+    #[test]
+    fn a_vanished_history_folder_is_rewritten_with_every_month() {
+        let d = dir("vanish");
+        let mut s = open(&d);
+        for (days, t) in [
+            (70, "sep"),
+            (45, "oct"),
+            (30, "oct two"),
+            (2, "nov"),
+            (1, "nov two"),
+        ] {
+            s.add(old(days, t)).unwrap();
+        }
+        let mut want = counts(&s);
+        assert_eq!(want.len(), 3);
+        std::fs::remove_dir_all(d.join(DIR)).unwrap();
+        s.add(old(0, "nov three")).unwrap();
+        want[0].1 += 1; // newest month first
+        assert_eq!(counts(&s), want);
+        assert_eq!(s.unsaved(), 0);
+        let files = std::fs::read_dir(d.join(DIR)).unwrap().count();
+        assert_eq!(files, 3, "one file per month");
+        drop(s);
+        let s = open(&d);
+        assert_eq!(counts(&s), want, "after a restart the same counts");
+        assert_eq!(s.len(), 6);
+    }
+
+    /// Merging an export: new ones in time order across months, duplicates (same time and text) left out, a second
+    /// import adds nothing, and what is merged survives a restart.
+    #[test]
+    fn import_merges_without_duplicates_and_keeps_time_order() {
+        let d = dir("import");
+        let mut s = open(&d);
+        s.add(old(1, "here")).unwrap();
+        let items = vec![
+            old(1, "here"),
+            old(40, "october"),
+            old(0, "today"),
+            old(0, "today"),
+        ];
+        let count = s.import(items.clone(), (0, T), false).unwrap();
+        assert_eq!((count.added, count.duplicates), (2, 2));
+        assert_eq!(s.len(), 1, "counting writes nothing");
+        let done = s.import(items.clone(), (0, T), true).unwrap();
+        assert_eq!((done.added, done.duplicates), (2, 2));
+        let order: Vec<_> = s.all().iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(order, ["october", "here", "today"]);
+        let ids: HashSet<u64> = s.all().iter().map(|e| e.id).collect();
+        assert_eq!(ids.len(), 3, "new ids, all different");
+        assert_eq!(
+            s.import(items, (0, T), true).unwrap().added,
+            0,
+            "twice adds nothing"
+        );
+        drop(s);
+        let s = open(&d);
+        let order: Vec<_> = s.all().iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(order, ["october", "here", "today"]);
+        assert_eq!(counts(&s).len(), 2, "two month files");
+    }
+
+    /// Dictations older than the retention are not imported (the next start would delete them at once).
+    #[test]
+    fn import_leaves_out_what_the_retention_would_delete() {
+        let d = dir("import-old");
+        let mut s = open(&d);
+        let r = s
+            .import(vec![old(400, "ancient"), old(5, "recent")], (3, T), true)
+            .unwrap();
+        assert_eq!((r.added, r.expired), (1, 1));
+        assert_eq!(s.len(), 1);
     }
 }

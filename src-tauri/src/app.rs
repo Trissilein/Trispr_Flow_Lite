@@ -7,7 +7,9 @@ use crate::core::events::{Event, EventBus, FRONTEND_EVENT};
 use crate::core::hotkey::{self, FieldError, PluginHost};
 use crate::core::pipeline::{Deps, Pipeline, PipelineState};
 use crate::core::settings::{Settings, SettingsStore};
-use crate::core::{data_dir, logging, paste, paths, platform, spawn, window, CoreHandles, Lock};
+use crate::core::{
+    data_dir, guard, logging, paste, paths, platform, settings, spawn, window, CoreHandles, Lock,
+};
 use crate::modules::{self, ModuleContext, Registry, TrayItem};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -73,6 +75,8 @@ pub fn run() {
             system_stats,
             free_memory,
             engine_info,
+            export_settings,
+            import_settings,
             open_path,
             open_module_window
         ])
@@ -95,6 +99,12 @@ pub fn run() {
 }
 
 fn setup(app: &AppHandle, data_dir: PathBuf) -> tauri::Result<()> {
+    // Before anything below reads or rewrites the files: a copy outside the data folder (`core::guard`), and the
+    // lock that tells `--setup` this app runs.
+    guard::backup_now(&data_dir);
+    if !guard::hold(&data_dir) {
+        log::warn!("data lock: another process holds {}", data_dir.display());
+    }
     let settings = Arc::new(SettingsStore::load(data_dir.join("settings.json")));
     let s = settings.get();
     let bus = Arc::new(EventBus::default());
@@ -534,6 +544,40 @@ async fn engine_info(core: State<'_, Arc<Core>>) -> Result<Value, String> {
         whisper.version = v;
     }
     Ok(json!({ "whisper": whisper, "modules": modules }))
+}
+
+/// "Export settings": the whole settings file (vocabulary included) as a new file in `dir`; the path of the file.
+#[tauri::command]
+async fn export_settings(core: State<'_, Arc<Core>>, dir: String) -> Result<String, String> {
+    if paths::is_network(&dir) {
+        return Err(paths::NETWORK_REFUSED.into());
+    }
+    let file = settings::export_to(&core.settings.get(), std::path::Path::new(&dir))?;
+    log::info!("settings exported to {}", file.display());
+    Ok(file.display().to_string())
+}
+
+/// "Import settings": `commit` false reads and checks the file and says what is in it; true then applies it like
+/// `update_settings` (hotkeys, folders and modules are checked the same way; one error and nothing changes).
+#[tauri::command]
+async fn import_settings(
+    app: AppHandle,
+    core: State<'_, Arc<Core>>,
+    path: String,
+    commit: bool,
+) -> Result<Value, FieldError> {
+    if paths::is_network(&path) {
+        return Err(FieldError::new(None, paths::NETWORK_REFUSED));
+    }
+    let (patch, _, summary, skipped) =
+        settings::read_export(std::path::Path::new(&path)).map_err(|m| FieldError::new(None, m))?;
+    if commit {
+        update_settings(app, core, patch).await?;
+        log::info!(
+            "settings imported from {path} ({summary}; {skipped} paths of another PC left out)"
+        );
+    }
+    Ok(json!({ "summary": summary, "skipped": skipped, "committed": commit }))
 }
 
 /// Show an existing folder in Explorer; files are never opened or run.

@@ -4,7 +4,8 @@
 //! runs on the module's own event thread, never on the pipeline. The module
 //! has its own window (page `window.html`, opened from the tray).
 //!
-//! `module_call` methods: `list` (alias `search`), `delete`, `clear`, `export`,
+//! `module_call` methods: `list` (alias `search`), `delete`, `clear`, `export`, `import` (an export in JSON, merged;
+//! `commit` false only counts),
 //! `months` (the folder and what each month file holds), `delete_month`,
 //! `retention` (how many months are kept; older month files are removed).
 
@@ -266,6 +267,20 @@ impl Module for History {
                     .map(|(month, count, bytes)| json!({ "month": month, "count": count, "bytes": bytes }))
                     .collect();
                 Ok(json!({ "dir": s.dir().to_string_lossy(), "months": months }))
+            }
+            "import" => {
+                let path = text(&args, "path").trim();
+                if is_network(path) {
+                    return Err(NETWORK_REFUSED.into());
+                }
+                let read =
+                    std::fs::read(path).map_err(|e| io_message("Could not read the file", &e))?;
+                let (items, skipped) = export::parse(&String::from_utf8_lossy(&read))?;
+                let commit = args["commit"] == true;
+                let r = s.import(items, (config(ctx).retention_months, now_ms()), commit)?;
+                Ok(
+                    json!({ "added": r.added, "duplicates": r.duplicates, "expired": r.expired, "skipped": skipped, "committed": commit }),
+                )
             }
             "export" if s.loading() => {
                 Err("History is still loading older dictations. Try again in a moment.".into())
@@ -837,6 +852,79 @@ mod tests {
             let e = History.command(&c, "export", args).unwrap_err();
             assert_eq!(e, NETWORK_REFUSED);
         }
+        History.shutdown(&c);
+    }
+
+    /// Export in JSON, wipe, import it back: the same dictations. Counting first changes nothing, a second import adds
+    /// nothing, and a file that is no export changes nothing.
+    #[test]
+    fn an_export_comes_back_by_import_and_a_broken_file_changes_nothing() {
+        let _t = TURN.locked();
+        let c = ctx("reimport", json!({}));
+        History.init(&c).unwrap();
+        for n in 1..=3 {
+            feed(&c, done(n, "roh", &format!("Text {n}")));
+        }
+        let dir = c.data_dir.to_string_lossy().into_owned();
+        let out = call(
+            &c,
+            "export",
+            json!({"format": "json", "range": "all", "path": dir}),
+        );
+        let file = out["path"].as_str().unwrap().to_string();
+        let texts = |c: &ModuleContext| -> Vec<String> {
+            let l = call(c, "list", Value::Null);
+            l["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["text"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let before = texts(&c);
+        assert_eq!(call(&c, "clear", Value::Null)["deleted"], 3);
+        assert!(texts(&c).is_empty());
+
+        let look = call(&c, "import", json!({"path": file}));
+        assert_eq!(
+            (look["added"].as_u64(), look["committed"].as_bool()),
+            (Some(3), Some(false))
+        );
+        assert!(texts(&c).is_empty(), "counting writes nothing");
+        let done = call(&c, "import", json!({"path": file, "commit": true}));
+        assert_eq!(
+            (done["added"].as_u64(), done["duplicates"].as_u64()),
+            (Some(3), Some(0))
+        );
+        assert_eq!(texts(&c), before);
+        let again = call(&c, "import", json!({"path": file, "commit": true}));
+        assert_eq!(
+            (again["added"].as_u64(), again["duplicates"].as_u64()),
+            (Some(0), Some(3))
+        );
+        assert_eq!(texts(&c), before, "no duplicates");
+
+        for (name, body) in [
+            ("broken.json", "{ not json"),
+            ("object.json", "{\"a\": 1}"),
+            ("empty.json", "[]"),
+            ("other.json", "[{\"x\": 1}]"),
+        ] {
+            let bad = c.data_dir.join(name);
+            std::fs::write(&bad, body).unwrap();
+            let e = History
+                .command(
+                    &c,
+                    "import",
+                    json!({"path": bad.to_string_lossy(), "commit": true}),
+                )
+                .unwrap_err();
+            assert!(e.starts_with("This "), "{e}");
+        }
+        assert_eq!(texts(&c), before, "broken files changed nothing");
+        History.shutdown(&c);
+        History.init(&c).unwrap();
+        assert_eq!(texts(&c), before, "also after a restart");
         History.shutdown(&c);
     }
 

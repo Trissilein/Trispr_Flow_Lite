@@ -8,6 +8,7 @@ pub mod dictation;
 pub mod engine;
 pub mod errors;
 pub mod events;
+pub mod guard;
 pub mod hotkey;
 pub mod logging;
 pub mod paste;

@@ -459,6 +459,9 @@ fn run(ctx: &ModuleContext, job: Job) {
         return;
     }
     let l = layout(ctx);
+    if job == Job::Repair {
+        crate::core::guard::backup_now(&ctx.data_dir); // before anything of this run writes
+    }
     if matches!(job, Job::Setup | Job::Repair) {
         *rt().probe.locked() = None; // what the last look said is settled by this run
     }
@@ -738,17 +741,11 @@ pub fn find_models_cli(args: &[String]) -> i32 {
 }
 
 /// `--setup [--dir <folder>]`, run by the installer without a window: the models folder if one is given, then
-/// everything that is missing, one line per step on stdout. Exit code 0: setup is complete.
+/// everything that is missing, one line per step on stdout. Exit code 0: setup is complete. It never writes
+/// settings.json except the one setting it changed (`setup_in`).
 pub fn setup_cli(args: &[String]) -> i32 {
     let data = crate::core::data_dir();
     crate::core::logging::init(&data.join("logs"));
-    let ctx = ModuleContext {
-        app: None,
-        settings: Arc::new(SettingsStore::load(data.join("settings.json"))),
-        bus: Arc::new(EventBus::default()),
-        data_dir: data,
-    };
-    rt().cli.store(true, Ordering::Relaxed);
     log::info!("updater: --setup {}", args.join(" "));
     let dir = args
         .iter()
@@ -756,10 +753,19 @@ pub fn setup_cli(args: &[String]) -> i32 {
         .and_then(|i| args.get(i + 1))
         .map(|d| d.trim())
         .filter(|d| !d.is_empty());
-    if let Some(d) = dir {
-        run(&ctx, Job::Folder(PathBuf::from(d), true));
-    }
-    run(&ctx, Job::Setup);
+    let Some(ctx) = setup_in(&data, |ctx| {
+        rt().cli.store(true, Ordering::Relaxed);
+        if let Some(d) = dir {
+            run(ctx, Job::Folder(PathBuf::from(d), true));
+        }
+        run(ctx, Job::Setup);
+    }) else {
+        let _ = writeln!(
+            std::io::stdout(),
+            "Close Trispr Flow Lite or choose the folder in Setup."
+        );
+        return 1;
+    };
     let (m, _) = current_manifest();
     let l = layout(&ctx);
     let items = plan(
@@ -781,6 +787,36 @@ pub fn setup_cli(args: &[String]) -> i32 {
         }
     );
     i32::from(todo > 0)
+}
+
+/// The settings side of `--setup`, in the data folder `data`: back it up, refuse while the app runs (its memory would
+/// overwrite what is written here at its next save: `None`), else run `jobs` on a context whose settings are read
+/// from the file and never written, and then write only `modules.updater.models_dir`, and only when the jobs changed
+/// it. Defaults never go over an existing file.
+fn setup_in(data: &Path, jobs: impl FnOnce(&ModuleContext)) -> Option<ModuleContext> {
+    crate::core::guard::backup_now(data);
+    if crate::core::guard::app_running(data) {
+        log::warn!("updater: --setup: the app is running; settings.json is not touched");
+        return None;
+    }
+    let file = data.join("settings.json");
+    let ctx = ModuleContext {
+        app: None,
+        settings: Arc::new(SettingsStore::read_only(&file)),
+        bus: Arc::new(EventBus::default()),
+        data_dir: data.to_path_buf(),
+    };
+    let before = models_dir(&ctx.settings.get());
+    jobs(&ctx);
+    let after = models_dir(&ctx.settings.get());
+    if after != before {
+        let value = after.map_or(Value::Null, |p| json!(p.display().to_string()));
+        let patch = json!({ "modules": { NAME: { "models_dir": value } } });
+        if let Err(e) = crate::core::settings::patch_file(&file, &patch) {
+            log::warn!("updater: --setup: the models folder was not saved: {e}");
+        }
+    }
+    Some(ctx)
 }
 
 /// Something the app cannot work without (or that a module which is on needs) is missing or broke.
@@ -2741,4 +2777,75 @@ one"
     }
 
     static ENV: Mutex<()> = Mutex::new(());
+
+    /// `--setup --dir` over an existing settings.json: the vocabulary and every other value stay, only
+    /// `modules.updater.models_dir` is set. With the app running (it holds `app.lock`) the file is not touched at all.
+    #[test]
+    fn setup_writes_only_the_models_folder_and_never_under_a_running_app() {
+        let d = fetch::tests::tmp("setup-in");
+        let file = d.join("settings.json");
+        let before = r#"{
+  "hotkey_ptt": "Ctrl+Alt+X",
+  "language": "de",
+  "modules": {
+    "vocab": { "enabled": true, "terms": ["Tauri", "Whisper"] },
+    "from_the_future": { "x": 1 }
+  }
+}"#;
+        std::fs::write(&file, before).unwrap();
+        let mine = fetch::tests::tmp("setup-mine"); // outside the data folder
+        let m = Manifest {
+            schema: 1,
+            components: vec![model_component("whisper-model-a", b"model A")],
+        };
+        let c = setup_in(&d, |c| folder(c, &m, &mine, true)).expect("no app runs");
+        *rt().live.locked() = Live::default(); // the runtime is shared by all tests
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let old: Value = serde_json::from_str(before).unwrap();
+        assert_eq!(
+            after["modules"]["updater"]["models_dir"],
+            json!(mine.display().to_string())
+        );
+        assert_eq!(
+            after["modules"]["vocab"], old["modules"]["vocab"],
+            "vocabulary unchanged"
+        );
+        assert_eq!(
+            after["modules"]["from_the_future"],
+            old["modules"]["from_the_future"]
+        );
+        assert_eq!(
+            (&after["hotkey_ptt"], &after["language"]),
+            (&old["hotkey_ptt"], &old["language"])
+        );
+        assert_eq!(
+            after["modules"].as_object().unwrap().len(),
+            3,
+            "no defaults were added"
+        );
+        assert_eq!(install::models_dir(&c.settings.get()), Some(mine.clone()));
+
+        // The app runs: nothing is written, the jobs do not even start.
+        let held = std::fs::read(&file).unwrap();
+        assert!(crate::core::guard::hold(&d));
+        let mut ran = false;
+        assert!(setup_in(&d, |_| ran = true).is_none() && !ran);
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            held,
+            "settings.json unchanged while the app runs"
+        );
+
+        // No settings.json at all (a fresh install): the file is created holding only the folder.
+        let fresh = fetch::tests::tmp("setup-fresh");
+        setup_in(&fresh, |c| folder(c, &m, &mine, true)).expect("no app runs");
+        *rt().live.locked() = Live::default();
+        let made: Value =
+            serde_json::from_str(&std::fs::read_to_string(fresh.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            made,
+            json!({ "modules": { "updater": { "models_dir": mine.display().to_string() } } })
+        );
+    }
 }
