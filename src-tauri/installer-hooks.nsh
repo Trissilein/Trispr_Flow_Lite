@@ -15,7 +15,7 @@ Function ModelsPage
   ${IfNot} ${Errors}
     Abort
   ${EndIf}
-  !insertmacro MUI_HEADER_TEXT "Models folder" "Where the speech engine and the speech models are kept."
+  !insertmacro MUI_HEADER_TEXT "Whisper models folder" "Where the Whisper speech engine and models are kept."
   ; The user's own folder from the environment: $LOCALAPPDATA follows the shell context, which is "all users" here
   ; (it gave C:\ProgramData), while the app always uses the user's folder.
   ReadEnvStr $R9 LOCALAPPDATA
@@ -27,7 +27,7 @@ Function ModelsPage
   ${If} $0 == error
     Abort
   ${EndIf}
-  ${NSD_CreateLabel} 0 0 100% 50u "Trispr Flow Lite downloads its speech engine and speech model$\r$\n(about 1.7 GB) after the installation and keeps them in this folder.$\r$\nMost people just click Next.$\r$\n$\r$\nDo you already have speech models on this PC? Choose the folder$\r$\nthat holds them: they are found and used where they are."
+  ${NSD_CreateLabel} 0 0 100% 50u "Speech recognition runs on Whisper. After the installation the$\r$\nwhisper.cpp engine (15 MB) and a Whisper model (about 1.6 GB) are$\r$\ndownloaded into this folder. Most people just click Next.$\r$\n$\r$\nAlready have Whisper models (ggml-*.bin)? Choose their folder:$\r$\nthey are found and used where they are."
   Pop $0
   ${NSD_CreateText} 0 60u 76% 12u "$ModelsDir"
   Pop $ModelsDirText
@@ -38,7 +38,7 @@ Function ModelsPage
 FunctionEnd
 
 Function ModelsBrowse
-  nsDialogs::SelectFolderDialog "Choose the folder for the speech engine and models" "$ModelsDir"
+  nsDialogs::SelectFolderDialog "Choose the folder for the Whisper engine and models" "$ModelsDir"
   Pop $0
   ${If} $0 != error
     ${NSD_SetText} $ModelsDirText $0
