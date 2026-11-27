@@ -77,6 +77,8 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
   "Win32_System_Registry",
+  # remote_drive: GetDriveTypeW
+  "Win32_Storage_FileSystem",
   # system_stats: process tree, private working set, GPU memory counters, dxgi.dll
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_LibraryLoader",

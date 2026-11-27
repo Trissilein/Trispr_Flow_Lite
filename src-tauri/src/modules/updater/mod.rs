@@ -20,21 +20,23 @@
 mod fetch;
 mod install;
 mod manifest;
+mod probe;
 mod selfupdate;
 
 use super::{Module, ModuleContext};
-use crate::core::events::Event;
+use crate::core::events::{Event, EventBus};
 use crate::core::paths::normalize;
 use crate::core::pipeline::PipelineState;
-use crate::core::settings::Settings;
+use crate::core::settings::{Settings, SettingsStore};
 use crate::core::Lock;
-use install::{Layout, State};
+use install::{models_dir, Layout, State};
 use manifest::{compare_versions, Component, Manifest, Source};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const NAME: &str = "updater";
@@ -83,6 +85,11 @@ struct Runtime {
     last_emit: Mutex<Option<Instant>>,
     /// The app's own update, as the last click found it (memory only).
     app: Mutex<Option<selfupdate::AppUpdate>>,
+    /// The last look in a folder (`Job::Folder`): what it holds and what is still to download; null before one.
+    probe: Mutex<Option<Value>>,
+    /// `--setup`: progress goes to stdout, one line per step (`said`: the last one).
+    cli: AtomicBool,
+    said: Mutex<(String, String)>,
 }
 
 fn rt() -> &'static Runtime {
@@ -91,6 +98,11 @@ fn rt() -> &'static Runtime {
 }
 
 use crate::core::unix_ms as now_ms;
+
+/// The folders of the components: the models folder of the settings, and the one of older apps.
+fn layout(ctx: &ModuleContext) -> Layout {
+    Layout::of(&ctx.data_dir, &ctx.settings.get())
+}
 
 fn embedded() -> Manifest {
     manifest::parse(manifest::EMBEDDED, Source::Embedded).expect("tested in manifest::tests")
@@ -311,7 +323,7 @@ enum Take {
     /// Startup, daily or settings change, "Check now": updates and missing
     /// module components, nothing over `LARGE`.
     Auto,
-    /// The setup card's click: the missing setup components, any size.
+    /// The Setup page's click, `--setup` and "Check and repair": everything that is missing, any size.
     Setup,
 }
 
@@ -322,7 +334,7 @@ fn picked(items: &[Item], take: Take, asked: bool) -> Vec<&Item> {
     items
         .iter()
         .filter(|i| match take {
-            Take::Setup => i.when == "always" && i.state == "missing",
+            Take::Setup => i.state == "missing",
             Take::Auto => {
                 i.size <= LARGE
                     && match i.state {
@@ -343,8 +355,34 @@ fn to_install(items: &[Item], take: Take, asked: bool) -> Vec<String> {
         .collect()
 }
 
+/// `--setup`: the step as one line for the installer's details view (progress in steps of 5 %).
+fn progress_line(l: &Live) -> String {
+    match l.phase {
+        "downloading" if l.total > 0 => format!("{} {} %", l.title, l.done * 100 / l.total / 5 * 5),
+        "testing" => format!("Testing {}", l.title),
+        "checking" if !l.title.is_empty() => format!("Looking for {}", l.title),
+        _ => l.note.clone().unwrap_or_default(),
+    }
+}
+
+/// The progress line and the error (each is not said twice in a row).
+fn say(l: &Live) {
+    let mut said = rt().said.locked();
+    let error = l.error.as_ref().map(|e| format!("Error: {e}"));
+    for (line, last) in [(error.unwrap_or_default(), true), (progress_line(l), false)] {
+        let seen = if last { &mut said.1 } else { &mut said.0 };
+        if !line.is_empty() && *seen != line {
+            let _ = writeln!(std::io::stdout(), "{line}");
+            *seen = line;
+        }
+    }
+}
+
 fn set_live(ctx: &ModuleContext, force: bool, f: impl FnOnce(&mut Live)) {
     f(&mut rt().live.locked());
+    if rt().cli.load(Ordering::Relaxed) {
+        say(&rt().live.locked());
+    }
     let mut last = rt().last_emit.locked();
     if force || last.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
         *last = Some(Instant::now());
@@ -388,6 +426,11 @@ enum Job {
     Activate,
     /// "Install and restart": the app's own update.
     AppInstall,
+    /// "Check and repair": every installed component against the manifest and its self-test; what fails is fetched
+    /// again.
+    Repair,
+    /// Look in a folder for what the user already has. `true`: it becomes the models folder.
+    Folder(PathBuf, bool),
 }
 
 fn spawn(ctx: &ModuleContext, job: Job) {
@@ -415,8 +458,10 @@ fn run(ctx: &ModuleContext, job: Job) {
         }
         return;
     }
-    let l = Layout::new(&ctx.data_dir);
-    let mut st = l.load();
+    let l = layout(ctx);
+    if matches!(job, Job::Setup | Job::Repair) {
+        *rt().probe.locked() = None; // what the last look said is settled by this run
+    }
     if job != Job::Activate {
         set_live(ctx, true, |x| *x = Live::start("checking", String::new()));
         let (m, src, note) = load_manifest();
@@ -424,7 +469,6 @@ fn run(ctx: &ModuleContext, job: Job) {
         let now = now_ms();
         rt().last_check_ms.store(now, Ordering::Relaxed);
         record_check(&l, now);
-        st = l.load();
         set_live(ctx, false, |x| x.note = note);
     }
     if job == Job::CheckNow {
@@ -432,13 +476,27 @@ fn run(ctx: &ModuleContext, job: Job) {
         *rt().app.locked() = Some(selfupdate::look(ctx));
     }
     let (m, _) = current_manifest();
-    let items = plan(&m, &st, &l, &ctx.settings.get(), vulkan_present(), &|k| {
-        ctx.resolve_path(k)
-    });
+    if let Job::Folder(dir, apply) = &job {
+        folder(ctx, &m, dir, *apply);
+        ctx.bus.publish(Event::TrayChanged);
+        return;
+    }
+    let repaired = (job == Job::Repair).then(|| repair(ctx, &m, &l));
+    if repaired == Some(None) {
+        return;
+    }
+    let items = plan(
+        &m,
+        &l.load(),
+        &l,
+        &ctx.settings.get(),
+        vulkan_present(),
+        &|k| ctx.resolve_path(k),
+    );
     let todo = match &job {
         Job::Activate => Vec::new(),
         Job::Fetch(id) => vec![id.clone()],
-        Job::Setup => to_install(&items, Take::Setup, true),
+        Job::Setup | Job::Repair => to_install(&items, Take::Setup, true),
         _ => to_install(&items, Take::Auto, job != Job::Check),
     };
     for c in m.components.iter().filter(|c| todo.contains(&c.id)) {
@@ -456,20 +514,246 @@ fn run(ctx: &ModuleContext, job: Job) {
                 rt().has_pending.store(true, Ordering::Relaxed);
                 log::info!("updater: {} {} downloaded and unpacked", c.id, c.version);
             }
+            // The user stopped it: no failure to explain.
+            Err(_) if rt().cancel.load(Ordering::Relaxed) => {
+                log::info!("updater: {}: cancelled", c.id);
+                set_live(ctx, true, |x| x.note = Some("Cancelled.".into()));
+                return;
+            }
             Err(e) => {
                 log::warn!("updater: {}: {e}", c.id);
                 set_live(ctx, true, |x| x.error = Some(format!("{}: {e}", c.title)));
-                if rt().cancel.load(Ordering::Relaxed) {
-                    return;
-                }
             }
         }
     }
     activate_pending(ctx, &m, &l, job != Job::Check && job != Job::Activate);
-    if job == Job::Setup || job == Job::CheckNow {
+    if let Some(Some(fixed)) = repaired.filter(|_| rt().live.locked().error.is_none()) {
+        let said = if fixed.is_empty() {
+            "Checked: everything is fine.".into()
+        } else {
+            format!("Repaired: {}.", fixed.join(", "))
+        };
+        set_live(ctx, true, |x| x.note = Some(said));
+    }
+    if matches!(job, Job::Setup | Job::CheckNow | Job::Repair) {
         log::info!("updater: done");
         ctx.bus.publish(Event::TrayChanged); // the tray's setup entry goes or stays
     }
+}
+
+/// "Check and repair": every installed component against the manifest (size and sha256 of its files) and its
+/// self-test. What fails is forgotten (a folder of ours is deleted, a file of the user's stays) and the run downloads
+/// it again. Returns what was fetched again, `None` when stopped.
+fn repair(ctx: &ModuleContext, m: &Manifest, l: &Layout) -> Option<Vec<String>> {
+    if !swap_allowed(ctx, true) {
+        set_live(ctx, true, |x| {
+            x.error = Some("Dictation is running; try again when it is done.".into())
+        });
+        return None;
+    }
+    let mut fixed = Vec::new();
+    for c in &m.components {
+        let Some(dir) = l.active_dir(&l.load(), &c.id) else {
+            continue;
+        };
+        set_live(ctx, true, |x| {
+            x.phase = "testing";
+            x.title = c.title.clone();
+        });
+        let model = |key: &str| model_for_test(ctx, m, l, key);
+        let test = |key: &str| match model(key) {
+            Some(_) => install::run_test(c, &dir, &model, &ctx.data_dir.join("logs")),
+            None => Ok(()), // nothing to test it with yet
+        };
+        let r = install::verify(c, &dir, &rt().cancel, true)
+            .and_then(|()| install::needs_model(c).map_or(Ok(()), test));
+        match r {
+            Ok(()) => log::info!(
+                "updater: {}: checked ({}), files and self-test ok",
+                c.id,
+                dir.display()
+            ),
+            Err(_) if rt().cancel.load(Ordering::Relaxed) => return None,
+            Err(e) => {
+                log::warn!(
+                    "updater: {}: failed the check ({e}); fetching it again",
+                    c.id
+                );
+                let _ = install::discard(l, &c.id);
+                fixed.push(c.title.clone());
+            }
+        }
+    }
+    Some(fixed)
+}
+
+/// Look in `dir` for what the user already has; the answer waits in `rt().probe`. `apply`: `dir` becomes the models
+/// folder (an empty path is the default one). What lives elsewhere is forgotten, its files stay where they are; what
+/// the probe found is used in place. The downloads of what is still missing are the next run (Setup).
+fn folder(ctx: &ModuleContext, m: &Manifest, dir: &Path, apply: bool) {
+    let fail = |e: String| set_live(ctx, true, |x| x.error = Some(e));
+    let default = Layout::new(&ctx.data_dir).root;
+    let dir = if dir.as_os_str().is_empty() {
+        default.clone()
+    } else {
+        dir.to_path_buf()
+    };
+    if normalize(&dir) != default && normalize(&dir).starts_with(normalize(&ctx.data_dir)) {
+        return fail("Choose a folder outside the data folder of this app: removing the app data would delete it.".into());
+    }
+    if let Err(e) = probe::check_local(&dir) {
+        return fail(e);
+    }
+    if apply {
+        // The installer's default folder does not exist yet.
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return fail(crate::core::errors::io_message(
+                &dir.display().to_string(),
+                &e,
+            ));
+        }
+    }
+    let look = |t: &str| {
+        set_live(ctx, false, |x| {
+            (x.phase, x.title) = ("checking", t.to_string())
+        })
+    };
+    let found = match probe::find(&m.components, &dir, &rt().cancel, &mut |t| look(t)) {
+        Ok(f) => f,
+        Err(e) => return fail(e),
+    };
+    set_live(ctx, true, |x| {
+        x.phase = "idle";
+        x.title.clear();
+        x.note = (!found.is_empty()).then(|| {
+            format!(
+                "Found {} existing file(s) in {}: used where they are.",
+                found.len(),
+                dir.display()
+            )
+        });
+    });
+    if apply {
+        let before = layout(ctx);
+        let value = if dir == default {
+            Value::Null
+        } else {
+            json!(dir.display().to_string())
+        };
+        if let Err(e) = ctx
+            .settings
+            .edit_module(NAME, |_| Ok(((), json!({ "models_dir": value }))))
+        {
+            return fail(e);
+        }
+        let l = layout(ctx);
+        let _ = l.edit(|st| {
+            for id in st.active.keys().cloned().collect::<Vec<_>>() {
+                let at = before.active_dir(st, &id);
+                if !at.as_ref().is_some_and(|p| p.starts_with(&l.root)) {
+                    log::info!(
+                        "updater: {id}: {} is not used any more (left in place)",
+                        at.map_or_else(String::new, |p| p.display().to_string())
+                    );
+                    st.active.remove(&id);
+                    st.found.remove(&id);
+                }
+            }
+            for c in &m.components {
+                if let (false, Some((_, p))) = (
+                    st.active.contains_key(&c.id),
+                    found.iter().find(|(id, _)| *id == c.id),
+                ) {
+                    st.active.insert(
+                        c.id.clone(),
+                        install::Active {
+                            version: c.version.clone(),
+                        },
+                    );
+                    st.found.insert(c.id.clone(), p.display().to_string());
+                }
+            }
+        });
+        ctx.bus.publish(Event::SettingsChanged); // windows that show the engine facts read them again
+    }
+    let (l, s) = (layout(ctx), ctx.settings.get());
+    let st = l.load();
+    let here = |c: &Component| {
+        l.active_dir(&st, &c.id)
+            .is_some_and(|p| p.starts_with(&dir))
+    };
+    let missing: Vec<&Component> = m
+        .components
+        .iter()
+        .filter(|c| needed(m, c, &st, &s) && !here(c) && !found.iter().any(|(id, _)| *id == c.id))
+        .collect();
+    let title = |id: &str| {
+        m.components
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.title.clone())
+    };
+    *rt().probe.locked() = Some(json!({
+        "dir": dir.display().to_string(),
+        "apply": apply,
+        "found": found.iter().map(|(id, p)| json!({ "title": title(id), "path": p.display().to_string() })).collect::<Vec<_>>(),
+        "missing": missing.iter().map(|c| json!({ "title": c.title, "size": c.size() })).collect::<Vec<_>>(),
+        "download": missing.iter().map(|c| c.size()).sum::<u64>(),
+    }));
+}
+
+/// `--setup [--dir <folder>]`, run by the installer without a window: the models folder if one is given, then
+/// everything that is missing, one line per step on stdout. Exit code 0: setup is complete.
+pub fn setup_cli(args: &[String]) -> i32 {
+    let data = crate::core::data_dir();
+    crate::core::logging::init(&data.join("logs"));
+    let ctx = ModuleContext {
+        app: None,
+        settings: Arc::new(SettingsStore::load(data.join("settings.json"))),
+        bus: Arc::new(EventBus::default()),
+        data_dir: data,
+    };
+    rt().cli.store(true, Ordering::Relaxed);
+    log::info!("updater: --setup {}", args.join(" "));
+    let dir = args
+        .iter()
+        .position(|a| a == "--dir")
+        .and_then(|i| args.get(i + 1))
+        .map(|d| d.trim())
+        .filter(|d| !d.is_empty());
+    if let Some(d) = dir {
+        run(&ctx, Job::Folder(PathBuf::from(d), true));
+    }
+    run(&ctx, Job::Setup);
+    let (m, _) = current_manifest();
+    let l = layout(&ctx);
+    let items = plan(
+        &m,
+        &l.load(),
+        &l,
+        &ctx.settings.get(),
+        vulkan_present(),
+        &|_| None,
+    );
+    let todo = items.iter().filter(|i| incomplete(i)).count();
+    let _ = writeln!(
+        std::io::stdout(),
+        "{}",
+        if todo == 0 {
+            "Setup complete."
+        } else {
+            "Setup is not complete. The app finishes it from its Setup page."
+        }
+    );
+    i32::from(todo > 0)
+}
+
+/// Something the app cannot work without (or that a module which is on needs) is missing or broke.
+fn incomplete(i: &Item) -> bool {
+    matches!(
+        i.state,
+        "missing" | "pending" | "failed" | "unavailable" | "blocked"
+    )
 }
 
 /// When the check ran goes into the state as a change of that one field,
@@ -556,7 +840,7 @@ fn model_for_test(ctx: &ModuleContext, m: &Manifest, l: &Layout, key: &str) -> O
 /// Remove what older versions wrote into the settings and leftovers of
 /// interrupted runs.
 fn reconcile(ctx: &ModuleContext) {
-    let l = Layout::new(&ctx.data_dir);
+    let l = layout(ctx);
     // Cleanup only on a state that was read as written, never on a rebuilt one.
     let (st, rebuilt) = l.load_checked();
     let (m, _) = current_manifest();
@@ -595,31 +879,36 @@ fn reconcile(ctx: &ModuleContext) {
 }
 
 fn status(ctx: &ModuleContext) -> Value {
-    let l = Layout::new(&ctx.data_dir);
+    let l = layout(ctx);
     let st = l.load();
     let s = ctx.settings.get();
     let (m, _) = current_manifest();
     let items = plan(&m, &st, &l, &s, vulkan_present(), &|k| ctx.resolve_path(k));
     let live = rt().live.locked().clone();
-    let setup_needed = crate::core::engine::check_paths(&crate::core::engine::resolve_paths_with(
+    let broken = crate::core::engine::check_paths(&crate::core::engine::resolve_paths_with(
         &s,
         ctx.bus.stages(),
     ))
     .is_err();
-    let setup: Vec<&Item> = items
-        .iter()
-        .filter(|i| i.when == "always" && !matches!(i.state, "current" | "external" | "off"))
-        .collect();
+    // Setup is incomplete while the engine or the speech model is missing or broken, and (refinement on) its runtime
+    // or model.
+    let setup: Vec<&Item> = items.iter().filter(|i| incomplete(i)).collect();
+    let setup_needed = broken || !setup.is_empty();
     let setup_size: u64 = picked(&items, Take::Setup, false)
         .iter()
         .map(|i| i.size)
         .sum();
     let line = status_line(&live, setup_needed, &setup, &items);
+    let probe = rt().probe.locked().clone();
     json!({
         "line": line,
         "busy": rt().busy.load(Ordering::Relaxed),
         "live": live,
         "setup_needed": setup_needed,
+        "models_dir": l.root.display().to_string(),
+        "models_default": models_dir(&s).is_none(),
+        "log_dir": ctx.data_dir.join("logs"),
+        "probe": probe,
         "setup_ready": setup_needed && !setup.is_empty() && setup.iter().all(|i| i.state == "missing" || i.state == "pending"),
         "setup_size": setup_size,
         // What the setup card names: only what is missing ("Speech engine", not "engine and model").
@@ -654,7 +943,7 @@ fn models(m: &Manifest, st: &State, l: &Layout, s: &Settings, ask: Ask) -> Vec<V
                 "size": c.size(),
                 "page": source_page(&c.files[0].url), "when": c.when, "available": c.available, "default": first,
                 "installed": installed, "here": installed || (first && external_path(c, l, s, ask).is_some()),
-                "used": chosen(m, st, c), "own": own,
+                "used": chosen(m, st, c), "own": own, "found": st.found.contains_key(&c.id),
             }))
         })
         .collect()
@@ -681,7 +970,7 @@ fn source_page(url: &str) -> String {
 /// and during a dictation nothing is saved (the live text and the final text
 /// of one dictation must come from one model).
 fn pick_model(ctx: &ModuleContext, id: &str) -> Result<(), String> {
-    let l = Layout::new(&ctx.data_dir);
+    let l = layout(ctx);
     let _g = l.guard();
     let mut st = l.load();
     let (m, _) = current_manifest();
@@ -755,6 +1044,10 @@ fn status_line(live: &Live, setup_needed: bool, setup: &[&Item], items: &[Item])
         if setup.iter().any(|i| i.state == "unavailable") {
             return "Setup needed: the speech engine is not published for download yet. Set its folder by hand.".into();
         }
+        if setup.is_empty() {
+            return "Speech engine or model files are missing or damaged. Use Check and repair."
+                .into();
+        }
         let what: Vec<&str> = setup.iter().map(|i| i.title.as_str()).collect();
         return format!("Setup needed: {} not installed.", what.join(" and "));
     }
@@ -791,7 +1084,7 @@ fn whisper_version(ctx: &ModuleContext) -> Option<String> {
     if !exe.is_file() {
         return None;
     }
-    let l = Layout::new(&ctx.data_dir);
+    let l = layout(ctx);
     let st = l.load();
     let (m, _) = current_manifest();
     let engines: Vec<&Component> = m
@@ -859,7 +1152,7 @@ impl Module for Updater {
             Event::StateChanged { state } => *state == PipelineState::Idle,
             Event::SettingsChanged => {
                 // A module that needs components was switched on.
-                let l = Layout::new(&ctx.data_dir);
+                let l = layout(ctx);
                 let st = l.load();
                 let s = ctx.settings.get();
                 let (m, _) = current_manifest();
@@ -886,7 +1179,7 @@ impl Module for Updater {
     }
 
     fn command(&self, ctx: &ModuleContext, method: &str, args: Value) -> Result<Value, String> {
-        let l = Layout::new(&ctx.data_dir);
+        let l = layout(ctx);
         let id = || {
             args.get("id")
                 .and_then(Value::as_str)
@@ -917,6 +1210,20 @@ impl Module for Updater {
                 spawn(ctx, Job::Setup)
             }
             "app_install" => spawn(ctx, Job::AppInstall),
+            "repair" => spawn(ctx, Job::Repair),
+            // A folder to look in (`look`, nothing changes; an empty path clears the answer) or to use (`folder`).
+            "look" | "folder" => {
+                let dir = args.get("dir").and_then(Value::as_str).map(|d| d.trim());
+                if method == "look" && dir == Some("") {
+                    *rt().probe.locked() = None;
+                } else {
+                    let dir = dir.ok_or("a folder is needed")?;
+                    if rt().busy.load(Ordering::Relaxed) {
+                        return Err("Wait until the running download is finished.".into());
+                    }
+                    spawn(ctx, Job::Folder(PathBuf::from(dir), method == "folder"));
+                }
+            }
             "cancel" => rt().cancel.store(true, Ordering::Relaxed),
             // The model picker: only on a click, only a listed model that is not here yet.
             "download" => {
@@ -938,8 +1245,11 @@ impl Module for Updater {
                 // In use: picked, or what a setting or the module's answer
                 // really points at (after a failed pick, or by the user's hand).
                 let key = c.group().unwrap_or_default();
-                let ours = normalize(&l.root.join(id));
-                let inside = |p: &Path| normalize(p).starts_with(&ours);
+                let inside = |p: &Path| {
+                    l.id_dirs(id)
+                        .iter()
+                        .any(|d| normalize(p).starts_with(normalize(d)))
+                };
                 let set = install::setting_path(&ctx.settings.get(), key);
                 let used = set.is_some_and(|p| inside(&p))
                     || ctx.resolve_path(key).is_some_and(|p| inside(&p));
@@ -982,7 +1292,7 @@ impl Module for Updater {
     /// The core asks here for `engine_dir` and `model_path`, refinement for
     /// its own keys: the installed components. Nothing is written into the settings for them.
     fn resolve_path(&self, ctx: &ModuleContext, key: &str) -> Option<PathBuf> {
-        let l = Layout::new(&ctx.data_dir);
+        let l = layout(ctx);
         let st = l.load();
         let s = ctx.settings.get();
         let (m, _) = current_manifest();
@@ -1130,8 +1440,8 @@ mod tests {
         assert!(to_install(std::slice::from_ref(&big), Take::Auto, true).is_empty());
         assert_eq!(
             to_install(&items, Take::Setup, true),
-            vec!["model"],
-            "setup: what is missing and always needed, nothing else"
+            vec!["model", "llama"],
+            "setup: everything that is missing and needed"
         );
         let failed = vec![item("engine", "failed", "always")];
         assert!(
@@ -1445,18 +1755,14 @@ one"
         for f in [".tfl-tested", ".tfl-active", "whisper-server.exe"] {
             std::fs::write(dir.join(f), b"x").unwrap();
         }
-        std::fs::write(
-            l.root.join("state.json"),
-            br#"{"active": {"whisper-vulkan": {"vers"#,
-        )
-        .unwrap();
+        std::fs::write(l.state_file(), br#"{"active": {"whisper-vulkan": {"vers"#).unwrap();
         reconcile(&ctx(&d));
         assert!(
             dir.join("whisper-server.exe").is_file(),
             "installed version deleted"
         );
         assert!(
-            l.root.join("state.json.bad").is_file(),
+            l.state_file().with_extension("json.bad").is_file(),
             "broken file kept for a look"
         );
         assert_eq!(l.load().active["whisper-vulkan"].version, "1.9.5");
@@ -1520,7 +1826,7 @@ one"
             .unwrap_err();
         assert!(e.contains("not downloaded"), "{e}");
         assert!(!rt().busy.load(Ordering::Relaxed));
-        assert!(l.load().chosen.is_empty() && !l.root.join("whisper-model-tiny").exists());
+        assert!(l.load().chosen.is_empty() && !l.id_dir("whisper-model-tiny").exists());
         assert_eq!(model_entry(&c, "whisper-model-tiny")["used"], false);
     }
 
@@ -1742,7 +2048,7 @@ one"
     }
 
     /// No download over 200 MB without a click that names it: the setup card's click takes exactly what its
-    /// number sums up (nothing of a module), a check nothing big, and the status carries the same sum.
+    /// number sums up, a check nothing big, and the status carries the same sum.
     #[test]
     fn each_button_takes_what_it_names() {
         let mut model = item("model", "missing", "always");
@@ -1757,20 +2063,23 @@ one"
         newer.size = 300_000_000;
         let items = vec![model, engine, refine, llama, newer];
         let ids = |t| to_install(&items, t, true);
-        assert_eq!(ids(Take::Setup), vec!["model", "engine"]);
+        assert_eq!(
+            ids(Take::Setup),
+            vec!["model", "engine", "refine-model", "llama"]
+        );
         assert_eq!(ids(Take::Auto), vec!["llama"]);
         let sum = picked(&items, Take::Setup, true)
             .iter()
             .map(|i| i.size)
             .sum::<u64>();
-        assert_eq!(sum, 1_615_000_000, "the card says this and takes this");
+        assert_eq!(sum, 4_375_937_888, "the card says this and takes this");
         let d = fetch::tests::tmp("sums");
         let s = Updater
             .command(&refine_ctx(&d), "status", Value::Null)
             .unwrap();
         // Where the build PC serves the model itself, no setup is listed.
         if s["setup_needed"] == true {
-            assert!(s["setup_size"].as_u64().unwrap() < 4_400_000_000);
+            assert!(s["setup_size"].as_u64().unwrap() < 4_500_000_000);
         }
         assert!(s.get("consent_size").is_none() && s.get("versions").is_none());
     }
@@ -1977,7 +2286,7 @@ one"
         let outside = d.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("keep.txt"), b"mine").unwrap();
-        let id = l.root.join("whisper-vulkan");
+        let id = l.id_dir("whisper-vulkan");
         std::fs::create_dir_all(&id).unwrap();
         let link = id.join("0.9");
         let ok = std::process::Command::new("cmd")
@@ -1993,7 +2302,8 @@ one"
         assert!(outside.join("keep.txt").is_file(), "data is safe");
         assert!(link.exists(), "and so is the link itself");
         // The component folder itself a link out: nothing below it is cleaned.
-        let linked = l.root.join("other");
+        let linked = l.id_dir("other");
+        std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
         let ok = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(&linked)
@@ -2064,10 +2374,10 @@ one"
             for v in ["b12569", "b12500"] {
                 fake_version(&l, v);
             }
-            std::fs::write(l.root.join("state.json"), text).unwrap();
+            std::fs::write(l.state_file(), text).unwrap();
             let (st, rebuilt) = l.load_checked();
             assert!(
-                !rebuilt && !l.root.join("state.json.bad").exists(),
+                !rebuilt && !l.state_file().with_extension("json.bad").exists(),
                 "{name}"
             );
             assert_eq!(st.active[LLAMA].version, "b12569", "{name}");
@@ -2090,13 +2400,9 @@ one"
         for v in ["b12569", "b12671"] {
             fake_version(&l, v);
         }
-        std::fs::write(
-            l.root.join("state.json"),
-            include_str!("fixtures/state-picked.json"),
-        )
-        .unwrap();
+        std::fs::write(l.state_file(), include_str!("fixtures/state-picked.json")).unwrap();
         let (st, rebuilt) = l.load_checked();
-        assert!(!rebuilt && !l.root.join("state.json.bad").exists());
+        assert!(!rebuilt && !l.state_file().with_extension("json.bad").exists());
         assert_eq!(st.active[LLAMA].version, "b12671");
         let mut s = Settings::default();
         s.modules
@@ -2134,6 +2440,229 @@ one"
             Updater.resolve_path(&c, "modules.refinement.server_dir"),
             Some(l.version_dir(LLAMA, "b12569"))
         );
+    }
+
+    fn user_model(dir: &Path, rel: &str, body: &[u8]) -> PathBuf {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    /// A speech model of this test: `body` in a file called `model.bin`.
+    fn model_component(id: &str, body: &[u8]) -> Component {
+        let mut c = manifest::tests::component(
+            id,
+            "1",
+            "https://x/m.bin",
+            body.len() as u64,
+            &fetch::tests::sha(body),
+        );
+        c.provides = vec![manifest::Provide {
+            setting: "modules.test.model_path".into(),
+            path: "model.bin".into(),
+        }];
+        c
+    }
+
+    /// Components of an app before the per-kind folders (`<data>\components\<id>\<version>`) keep working without
+    /// a download: the state, the folder and the answer of `resolve_path` are the old ones.
+    #[test]
+    fn components_of_older_apps_stay_in_use() {
+        let d = fetch::tests::tmp("legacy");
+        let old = d.join("components");
+        let dir = old.join(LLAMA).join("b12569");
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in [".tfl-tested", "llama-server.exe"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        std::fs::write(
+            old.join("state.json"),
+            include_str!("fixtures/state-0.4.0.json"),
+        )
+        .unwrap();
+        let c = refine_ctx(&d);
+        assert_eq!(layout(&c).version_dir(LLAMA, "b12569"), dir);
+        assert_eq!(
+            layout(&c).active_dir(&layout(&c).load(), LLAMA),
+            Some(dir.clone())
+        );
+        assert_eq!(
+            Updater.resolve_path(&c, "modules.refinement.server_dir"),
+            Some(dir.clone())
+        );
+        let (m, l) = (embedded(), layout(&c));
+        let items = plan(&m, &l.load(), &l, &c.settings.get(), true, &|_| None);
+        assert_eq!(
+            items.iter().find(|i| i.id == LLAMA).unwrap().state,
+            "current"
+        );
+        reconcile(&c);
+        assert!(
+            dir.join("llama-server.exe").is_file(),
+            "nothing is moved or cleaned away"
+        );
+        assert!(
+            !old.join("refinement-runtime").exists(),
+            "no new folder for what is already there"
+        );
+        // A new download goes to the per-kind folder, also in the default folder.
+        assert_eq!(
+            l.version_dir("whisper-vulkan", "1.9.5"),
+            old.join("speech-engine")
+                .join("whisper-vulkan")
+                .join("1.9.5")
+        );
+    }
+
+    /// The folder of the user: found by size and sha256 whatever the file is called, used in place, nothing written
+    /// into it; elsewhere installed components are forgotten, their files stay; the default folder comes back.
+    #[test]
+    fn a_folder_of_the_user_is_probed_and_used_in_place() {
+        let d = fetch::tests::tmp("folder");
+        let mine = d.join("AIModels");
+        let file = user_model(&mine, r"sub\big-one.bin", b"speech model");
+        let (a, b) = (
+            model_component("whisper-model-a", b"speech model"),
+            model_component("whisper-model-b", b"other model"),
+        );
+        let m = Manifest {
+            schema: 1,
+            components: vec![a, b],
+        };
+        let data = d.join("data");
+        let c = ctx(&data);
+        let (l0, mut st) = (layout(&c), State::default());
+        // One component of ours exists already, in the default folder.
+        let ours = l0.version_dir("whisper-model-b", "1");
+        std::fs::create_dir_all(&ours).unwrap();
+        std::fs::write(ours.join(".tfl-tested"), b"ok").unwrap();
+        st.active.insert(
+            "whisper-model-b".into(),
+            install::Active {
+                version: "1".into(),
+            },
+        );
+        l0.save(&st).unwrap();
+
+        folder(&c, &m, &mine, true);
+        let (l, st) = (layout(&c), layout(&c).load());
+        assert_eq!(l.root, mine);
+        assert_eq!(st.found["whisper-model-a"], file.display().to_string());
+        assert_eq!(l.active_dir(&st, "whisper-model-a"), Some(file.clone()));
+        assert!(
+            !st.active.contains_key("whisper-model-b"),
+            "what lives elsewhere is not used from here"
+        );
+        assert!(ours.join(".tfl-tested").is_file(), "and its files stay");
+        let comps: Vec<&Component> = m.components.iter().collect();
+        assert_eq!(
+            install::provided(&comps[..1], &st, &l, "modules.test.model_path"),
+            Some(file.clone())
+        );
+        let probe = rt().probe.locked().clone().unwrap();
+        assert_eq!(
+            (
+                probe["found"].as_array().unwrap().len(),
+                probe["download"].as_u64()
+            ),
+            (1, Some(11))
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"speech model",
+            "nothing was written into the folder"
+        );
+        assert_eq!(
+            std::fs::read_dir(&mine).unwrap().count(),
+            1,
+            "nor next to it"
+        );
+        // Back to the default folder: the setting goes, the file of the user stays.
+        folder(&c, &m, Path::new(""), true);
+        assert_eq!(install::models_dir(&c.settings.get()), None);
+        assert!(layout(&c).load().found.is_empty() && file.is_file());
+        // The app's own data folder is no models folder: removing the data would delete it.
+        folder(&c, &m, &data.join("sub"), true);
+        assert!(rt()
+            .live
+            .locked()
+            .error
+            .as_ref()
+            .is_some_and(|e| e.contains("outside")));
+        *rt().live.locked() = Live::default(); // the runtime is shared by all tests
+    }
+
+    /// "Check and repair": a damaged component is forgotten and fetched again; a file of the user's is never deleted.
+    #[test]
+    fn repair_forgets_what_fails_and_keeps_the_users_files() {
+        let d = fetch::tests::tmp("repair");
+        let mine = d.join("mine");
+        let kept = user_model(&mine, "b.bin", b"model B but damaged");
+        let m = Manifest {
+            schema: 1,
+            components: vec![
+                model_component("whisper-model-a", b"model A"),
+                model_component("whisper-model-b", b"model B"),
+                model_component("whisper-model-c", b"model C"),
+            ],
+        };
+        let (c, l) = (ctx(&d), Layout::new(&d));
+        let mut st = State::default();
+        for (id, body) in [
+            ("whisper-model-a", &b"model A broken"[..]),
+            ("whisper-model-c", b"model C"),
+        ] {
+            let dir = l.version_dir(id, "1");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(".tfl-tested"), b"ok").unwrap();
+            std::fs::write(dir.join("model.bin"), body).unwrap();
+            st.active.insert(
+                id.into(),
+                install::Active {
+                    version: "1".into(),
+                },
+            );
+        }
+        st.active.insert(
+            "whisper-model-b".into(),
+            install::Active {
+                version: "1".into(),
+            },
+        );
+        st.found
+            .insert("whisper-model-b".into(), kept.display().to_string());
+        l.save(&st).unwrap();
+        let fixed = repair(&c, &m, &l).unwrap();
+        assert_eq!(fixed, ["whisper-model-a", "whisper-model-b"]);
+        let st = l.load();
+        assert_eq!(
+            st.active.keys().collect::<Vec<_>>(),
+            ["whisper-model-c"],
+            "A and B are due again, C is fine"
+        );
+        assert!(
+            !l.version_dir("whisper-model-a", "1").exists(),
+            "our folder of A is gone"
+        );
+        assert!(kept.is_file(), "the file of the user stays");
+        let items = plan(&m, &st, &l, &c.settings.get(), true, &|_| None);
+        assert_eq!(
+            to_install(&items, Take::Setup, true),
+            ["whisper-model-a", "whisper-model-b"]
+        );
+    }
+
+    #[test]
+    fn progress_lines_for_the_installer() {
+        let mut l = Live::start("downloading", "Speech model".into());
+        (l.done, l.total) = (341, 1000);
+        assert_eq!(progress_line(&l), "Speech model 30 %");
+        l.phase = "testing";
+        assert_eq!(progress_line(&l), "Testing Speech model");
+        l = Live::start("idle", String::new());
+        l.note = Some("Found 2 existing file(s).".into());
+        assert_eq!(progress_line(&l), "Found 2 existing file(s).");
     }
 
     /// The app's own update is looked up only after a click: not at the start, not by the daily check, not by

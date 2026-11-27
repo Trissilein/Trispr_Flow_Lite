@@ -24,5 +24,10 @@ fn main() {
     if args.get(1).is_some_and(|a| a == "--selftest") {
         std::process::exit(selftest::run(&args[2..]));
     }
+    // The installer runs this hidden: models folder, speech engine and model, progress on stdout.
+    #[cfg(feature = "updater")]
+    if args.get(1).is_some_and(|a| a == "--setup") {
+        std::process::exit(modules::updater::setup_cli(&args[2..]));
+    }
     app::run();
 }

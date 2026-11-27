@@ -545,6 +545,24 @@ pub fn open_folder(path: &std::path::Path) -> Result<(), String> {
         .ok_or_else(|| format!("Explorer could not open {}", path.display()))
 }
 
+/// Is the drive letter of `p` a network drive? (UNC paths are `paths::is_network`.)
+pub fn remote_drive(p: &std::path::Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_REMOTE: u32 = 4;
+    let s = p.to_string_lossy();
+    let letter = s
+        .as_bytes()
+        .first()
+        .filter(|_| s.as_bytes().get(1) == Some(&b':'));
+    let Some(l) = letter else { return false };
+    let root: Vec<u16> = format!("{}:\\", *l as char)
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: a NUL-terminated root path that lives through the call.
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+}
+
 /// Open an `https://` page in the default browser. Anything else is refused.
 pub fn open_url(url: &str) -> Result<(), String> {
     if !super::is_web_page(url) {
