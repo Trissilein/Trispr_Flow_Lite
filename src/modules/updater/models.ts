@@ -25,6 +25,8 @@ export interface Model {
   used: boolean;
   /** The user's own file (Advanced), which wins over the pick. */
   own: string | null;
+  /** Found in a folder of the user's and used there: Delete only takes it off the list. */
+  found: boolean;
 }
 
 const call = (method: string, id: string) => moduleCall<UpdaterStatus>("updater", method, { id });
@@ -63,7 +65,7 @@ export function modelTable(group: string, s: UpdaterStatus, paint: (s: UpdaterSt
     if (mine) mine.title = "Your own file. Delete it in Explorer if you no longer need it.";
     const del = mine || m.installed && !m.used && (sure ? button("Confirm", () => ((ask = ""), act("delete", m.id)), "btn danger sm") : button("Delete", () => ((ask = m.id), paint(s)), "link md-del"));
     for (const b of [use, get, del]) if (b && b !== mine) b.disabled = s.busy || busy;
-    if (del && !mine) del.title = sure ? `Deletes ${m.name} from this PC. Download it again to get it back.` : `Delete ${m.name} from this PC`;
+    if (del && !mine) del.title = m.found ? `Takes ${m.name} off the list. The file stays where it is.` : sure ? `Deletes ${m.name} from this PC. Download it again to get it back.` : `Delete ${m.name} from this PC`;
     const source = h("a", { class: "link", href: m.page, title: m.page }, "Source");
     // Click and middle click both open the page in the browser, never inside the window.
     for (const ev of ["click", "auxclick"])

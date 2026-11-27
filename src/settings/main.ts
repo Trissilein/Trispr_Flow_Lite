@@ -239,25 +239,24 @@ async function main(): Promise<void> {
     links.push({ title: mod!.title ?? titleCase(info.name), open: () => void openModuleWindow(info.name).catch(() => undefined), shown: () => settings().modules[info.name]?.enabled ?? info.enabled });
   }
 
-  // Welcome and setup come first, for as long as they are needed.
-  const setup = h("div", {});
+  // Setup comes first, only while something is missing (it is back when something goes missing); Welcome until Done.
+  const setup = h("section", { class: "group" }, h("h2", {}, "Setup"));
   let setupNeeded = false;
+  const needed = (on: boolean): void => void ((setupNeeded = on), shell?.show("setup", on));
   for (const info of status.modules) {
     const mount = known.get(info.name)?.mountSetup;
-    if (mount && (await mount(setup).catch(() => false))) setupNeeded = true;
+    if (mount) await mount(setup, needed).catch(() => false);
   }
+  placed.push({ id: "setup", title: "Setup", el: setup, order: 0 });
   const welcome = firstRunCard(status.modules.some((m) => m.name === "refinement"), () => {
-    if (setupNeeded) shell?.rename("welcome", "Setup");
-    else shell?.remove("welcome");
-    shell?.select("dictation");
+    shell?.remove("welcome");
+    shell?.select(setupNeeded ? "setup" : "dictation");
   });
-  if (setupNeeded || welcome) {
-    // The welcome card carries its own heading.
-    const first = h("section", { class: "group" }, ...(welcome ? [] : [h("h2", {}, "Setup")]), ...(setupNeeded ? [setup] : []), ...(welcome ? [welcome] : []));
-    placed.push({ id: "welcome", title: welcome ? "Welcome" : "Setup", el: first, order: 0 });
-  }
+  // The welcome card carries its own heading.
+  if (welcome) placed.push({ id: "welcome", title: "Welcome", el: h("section", { class: "group" }, welcome), order: 1 });
   placed.sort((a, b) => a.order - b.order);
   shell = buildShell(placed, placed[0].id, links);
+  shell.show("setup", setupNeeded);
   app.append(shell.el);
   mountFooter(app);
   // "Change under Engine": a link elsewhere asks for a section and, in it, a fold to open.
@@ -270,7 +269,7 @@ async function main(): Promise<void> {
   // Asked from outside (a click on the overlay's error): `#section` of a new window, `tfl:goto` to an open one.
   // While setup is incomplete nothing else helps: Setup wins.
   const ask = (section: string): void => {
-    const to = setupNeeded ? "welcome" : section;
+    const to = setupNeeded ? "setup" : section;
     if (document.getElementById(`tab-${to}`)) document.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section: to } }));
   };
   ask(location.hash.slice(1));

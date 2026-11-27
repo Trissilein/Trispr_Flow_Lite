@@ -3,11 +3,11 @@
 // a newer app is there and "Check now". Only the app is looked up online; the speech engine and the refinement
 // runtime are the build that comes with the app. `componentBlock` is what the module adds to the Engine and
 // Refinement sections: one line for the engine or runtime (what is installed, chip, Open folder) and the model
-// list. `mountSetupCard` is the first-run card ("setup needed" -> Download -> progress -> ready) for the top of the
-// settings window. No timer: the section listens to `tfl:updater`, which the module sends on every change and at
+// list. `mountSetupCard` is the Setup page ("setup needed" -> Download -> progress), shown only while something is missing; `storageCard`
+// is the models folder and "Check and repair", on that page and in About. No timer: the section listens to `tfl:updater`, which the module sends on every change and at
 // most four times a second while downloading.
 import { listen } from "@tauri-apps/api/event";
-import { moduleCall, openPath } from "../../core/ipc";
+import { moduleCall, openPath, pickFolder } from "../../core/ipc";
 import { row } from "../../settings/controls";
 import { button, errText, fold, h } from "../../ui/dom";
 import type { FrontendModule } from "../index";
@@ -36,6 +36,10 @@ export interface UpdaterStatus {
   setup_needed: boolean;
   setup_ready: boolean;
   setup_size: number;
+  /** The folder the components live in, and the last look into a folder (null before one). */
+  models_dir: string;
+  log_dir: string;
+  probe: { dir: string; apply: boolean; found: { title: string; path: string }[]; missing: { title: string; size: number }[]; download: number } | null;
   /** What a setup download fetches, by title: only what is missing. */
   setup_names: string[];
   components: Item[];
@@ -204,18 +208,73 @@ async function mountSettings(host: HTMLElement): Promise<void> {
 let reload: (() => Promise<void>) | undefined;
 
 /**
- * First-run card: renders into `host` only while the speech engine or model
- * is missing. One "Download" button, progress, then "Ready". Returns false
- * when nothing is needed (the caller may then remove `host`).
+ * Where the components live and the repair line: the models folder (Choose folder looks in it first: what it finds is
+ * used where it is, what is missing is downloaded), "Check and repair", and the outcome of the last of them.
+ * `errors`: show the last failure here (the Setup card shows its own).
  */
-export async function mountSetupCard(host: HTMLElement): Promise<boolean> {
+function storageCard(errors: boolean): HTMLElement {
+  const bar = progress();
+  const found = h("div", { class: "pad up", hidden: true });
+  const note = h("p", { class: "hint" });
+  const fail = h("p", { class: "err", role: "alert" });
+  const logs = button("Open log folder", () => openPath(last?.log_dir ?? ""), "btn sub sm");
+  let last: UpdaterStatus | undefined;
+  let err = "";
+  const done = (s: UpdaterStatus): void => void ((err = ""), paint(s));
+  const bad = (e: unknown): void => void ((err = errText(e)), last && paint(last));
+  const pick = button("Choose folder", () => pickFolder("Folder for the speech engine and models").then((d) => (d ? call("look", { dir: d }).then(done, bad) : undefined)), "btn sub sm");
+  const repair = button("Check and repair", () => call("repair").then(done, bad), "btn sub sm");
+  const list = (a: { title: string }[]): string => a.map((x) => x.title).join(", ");
+
+  function paint(s: UpdaterStatus): void {
+    last = s;
+    where.textContent = s.models_dir;
+    pick.disabled = repair.disabled = s.busy;
+    const p = s.probe;
+    found.hidden = !p || s.busy;
+    if (p) {
+      const here = p.apply ? "Using" : "Looked in";
+      const use = button("Use this folder", () => call("folder", { dir: p.dir }).then(done, bad), "btn sm");
+      const close = button(p.apply ? "Close" : "Cancel", () => call("look", { dir: "" }).then(done, bad), "btn sub sm");
+      found.replaceChildren(
+        h("p", { class: "hint" }, `${here} ${p.dir}. ${p.found.length ? `Found and used where they are: ${list(p.found)}.` : "Nothing found."} ${p.missing.length ? `To download: ${list(p.missing)} (${gb(p.download)}).` : "Nothing to download."}`),
+        h("div", { class: "up-actions" }, close, ...(p.apply ? [] : [use])),
+      );
+    }
+    bar.show(s);
+    const e = s.busy ? "" : (err || (errors ? (s.live.error ?? "") : ""));
+    fail.textContent = e;
+    fail.hidden = logs.hidden = !e;
+    note.textContent = s.busy || e ? "" : (s.live.note ?? "");
+  }
+  const folder = row("Models folder", "", pick, undefined, "The speech engine and the models, one subfolder each. Choose a folder that already holds models: they are found and used where they are.");
+  const where = h("span", { class: "mono" });
+  folder.el.querySelector(".hint")!.prepend(where);
+  const card = h(
+    "section",
+    { class: "card" },
+    folder.el,
+    found,
+    row("Check and repair", "Every file against its checksum, then the engine test.", repair, undefined, "Downloads again what fails. Your settings, history and vocabulary are never touched.").el,
+    h("div", { class: "pad up" }, bar.node, note, fail, h("div", { class: "up-actions" }, logs)),
+  );
+  void call("status").then(paint, () => undefined);
+  onStatus(paint);
+  return card;
+}
+
+/**
+ * The Setup page: while something is missing (the speech engine or model, with refinement on its runtime and model)
+ * it says what, with one Download and its failures; `onNeeded` hears every change, so the window shows the page only
+ * while it is needed. Returns false when the module is not there.
+ */
+export async function mountSetupCard(host: HTMLElement, onNeeded: (needed: boolean) => void): Promise<boolean> {
   let s: UpdaterStatus;
   try {
     s = await call("status");
   } catch {
     return false; // module switched off or not in this build: manual paths apply
   }
-  if (!s.setup_needed) return false;
   const title = h("h3", {}, "Setup needed");
   const text = h("p", { class: "hint" });
   const bar = progress();
@@ -226,15 +285,17 @@ export async function mountSetupCard(host: HTMLElement): Promise<boolean> {
 
   function render(n: UpdaterStatus): void {
     s = n;
+    onNeeded(n.setup_needed);
     if (!n.setup_needed) {
       title.textContent = "Ready";
-      text.textContent = "Speech engine and model are installed. Hold the dictation key and speak.";
+      text.textContent = "Everything is installed. Hold the dictation key and speak.";
       go.hidden = engine.hidden = fail.hidden = true;
       bar.node.hidden = true;
       return;
     }
+    title.textContent = "Setup needed";
     const names = n.setup_names.map((t, i) => (i ? t.toLowerCase() : t)).join(" and ");
-    text.textContent = n.setup_ready ? `${names} ${n.setup_names.length > 1 ? "are" : "is"} missing. One download of ${gb(n.setup_size)}, kept on this PC.` : n.line;
+    text.textContent = n.setup_ready ? `${names} ${n.setup_names.length > 1 ? "are" : "is"} missing. One download of ${gb(n.setup_size)}, kept in ${n.models_dir}.` : n.line;
     const err = n.busy ? "" : (n.live.error ?? "");
     fail.textContent = err;
     fail.hidden = engine.hidden = !err;
@@ -243,10 +304,10 @@ export async function mountSetupCard(host: HTMLElement): Promise<boolean> {
     bar.show(n);
   }
 
-  host.append(h("section", { class: "card pad up" }, title, text, fail, bar.node, h("div", { class: "up-actions" }, engine, go)));
+  host.append(h("section", { class: "card pad up" }, title, text, fail, bar.node, h("div", { class: "up-actions" }, engine, go)), storageCard(false));
   render(s);
   onStatus(render);
-  return true;
+  return s.setup_needed;
 }
 
 export const updater: FrontendModule = {
@@ -258,5 +319,5 @@ export const updater: FrontendModule = {
   mountSettings,
   onEnabledChange: (on) => on && void reload?.(),
   mountSetup: mountSetupCard,
-  into: { engine: () => componentBlock("speech"), refinement: () => componentBlock("refinement") },
+  into: { engine: () => componentBlock("speech"), refinement: () => componentBlock("refinement"), about: async () => storageCard(true) },
 };

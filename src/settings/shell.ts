@@ -20,7 +20,8 @@ export interface Shell {
   select(id: string): void;
   /** Take a section out of the page (the welcome card after Done); the next one is shown. */
   remove(id: string): void;
-  rename(id: string, title: string): void;
+  /** Show or hide a section's entry (Setup: only while something is missing); a hidden section that was open gives way. */
+  show(id: string, on: boolean): void;
   /** Show or hide the links after a settings change. */
   sync(): void;
 }
@@ -63,12 +64,13 @@ export function buildShell(sections: Section[], first: string, links: Link[] = [
   const sync = (): void => links.forEach((l, i) => (extras[i].hidden = !l.shown()));
 
   list.addEventListener("keydown", (e) => {
-    const at = order.findIndex((id) => tabs.get(id) === document.activeElement);
+    const vis = order.filter((id) => !tabs.get(id)?.hidden);
+    const at = vis.findIndex((id) => tabs.get(id) === document.activeElement);
     if (at < 0) return;
-    const next = { ArrowDown: at + 1, ArrowRight: at + 1, ArrowUp: at - 1, ArrowLeft: at - 1, Home: 0, End: order.length - 1 }[e.key];
+    const next = { ArrowDown: at + 1, ArrowRight: at + 1, ArrowUp: at - 1, ArrowLeft: at - 1, Home: 0, End: vis.length - 1 }[e.key];
     if (next === undefined) return;
     e.preventDefault();
-    select(order[(next + order.length) % order.length], true);
+    select(vis[(next + vis.length) % vis.length], true);
   });
 
   select(first);
@@ -86,9 +88,11 @@ export function buildShell(sections: Section[], first: string, links: Link[] = [
       panels.delete(id);
       select(order[Math.min(at, order.length - 1)]);
     },
-    rename(id, title) {
+    show(id, on) {
       const tab = tabs.get(id);
-      if (tab) tab.textContent = title;
+      if (!tab) return;
+      tab.hidden = !on;
+      if (!on && tab.getAttribute("aria-selected") === "true") select(order.find((o) => !tabs.get(o)?.hidden) ?? order[0]);
     },
   };
 }
