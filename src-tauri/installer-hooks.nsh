@@ -72,12 +72,11 @@ Function ModelsPage
   ReadEnvStr $R9 LOCALAPPDATA
   ${If} $ModelsDir == ""
     StrCpy $ModelsDir "$R9\TrisprFlowLite\components"
-    ; First visit: pre-select the folder where Whisper models already are.
+    ; First visit: the default stays in the field; a found model is only named (Browse to use it).
     StrCpy $FindArgs ""
     Call FindModels
     ${If} $R2 != ""
-      StrCpy $ModelsDir $R2
-      StrCpy $ModelsNote "Found $R1 in $R2."
+      StrCpy $ModelsNote "Found $R1 in $R2. Choose Browse to use it."
     ${EndIf}
   ${EndIf}
   nsDialogs::Create 1018
@@ -98,7 +97,8 @@ Function ModelsPage
 FunctionEnd
 
 Function ModelsBrowse
-  nsDialogs::SelectFolderDialog "Choose the folder for the Whisper engine and models" "$ModelsDir"
+  ; Starts at the top ("This PC", all drives), not inside the default folder.
+  nsDialogs::SelectFolderDialog "Choose the folder for the Whisper engine and models" ""
   Pop $0
   ${If} $0 != error
     ${NSD_SetText} $ModelsDirText $0
