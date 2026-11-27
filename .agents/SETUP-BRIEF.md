@@ -51,4 +51,4 @@ The tool is never broken beyond rescue. Whatever the user clicks away, setup can
 
 ## Reading user data
 
-Agents run inside an MSIX app (Claude Desktop): `%LOCALAPPDATA%` is virtualized. Read the owner's real files only via `\localhost\C$\Users\<user>\AppData\Local\TrisprFlowLite\...` (read-only).
+Agents run inside an MSIX app (Claude Desktop): `%LOCALAPPDATA%` is virtualized. Read the owner's real files only via `\\localhost\C$\Users\<user>\AppData\Local\TrisprFlowLite\...` (read-only).
