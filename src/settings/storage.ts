@@ -1,6 +1,7 @@
 // Storage section: every path and folder control in one place. Core rows here; the modules put theirs in through
 // `into.storage`: a block with `dataset.slot` lands in the matching `[data-slot]` below (`models`, `export`, `advanced`).
-import { openPath, pickFile, pickFolder } from "../core/ipc";
+import { engineInfo, onAppEvent, openPath, pickFile, pickFolder } from "../core/ipc";
+import { useLine } from "../core/inuse";
 import type { Status } from "../core/types";
 import { button, fold, h } from "../ui/dom";
 import { card, group, pathRow, row } from "./controls";
@@ -19,12 +20,14 @@ function folderRow(label: string, path: string, help: string, open = "Open folde
 
 export function storageGroup(status: Status): HTMLElement {
   const { dir, count } = status.backups;
-  const advanced = fold(
-    { key: "storage.advanced", title: "Advanced", note: "Your own engine, model and runtime paths" },
-    pathRow("engine_dir", "Engine folder", "The speech engine (whisper-server). Empty uses the default.", pickFolder).el,
-    pathRow("model_path", "Speech model file", "The Whisper model (.bin). Empty uses the picked one.", () => pickFile([{ name: "Whisper model", extensions: ["bin"] }])).el,
-    slot("advanced"),
-  );
+  const engine = pathRow("engine_dir", "Engine folder", "The speech engine (whisper-server). Empty uses the default.", pickFolder);
+  const model = pathRow("model_path", "Speech model file", "The Whisper model (.bin). Empty uses the picked one.", () => pickFile([{ name: "Whisper model", extensions: ["bin"] }]));
+  const advanced = fold({ key: "storage.advanced", title: "Advanced", note: "Your own engine, model and runtime paths" }, engine.el, model.el, slot("advanced"));
+  // What runs right now, read again when the settings change or the window comes to the front.
+  const refresh = (): void => void engineInfo().then(({ whisper }) => (engine.use(useLine(whisper.in_use[0])), model.use(useLine(whisper.in_use[1]))), () => undefined);
+  refresh();
+  window.addEventListener("focus", refresh);
+  void onAppEvent((e) => e.type === "settings_changed" && refresh());
   return group(
     "Storage",
     card(folderRow("Data folder", status.data_dir, "Settings, history, vocabulary and logs.")),

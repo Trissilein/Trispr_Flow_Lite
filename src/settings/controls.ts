@@ -158,9 +158,11 @@ export function colourInput(stored: unknown, fallback: () => string, save: (v: s
   return h("div", { class: "slider" }, input, reset);
 }
 
-/** A row with a path field below its text (engine folder, model file, runtime folder). */
-export function pathRow(key: string, label: string, hint: string, pick: () => Promise<string | null>): Row {
+/** A row with a path field below its text (engine folder, model file, runtime folder) and a line for what is in use: `use(text)`. */
+export function pathRow(key: string, label: string, hint: string, pick: () => Promise<string | null>): Row & { use(text: string): void } {
   const r = row(label, hint, pathField(key, label.toLowerCase(), "Default", pick), key);
+  const inUse = h("p", { class: "hint" });
   r.el.classList.add("stack");
-  return r;
+  r.el.querySelector(".row-text")!.append(inUse);
+  return { ...r, use: (text) => void (inUse.textContent = text) };
 }

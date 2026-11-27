@@ -64,6 +64,66 @@ pub fn normalize(p: &Path) -> PathBuf {
     out
 }
 
+/// Where a path in use comes from. `Provided`: a module answered (the updater's components); the window tells
+/// "models folder" from "found" by the folder it knows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// A setting of the user.
+    Own,
+    /// The build PC's default or a `TFL_*` variable.
+    #[default]
+    Dev,
+    Provided,
+}
+
+/// One path the app runs from, for the "In use" table and the rows of Storage.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct PathInUse {
+    pub label: &'static str,
+    /// `None`: nothing found or installed.
+    pub path: Option<String>,
+    /// Where a junction or symlink on the way leads; only when it differs from `path`.
+    pub real: Option<String>,
+    pub source: Source,
+    /// The file (the engine's exe, the model) is there.
+    pub present: bool,
+}
+
+impl PathInUse {
+    pub fn new(label: &'static str, path: &Path, source: Source, present: bool) -> Self {
+        let named = !path.as_os_str().is_empty();
+        PathInUse {
+            label,
+            path: named.then(|| path.display().to_string()),
+            real: named.then(|| real_target(path)).flatten(),
+            source,
+            present,
+        }
+    }
+}
+
+/// Without the `\\?\` prefix `canonicalize` adds; `None` for a network path (`\\?\UNC\...`), which is never shown.
+fn plain(p: &str) -> Option<&str> {
+    match p.strip_prefix(r"\\?\") {
+        Some(r) if r.get(..4).is_some_and(|u| u.eq_ignore_ascii_case(r"unc\")) => None,
+        Some(r) => Some(r),
+        None => (!is_network(p)).then_some(p),
+    }
+}
+
+/// The real place of an existing path, junctions and symlinks resolved; `None` when it is the same place, does
+/// not exist, or is on the network (not followed: nothing is asked of another machine).
+pub fn real_target(path: &Path) -> Option<String> {
+    let shown = path.display().to_string();
+    if is_network(&shown) {
+        return None;
+    }
+    let real = std::fs::canonicalize(path).ok()?;
+    let real = plain(&real.display().to_string())?.to_string();
+    (!real.eq_ignore_ascii_case(&shown)).then_some(real)
+}
+
 /// A folder that exists and, when `must_contain` is given, holds that file.
 pub fn check_folder(path: &str, must_contain: Option<&str>) -> Result<(), String> {
     if is_network(path) {
@@ -111,6 +171,53 @@ pub fn check_file(path: &str, extensions: &[&str]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbatim_prefix_goes_and_network_stays_out() {
+        assert_eq!(plain(r"\\?\C:\a\b"), Some(r"C:\a\b"));
+        assert_eq!(plain(r"C:\a"), Some(r"C:\a"));
+        assert_eq!(plain(r"\\?\UNC\host\share\x"), None);
+        assert_eq!(plain(r"\\host\share"), None);
+        assert_eq!(real_target(Path::new(r"\\host\share\x")), None);
+        assert_eq!(real_target(Path::new(r"Z:\does\not\exist")), None);
+    }
+
+    #[test]
+    fn a_junction_shows_its_real_target_a_plain_folder_does_not() {
+        let base = std::env::temp_dir().join(format!("tfl-real-{}", std::process::id()));
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("m.bin"), b"x").unwrap();
+        assert_eq!(real_target(&real), None, "no junction, nothing to add");
+        let link = base.join("link");
+        // `mklink /J` needs no admin rights; where it cannot be made, only the plain half is tested.
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if made {
+            let file = link.join("m.bin");
+            let info = PathInUse::new("Speech model", &file, Source::Provided, true);
+            let want = real.join("m.bin").display().to_string();
+            assert!(
+                info.real
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case(&want)),
+                "{info:?}"
+            );
+            assert_eq!(
+                info.path.as_deref(),
+                Some(file.display().to_string().as_str())
+            );
+            let _ = std::fs::remove_dir(&link); // the junction only, never what it points at
+        }
+        let none = PathInUse::new("Speech model", Path::new(""), Source::Dev, false);
+        assert!(none.path.is_none() && none.real.is_none());
+        let _ = std::fs::remove_dir_all(base);
+    }
 
     #[test]
     fn changed_engine_paths_must_exist() {

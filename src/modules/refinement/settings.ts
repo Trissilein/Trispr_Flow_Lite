@@ -4,6 +4,7 @@
 // ones), "New preset", the editor (only for own presets), the active prompt to read, then the status and the sample
 // test. The runtime folder and model file are set in Storage, Advanced (`into.storage`, slot "advanced").
 import type { FrontendModule } from "../index";
+import { useLine } from "../../core/inuse";
 import { engineInfo, moduleCall, onAppEvent, pickFile, pickFolder } from "../../core/ipc";
 import { pathRow, row } from "../../settings/controls";
 import { diffTags, wordDiff } from "../../ui/diff";
@@ -59,14 +60,6 @@ const KIND_HINT: Record<Kind, string> = {
 
 /** Clean is the normal case and gets no tag; the other kinds get a neutral one. */
 const kindTag = (p: Preset): HTMLElement | null => (p.kind === "clean" ? null : h("span", { class: "tag", title: KIND_HINT[p.kind] }, p.kind === "rewrite" ? "Rewrite" : "Grammar"));
-
-/** A path row of Storage, Advanced, with a line for what runs right now and where it comes from. */
-function fileBox(key: string, name: string, hint: string, pick: () => Promise<string | null>) {
-  const r = pathRow(`modules.refinement.${key}`, name, hint, pick);
-  const inUse = h("p", { class: "hint" });
-  r.el.querySelector(".row-text")!.append(inUse);
-  return { el: r.el, use: (text: string): void => void (inUse.textContent = `In use: ${text}`) };
-}
 
 async function mountSettings(host: HTMLElement): Promise<void> {
   const call = <T,>(method: string, args: unknown = null) => moduleCall<T>("refinement", method, args);
@@ -165,17 +158,14 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   cancel.addEventListener("click", () => openEditor(null));
 
   // ---- files ----
-  const runtimeFile = fileBox("server_dir", "Refinement runtime folder", "llama-server, which runs the model. Empty uses the installed one.", () => pickFolder("Refinement runtime folder"));
-  const modelFile = fileBox("model_path", "Refinement model file", "The .gguf model that tidies your text. Empty uses the picked one.", () => pickFile([{ name: "GGUF model", extensions: ["gguf"] }], "Refinement model"));
+  const runtimeFile = pathRow("modules.refinement.server_dir", "Refinement runtime folder", "llama-server, which runs the model. Empty uses the installed one.", () => pickFolder("Refinement runtime folder"));
+  const modelFile = pathRow("modules.refinement.model_path", "Refinement model file", "The .gguf model that tidies your text. Empty uses the picked one.", () => pickFile([{ name: "GGUF model", extensions: ["gguf"] }], "Refinement model"));
   files = h("div", { "data-slot": "advanced" }, runtimeFile.el, modelFile.el);
-  /** What is in use right now and where it comes from. */
-  async function paintUse(): Promise<void> {
-    const [info, upd] = await Promise.all([engineInfo().catch(() => null), moduleCall<{ models: { group: string; used: boolean; default: boolean }[] }>("updater", "status").catch(() => null)]);
-    const items = info?.modules.find((m) => m.module === "refinement")?.items ?? [];
-    const get = (label: string): string => items.find((i) => i.label === label)?.value ?? "unknown";
-    const picked = upd?.models.find((m) => m.group === "modules.refinement.model_path" && m.used);
-    runtimeFile.use(`${get("Runtime")} · ${state?.server_dir ? "your own folder" : "default"}`);
-    modelFile.use(`${get("Model")} · ${state?.model_path ? "your own file" : picked && !picked.default ? "picked in the model list" : "default"}`);
+  /** What is in use right now; `off`: the module is switched off. */
+  async function paintUse(off = false): Promise<void> {
+    const mine = off ? undefined : (await engineInfo().catch(() => null))?.modules.find((m) => m.module === "refinement")?.paths;
+    runtimeFile.use(useLine(mine?.[0]));
+    modelFile.use(useLine(mine?.[1]));
   }
 
   // ---- test ----
@@ -227,7 +217,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     try {
       state = await call<State>("state");
     } catch {
-      return; // switched off: the host hides the section
+      return void paintUse(true); // switched off: the host hides the section
     }
     paintList(state);
     paintStatus(state.status);
@@ -266,6 +256,6 @@ export const refinement: FrontendModule = {
   title: "Refinement",
   description: "Tidies or rewrites your text with a local model.",
   mountSettings,
-  onEnabledChange: (on) => on && void refreshSection?.(),
+  onEnabledChange: () => void refreshSection?.(),
   into: { storage: async () => files ?? h("span") },
 };

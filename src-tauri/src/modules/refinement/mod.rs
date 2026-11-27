@@ -20,7 +20,7 @@ mod server;
 
 use super::{Module, ModuleContext};
 use crate::core::events::Event;
-use crate::core::paths::{check_file, check_folder};
+use crate::core::paths::{check_file, check_folder, PathInUse, Source};
 use crate::core::pipeline::PipelineState;
 use crate::core::Lock;
 use config::Config;
@@ -58,16 +58,26 @@ fn config(ctx: &ModuleContext) -> Config {
 /// (asked every time, so a download or a cleared field counts at once and
 /// nothing is written into the settings), the development default.
 fn paths_with(cfg: &Config, ask: &dyn Fn(&str) -> Option<PathBuf>) -> config::Paths {
-    let mut p = config::resolve_paths(cfg);
+    sources_with(cfg, ask).0
+}
+
+/// `paths_with` and where the runtime and the model come from.
+fn sources_with(
+    cfg: &Config,
+    ask: &dyn Fn(&str) -> Option<PathBuf>,
+) -> (config::Paths, Source, Source) {
+    let (mut p, mut exe_src, mut model_src) = config::resolve_sources(cfg);
     if !p.exe.is_file() {
         if let Some(d) = ask(KEY_SERVER_DIR) {
-            p.exe = d.join("llama-server.exe");
+            (p.exe, exe_src) = (d.join("llama-server.exe"), Source::Provided);
         }
     }
     if !p.model.is_file() {
-        p.model = ask(KEY_MODEL).unwrap_or(p.model);
+        if let Some(m) = ask(KEY_MODEL) {
+            (p.model, model_src) = (m, Source::Provided);
+        }
     }
-    p
+    (p, exe_src, model_src)
 }
 
 fn paths(ctx: &ModuleContext, cfg: &Config) -> config::Paths {
@@ -319,6 +329,15 @@ impl Module for Refinement {
         ]
     }
 
+    fn paths(&self, ctx: &ModuleContext) -> Vec<PathInUse> {
+        let (p, exe_src, model_src) = sources_with(&config(ctx), &|k| ctx.resolve_path(k));
+        let dir = p.exe.parent().unwrap_or(Path::new(""));
+        vec![
+            PathInUse::new("Refinement runtime", dir, exe_src, p.exe.is_file()),
+            PathInUse::new("Refinement model", &p.model, model_src, p.model.is_file()),
+        ]
+    }
+
     /// The active preset and its kind, e.g. "Summary (rewrite)".
     fn stage_detail(&self, ctx: &ModuleContext) -> Option<String> {
         Some(label(&config(ctx).active()))
@@ -566,8 +585,15 @@ mod tests {
         std::fs::write(&mine, b"x").unwrap();
         cfg.model_path = Some(mine.display().to_string());
         assert_eq!(paths_with(&cfg, &ask).model, mine);
+        let (_, exe_src, model_src) = sources_with(&cfg, &ask);
+        assert_eq!((exe_src, model_src), (Source::Provided, Source::Own));
         cfg.model_path = Some(d.join("gone.gguf").display().to_string());
         assert_eq!(paths_with(&cfg, &ask).model, model);
+        assert_eq!(
+            sources_with(&cfg, &ask).2,
+            Source::Provided,
+            "a dead own path falls through"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

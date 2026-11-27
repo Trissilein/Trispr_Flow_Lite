@@ -122,9 +122,22 @@ export interface SystemStats {
   ram_app_mb: number | null;
 }
 
+/** A file or folder the app runs from. `provided`: a module answered; the window tells "models folder" from "found". */
+export interface PathInUse {
+  label: string;
+  /** Null: nothing found or installed. */
+  path: string | null;
+  /** Where a junction or symlink on the way leads, only when it differs from `path`. */
+  real: string | null;
+  source: "own" | "dev" | "provided";
+  present: boolean;
+}
+
 /** `engine_info`. */
 export interface EngineReport {
   whisper: {
+    /** The engine folder and the speech model. */
+    in_use: PathInUse[];
     /** "unknown" when nothing names it. */
     version: string;
     backend: "vulkan" | "cuda" | "cpu" | "unknown";
@@ -138,6 +151,8 @@ export interface EngineReport {
     /** Run state of what the module runs (refinement: its server); absent when it runs nothing. */
     state?: "running" | "starting" | "stopped";
     items: { label: string; value: string }[];
+    /** What the module runs from (`Module::paths`); absent when it has none. */
+    paths?: PathInUse[];
   }[];
 }
 

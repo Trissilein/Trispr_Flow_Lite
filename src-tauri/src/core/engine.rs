@@ -8,6 +8,7 @@
 
 use crate::core::audio::TARGET_RATE;
 use crate::core::events::{Event, EventBus};
+use crate::core::paths::{PathInUse, Source};
 use crate::core::pipeline::TextStages;
 use crate::core::settings::Settings;
 use crate::core::{child, errors, platform, spawn_or_log, Lock};
@@ -59,45 +60,57 @@ fn non_empty(v: Option<String>) -> Option<PathBuf> {
 
 /// First candidate that exists; if none does, the first one there is (so the
 /// message names the path the user set); an empty path when there is none.
+/// Each candidate carries where it comes from.
 fn pick(
-    candidates: impl IntoIterator<Item = Option<PathBuf>>,
+    candidates: impl IntoIterator<Item = Option<(PathBuf, Source)>>,
     exists: impl Fn(&PathBuf) -> bool,
-) -> PathBuf {
-    let all: Vec<PathBuf> = candidates.into_iter().flatten().collect();
+) -> (PathBuf, Source) {
+    let all: Vec<(PathBuf, Source)> = candidates.into_iter().flatten().collect();
     all.iter()
-        .find(|p| exists(p))
+        .find(|(p, _)| exists(p))
         .or_else(|| all.first())
-        .map(|p| crate::core::paths::normalize(p))
+        .map(|(p, s)| (crate::core::paths::normalize(p), *s))
         .unwrap_or_default()
 }
 
 /// Env (`TFL_ENGINE_DIR`, `TFL_MODEL`; dev builds only), settings, a module's answer (the
 /// updater's components), the development default: the first that exists.
 pub fn resolve_paths_with(s: &Settings, hooks: Option<&Arc<dyn TextStages>>) -> EnginePaths {
+    resolve_sources(s, hooks).0
+}
+
+/// `resolve_paths_with` and where the folder and the model come from.
+fn resolve_sources(
+    s: &Settings,
+    hooks: Option<&Arc<dyn TextStages>>,
+) -> (EnginePaths, Source, Source) {
     let hook = |key: &str| hooks.and_then(|h| h.resolve_path(key));
-    let dir = pick(
+    let (dev, own, module) = (Source::Dev, Source::Own, Source::Provided);
+    let tag = |p: Option<PathBuf>, s: Source| p.map(|p| (p, s));
+    let (dir, dir_src) = pick(
         [
-            non_empty(crate::core::dev_env("TFL_ENGINE_DIR")),
-            non_empty(s.engine_dir.clone()),
-            hook(KEY_ENGINE_DIR),
-            DEV.map(|d| d.0.into()),
+            tag(non_empty(crate::core::dev_env("TFL_ENGINE_DIR")), dev),
+            tag(non_empty(s.engine_dir.clone()), own),
+            tag(hook(KEY_ENGINE_DIR), module),
+            tag(DEV.map(|d| d.0.into()), dev),
         ],
         |d| d.join("whisper-server.exe").is_file(),
     );
-    let model = pick(
+    let (model, model_src) = pick(
         [
-            non_empty(crate::core::dev_env("TFL_MODEL")),
-            non_empty(s.model_path.clone()),
-            hook(KEY_MODEL_PATH),
-            DEV.map(|d| d.1.into()),
+            tag(non_empty(crate::core::dev_env("TFL_MODEL")), dev),
+            tag(non_empty(s.model_path.clone()), own),
+            tag(hook(KEY_MODEL_PATH), module),
+            tag(DEV.map(|d| d.1.into()), dev),
         ],
         |m| m.is_file(),
     );
     let exe = (!dir.as_os_str().is_empty()).then(|| dir.join("whisper-server.exe"));
-    EnginePaths {
+    let paths = EnginePaths {
         exe: exe.unwrap_or_default(),
         model,
-    }
+    };
+    (paths, dir_src, model_src)
 }
 
 /// Without module answers: env, settings, development default.
@@ -160,6 +173,8 @@ pub struct EngineInfo {
     pub backend: &'static str,
     pub engine_dir: Option<String>,
     pub model: Option<String>,
+    /// The engine folder and the model file with where each comes from.
+    pub in_use: Vec<PathInUse>,
     pub running: bool,
     pub port: Option<u16>,
 }
@@ -275,13 +290,23 @@ impl Engine {
             let g = self.lock();
             (g.phase == Phase::Running, g.port)
         };
-        let paths = self.paths(settings);
+        let (paths, dir_src, model_src) = resolve_sources(settings, self.bus.stages());
         let dir = paths.exe.parent().filter(|d| !d.as_os_str().is_empty());
+        let folder = dir.unwrap_or(Path::new(""));
         EngineInfo {
             version: "unknown".into(),
             backend: dir.map(backend_of).unwrap_or("unknown"),
             engine_dir: dir.map(|d| d.display().to_string()),
             model: file_name(&paths.model),
+            in_use: vec![
+                PathInUse::new("Whisper engine", folder, dir_src, paths.exe.is_file()),
+                PathInUse::new(
+                    "Speech model",
+                    &paths.model,
+                    model_src,
+                    paths.model.is_file(),
+                ),
+            ],
             running,
             port: running.then_some(port),
         }
@@ -1111,13 +1136,13 @@ Connection: close
     fn pick_prefers_the_first_existing_path() {
         let here = std::env::temp_dir();
         let gone = PathBuf::from(r"Z:\gone");
-        assert_eq!(
-            pick([Some(gone.clone()), Some(here.clone())], |p| p.exists()),
-            here
-        );
+        let first = |c: [Option<PathBuf>; 2]| {
+            pick(c.map(|p| p.map(|p| (p, Source::Own))), |p| p.exists()).0
+        };
+        assert_eq!(first([Some(gone.clone()), Some(here.clone())]), here);
         // Nothing exists: the first one, so the message names it.
-        assert_eq!(pick([None, Some(gone.clone())], |p| p.exists()), gone);
-        assert_eq!(pick([None, None], |p| p.exists()), PathBuf::new());
+        assert_eq!(first([None, Some(gone.clone())]), gone);
+        assert_eq!(first([None, None]), PathBuf::new());
         let missing = |exe: &str, model: &str| {
             check_paths(&EnginePaths {
                 exe: exe.into(),
@@ -1170,6 +1195,34 @@ Connection: close
             installed,
             "a dead setting falls through"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Where a path comes from: the user's setting, a module's answer.
+    #[test]
+    fn the_source_follows_the_winner() {
+        if std::env::var_os("TFL_ENGINE_DIR").is_some() || std::env::var_os("TFL_MODEL").is_some() {
+            return;
+        }
+        struct Answer(PathBuf);
+        impl TextStages for Answer {
+            fn resolve_path(&self, key: &str) -> Option<PathBuf> {
+                (key == KEY_MODEL_PATH).then(|| self.0.clone())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("tfl-src-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (installed, mine) = (dir.join("installed.bin"), dir.join("mine.bin"));
+        std::fs::write(&installed, b"x").unwrap();
+        std::fs::write(&mine, b"x").unwrap();
+        let hooks: Arc<dyn TextStages> = Arc::new(Answer(installed.clone()));
+        let (_, _, src) = resolve_sources(&Settings::default(), Some(&hooks));
+        assert_eq!(src, Source::Provided);
+        let s = Settings {
+            model_path: Some(mine.display().to_string()),
+            ..Settings::default()
+        };
+        assert_eq!(resolve_sources(&s, Some(&hooks)).2, Source::Own);
         let _ = std::fs::remove_dir_all(dir);
     }
 

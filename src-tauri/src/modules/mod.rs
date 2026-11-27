@@ -22,6 +22,7 @@ pub mod vocab;
 use crate::core::audio::Capture;
 use crate::core::engine::Engine;
 use crate::core::events::{Event, EventBus};
+use crate::core::paths::PathInUse;
 use crate::core::pipeline::{Pipeline, TextStages};
 use crate::core::settings::{Settings, SettingsStore};
 use crate::core::{spawn, Lock};
@@ -132,6 +133,9 @@ pub struct ModuleTech {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
     pub items: Vec<TechItem>,
+    /// The files and folders the module runs from (`Module::paths`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<PathInUse>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -159,7 +163,7 @@ pub fn take_item(modules: &mut Vec<ModuleTech>, label: &str) -> Option<String> {
             !hit
         });
     }
-    modules.retain(|m| !m.items.is_empty() || m.state.is_some());
+    modules.retain(|m| !m.items.is_empty() || m.state.is_some() || !m.paths.is_empty());
     found
 }
 
@@ -215,6 +219,10 @@ pub trait Module: Send + Sync {
     }
     /// (label, value) for `engine_info`, read on demand.
     fn info(&self, _ctx: &ModuleContext) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// The files and folders this module runs from, for the "In use" table (`engine_info`).
+    fn paths(&self, _ctx: &ModuleContext) -> Vec<PathInUse> {
         Vec::new()
     }
     /// `stage_detail` and `model` are asked after every stage run: cheap.
@@ -479,9 +487,10 @@ impl Registry {
                         .into_iter()
                         .map(|(label, value)| TechItem { label, value })
                         .collect(),
+                    paths: m.paths(ctx),
                 }
             })
-            .filter(|t| !t.items.is_empty() || t.state.is_some())
+            .filter(|t| !t.items.is_empty() || t.state.is_some() || !t.paths.is_empty())
             .collect()
     }
 
@@ -1333,11 +1342,13 @@ mod tests {
                 module: "updater",
                 state: None,
                 items: vec![item(WHISPER_VERSION, "1.9.5")],
+                paths: vec![],
             },
             ModuleTech {
                 module: "refinement",
                 state: None,
                 items: vec![item("Runtime", "llama.cpp build 1")],
+                paths: vec![],
             },
         ];
         assert_eq!(take_item(&mut m, WHISPER_VERSION).as_deref(), Some("1.9.5"));

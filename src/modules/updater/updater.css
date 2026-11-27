@@ -25,3 +25,4 @@
 .pr-table td:nth-child(2) { white-space: nowrap; }
 .pr-ok td { color: var(--muted); }
 .pr-get td { color: var(--text); font-weight: 700; }
+.pr-use td:nth-child(3) { white-space: nowrap; }

@@ -3,6 +3,7 @@
 //! the model are found. The presets themselves are in `presets`.
 
 use super::presets::{self, Kind, Preset};
+use crate::core::paths::Source;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -95,22 +96,28 @@ pub struct Paths {
 /// Nothing set: empty paths, never the relative `llama-server.exe` (which the
 /// folder the app was started from could answer).
 pub fn resolve_paths(c: &Config) -> Paths {
-    let pick = |env: &str, setting: &Option<String>, dev: Option<&str>| -> PathBuf {
-        crate::core::dev_env(env)
-            .or_else(|| setting.clone().filter(|v| !v.trim().is_empty()))
-            .or_else(|| dev.map(str::to_string))
-            .map(PathBuf::from)
-            .unwrap_or_default()
+    resolve_sources(c).0
+}
+
+/// `resolve_paths` and where the runtime folder and the model come from.
+pub fn resolve_sources(c: &Config) -> (Paths, Source, Source) {
+    let pick = |env: &str, setting: &Option<String>, dev: Option<&str>| -> (PathBuf, Source) {
+        if let Some(p) = crate::core::dev_env(env) {
+            return (p.into(), Source::Dev);
+        }
+        match setting.clone().filter(|v| !v.trim().is_empty()) {
+            Some(p) => (p.into(), Source::Own),
+            None => (dev.map(PathBuf::from).unwrap_or_default(), Source::Dev),
+        }
     };
-    let dir = pick("TFL_REFINE_DIR", &c.server_dir, DEV.map(|d| d.0));
-    Paths {
-        exe: if dir.as_os_str().is_empty() {
-            dir
-        } else {
-            dir.join("llama-server.exe")
-        },
-        model: pick("TFL_REFINE_MODEL", &c.model_path, DEV.map(|d| d.1)),
-    }
+    let (dir, dir_src) = pick("TFL_REFINE_DIR", &c.server_dir, DEV.map(|d| d.0));
+    let (model, model_src) = pick("TFL_REFINE_MODEL", &c.model_path, DEV.map(|d| d.1));
+    let exe = if dir.as_os_str().is_empty() {
+        dir
+    } else {
+        dir.join("llama-server.exe")
+    };
+    (Paths { exe, model }, dir_src, model_src)
 }
 
 /// One clear sentence when something is missing.

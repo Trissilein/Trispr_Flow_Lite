@@ -4,10 +4,12 @@
 // runtime are the build that comes with the app. `componentBlock` is what the module adds to the Engine and
 // Refinement sections: one line for the engine or runtime (what is installed, chip, Open folder) and the model
 // list. `mountSetupCard` is the Setup page ("setup needed" -> Download -> progress), shown only while something is missing; `storageCard`
-// is the models folder (probe table, Copy) and "Check and repair": the block `models` of the Storage section. No timer: the section listens to `tfl:updater`, which the module sends on every change and at
+// is the models folder (In use table, probe table, Copy) and "Check and repair": the block `models` of the Storage section. No timer: the section listens to `tfl:updater`, which the module sends on every change and at
 // most four times a second while downloading.
 import { listen } from "@tauri-apps/api/event";
-import { moduleCall, openPath, pickFolder } from "../../core/ipc";
+import { sourceText, shown } from "../../core/inuse";
+import { engineInfo, getStatus, moduleCall, onAppEvent, openPath, pickFolder } from "../../core/ipc";
+import type { PathInUse } from "../../core/types";
 import { row } from "../../settings/controls";
 import { button, errText, fold, h } from "../../ui/dom";
 import type { FrontendModule } from "../index";
@@ -220,18 +222,36 @@ function storageCard(): HTMLElement {
   const note = h("p", { class: "hint" });
   const fail = h("p", { class: "err", role: "alert" });
   const logs = button("Open log folder", () => openPath(last?.log_dir ?? ""), "btn sub sm");
+  const tail = h("div", { class: "pad up", hidden: true }, bar.node, note, fail, h("div", { class: "up-actions" }, logs));
   let last: UpdaterStatus | undefined;
   let err = "";
   const done = (s: UpdaterStatus): void => void ((err = ""), paint(s));
   const bad = (e: unknown): void => void ((err = errText(e)), last && paint(last));
   const pick = button("Choose folder", () => pickFolder("Folder for the speech engine and models").then((d) => (d ? call("look", { dir: d }).then(done, bad) : undefined)), "btn sub sm");
   const repair = button("Check and repair", () => call("repair").then(done, bad), "btn sub sm");
-  const table = (rows: ProbeRow[]): HTMLElement =>
-    h("table", { class: "pr-table" }, h("thead", {}, h("tr", {}, ...["Component", "Status", "Where"].map((c) => h("th", {}, c)))), h("tbody", {}, ...rows.map((r) => h("tr", { class: r.state === "download" ? "pr-get" : "pr-ok" }, h("td", {}, r.name), h("td", {}, status(r)), h("td", { class: "mono" }, place(r))))));
+  /** A table in the style of the probe: a header, then one row per entry (its class, then its cells; the last one is a path). */
+  const table = (head: string[], rows: [string, ...string[]][], cls = ""): HTMLElement =>
+    h("table", { class: `pr-table ${cls}` }, h("thead", {}, h("tr", {}, ...head.map((c) => h("th", {}, c)))), h("tbody", {}, ...rows.map(([c, ...cells]) => h("tr", { class: c }, ...cells.map((t, i) => h("td", i === cells.length - 1 ? { class: "mono" } : {}, t))))));
+  /** One row per component that runs now: the path as used (a junction with its real target), where it comes from, whether it is there. */
+  const inUse = h("div", { class: "pad up" });
+  let reading = false;
+  function readUse(): void {
+    if (reading) return;
+    reading = true;
+    void Promise.all([engineInfo(), getStatus()]).then(([info, st]) => {
+      const refinement = st.modules.find((m) => m.name === "refinement");
+      const dir = last?.models_dir ?? "";
+      const off = (t: string): [string, ...string[]] => ["pr-ok", t, "– Off", "", "Switched off"];
+      const line = (p: PathInUse): [string, ...string[]] => [p.present ? "pr-ok" : "pr-get", p.label, p.present ? "✓ present" : "– missing", sourceText(p, dir), shown(p)];
+      const rows = [...info.whisper.in_use.map(line), ...(refinement && !refinement.enabled ? [off(PACKS.refinement.item), off(PACKS.refinement.models)] : info.modules.flatMap((m) => (m.paths ?? []).map(line)))];
+      inUse.replaceChildren(h("p", { class: "hint" }, "In use"), table(["Component", "Status", "Source", "Where"], rows, "pr-use"));
+    }).catch(() => undefined).finally(() => (reading = false));
+  }
 
   function paint(s: UpdaterStatus): void {
     last = s;
     where.textContent = s.models_dir;
+    if (!s.busy) readUse(); // not on every progress push of a download
     pick.disabled = repair.disabled = s.busy;
     const p = s.probe;
     found.hidden = !p || s.busy;
@@ -243,7 +263,7 @@ function storageCard(): HTMLElement {
       copy.title = "Copies what is kept elsewhere into this folder, checks it and uses the copy. The old files stay.";
       found.replaceChildren(
         h("p", { class: "hint" }, `${here} ${p.dir}`),
-        table(p.rows),
+        table(["Component", "Status", "Where"], p.rows.map((r) => [r.state === "download" ? "pr-get" : "pr-ok", r.name, status(r), place(r)])),
         h("p", { class: "hint" }, summary(p.rows)),
         h("div", { class: "up-actions" }, close, ...(p.apply ? (p.rows.some((r) => r.state === "kept") ? [copy] : []) : [use])),
       );
@@ -253,6 +273,7 @@ function storageCard(): HTMLElement {
     fail.textContent = e;
     fail.hidden = logs.hidden = !e;
     note.textContent = s.busy || e || p ? "" : (s.live.note ?? "");
+    tail.hidden = bar.node.hidden && !note.textContent && !e; // no empty row
   }
   const folder = row("Models folder", "", pick, undefined, "The speech engine and the models, one subfolder each. Choose a folder that already holds models: they are found and used where they are.");
   const where = h("span", { class: "mono" });
@@ -261,12 +282,16 @@ function storageCard(): HTMLElement {
     "section",
     { class: "card", "data-slot": "models" },
     folder.el,
+    inUse,
     found,
     row("Check and repair", "Every file against its checksum, then the engine test.", repair, undefined, "Downloads again what fails. Your settings, history and vocabulary are never touched.").el,
-    h("div", { class: "pad up" }, bar.node, note, fail, h("div", { class: "up-actions" }, logs)),
+    tail,
   );
   void call("status").then(paint, () => undefined);
   onStatus(paint);
+  // Own paths and the module switches change what runs; the window coming to the front catches a finished download.
+  window.addEventListener("focus", readUse);
+  void onAppEvent((e) => e.type === "settings_changed" && readUse());
   return card;
 }
 
