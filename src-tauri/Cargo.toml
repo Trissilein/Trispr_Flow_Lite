@@ -19,8 +19,7 @@ overlay = []
 refinement = []
 vad = []
 history = ["dep:base64"]
-# vocab: `windows` (COM UI Automation + keyboard hook, only for the learning window).
-vocab = ["dep:windows"]
+vocab = []
 live_transcript = []
 # updater: zip (unpack packs), sha2 (already in the lock via tauri), native-tls
 # (Windows' own TLS for ureq: system certificate store, no root bundle to keep
@@ -85,11 +84,12 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Performance",
   "Win32_System_ProcessStatus",
 ] }
-# vocab only: UI Automation interfaces are COM and not in windows-sys. Same
-# version Tauri already locks (0.62.2), so nothing new is downloaded.
-windows = { version = "0.62", optional = true, features = [
+# UI Automation is COM and not in windows-sys: paste focus check and focus watcher (core::focus), and the vocab
+# learning window. Same version Tauri already locks (0.62.2), so nothing new is downloaded.
+windows = { version = "0.62", features = [
   "Win32_System_Com",
   "Win32_System_Threading",
+  "Win32_System_Variant",
   "Win32_UI_Accessibility",
   "Win32_UI_WindowsAndMessaging",
 ] }

@@ -2130,7 +2130,7 @@ one"
             settings: c.settings.clone(),
             bus: c.bus.clone(),
             stages: crate::modules::Registry::new(Vec::new()),
-            paste: Arc::new(|_| Ok(None)),
+            paste: Arc::new(|_| Ok(crate::core::paste::Delivery::Pasted(None))),
         });
         c.bus.attach(CoreHandles {
             pipeline,

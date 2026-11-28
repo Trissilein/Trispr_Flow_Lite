@@ -5,6 +5,7 @@ use crate::core::audio::{self, AudioConfig, Capture};
 use crate::core::engine::Engine;
 use crate::core::events::{Event, EventBus, FRONTEND_EVENT};
 use crate::core::hotkey::{self, FieldError, PluginHost};
+use crate::core::pending::PendingPaste;
 use crate::core::pipeline::{Deps, Pipeline, PipelineState};
 use crate::core::settings::{Settings, SettingsStore};
 use crate::core::{
@@ -134,17 +135,38 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> tauri::Result<()> {
         capture: capture.clone(),
     });
     let last_error = Arc::new(Mutex::new(None));
+    let pending = PendingPaste::new(bus.clone());
     let (handle, errors, p) = (app.clone(), last_error.clone(), pipeline.clone());
+    let (pend, settings_now) = (pending.clone(), settings.clone());
     bus.subscribe(move |e| {
         match e {
             Event::Error { stage, message } => {
                 *errors.locked() = Some(format!("{stage}: {message}"))
             }
-            Event::Pasted { .. } => *errors.locked() = None,
-            // Esc cancels a take; registered only while recording. The plugin
+            Event::Pasted { .. } => {
+                *errors.locked() = None;
+                // Pasted by the hotkey meanwhile: nothing left to wait for.
+                pend.cancel("replaced");
+            }
+            // No text field: stage 2 keeps the text for the next one, when the user asked for it.
+            Event::PasteHeld { .. } if settings_now.get().paste_on_focus => {
+                p.last_text().into_iter().for_each(|text| pend.arm(text));
+            }
+            // Esc cancels a take or a waiting paste; registered only then. The plugin
             // waits for the main thread, so this runs off the pipeline thread.
-            Event::StateChanged { .. } => {
-                let esc = hotkey::PluginEscape(handle.clone(), p.clone());
+            Event::StateChanged { .. }
+            | Event::PendingPaste { .. }
+            | Event::PendingEnded { .. } => {
+                // A new take replaces a waiting text; it must not land in the next field after it.
+                if matches!(
+                    e,
+                    Event::StateChanged {
+                        state: PipelineState::Recording
+                    }
+                ) {
+                    pend.cancel("replaced");
+                }
+                let esc = hotkey::PluginEscape(handle.clone(), p.clone(), pend.clone());
                 let _ = spawn("esc", move || hotkey::sync_escape(&esc));
             }
             _ => {}
@@ -157,7 +179,7 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> tauri::Result<()> {
         bus: bus.clone(),
         data_dir: data_dir.clone(),
     });
-    setup_tray(app, &bus, &registry, &last_error)?;
+    setup_tray(app, &bus, &registry, &last_error, (&pipeline, &pending))?;
     let core = Arc::new(Core {
         settings,
         bus,
@@ -197,30 +219,27 @@ fn apply_autostart(want: bool) {
     }
 }
 
-/// Register the pair from `s`; on failure `old` comes back (if given).
+/// Register the hotkeys from `s`; on failure `old` comes back (if given).
 fn register_hotkeys(
     app: &AppHandle,
     core: &Core,
     s: &Settings,
     old: Option<&Settings>,
 ) -> Result<(), FieldError> {
-    let r = hotkey::register_pair(
-        &PluginHost(app.clone(), core.pipeline.clone()),
-        (&s.hotkey_ptt, &s.hotkey_toggle),
-        old.map(|o| (o.hotkey_ptt.as_str(), o.hotkey_toggle.as_str())),
-    );
+    let r = hotkey::register_all(&PluginHost(app.clone(), core.pipeline.clone()), s, old);
     match &r {
         Ok(()) => log::info!(
-            "hotkeys: {} (hold), {} (toggle)",
+            "hotkeys: {} (hold), {} (toggle), {} (paste last)",
             s.hotkey_ptt,
-            s.hotkey_toggle
+            s.hotkey_toggle,
+            s.hotkey_paste_last
         ),
         Err(e) => log::warn!("hotkeys: {}", e.message),
     }
     r
 }
 
-/// The settings' pair; a failure becomes an `error` event.
+/// The settings' hotkeys; a failure becomes an `error` event.
 fn register_or_report(app: &AppHandle, core: &Core) {
     if let Err(e) = register_hotkeys(app, core, &core.settings.get(), None) {
         core.bus.publish(Event::Error {
@@ -258,6 +277,8 @@ fn build_menu(
     for (module, spec) in registry.windows() {
         menu.append(&item(format!("window:{module}"), spec.title)?)?;
     }
+    // Waits for the next text field (the hotkey pastes at once); works with "Paste when a text field gets focus" off.
+    menu.append(&item("paste-last".into(), "Paste last dictation")?)?;
     let items = registry.tray_items();
     for (i, (_, it)) in items.iter().enumerate() {
         let id = format!("module:{i}");
@@ -283,7 +304,9 @@ fn setup_tray(
     bus: &Arc<EventBus>,
     registry: &Arc<Registry>,
     last_error: &Arc<Mutex<Option<String>>>,
+    (pipeline, pending): (&Arc<Pipeline>, &Arc<PendingPaste>),
 ) -> tauri::Result<()> {
+    let (pipeline, pending) = (pipeline.clone(), pending.clone());
     let status = MenuItem::with_id(app, "status", "Status: idle", false, None::<&str>)?;
     let (menu, items) = build_menu(app, &status, registry)?;
     let items = Arc::new(Mutex::new(items));
@@ -296,6 +319,12 @@ fn setup_tray(
         .on_menu_event(move |app, e| match e.id().as_ref() {
             "settings" => open_settings_window(app),
             "quit" => app.exit(0),
+            "paste-last" => {
+                let (pipeline, pending) = (pipeline.clone(), pending.clone());
+                let _ = spawn("tray-paste-last", move || {
+                    pipeline.last_text().into_iter().for_each(|t| pending.arm(t));
+                });
+            }
             id if id.starts_with("window:") => {
                 let (app, module) = (app.clone(), id["window:".len()..].to_string());
                 // Not on the main thread: window creation waits for it.
@@ -454,7 +483,7 @@ pub(crate) async fn update_settings(
         .settings
         .preview(&patch)
         .map_err(|m| FieldError::new(None, m))?;
-    hotkey::validate(&after.hotkey_ptt, &after.hotkey_toggle)?;
+    hotkey::validate(&after)?;
     after
         .check_modules()
         .map_err(|f| field(&f, "This must be on or off (true or false).".into()))?;
@@ -463,9 +492,14 @@ pub(crate) async fn update_settings(
     core.registry
         .check_settings(&before, &after)
         .map_err(|(f, m)| field(&f, m))?;
-    let rehook = (&before.hotkey_ptt, &before.hotkey_toggle)
-        != (&after.hotkey_ptt, &after.hotkey_toggle)
-        && !core.hotkeys_paused.load(Ordering::Acquire);
+    let keys = |s: &Settings| {
+        (
+            s.hotkey_ptt.clone(),
+            s.hotkey_toggle.clone(),
+            s.hotkey_paste_last.clone(),
+        )
+    };
+    let rehook = keys(&before) != keys(&after) && !core.hotkeys_paused.load(Ordering::Acquire);
     if rehook {
         register_hotkeys(&app, &core, &after, Some(&before))?;
     }

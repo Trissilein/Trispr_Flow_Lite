@@ -4,7 +4,11 @@
 //! snapshotting our text. A snapshot that missed formats (Explorer's
 //! delay-rendered ones) is still restored with what was copied; only when
 //! nothing could be copied the dictated text stays.
+//!
+//! Before a paste the focus is asked (`core::focus`): on something that cannot take text (a button, the
+//! desktop) nothing is touched and the paste is `Delivery::Held`. Unknown is no reason to hold.
 
+use crate::core::focus::{self, Field};
 use crate::core::platform::{self, ClipboardSnapshot};
 use crate::core::{spawn, Lock};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,8 +18,20 @@ use std::time::Duration;
 const RESTORE_DELAY: Duration = Duration::from_millis(350);
 const MODIFIER_WAIT: Duration = Duration::from_millis(1000);
 
+/// What `paste` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// Ctrl+V was sent; the window the text went to, if known.
+    Pasted(Option<isize>),
+    /// The focus is not on a text field: nothing was sent or put on the clipboard.
+    Held,
+}
+
 /// The OS side of pasting; faked in tests.
 pub trait Clip: Send + Sync + 'static {
+    fn field(&self) -> Field {
+        Field::Unknown
+    }
     fn wait_modifiers_released(&self) -> bool;
     /// The window the text goes to (foreground just before Ctrl+V).
     fn target(&self) -> Option<isize> {
@@ -30,6 +46,9 @@ pub trait Clip: Send + Sync + 'static {
 struct System;
 
 impl Clip for System {
+    fn field(&self) -> Field {
+        focus::field_now()
+    }
     fn wait_modifiers_released(&self) -> bool {
         platform::wait_modifiers_released(MODIFIER_WAIT)
     }
@@ -79,8 +98,18 @@ impl<C: Clip> Paster<C> {
         }
     }
 
-    /// Returns the window the text went to, if known.
-    pub fn paste(self: &Arc<Self>, text: &str) -> Result<Option<isize>, String> {
+    /// The paste of a dictation: held when the focus is on something that takes no text.
+    pub fn paste(self: &Arc<Self>, text: &str) -> Result<Delivery, String> {
+        if self.clip.field() == Field::NotText {
+            log::info!("paste: held, the focus is not on a text field");
+            return Ok(Delivery::Held);
+        }
+        self.paste_now(text).map(Delivery::Pasted)
+    }
+
+    /// Paste without asking where the focus is (the user said where: a hotkey, a text field that just got
+    /// focus). Returns the window the text went to, if known.
+    pub fn paste_now(self: &Arc<Self>, text: &str) -> Result<Option<isize>, String> {
         if !self.clip.wait_modifiers_released() {
             log::warn!("paste: modifier keys still held after 1 s, pasting anyway");
         }
@@ -139,12 +168,19 @@ impl<C: Clip> Paster<C> {
     }
 }
 
-/// The one paste path. `Ok(target)` names the window the text went to.
-pub fn paste(text: &str) -> Result<Option<isize>, String> {
+fn system() -> &'static Arc<Paster<System>> {
     static PASTER: OnceLock<Arc<Paster<System>>> = OnceLock::new();
-    PASTER
-        .get_or_init(|| Paster::new(System, RESTORE_DELAY))
-        .paste(text)
+    PASTER.get_or_init(|| Paster::new(System, RESTORE_DELAY))
+}
+
+/// The one paste path of a dictation.
+pub fn paste(text: &str) -> Result<Delivery, String> {
+    system().paste(text)
+}
+
+/// The same path without the focus check. `Ok(target)` names the window the text went to.
+pub fn paste_now(text: &str) -> Result<Option<isize>, String> {
+    system().paste_now(text)
 }
 
 #[cfg(test)]
@@ -157,6 +193,9 @@ mod tests {
     /// ones; snapshot and restore copy the readable ones.
     #[derive(Default)]
     struct Fake {
+        field: Field,
+        /// Calls that touch the clipboard or the keyboard.
+        touched: Mutex<usize>,
         formats: Mutex<Formats>,
         unreadable: Mutex<Vec<(u32, &'static str)>>,
         snapshot_fails: bool,
@@ -165,10 +204,15 @@ mod tests {
     }
 
     impl Clip for Fake {
+        fn field(&self) -> Field {
+            self.field
+        }
         fn wait_modifiers_released(&self) -> bool {
+            *self.touched.lock().unwrap() += 1;
             true
         }
         fn snapshot(&self) -> Result<ClipboardSnapshot, String> {
+            *self.touched.lock().unwrap() += 1;
             if self.snapshot_fails {
                 return Err("busy".into());
             }
@@ -181,11 +225,13 @@ mod tests {
             })
         }
         fn set_text(&self, text: &str) -> Result<(), String> {
+            *self.touched.lock().unwrap() += 1;
             *self.formats.lock().unwrap() = vec![(13, text.as_bytes().to_vec())];
             self.unreadable.lock().unwrap().clear();
             Ok(())
         }
         fn send_paste(&self) -> Result<(), String> {
+            *self.touched.lock().unwrap() += 1;
             if self.paste_fails {
                 Err("blocked".into())
             } else {
@@ -218,6 +264,45 @@ mod tests {
         let text = formats.iter().find(|(f, _)| *f == 13);
         text.map(|(_, b)| String::from_utf8_lossy(b).into_owned())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn no_text_field_holds_the_paste_and_touches_nothing() {
+        let p = fake(Fake {
+            field: Field::NotText,
+            ..Fake::default()
+        });
+        assert_eq!(p.paste("one"), Ok(Delivery::Held));
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(text(&p), "user", "the clipboard is as it was");
+        assert_eq!(
+            *p.clip.touched.lock().unwrap(),
+            0,
+            "no snapshot, clipboard, keys"
+        );
+        assert_eq!(*p.clip.restores.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_text_field_a_password_and_an_unknown_focus_are_pasted() {
+        for field in [Field::Text, Field::Password, Field::Unknown] {
+            let p = fake(Fake {
+                field,
+                ..Fake::default()
+            });
+            assert_eq!(p.paste("one"), Ok(Delivery::Pasted(None)), "{field:?}");
+            assert_eq!(text(&p), "one", "{field:?}");
+        }
+    }
+
+    #[test]
+    fn paste_now_does_not_ask_where_the_focus_is() {
+        let p = fake(Fake {
+            field: Field::NotText,
+            ..Fake::default()
+        });
+        assert_eq!(p.paste_now("one"), Ok(None));
+        assert_eq!(text(&p), "one");
     }
 
     #[test]

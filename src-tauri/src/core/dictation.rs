@@ -47,7 +47,7 @@ pub struct Dictation {
     pub refine_ms: Option<u64>,
     pub whisper_model: Option<String>,
     pub engine_restarts: u32,
-    /// `pasted`, `cancelled`, `dropped` or `failed`.
+    /// `pasted`, `held` (no text field), `cancelled`, `dropped` or `failed`.
     pub outcome: &'static str,
     pub reason: Option<String>,
     /// Running figures including this dictation.

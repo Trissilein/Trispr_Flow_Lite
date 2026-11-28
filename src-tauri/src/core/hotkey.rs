@@ -1,10 +1,13 @@
-//! Global hotkeys: push-to-talk (hold) and toggle, plus Esc while recording.
+//! Global hotkeys: push-to-talk (hold), toggle and "paste last dictation", plus Esc while recording or while a
+//! dictation waits for a text field.
 //! `global-hotkey` 0.8.0 reports the release by polling the held key every
 //! 50 ms on a short-lived thread (no hook, no timer at idle; up to 50 ms
 //! late, covered by the grace time). Re-registration is all or nothing: if
-//! a new pair fails, the old pair comes back and the error names the field.
+//! a new set fails, the old set comes back and the error names the field.
 
+use crate::core::pending::PendingPaste;
 use crate::core::pipeline::{Input, Pipeline, PipelineState};
+use crate::core::settings::Settings;
 use crate::core::Lock;
 use serde::Serialize;
 use std::str::FromStr;
@@ -16,6 +19,7 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutSt
 pub enum Kind {
     Ptt,
     Toggle,
+    PasteLast,
 }
 
 /// Error for the settings window: which field, and one readable sentence.
@@ -38,14 +42,25 @@ pub fn parse(s: &str) -> Result<Shortcut, String> {
     Shortcut::from_str(s).map_err(|_| format!("'{s}' is not a valid key combination."))
 }
 
-pub fn validate(ptt: &str, toggle: &str) -> Result<(), FieldError> {
-    let a = parse(ptt).map_err(|m| FieldError::new(Some("hotkey_ptt"), m))?;
-    let b = parse(toggle).map_err(|m| FieldError::new(Some("hotkey_toggle"), m))?;
-    if a == b {
-        return Err(FieldError::new(
-            Some("hotkey_toggle"),
-            "Push-to-talk and toggle need different hotkeys.",
-        ));
+/// The hotkeys of `s` with their kind and the name of the setting.
+fn set(s: &Settings) -> [(&str, Kind, &'static str); 3] {
+    [
+        (&s.hotkey_ptt, Kind::Ptt, "hotkey_ptt"),
+        (&s.hotkey_toggle, Kind::Toggle, "hotkey_toggle"),
+        (&s.hotkey_paste_last, Kind::PasteLast, "hotkey_paste_last"),
+    ]
+}
+
+/// Every combination parses and no two are the same; the later one is named.
+pub fn validate(s: &Settings) -> Result<(), FieldError> {
+    let mut seen: Vec<Shortcut> = Vec::new();
+    for (combo, _, field) in set(s) {
+        let sc = parse(combo).map_err(|m| FieldError::new(Some(field), m))?;
+        if seen.contains(&sc) {
+            let m = "Every hotkey needs its own combination.";
+            return Err(FieldError::new(Some(field), m));
+        }
+        seen.push(sc);
     }
     Ok(())
 }
@@ -56,20 +71,15 @@ pub trait ShortcutHost {
     fn register(&self, shortcut: Shortcut, kind: Kind) -> Result<(), ()>;
 }
 
-/// Register `new` (ptt, toggle). On any failure, restore `old` and name the field.
-pub fn register_pair(
+/// Register the hotkeys of `new`. On any failure, restore `old` and name the field.
+pub fn register_all(
     host: &impl ShortcutHost,
-    new: (&str, &str),
-    old: Option<(&str, &str)>,
+    new: &Settings,
+    old: Option<&Settings>,
 ) -> Result<(), FieldError> {
-    validate(new.0, new.1)?;
+    validate(new)?;
     host.unregister_all();
-    let attempt = [
-        (new.0, Kind::Ptt, "hotkey_ptt"),
-        (new.1, Kind::Toggle, "hotkey_toggle"),
-    ]
-    .into_iter()
-    .try_for_each(|(combo, kind, field)| {
+    let attempt = set(new).into_iter().try_for_each(|(combo, kind, field)| {
         let sc = parse(combo).map_err(|m| FieldError::new(Some(field), m))?;
         host.register(sc, kind).map_err(|()| {
             FieldError::new(
@@ -80,12 +90,10 @@ pub fn register_pair(
     });
     attempt.inspect_err(|_| {
         host.unregister_all();
-        if let Some((ptt, toggle)) = old {
-            for (combo, kind) in [(ptt, Kind::Ptt), (toggle, Kind::Toggle)] {
-                let back = parse(combo).ok().map(|sc| host.register(sc, kind));
-                if back != Some(Ok(())) {
-                    log::warn!("hotkeys: could not restore {combo}");
-                }
+        for (combo, kind, _) in old.map(set).into_iter().flatten() {
+            let back = parse(combo).ok().map(|sc| host.register(sc, kind));
+            if back != Some(Ok(())) {
+                log::warn!("hotkeys: could not restore {combo}");
             }
         }
     })
@@ -107,7 +115,8 @@ impl ShortcutHost for PluginHost {
                 (Kind::Ptt, ShortcutState::Pressed) => p.send(Input::PttDown(p.now_ms())),
                 (Kind::Ptt, ShortcutState::Released) => p.send(Input::PttUp(p.now_ms())),
                 (Kind::Toggle, ShortcutState::Pressed) => p.send(Input::Toggle(p.now_ms())),
-                (Kind::Toggle, ShortcutState::Released) => {}
+                (Kind::PasteLast, ShortcutState::Pressed) => p.paste_last(),
+                (Kind::Toggle | Kind::PasteLast, ShortcutState::Released) => {}
             })
             .map_err(|e| log::warn!("hotkeys: register failed: {e}"))
     }
@@ -139,7 +148,7 @@ pub trait EscapeHost {
 
 static ESCAPE: Mutex<()> = Mutex::new(());
 
-/// Esc cancels a take; registered only while recording, so it works normally
+/// Esc cancels a take or a waiting paste; registered only then, so it works normally
 /// in every app otherwise. The wish is read inside the lock: a thread started
 /// for Recording cannot run after the one for the Idle that followed.
 pub fn sync_escape(host: &impl EscapeHost) {
@@ -150,11 +159,11 @@ pub fn sync_escape(host: &impl EscapeHost) {
     }
 }
 
-pub struct PluginEscape(pub AppHandle, pub Arc<Pipeline>);
+pub struct PluginEscape(pub AppHandle, pub Arc<Pipeline>, pub Arc<PendingPaste>);
 
 impl EscapeHost for PluginEscape {
     fn wanted(&self) -> bool {
-        self.1.state() == PipelineState::Recording
+        self.1.state() == PipelineState::Recording || self.2.active()
     }
 
     fn registered(&self) -> bool {
@@ -163,16 +172,17 @@ impl EscapeHost for PluginEscape {
     }
 
     fn set(&self, on: bool) {
-        let (gs, p) = (self.0.global_shortcut(), self.1.clone());
+        let (gs, p, pending) = (self.0.global_shortcut(), self.1.clone(), self.2.clone());
         let esc = Shortcut::new(None, Code::Escape);
         if !on {
             let _ = gs.unregister(esc);
         } else if let Err(e) = gs.on_shortcut(esc, move |_, _, ev| {
             if ev.state == ShortcutState::Pressed {
                 p.cancel_take();
+                pending.cancel("cancelled");
             }
         }) {
-            log::info!("hotkeys: Esc not available while recording ({e})");
+            log::info!("hotkeys: Esc not available while recording or waiting ({e})");
         }
     }
 }
@@ -226,26 +236,36 @@ mod tests {
     #[test]
     fn defaults_parse_and_differ_from_old_app() {
         let s = Settings::default();
-        validate(&s.hotkey_ptt, &s.hotkey_toggle).unwrap();
+        validate(&s).unwrap();
         for old in ["CommandOrControl+Shift+Space", "CommandOrControl+Shift+M"] {
             assert_ne!(parse(&s.hotkey_ptt).unwrap(), parse(old).unwrap());
             assert_ne!(parse(&s.hotkey_toggle).unwrap(), parse(old).unwrap());
+            assert_ne!(parse(&s.hotkey_paste_last).unwrap(), parse(old).unwrap());
         }
     }
 
     #[test]
     fn rejects_bad_and_equal() {
+        let with = |ptt: &str, toggle: &str, paste: &str| Settings {
+            hotkey_ptt: ptt.into(),
+            hotkey_toggle: toggle.into(),
+            hotkey_paste_last: paste.into(),
+            ..Settings::default()
+        };
+        let field = |s: Settings| validate(&s).unwrap_err().field;
         assert_eq!(
-            validate("Ctrl+Nope", "F8").unwrap_err().field.as_deref(),
+            field(with("Ctrl+Nope", "F8", "F7")).as_deref(),
             Some("hotkey_ptt")
         );
         assert_eq!(
-            validate("Ctrl+Alt+Space", "control+alt+space")
-                .unwrap_err()
-                .field
-                .as_deref(),
-            Some("hotkey_toggle")
+            field(with("F8", "F9", "Nope")).as_deref(),
+            Some("hotkey_paste_last")
         );
+        let same = with("Ctrl+Alt+Space", "control+alt+space", "F7");
+        assert_eq!(field(same).as_deref(), Some("hotkey_toggle"));
+        // The new one clashes with the first, not with the second.
+        let third = with("Ctrl+Alt+Space", "F8", "Ctrl+Alt+Space");
+        assert_eq!(field(third).as_deref(), Some("hotkey_paste_last"));
     }
 
     /// German keyboard (the owner, 2026-11-23): a stored "Ctrl+Y" must fire on
@@ -322,26 +342,29 @@ mod tests {
     }
 
     #[test]
-    fn failed_pair_restores_the_old_one() {
+    fn three_distinct_hotkeys_register_and_a_failed_set_restores_the_old_one() {
         let host = Fake {
             taken: vec![parse("F9").unwrap()],
             active: RefCell::new(HashSet::new()),
         };
-        register_pair(&host, ("Ctrl+Alt+D", "Ctrl+Alt+Shift+D"), None).unwrap();
-        let e = register_pair(
-            &host,
-            ("F8", "F9"),
-            Some(("Ctrl+Alt+D", "Ctrl+Alt+Shift+D")),
-        )
-        .unwrap_err();
-        assert_eq!(e.field.as_deref(), Some("hotkey_toggle"));
+        let old = Settings::default();
+        register_all(&host, &old, None).unwrap();
+        let kinds: Vec<_> = set(&old).iter().map(|(_, k, _)| *k).collect();
+        assert_eq!(kinds, [Kind::Ptt, Kind::Toggle, Kind::PasteLast]);
+        assert_eq!(host.active.borrow().len(), 3, "three distinct hotkeys");
+        let new = Settings {
+            hotkey_ptt: "F8".into(),
+            hotkey_toggle: "F7".into(),
+            hotkey_paste_last: "F9".into(),
+            ..Settings::default()
+        };
+        let e = register_all(&host, &new, Some(&old)).unwrap_err();
+        assert_eq!(e.field.as_deref(), Some("hotkey_paste_last"));
         assert!(e.message.starts_with("F9 is already used"), "{}", e.message);
         let active = host.active.borrow();
-        assert!(active.contains(&parse("Ctrl+Alt+D").unwrap()));
-        assert!(active.contains(&parse("Ctrl+Alt+Shift+D").unwrap()));
-        assert!(
-            !active.contains(&parse("F8").unwrap()),
-            "half of the new pair is gone"
-        );
+        for (combo, _, _) in set(&old) {
+            assert!(active.contains(&parse(combo).unwrap()), "{combo} is back");
+        }
+        assert_eq!(active.len(), 3, "nothing of the new set is left");
     }
 }

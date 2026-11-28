@@ -39,6 +39,10 @@ pub struct Settings {
     pub schema: u32,
     pub hotkey_ptt: String,
     pub hotkey_toggle: String,
+    /// Pastes the last dictation where the focus is now (also what was held back: no text field).
+    pub hotkey_paste_last: String,
+    /// A dictation that found no text field waits for the next one that gets focus and pastes there.
+    pub paste_on_focus: bool,
     pub mic_mode: MicMode,
     pub preroll_ms: u32,
     pub grace_ms: u32,
@@ -65,6 +69,8 @@ impl Default for Settings {
             // Ctrl+Alt+Space was taken by another program on the home PC (2026-11-21).
             hotkey_ptt: "Ctrl+Alt+D".into(),
             hotkey_toggle: "Ctrl+Alt+Shift+D".into(),
+            hotkey_paste_last: "Ctrl+Alt+V".into(),
+            paste_on_focus: false,
             mic_mode: MicMode::AlwaysOpen,
             preroll_ms: 1500,
             grace_ms: 300,

@@ -9,6 +9,7 @@ use crate::core::cleanup::{self, AudioInfo};
 use crate::core::dictation::{Dictation, RunningStats, StageTrace, Stats};
 use crate::core::engine::{Engine, Transcript};
 use crate::core::events::{Event, EventBus};
+use crate::core::paste::Delivery;
 use crate::core::settings::SettingsStore;
 use crate::core::{spawn, spawn_or_log, Lock};
 use serde::Serialize;
@@ -61,8 +62,8 @@ pub enum Input {
     EngineRestarted,
     /// The text after all stages, and what each stage did.
     Refined(String, Vec<StageTrace>),
-    /// `Ok(target)`: the window the text went to, if known.
-    Pasted(Result<Option<isize>, String>),
+    /// What the paste did: sent to a window, or held (no text field).
+    Pasted(Result<Delivery, String>),
 }
 
 /// How the text stages of one dictation run.
@@ -91,7 +92,7 @@ impl StageKind {
 }
 
 /// The paste step; `paste::paste` in the app, a recorder in the self-test.
-pub type PasteFn = Arc<dyn Fn(&str) -> Result<Option<isize>, String> + Send + Sync>;
+pub type PasteFn = Arc<dyn Fn(&str) -> Result<Delivery, String> + Send + Sync>;
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -256,7 +257,15 @@ impl Machine {
                 self.take.stages = traces;
                 self.deliver(text, o);
             }
-            (S::Pasting, Input::Pasted(Ok(target))) => {
+            // Nothing was sent: the take ends "held"; the text waits (`Pipeline::last_text`). The hotkey that
+            // pastes it is filled in where the event is published.
+            (S::Pasting, Input::Pasted(Ok(Delivery::Held))) => {
+                o.push(Action::Publish(Event::PasteHeld {
+                    hotkey: String::new(),
+                }));
+                self.finish("held", None, o)
+            }
+            (S::Pasting, Input::Pasted(Ok(Delivery::Pasted(target)))) => {
                 o.push(Action::Publish(Event::Pasted { target }));
                 if self.limited {
                     // After `pasted`, which clears the header's last error. The
@@ -321,6 +330,9 @@ pub struct Pipeline {
     stats: Arc<Mutex<Stats>>,
     /// The last `dictation_done` without its texts, for `get_status`: a window opened later draws the same header.
     last: Arc<Mutex<Option<Dictation>>>,
+    /// The text of the last dictation, for "paste last dictation". Memory only, never written.
+    last_text: Arc<Mutex<Option<String>>>,
+    bus: Arc<EventBus>,
     epoch: Instant,
 }
 
@@ -339,11 +351,14 @@ impl Pipeline {
         let state = Arc::new(Mutex::new(PipelineState::Idle));
         let stats = Arc::new(Mutex::new(Stats::default()));
         let last = Arc::new(Mutex::new(None));
+        let last_text = Arc::new(Mutex::new(None));
         let pipeline = Arc::new(Self {
             tx: Mutex::new(tx.clone()),
             state: state.clone(),
             stats: stats.clone(),
             last: last.clone(),
+            last_text: last_text.clone(),
+            bus: deps.bus.clone(),
             epoch: Instant::now(),
         });
         let epoch = pipeline.epoch;
@@ -358,6 +373,9 @@ impl Pipeline {
                     if let Action::Publish(Event::DictationDone(d)) = &action {
                         *stats.locked() = d.stats.clone();
                         *last.locked() = Some(d.without_texts());
+                    }
+                    if let Action::Publish(Event::TextReady { text, .. }) = &action {
+                        *last_text.locked() = Some(text.clone());
                     }
                     execute(action, &deps, &tx, &state, epoch);
                 }
@@ -387,6 +405,23 @@ impl Pipeline {
         self.last.locked().clone()
     }
 
+    pub fn last_text(&self) -> Option<String> {
+        self.last_text.locked().clone()
+    }
+
+    /// "Paste last dictation": the last text where the focus is now, without asking what has it (the user
+    /// said where). Only between takes.
+    pub fn paste_last(&self) {
+        let Some(text) = self
+            .last_text()
+            .filter(|_| self.state() == PipelineState::Idle)
+        else {
+            return;
+        };
+        let bus = self.bus.clone();
+        spawn_or_log("paste-last", move || paste_here(&bus, &text));
+    }
+
     /// For modules (VAD): like the toggle key; ignored unless idle.
     pub fn start_take(&self) {
         self.send(Input::ExternalStart(self.now_ms()));
@@ -400,6 +435,18 @@ impl Pipeline {
     /// Discard the running take (also bound to Esc while recording).
     pub fn cancel_take(&self) {
         self.send(Input::Cancel);
+    }
+}
+
+/// Paste `text` where the focus is and announce it like the paste of a dictation (`pasted`, or `error`).
+/// `Pasted` carries the window; the vocabulary learning watches it.
+pub fn paste_here(bus: &EventBus, text: &str) {
+    match crate::core::paste::paste_now(text) {
+        Ok(target) => bus.publish(Event::Pasted { target }),
+        Err(message) => bus.publish(Event::Error {
+            stage: "paste".into(),
+            message,
+        }),
     }
 }
 
@@ -530,6 +577,9 @@ fn execute(
             };
             worker("paste", tx, f, Input::Pasted(Err(no_thread("paste"))));
         }
+        Action::Publish(Event::PasteHeld { .. }) => d.bus.publish(Event::PasteHeld {
+            hotkey: d.settings.get().hotkey_paste_last,
+        }),
         Action::Publish(event) => {
             if let Event::StateChanged { state: s } = &event {
                 *state.locked() = *s;
@@ -642,7 +692,7 @@ mod tests {
         assert!(a.contains(&Action::FinishCapture));
         assert!(a.contains(&Action::Transcribe(vec![0.1; 16])));
         assert!(a.contains(&Action::Paste(JFK.trim().into())));
-        a.extend(m.on(Input::Pasted(Ok(None)), false));
+        a.extend(m.on(Input::Pasted(Ok(Delivery::Pasted(None))), false));
         assert!(a.contains(&Action::Publish(Event::Pasted { target: None })));
         assert_eq!(
             states(&a),
@@ -667,7 +717,7 @@ mod tests {
         a.extend(m.on(Input::Refined("Refined.".into(), vec![]), true));
         assert!(a.contains(&Action::Paste("Refined.".into())));
         assert_eq!(ready(&a).unwrap().0, "Refined.");
-        a.extend(m.on(Input::Pasted(Ok(None)), true));
+        a.extend(m.on(Input::Pasted(Ok(Delivery::Pasted(None))), true));
         assert_eq!(
             states(&a),
             vec![
@@ -750,7 +800,9 @@ mod tests {
     fn release_without_press_is_ignored() {
         let mut m = Machine::default();
         assert!(m.on(Input::PttUp(10), false).is_empty());
-        assert!(m.on(Input::Pasted(Ok(None)), false).is_empty());
+        assert!(m
+            .on(Input::Pasted(Ok(Delivery::Pasted(None))), false)
+            .is_empty());
         assert_eq!(m.state, S::Idle);
     }
 
@@ -844,7 +896,7 @@ mod tests {
         assert_eq!(m.state, S::Transcribing);
         m.on(Input::Captured(loud(16)), false);
         m.on(Input::Transcribed(Ok(tr(JFK))), false);
-        let a = m.on(Input::Pasted(Ok(None)), false);
+        let a = m.on(Input::Pasted(Ok(Delivery::Pasted(None))), false);
         let note = Action::Publish(Event::Error {
             stage: "recording".into(),
             message: LIMIT_NOTE.into(),
@@ -860,7 +912,7 @@ mod tests {
         );
         // The next take starts clean: a normal end has no cue and no note.
         let a = ptt_run(&mut m, false, JFK);
-        let a2 = m.on(Input::Pasted(Ok(None)), false);
+        let a2 = m.on(Input::Pasted(Ok(Delivery::Pasted(None))), false);
         let all: Vec<_> = a.iter().chain(&a2).collect();
         assert!(!all.contains(&&Action::LimitCue));
         assert!(!all.contains(&&note));
@@ -887,7 +939,7 @@ mod tests {
         let mut m = Machine::default();
         for want in 1..=3 {
             let mut a = ptt_run(&mut m, false, JFK);
-            a.extend(m.on(Input::Pasted(Ok(None)), false));
+            a.extend(m.on(Input::Pasted(Ok(Delivery::Pasted(None))), false));
             assert_eq!(done(&a).id, Some(want));
         }
     }
@@ -926,7 +978,10 @@ mod tests {
         assert_eq!(m.state, S::Transcribing);
         a.extend(m.on(Input::Refined("Fixed.".into(), vec![]), StageKind::None));
         assert!(a.contains(&Action::Paste("Fixed.".into())));
-        a.extend(m.on(Input::Pasted(Ok(Some(42))), StageKind::None));
+        a.extend(m.on(
+            Input::Pasted(Ok(Delivery::Pasted(Some(42)))),
+            StageKind::None,
+        ));
         assert_eq!(
             states(&a),
             vec![S::Recording, S::Transcribing, S::Pasting, S::Idle],
@@ -1040,7 +1095,7 @@ mod tests {
         let mut m = Machine::default();
         let mut a = ptt_run(&mut m, true, " hallo welt das ist ein test");
         a.extend(m.on(Input::Refined(final_text.into(), traces), true));
-        a.extend(m.on(Input::Pasted(Ok(None)), true));
+        a.extend(m.on(Input::Pasted(Ok(Delivery::Pasted(None))), true));
         done(&a)
     }
 
@@ -1110,6 +1165,26 @@ mod tests {
         assert_eq!(d.refine_ms, None, "nothing ran");
     }
 
+    /// No text field had the focus (stage 1): the take ends `held`, nothing is announced as pasted, the
+    /// text is in the protocol and the next take starts normally.
+    #[test]
+    fn a_held_paste_ends_the_take_as_held() {
+        let mut m = Machine::default();
+        let mut a = ptt_run(&mut m, false, JFK);
+        a.extend(m.on(Input::Pasted(Ok(Delivery::Held)), false));
+        assert!(a.contains(&Action::Publish(Event::PasteHeld {
+            hotkey: String::new()
+        })));
+        assert!(!a
+            .iter()
+            .any(|x| matches!(x, Action::Publish(Event::Pasted { .. }))));
+        let d = done(&a);
+        assert_eq!((d.outcome, d.reason), ("held", None));
+        assert_eq!(d.text.as_deref(), Some(JFK.trim()));
+        assert_eq!(m.state, S::Idle);
+        assert!(ptt_run(&mut m, false, JFK).contains(&Action::StartCapture));
+    }
+
     #[test]
     fn protocol_cancel_by_esc() {
         let mut m = Machine::default();
@@ -1164,7 +1239,7 @@ mod tests {
         m.on(Input::Captured(loud(16)), false);
         m.on(Input::EngineRestarted, false);
         let mut a = m.on(Input::Transcribed(Ok(tr(JFK))), false);
-        a.extend(m.on(Input::Pasted(Ok(None)), false));
+        a.extend(m.on(Input::Pasted(Ok(Delivery::Pasted(None))), false));
         let d = done(&a);
         assert_eq!((d.outcome, d.engine_restarts), ("pasted", 1));
         // A restart that did not help: failed, still counted.
@@ -1189,7 +1264,7 @@ mod tests {
         assert_eq!(d.reason.as_deref(), Some("transcription: no engine"));
         // Next take: counters go on, the take fields start empty.
         let mut a = ptt_run(&mut m, false, JFK);
-        a.extend(m.on(Input::Pasted(Ok(None)), false));
+        a.extend(m.on(Input::Pasted(Ok(Delivery::Pasted(None))), false));
         let d = done(&a);
         assert_eq!(d.stats.dictations, 2);
         assert_eq!(d.reason, None);
@@ -1207,7 +1282,7 @@ mod tests {
             if i % 2 == 0 {
                 m.on(Input::Refined("x y z".into(), vec![]), true);
             }
-            m.on(Input::Pasted(Ok(None)), false);
+            m.on(Input::Pasted(Ok(Delivery::Pasted(None))), false);
             assert_eq!(m.state, S::Idle, "round {i}");
         }
     }

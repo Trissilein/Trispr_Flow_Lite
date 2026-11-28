@@ -157,6 +157,8 @@ impl Entry {
             "" if self.pasted => Status::new("plain", "Pasted", None),
             "" => Status::new("plain", "Not pasted", None),
             "cancelled" => Status::new("plain", "Not pasted: cancelled", None),
+            // No text field had the focus: the text waits for the paste hotkey or the next field.
+            "held" => Status::new("plain", "Held", Some("no text field had focus".into())),
             "dropped" => Status::new(
                 "plain",
                 format!("Not pasted: {}", reason.unwrap_or_default()),

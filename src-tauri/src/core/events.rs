@@ -32,6 +32,21 @@ pub enum Event {
         /// Window the text went to (HWND as a number), if known.
         target: Option<isize>,
     },
+    /// No text field had the focus: nothing was pasted, the text waits (the paste hotkey, History).
+    /// `hotkey` is the one that pastes it.
+    PasteHeld {
+        hotkey: String,
+    },
+    /// A dictation waits for a text field to get focus (until this unix time in ms).
+    PendingPaste {
+        until_ms: u64,
+    },
+    /// The wait ended: `pasted`, `timeout`, `cancelled` (Esc) or `replaced` (a new dictation).
+    /// `window` is the title of the window a `pasted` text went to.
+    PendingEnded {
+        reason: String,
+        window: Option<String>,
+    },
     Dropped {
         reason: String,
     },
