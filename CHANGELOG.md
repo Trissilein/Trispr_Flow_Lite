@@ -4,6 +4,10 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.15 (2026-11-28)
+
+- Settings, Dictation: a closed fold "When there is no text field" holds the paste switch, a new "Wait up to" choice (5, 10, 20 or 30 seconds; default 10, was a fixed 20) and the Paste last dictation hotkey. Closed, it shows the state, e.g. "On · 10 s · Ctrl+Alt+V". The overlay countdown follows the chosen wait.
+
 ## 0.7.14 (2026-11-28)
 
 - The version number shows in the header strip of every window.

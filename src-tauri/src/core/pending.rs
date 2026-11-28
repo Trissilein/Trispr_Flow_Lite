@@ -1,5 +1,5 @@
 //! Stage 2 of "paste when no text field has focus": a dictation that found none waits for the next text
-//! field that gets focus, 20 s at most, and is pasted there once. `Pending` is the pure rule; `PendingPaste`
+//! field that gets focus, `paste_wait_s` at most, and is pasted there once. `Pending` is the pure rule; `PendingPaste`
 //! runs it: the focus watcher (`core::focus::watch`) exists only while a dictation waits, so nothing runs at
 //! idle. Never into a password field, never into this app's own windows (`classify` calls those unknown),
 //! Esc and the timeout end the wait, a new dictation replaces it.
@@ -10,9 +10,6 @@ use crate::core::pipeline::paste_here;
 use crate::core::{spawn_or_log, unix_ms, Lock};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-/// How long a dictation waits for a text field.
-pub const WAIT: Duration = Duration::from_secs(20);
 
 /// What the caller has to announce or do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,13 +35,13 @@ impl Pending {
     }
 
     /// A new dictation replaces the one that waits.
-    pub fn arm(&mut self, text: String, now_ms: u64) -> Vec<Effect> {
+    pub fn arm(&mut self, text: String, now_ms: u64, wait: Duration) -> Vec<Effect> {
         let mut out = Vec::new();
         if self.slot.take().is_some() {
             out.push(Effect::Ended("replaced"));
         }
         if !text.trim().is_empty() {
-            let until_ms = now_ms + WAIT.as_millis() as u64;
+            let until_ms = now_ms + wait.as_millis() as u64;
             self.slot = Some((text, until_ms));
             out.push(Effect::Armed { until_ms });
         }
@@ -102,14 +99,14 @@ impl PendingPaste {
     }
 
     /// Wait with `text` for the next text field.
-    pub fn arm(self: &Arc<Self>, text: String) {
+    pub fn arm(self: &Arc<Self>, text: String, wait: Duration) {
         let mut inner = self.inner.locked();
-        let mut effects = inner.rule.arm(text, unix_ms());
+        let mut effects = inner.rule.arm(text, unix_ms(), wait);
         inner.watch = None;
         if inner.rule.active() {
             let (on_field, on_timeout) = (Arc::downgrade(self), Arc::downgrade(self));
             inner.watch = focus::watch(
-                WAIT,
+                wait,
                 move |field| on_field.upgrade().is_some_and(|me| me.focused(field)),
                 move || {
                     if let Some(me) = on_timeout.upgrade() {
@@ -180,11 +177,12 @@ mod tests {
     use super::*;
 
     const T0: u64 = 1_000_000;
+    const WAIT: Duration = Duration::from_secs(20);
 
     fn armed() -> Pending {
         let mut p = Pending::default();
         assert_eq!(
-            p.arm("hello".into(), T0),
+            p.arm("hello".into(), T0, WAIT),
             vec![Effect::Armed {
                 until_ms: T0 + 20_000
             }]
@@ -242,7 +240,7 @@ mod tests {
     #[test]
     fn a_new_dictation_replaces_the_waiting_one() {
         let mut p = armed();
-        let out = p.arm("second".into(), T0 + 5_000);
+        let out = p.arm("second".into(), T0 + 5_000, WAIT);
         assert_eq!(
             out,
             vec![
@@ -261,7 +259,21 @@ mod tests {
     #[test]
     fn an_empty_text_does_not_wait() {
         let mut p = Pending::default();
-        assert!(p.arm("  ".into(), T0).is_empty());
+        assert!(p.arm("  ".into(), T0, WAIT).is_empty());
         assert!(!p.active());
+    }
+
+    #[test]
+    fn the_wait_is_the_one_given() {
+        let mut p = Pending::default();
+        let ten = Duration::from_secs(10);
+        assert_eq!(
+            p.arm("hi".into(), T0, ten),
+            vec![Effect::Armed {
+                until_ms: T0 + 10_000
+            }]
+        );
+        assert_eq!(p.tick(T0 + 9_999), None);
+        assert_eq!(p.tick(T0 + 10_000), Some(Effect::Ended("timeout")));
     }
 }

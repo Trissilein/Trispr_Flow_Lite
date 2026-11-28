@@ -12,6 +12,8 @@ export interface Settings {
   hotkey_paste_last: string;
   /** A held-back dictation waits for the next text field and pastes there. */
   paste_on_focus: boolean;
+  /** Seconds it waits: 5, 10, 20 or 30. */
+  paste_wait_s: number;
   mic_mode: MicMode;
   preroll_ms: number;
   grace_ms: number;

@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -150,7 +151,10 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> tauri::Result<()> {
             }
             // No text field: stage 2 keeps the text for the next one, when the user asked for it.
             Event::PasteHeld { .. } if settings_now.get().paste_on_focus => {
-                p.last_text().into_iter().for_each(|text| pend.arm(text));
+                let wait = Duration::from_secs(settings_now.get().paste_wait_s.into());
+                p.last_text()
+                    .into_iter()
+                    .for_each(|text| pend.arm(text, wait));
             }
             // Esc cancels a take or a waiting paste; registered only then. The plugin
             // waits for the main thread, so this runs off the pipeline thread.
@@ -179,7 +183,13 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> tauri::Result<()> {
         bus: bus.clone(),
         data_dir: data_dir.clone(),
     });
-    setup_tray(app, &bus, &registry, &last_error, (&pipeline, &pending))?;
+    setup_tray(
+        app,
+        &bus,
+        &registry,
+        &last_error,
+        (&pipeline, &pending, &settings),
+    )?;
     let core = Arc::new(Core {
         settings,
         bus,
@@ -304,9 +314,9 @@ fn setup_tray(
     bus: &Arc<EventBus>,
     registry: &Arc<Registry>,
     last_error: &Arc<Mutex<Option<String>>>,
-    (pipeline, pending): (&Arc<Pipeline>, &Arc<PendingPaste>),
+    (pipeline, pending, settings): (&Arc<Pipeline>, &Arc<PendingPaste>, &Arc<SettingsStore>),
 ) -> tauri::Result<()> {
-    let (pipeline, pending) = (pipeline.clone(), pending.clone());
+    let (pipeline, pending, settings) = (pipeline.clone(), pending.clone(), settings.clone());
     let status = MenuItem::with_id(app, "status", "Status: idle", false, None::<&str>)?;
     let (menu, items) = build_menu(app, &status, registry)?;
     let items = Arc::new(Mutex::new(items));
@@ -320,9 +330,10 @@ fn setup_tray(
             "settings" => open_settings_window(app),
             "quit" => app.exit(0),
             "paste-last" => {
-                let (pipeline, pending) = (pipeline.clone(), pending.clone());
+                let (pipeline, pending, settings) = (pipeline.clone(), pending.clone(), settings.clone());
                 let _ = spawn("tray-paste-last", move || {
-                    pipeline.last_text().into_iter().for_each(|t| pending.arm(t));
+                    let wait = Duration::from_secs(settings.get().paste_wait_s.into());
+                    pipeline.last_text().into_iter().for_each(|t| pending.arm(t, wait));
                 });
             }
             id if id.starts_with("window:") => {

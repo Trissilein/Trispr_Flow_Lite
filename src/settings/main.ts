@@ -15,7 +15,7 @@ import { firstRunCard } from "./firstrun";
 import { hotkeyRow } from "./hotkey";
 import { engineGroup, type Engine } from "./engine";
 import { deviceRow, feedLevel, levelMeter, refreshMic } from "./mic";
-import { bodyState } from "./rules";
+import { bodyState, pasteSummary } from "./rules";
 import { storageGroup } from "./storage";
 import { buildShell, type Link, type Section, type Shell } from "./shell";
 import { bind, errorSlot, reload, save, setError, settings } from "./store";
@@ -42,18 +42,26 @@ const MODE_TEXT: Record<MicMode, [string, (preroll: number) => string, string]> 
   ],
 };
 
+const WAITS: [string, string][] = [5, 10, 20, 30].map((n) => [String(n), `${n} seconds`]);
+
 // ---------------------------------------------------------------- sections
 
 function dictationGroup(): HTMLElement {
+  const noField = fold(
+    { key: "dictation.nofield", title: "When there is no text field" },
+    row("Paste when a text field gets focus", "Holds the dictation and pastes it into the next text field. Esc cancels.", toggle((s) => s.paste_on_focus, (on) => ({ paste_on_focus: on }), "paste_on_focus"), "paste_on_focus").el,
+    row("Wait up to", "How long the dictation is held.", select("paste_wait_s", WAITS, (v) => String(v), (v) => Number(v), (v) => `${v} s`), "paste_wait_s").el,
+    hotkeyRow("hotkey_paste_last", "Paste last dictation", "Pastes your last dictation where the cursor is now.").el,
+  );
+  bind((s) => noField.setNote(pasteSummary(s.paste_on_focus, s.paste_wait_s, s.hotkey_paste_last)));
   return group(
     "Dictation",
     card(
       hotkeyRow("hotkey_ptt", "Push-to-talk", "Hold to record, release to paste. Esc cancels.").el,
       hotkeyRow("hotkey_toggle", "Toggle", "Press once to start, again to stop and paste.").el,
-      hotkeyRow("hotkey_paste_last", "Paste last dictation", "Pastes your last dictation where the cursor is now.").el,
-      row("Paste when a text field gets focus", "If no text field has focus, waits up to 20 s for one. Esc cancels.", toggle((s) => s.paste_on_focus, (on) => ({ paste_on_focus: on }), "paste_on_focus"), "paste_on_focus").el,
       row("Language", "Your language gives better results on short phrases.", select("language", languageOptions, (v) => v, (v) => v, (v) => v), "language").el,
     ),
+    card(noField.el),
     card(row("Start with Windows", "Starts Trispr Flow Lite in the tray when you sign in.", toggle((s) => s.autostart, (on) => ({ autostart: on }), "autostart"), "autostart").el),
   );
 }

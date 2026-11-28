@@ -30,6 +30,9 @@ pub enum Theme {
     Dark,
 }
 
+/// Seconds a dictation may wait for a text field; anything else becomes 10.
+pub const PASTE_WAITS_S: [u32; 4] = [5, 10, 20, 30];
+
 /// Microphone boost range in dB, whole steps.
 pub const MIC_GAIN_DB: std::ops::RangeInclusive<i32> = -12..=24;
 
@@ -43,6 +46,8 @@ pub struct Settings {
     pub hotkey_paste_last: String,
     /// A dictation that found no text field waits for the next one that gets focus and pastes there.
     pub paste_on_focus: bool,
+    /// How long it waits: one of `PASTE_WAITS_S`.
+    pub paste_wait_s: u32,
     pub mic_mode: MicMode,
     pub preroll_ms: u32,
     pub grace_ms: u32,
@@ -71,6 +76,7 @@ impl Default for Settings {
             hotkey_toggle: "Ctrl+Alt+Shift+D".into(),
             hotkey_paste_last: "Ctrl+Alt+V".into(),
             paste_on_focus: false,
+            paste_wait_s: 10,
             mic_mode: MicMode::AlwaysOpen,
             preroll_ms: 1500,
             grace_ms: 300,
@@ -99,6 +105,9 @@ impl Settings {
         self.grace_ms = self.grace_ms.min(2000);
         self.engine_idle_timeout_s = self.engine_idle_timeout_s.clamp(10, 86_400);
         self.max_take_s = self.max_take_s.clamp(10, 3600);
+        if !PASTE_WAITS_S.contains(&self.paste_wait_s) {
+            self.paste_wait_s = 10;
+        }
         self.mic_gain_db = self
             .mic_gain_db
             .clamp(*MIC_GAIN_DB.start(), *MIC_GAIN_DB.end());
@@ -501,6 +510,49 @@ mod tests {
         let s = parse_tolerant(r#"{"preroll_ms": 99999, "engine_idle_timeout_s": 1}"#).unwrap();
         assert_eq!(s.preroll_ms, 5000);
         assert_eq!(s.engine_idle_timeout_s, 10);
+    }
+
+    #[test]
+    fn paste_wait_defaults_and_is_validated() {
+        assert_eq!(Settings::default().paste_wait_s, 10);
+        // An old file has no key; a stranger value falls back.
+        assert_eq!(
+            parse_tolerant(r#"{"grace_ms": 100}"#).unwrap().paste_wait_s,
+            10
+        );
+        assert_eq!(
+            parse_tolerant(r#"{"paste_wait_s": 30}"#)
+                .unwrap()
+                .paste_wait_s,
+            30
+        );
+        assert_eq!(
+            parse_tolerant(r#"{"paste_wait_s": 7}"#)
+                .unwrap()
+                .paste_wait_s,
+            10
+        );
+        assert_eq!(
+            parse_tolerant(r#"{"paste_wait_s": "x"}"#)
+                .unwrap()
+                .paste_wait_s,
+            10
+        );
+        let store = SettingsStore::in_memory(Settings::default());
+        assert_eq!(
+            store
+                .preview(&json!({"paste_wait_s": 5}))
+                .unwrap()
+                .paste_wait_s,
+            5
+        );
+        assert_eq!(
+            store
+                .preview(&json!({"paste_wait_s": 99}))
+                .unwrap()
+                .paste_wait_s,
+            10
+        );
     }
 
     #[test]
