@@ -29,8 +29,9 @@ export function mountHeader(host: HTMLElement): () => void {
   const state = h("p", { class: "state", role: "status" }, dot, word, level.el);
   const flowEl = h("ol", { class: "flow", "aria-label": "Last dictation" });
   const avg = h("p", { class: "avg" });
+  const ver = h("p", { class: "avg", title: "Trispr Flow Lite version" });
   host.classList.add("hdr");
-  host.append(state, flowEl, avg);
+  host.append(state, flowEl, avg, ver);
 
   // Nothing wraps: when the steps do not fit, first the arrows go, then the steps that went normally.
   const fit = (): void => {
@@ -72,6 +73,7 @@ export function mountHeader(host: HTMLElement): () => void {
   async function refresh(first = false): Promise<void> {
     const st = await getStatus();
     paintAvg(st.stats);
+    ver.textContent = `v${st.version}`;
     if (first && st.state === "idle" && st.last?.outcome === "failed") failure = st.last.reason ?? "The dictation failed.";
     if (first) setState(st.state);
     const names = st.modules.filter((m) => m.enabled).map((m) => m.name).join();

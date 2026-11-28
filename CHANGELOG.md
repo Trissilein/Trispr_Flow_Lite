@@ -4,6 +4,10 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.14 (2026-11-28)
+
+- The version number shows in the header strip of every window.
+
 ## 0.7.13 (2026-11-28)
 
 - Paste when no text field has focus: before pasting, the app asks Windows what has the focus. On a button, the desktop, the taskbar or a read-only page it sends nothing and leaves your clipboard alone; the overlay says "No text field · Ctrl+Alt+V pastes it" with the first words of the dictation, and History shows "Held". Where the app cannot tell (games, some Qt programs) it pastes as before.
