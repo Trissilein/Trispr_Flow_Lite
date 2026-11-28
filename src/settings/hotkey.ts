@@ -3,7 +3,7 @@
 import { holdHotkeys, probeHotkey } from "../core/ipc";
 import { row, type Row, uid } from "./controls";
 import { h } from "../ui/dom";
-import { captureKey, type Layout, MODIFIER_KEYS, modifierNames } from "./keymap";
+import { captureKey, clash, type HotkeyKey, type Layout, MODIFIER_KEYS, modifierNames } from "./keymap";
 import { bind, save, setError, settings } from "./store";
 
 /** Client-side check; the server validates again and its error wins. */
@@ -93,14 +93,13 @@ export function hotkeyField(
 }
 
 /** A settings row for one hotkey: records, probes, saves. Pass the same key twice and both rows follow the setting. */
-export function hotkeyRow(key: "hotkey_ptt" | "hotkey_toggle", label: string, hint: string): Row {
-  const other = key === "hotkey_ptt" ? "hotkey_toggle" : "hotkey_ptt";
+export function hotkeyRow(key: HotkeyKey, label: string, hint: string): Row {
   const f = hotkeyField(
     uid("hotkey"),
     async (combo) => {
       setError(key, null);
-      setError(other, null);
-      if (combo === settings()[other]) return setError(key, "Push-to-talk and toggle need different hotkeys.");
+      const same = clash(combo, key, settings());
+      if (same) return setError(key, same);
       if (!(await probeHotkey(combo).catch(() => true))) return setError(key, `${combo} is in use by another app.`);
       await save({ [key]: combo }, key);
     },

@@ -18,7 +18,7 @@ export interface Step {
   flag?: boolean;
 }
 
-export type ResultKind = "raw" | "refined" | "unchanged" | "cancelled" | "dropped" | "failed";
+export type ResultKind = "raw" | "refined" | "unchanged" | "held" | "cancelled" | "dropped" | "failed";
 
 export interface Flow {
   steps: Step[];
@@ -95,6 +95,7 @@ export const restore = (flow: Flow, state: PipelineState, last: Done | null): Fl
 /** Where a take that did not reach the end stopped. */
 function stopStep(d: Done): string | null {
   if (d.outcome === "cancelled") return "record";
+  if (d.outcome === "held") return "output";
   if (d.outcome === "dropped") return d.reason === "too_short" ? "record" : d.reason === "empty" ? "whisper" : "rules";
   if (d.outcome === "failed") {
     const stage = (d.reason ?? "").split(":")[0];
@@ -102,6 +103,9 @@ function stopStep(d: Done): string | null {
   }
   return null;
 }
+
+/** No text field had the focus: nothing was pasted, the text waits for the paste hotkey. */
+const HELD = "No text field had the focus, so nothing was pasted. Paste last dictation pastes it.";
 
 const DROPPED: Record<string, string> = {
   too_short: "The key was held too briefly to count as a dictation.",
@@ -142,6 +146,7 @@ export function onDone(flow: Flow, d: Done): Flow {
         if (atStop) return { ...base, state: "stopped", note: d.reason === "silence" ? "silence" : "filtered", why: reasonText };
         return { ...base, state: d.raw !== d.cleaned ? "ok" : "unchanged" };
       case "output":
+        if (d.outcome === "held") return { ...base, state: "stopped", note: "held", why: HELD };
         return d.outcome === "failed" ? { ...base, state: "failed", note: "failed", why: reasonText } : { ...base, state: "ok" };
       default:
         return stageStep(base, traces.get(s.id));
@@ -156,7 +161,7 @@ export function onDone(flow: Flow, d: Done): Flow {
   const result: Flow["result"] =
     d.outcome === "pasted"
       ? { kind: refined ? "refined" : unchanged ? "unchanged" : "raw", why: unchanged ? "Refinement ran and kept your text as it was." : bad ? `Raw text was pasted: ${titleCase(bad.module)} ${bad.outcome === "rejected" ? "was rejected" : bad.outcome === "timeout" ? "took too long" : "failed"}.` : undefined, short: bad && SHORT[bad.outcome] }
-      : { kind: d.outcome, why: reasonText, short: d.outcome === "failed" ? (d.reason ?? "").split(":")[0] || undefined : SHORT[d.reason ?? ""] };
+      : { kind: d.outcome, why: d.outcome === "held" ? HELD : reasonText, short: d.outcome === "failed" ? (d.reason ?? "").split(":")[0] || undefined : SHORT[d.reason ?? ""] };
   return { steps, result };
 }
 
@@ -179,7 +184,7 @@ function stageStep(base: Step, t: Done["stages"][number] | undefined): Step {
   }
 }
 
-export const RESULT_LABEL: Record<ResultKind, string> = { raw: "Raw", refined: "Refined", unchanged: "Unchanged", cancelled: "Cancelled", dropped: "Dropped", failed: "Failed" };
+export const RESULT_LABEL: Record<ResultKind, string> = { raw: "Raw", refined: "Refined", unchanged: "Unchanged", held: "Held", cancelled: "Cancelled", dropped: "Dropped", failed: "Failed" };
 
 /** Short reasons for the result tag ("Raw · guard"). */
 const SHORT: Record<string, string> = { rejected: "guard", timeout: "timeout", failed: "failed", too_short: "too short", silence: "silence", hallucination: "filtered", empty: "no text" };

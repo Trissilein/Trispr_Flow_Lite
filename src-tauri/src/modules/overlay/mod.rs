@@ -198,6 +198,10 @@ impl Module for Overlay {
             Event::StateChanged { .. }
                 | Event::Dropped { .. }
                 | Event::Error { .. }
+                | Event::TextReady { .. }
+                | Event::PasteHeld { .. }
+                | Event::PendingPaste { .. }
+                | Event::PendingEnded { .. }
                 | Event::Partial { .. }
                 | Event::SettingsChanged
         ) {
@@ -770,6 +774,21 @@ fn parse_event(v: &Value) -> Option<Event> {
         "error" => Event::Error {
             stage: text("stage")?,
             message: text("message")?,
+        },
+        "text_ready" => Event::TextReady {
+            text: text("text")?,
+            duration_ms: 0,
+        },
+        "paste_held" => Event::PasteHeld {
+            hotkey: text("hotkey")?,
+        },
+        // `secs`: how long the wait still lasts.
+        "pending_paste" => Event::PendingPaste {
+            until_ms: crate::core::unix_ms() + v.get("secs")?.as_u64()? * 1000,
+        },
+        "pending_ended" => Event::PendingEnded {
+            reason: text("reason")?,
+            window: text("window"),
         },
         _ => return None,
     })

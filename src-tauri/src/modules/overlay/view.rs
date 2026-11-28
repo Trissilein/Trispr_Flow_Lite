@@ -2,7 +2,8 @@
 //! of its own (the caller passes `now`), so every rule is tested without a desktop.
 //!
 //! Priority: busy pipeline state, then move mode, then a short flash (dropped
-//! take or error), then the idle dot (only when "show when idle" is on), then
+//! take, error, a paste held back or done by itself), then a dictation that waits
+//! for a text field (with its countdown), then the idle dot (only when "show when idle" is on), then
 //! nothing. Flashes wait for the pipeline to be idle: the pipeline publishes
 //! `Dropped` and `Error` while still in the old state.
 //!
@@ -21,6 +22,11 @@ use std::time::{Duration, Instant};
 
 pub const DROPPED_FLASH: Duration = Duration::from_millis(1500);
 pub const ERROR_FLASH: Duration = Duration::from_millis(4000);
+/// No text field (stage 1) and "Pasted into ..." (stage 2): long enough to read the window and the first words.
+pub const HELD_FLASH: Duration = Duration::from_millis(5000);
+pub const PASTED_FLASH: Duration = Duration::from_millis(3500);
+/// The first words of the dictation under such a message: this many characters, cut at a word.
+const HEAD_CHARS: usize = 70;
 /// An error that fits this many characters is one line ("Microphone: no device").
 const ERROR_ONE_LINE: usize = 48;
 /// Longer ones become a card: a title and the message on up to two lines.
@@ -172,6 +178,12 @@ pub enum Kind {
     Refining,
     Dropped,
     Error,
+    /// No text field had the focus: the text was held back (stage 1).
+    Held,
+    /// The dictation waits for a text field, with a countdown (stage 2).
+    Pending,
+    /// The waiting dictation was pasted by itself.
+    Pasted,
     /// "Move overlay" from the settings: a visible, draggable pill.
     Move,
 }
@@ -263,7 +275,9 @@ impl View {
             // + gap and the Done button
             Kind::Move if lines > 0 => (f64::from(live_width), card_h),
             Kind::Move => (FIXED + GRIP + chars(text) + 76.0, HEAD),
-            Kind::Error if lines > 0 => (ERROR_CARD_W, card_h),
+            Kind::Error | Kind::Held | Kind::Pending | Kind::Pasted if lines > 0 => {
+                (ERROR_CARD_W, card_h)
+            }
             _ => ((FIXED + chars(text)).clamp(96.0, 440.0), HEAD),
         };
         // The grip (drag handle) shows where the card can be dragged and moves the dot.
@@ -345,6 +359,21 @@ struct Flash {
 }
 
 impl Flash {
+    /// A message with the first words of the dictation under it (the card; a meter shows `short` alone).
+    fn message(kind: Kind, text: &str, short: &str, head: &str, duration: Duration) -> Self {
+        let lines = if head.is_empty() {
+            0
+        } else {
+            wrap_lines(head, ERROR_CARD_W).clamp(1, ERROR_MAX_LINES)
+        };
+        Self {
+            preview: head.into(),
+            lines,
+            short: cut_at(short, NOTE_CHARS),
+            ..Self::line(kind, text, duration)
+        }
+    }
+
     /// A message of one line, the same in every style.
     fn line(kind: Kind, text: &str, duration: Duration) -> Self {
         Self {
@@ -371,6 +400,10 @@ pub struct Model {
     /// A setting being tuned: what to show, until when, and the opacity being tried (not saved yet).
     sample: Option<(Kind, Instant, Option<u8>)>,
     flash: Option<Flash>,
+    /// A dictation waits for a text field until then (the countdown is `secs`), unless it is over earlier.
+    waiting: Option<(Instant, u64)>,
+    /// The first words of the last dictation, for the messages about its paste.
+    head: String,
     /// Preview of the running take and the most lines it has needed so far.
     partial: String,
     lines_seen: usize,
@@ -387,6 +420,8 @@ impl Model {
             menu: false,
             sample: None,
             flash: None,
+            waiting: None,
+            head: String::new(),
             partial: String::new(),
             lines_seen: 0,
         }
@@ -437,6 +472,37 @@ impl Model {
                 let flash = Flash::line(Kind::Dropped, dropped_text(reason), DROPPED_FLASH);
                 self.flash = Some(flash);
             }
+            Event::TextReady { text, .. } => self.head = head_of(text),
+            // While a text waits for a field the countdown says it; the message is for the other case.
+            Event::PasteHeld { hotkey } if self.waiting.is_none() => {
+                let text = format!("No text field · {hotkey} pastes it");
+                let flash = Flash::message(Kind::Held, &text, &text, &self.head, HELD_FLASH);
+                self.flash = Some(flash);
+            }
+            Event::PendingPaste { until_ms } => {
+                let left = Duration::from_millis(until_ms.saturating_sub(crate::core::unix_ms()));
+                self.waiting = Some((now + left, countdown(left)));
+                self.flash = None;
+            }
+            Event::PendingEnded { reason, window } => {
+                self.waiting = None;
+                self.flash = match reason.as_str() {
+                    "pasted" => {
+                        let title = cut_at(window.as_deref().unwrap_or("the window"), 32);
+                        let text = format!("Pasted into {title}");
+                        let flash =
+                            Flash::message(Kind::Pasted, &text, &text, &self.head, PASTED_FLASH);
+                        Some(flash)
+                    }
+                    "timeout" => Some(Flash::line(
+                        Kind::Dropped,
+                        "Not pasted: timed out",
+                        DROPPED_FLASH,
+                    )),
+                    "cancelled" => Some(Flash::line(Kind::Dropped, "Cancelled", DROPPED_FLASH)),
+                    _ => None,
+                };
+            }
             Event::Error { stage, message } => {
                 self.flash = Some(error_flash(stage, message));
             }
@@ -454,8 +520,14 @@ impl Model {
         }
     }
 
-    /// Drop an expired flash or sample.
+    /// Drop an expired flash or sample, and count the waiting text down.
     pub fn tick(&mut self, now: Instant) {
+        if let Some((until, secs)) = &mut self.waiting {
+            *secs = countdown(until.saturating_duration_since(now));
+        }
+        if self.waiting.is_some_and(|(until, _)| until <= now) {
+            self.waiting = None;
+        }
         if self.sample.is_some_and(|(_, t, _)| t <= now) {
             self.sample = None;
         }
@@ -472,8 +544,13 @@ impl Model {
     /// When `tick` next has work; `None` means the model needs no timer.
     pub fn deadline(&self) -> Option<Instant> {
         let flash = self.flash.as_ref().and_then(|f| f.until);
+        // The countdown changes when a whole second has passed: that is the only timer, and only while waiting.
+        let second = self
+            .waiting
+            .map(|(until, secs)| until - Duration::from_secs(secs.saturating_sub(1)));
         flash
             .into_iter()
+            .chain(second)
             .chain(self.sample.map(|(_, t, _)| t))
             .min()
     }
@@ -570,18 +647,51 @@ impl Model {
             return self.sampled(kind);
         }
         if let Some(f) = &self.flash {
-            let (note, lines) = if card {
-                (&f.preview, f.lines)
-            } else {
-                (&f.short, 1)
-            };
-            return View::build(style, f.kind, &f.text, note, lines, w);
+            return self.flash_view(f);
+        }
+        if let Some((_, secs)) = self.waiting {
+            let text = format!("Waiting for a text field · {secs} s · Esc cancels");
+            let short = format!("Waiting for a text field · {secs} s");
+            let f = Flash::message(Kind::Pending, &text, &short, &self.head, Duration::ZERO);
+            return self.flash_view(&f);
         }
         if self.opts.show_idle {
             return plain(Kind::Idle, "");
         }
         View::hidden()
     }
+
+    fn flash_view(&self, f: &Flash) -> View {
+        let (note, lines) = if self.opts.style == Style::Card {
+            (&f.preview, f.lines)
+        } else {
+            (&f.short, 1)
+        };
+        View::build(
+            self.opts.style,
+            f.kind,
+            &f.text,
+            note,
+            lines,
+            self.opts.live_width,
+        )
+    }
+}
+
+/// Whole seconds left, rounded up: 14.2 s is "15", the last moment is "1".
+fn countdown(left: Duration) -> u64 {
+    left.as_millis().div_ceil(1000) as u64
+}
+
+/// The first words of a dictation, one short line or two.
+fn head_of(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= HEAD_CHARS {
+        return flat;
+    }
+    let cut: String = flat.chars().take(HEAD_CHARS).collect();
+    let words = cut.rsplit_once(' ').map_or(cut.as_str(), |(w, _)| w);
+    format!("{}…", words.trim_end_matches([' ', '.', ',']))
 }
 
 fn dropped_text(reason: &str) -> &'static str {
@@ -1562,5 +1672,165 @@ mod tests {
         let mut m = Model::new(COMPACT);
         m.preview(Kind::Recording, None, t0);
         assert!(m.view().preview.is_empty(), "no live text, no sample line");
+    }
+
+    const WORDS: &str = "Please send the report to Anna before the meeting on Monday and add the numbers from the second quarter to it.";
+
+    fn text_ready(m: &mut Model, now: Instant) {
+        m.on_event(
+            &Event::TextReady {
+                text: WORDS.into(),
+                duration_ms: 2000,
+            },
+            now,
+        );
+    }
+
+    /// Stage 1: the card says what happened and shows the first words; a meter has one grey line; both end alone.
+    #[test]
+    fn a_held_paste_says_so_with_the_first_words_and_ends_by_itself() {
+        let t0 = Instant::now();
+        let held = Event::PasteHeld {
+            hotkey: "Ctrl+Alt+V".into(),
+        };
+        let mut m = Model::new(COMPACT);
+        text_ready(&mut m, t0);
+        m.on_event(&held, t0);
+        let v = m.view();
+        assert_eq!(
+            (v.kind, v.text.as_str()),
+            (Kind::Held, "No text field · Ctrl+Alt+V pastes it")
+        );
+        assert!(
+            v.preview.starts_with("Please send the report") && v.preview.ends_with('…'),
+            "{}",
+            v.preview
+        );
+        assert!(v.lines >= 1 && !v.interactive);
+        assert_eq!(m.deadline(), Some(t0 + HELD_FLASH));
+        m.tick(t0 + HELD_FLASH);
+        assert_eq!(m.view(), View::hidden());
+        for style in [DOTS, BARS] {
+            let mut m = Model::new(style);
+            text_ready(&mut m, t0);
+            m.on_event(&held, t0);
+            let v = m.view();
+            assert_eq!((v.kind, v.lines), (Kind::Held, 1));
+            assert_eq!(v.preview, "No text field · Ctrl+Alt+V pastes it");
+        }
+    }
+
+    /// Stage 2: a countdown while a text waits (the one timer, once a second), the end in each way.
+    #[test]
+    fn a_waiting_text_counts_down_and_each_end_is_told() {
+        let t0 = Instant::now();
+        let waits = Event::PendingPaste {
+            until_ms: crate::core::unix_ms() + 14_000,
+        };
+        let ended = |reason: &str, window: Option<&str>| Event::PendingEnded {
+            reason: reason.into(),
+            window: window.map(str::to_string),
+        };
+        let mut m = Model::new(LIVE);
+        text_ready(&mut m, t0);
+        m.on_event(
+            &Event::PasteHeld {
+                hotkey: "Ctrl+Alt+V".into(),
+            },
+            t0,
+        );
+        m.on_event(&waits, t0);
+        let v = m.view();
+        assert_eq!(
+            (v.kind, v.text.as_str()),
+            (
+                Kind::Pending,
+                "Waiting for a text field · 14 s · Esc cancels"
+            )
+        );
+        assert!(
+            v.preview.starts_with("Please send"),
+            "the first words stay under it"
+        );
+        // Held and the countdown at once (the other order of the two events): the countdown stays.
+        m.on_event(
+            &Event::PasteHeld {
+                hotkey: "Ctrl+Alt+V".into(),
+            },
+            t0,
+        );
+        assert_eq!(m.view().kind, Kind::Pending);
+        // One tick a second, and only while waiting.
+        let next = m.deadline().unwrap();
+        assert!(
+            next > t0 && next <= t0 + Duration::from_secs(1),
+            "{:?}",
+            next - t0
+        );
+        m.tick(t0 + Duration::from_millis(1500));
+        assert_eq!(
+            m.view().text,
+            "Waiting for a text field · 13 s · Esc cancels"
+        );
+        // Pasted: where, and the first words, for a few seconds.
+        m.on_event(
+            &ended("pasted", Some("Untitled - Notepad")),
+            t0 + Duration::from_secs(2),
+        );
+        let v = m.view();
+        assert_eq!(
+            (v.kind, v.text.as_str()),
+            (Kind::Pasted, "Pasted into Untitled - Notepad")
+        );
+        assert!(v.preview.starts_with("Please send"));
+        assert_eq!(
+            m.deadline(),
+            Some(t0 + Duration::from_secs(2) + PASTED_FLASH)
+        );
+        // The other ends.
+        for (reason, shown) in [
+            ("timeout", Some("Not pasted: timed out")),
+            ("cancelled", Some("Cancelled")),
+            ("replaced", None),
+        ] {
+            let mut m = Model::new(COMPACT);
+            m.on_event(&waits, t0);
+            m.on_event(&ended(reason, None), t0);
+            match shown {
+                Some(text) => assert_eq!(m.view().text, text),
+                None => assert_eq!(
+                    m.view(),
+                    View::hidden(),
+                    "a new dictation replaced it: nothing to say"
+                ),
+            }
+        }
+        // A meter has the short line.
+        let mut m = Model::new(BARS);
+        m.on_event(&waits, t0);
+        assert_eq!(m.view().preview, "Waiting for a text field · 14 s");
+        // No timer without a waiting text.
+        let mut m = Model::new(COMPACT);
+        m.on_event(&waits, t0);
+        m.on_event(&ended("pasted", None), t0);
+        m.tick(t0 + PASTED_FLASH);
+        assert_eq!(m.deadline(), None);
+    }
+
+    #[test]
+    fn the_first_words_are_cut_at_a_word() {
+        assert_eq!(
+            head_of(
+                "  short   text 
+ here"
+            ),
+            "short text here"
+        );
+        let long = "word ".repeat(30);
+        let h = head_of(&long);
+        assert!(
+            h.chars().count() <= HEAD_CHARS + 1 && h.ends_with("word…"),
+            "{h}"
+        );
     }
 }

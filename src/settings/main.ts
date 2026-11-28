@@ -50,6 +50,8 @@ function dictationGroup(): HTMLElement {
     card(
       hotkeyRow("hotkey_ptt", "Push-to-talk", "Hold to record, release to paste. Esc cancels.").el,
       hotkeyRow("hotkey_toggle", "Toggle", "Press once to start, again to stop and paste.").el,
+      hotkeyRow("hotkey_paste_last", "Paste last dictation", "Pastes your last dictation where the cursor is now.").el,
+      row("Paste when a text field gets focus", "If no text field has focus, waits up to 20 s for one. Esc cancels.", toggle((s) => s.paste_on_focus, (on) => ({ paste_on_focus: on }), "paste_on_focus"), "paste_on_focus").el,
       row("Language", "Your language gives better results on short phrases.", select("language", languageOptions, (v) => v, (v) => v, (v) => v), "language").el,
     ),
     card(row("Start with Windows", "Starts Trispr Flow Lite in the tray when you sign in.", toggle((s) => s.autostart, (on) => ({ autostart: on }), "autostart"), "autostart").el),

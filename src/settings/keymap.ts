@@ -62,3 +62,13 @@ export function captureKey(e: KeyInput, layout: Layout | null): Captured {
   if (SYMBOL[ch]) return { key: SYMBOL[ch] };
   return { error: `"${(typed || e.key).toUpperCase()}" depends on the keyboard layout and cannot be used. Use a letter, digit or function key.` };
 }
+
+/** The hotkey settings; each needs its own combination. */
+export const HOTKEYS = ["hotkey_ptt", "hotkey_toggle", "hotkey_paste_last"] as const;
+export type HotkeyKey = (typeof HOTKEYS)[number];
+
+/** The message when `combo` is already the combination of another hotkey, else null (Rust refuses it too). */
+export function clash(combo: string, key: HotkeyKey, s: Record<HotkeyKey, string>): string | null {
+  const same = HOTKEYS.some((k) => k !== key && s[k].toLowerCase() === combo.toLowerCase());
+  return same ? "Every hotkey needs its own combination." : null;
+}

@@ -8,6 +8,10 @@ export type PipelineState = "idle" | "recording" | "transcribing" | "refining" |
 export interface Settings {
   hotkey_ptt: string;
   hotkey_toggle: string;
+  /** Pastes the last dictation where the focus is now. */
+  hotkey_paste_last: string;
+  /** A held-back dictation waits for the next text field and pastes there. */
+  paste_on_focus: boolean;
   mic_mode: MicMode;
   preroll_ms: number;
   grace_ms: number;
@@ -103,7 +107,7 @@ export interface Dictation {
   transcribe_ms: number | null;
   /** Engine restarts this take needed (failed request, or the engine had ended); 0 normally. */
   engine_restarts: number;
-  outcome: "pasted" | "cancelled" | "dropped" | "failed";
+  outcome: "pasted" | "held" | "cancelled" | "dropped" | "failed";
   /** dropped: too_short, silence, hallucination, empty; failed: "<stage>: <message>". */
   reason: string | null;
   stats: DictationStats;

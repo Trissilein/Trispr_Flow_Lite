@@ -17,6 +17,7 @@
   --on-accent: #0b0d12;
   --danger: #ff5a4e;
   --ext: #f2b53a; /* amber: entries that open a window (History), warnings */
+  --ok: #4cc38a; /* green: a paste the app did by itself */
   --radius: 8px;
   --s1: 4px;
   --s2: 8px;
@@ -43,6 +44,7 @@
   --muted: #5b6270;
   --danger: #c62f24;
   --ext: #8a5700;
+  --ok: #17795a;
 }
 
 /* Popover surface: lighter than a card in dark, shadow and a firm edge in light. */

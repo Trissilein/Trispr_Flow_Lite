@@ -196,3 +196,11 @@ test("a window opened after a take shows that take, not an empty flow", () => {
   assert.deepEqual(f, onDone(fresh, last), "the same flow as a window that saw the event");
   assert.equal(restore(fresh, "recording", last).result, null, "a running take wins");
 });
+
+test("held: no text field had the focus, the output step stopped, the result says Held", () => {
+  const f = onDone(idleFlow([]), done({ outcome: "held" }));
+  assert.deepEqual(states(f), { record: "ok", whisper: "ok", rules: "ok", output: "stopped" });
+  assert.equal(f.steps.find((s) => s.id === "output").note, "held");
+  assert.equal(resultText(f.result), "Held");
+  assert.match(f.result.why, /no text field/i);
+});

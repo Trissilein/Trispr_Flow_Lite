@@ -17,7 +17,7 @@ import { capFor, cardUnit, edgeWidth, frame, levelUnit, meterSize } from "./mete
 
 /** Mirror of `view::View` in Rust. */
 interface View {
-  kind: "hidden" | "idle" | "recording" | "transcribing" | "refining" | "dropped" | "error" | "move";
+  kind: "hidden" | "idle" | "recording" | "transcribing" | "refining" | "dropped" | "error" | "held" | "pending" | "pasted" | "move";
   style: "card" | "dot" | "bar";
   text: string;
   preview: string;
