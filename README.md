@@ -8,7 +8,7 @@ Local dictation for Windows: hold a key, speak, release, and the text appears in
 
 All pictures show the real app (dark theme, sample dictations). Settings are one section at a time, no long scroll.
 
-**Dictation.** Two hotkeys, language, start with Windows.
+**Dictation.** Three hotkeys, paste when a text field gets focus, language, start with Windows.
 
 ![Settings, Dictation section](docs/images/settings-dictation.png)
 
@@ -79,12 +79,14 @@ The first-run card also asks for your hotkey and whether to use refinement, and 
 |---|---|
 | Ctrl+Alt+D | Hold to talk. Release to paste. |
 | Ctrl+Alt+Shift+D | Press once to start, again to stop. |
-| Esc | Cancel the current take (only while recording). |
+| Ctrl+Alt+V | Paste your last dictation where the cursor is now. |
+| Esc | Cancel the current take (only while recording), or a text that waits for a text field. |
 
-Both main hotkeys can be changed in the settings. The text is pasted into the window that has the focus, with Ctrl+V; your clipboard is restored afterwards.
+All three hotkeys can be changed in the settings. The text is pasted into the window that has the focus, with Ctrl+V; your clipboard is restored afterwards. If the focus is on something that takes no text (a button, the desktop), nothing is pasted and the overlay says so; the text stays in History and Ctrl+Alt+V pastes it. With "Paste when a text field gets focus" on, it waits up to 20 seconds for the next text field and pastes there (Esc cancels).
 
 ## Features
 
+- Paste only where text can go: no Ctrl+V into a button or the desktop; "Paste last dictation" (hotkey or tray) and an optional wait for the next text field.
 - Dictation with a Whisper model, language detection or a fixed language.
 - Refinement (optional): a local language model cleans up the text before it is pasted. Presets: Minimal and Copy words are built in, and you can write your own. A guard discards answers that translate, rewrite too much or chat back; then the plain text is pasted instead.
 - Overlay (optional): a small always-on-top indicator (card, dot or bar) with a level meter and live text. It follows the mouse to the monitor you work on. Right-click it for a quick menu.

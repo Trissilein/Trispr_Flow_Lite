@@ -39,6 +39,7 @@ Release builds have no console. Logs go to `<data folder>\logs\app.log` (install
 | Rust tests | `npm run test` (both feature sets) |
 | Line budgets (report only, never fails) | `npm run budget`: Rust code and test lines per area (core, each module), TypeScript per folder, every stylesheet, against the PLAN budgets |
 | Clipboard test (needs a desktop session, restores your clipboard, runs the tests one at a time) | `cargo test --manifest-path src-tauri/Cargo.toml -- --ignored clipboard` |
+| Focus tests (need a desktop session; real Win32 EDIT, password and button controls through UI Automation, the answer time, the watcher timer; no window is shown or activated, nothing is typed) | `cargo test --manifest-path src-tauri/Cargo.toml -- --ignored focus` |
 
 ## CI
 

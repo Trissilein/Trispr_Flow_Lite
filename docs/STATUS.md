@@ -4,6 +4,10 @@ This file is the handover between sessions and machines. Read it first. Update i
 
 Last update: 2026-11-24 afternoon, home PC. Version 0.5.3: fixes on top of 0.5.0 (R7), nothing released.
 
+## Paste when no text field has focus (2026-11-28, on `build/mvp-1`, not released)
+
+Built from `.agents/PASTE-FOCUS-BRIEF.md` (stage 1 and 2): the focus is asked through UI Automation before every paste (`core/focus.rs`); on a button, the desktop or a read-only page nothing is sent and the take ends `held`; hotkey "Paste last dictation" (Ctrl+Alt+V), tray item of the same name, setting "Paste when a text field gets focus" (`core/pending.rs`), overlay messages with a countdown. Details and test names: `docs/ARCHITECTURE.md`, "Paste when no text field has focus". Not proven: stage 2 against a text field of another program (the focus would have to move in the owner's session); the overlay messages were seen in an isolated instance with injected events. Budgets raised (Rust 18,368, TypeScript 4,111).
+
 ## Storage section, probe table, dev data folder (2026-11-27, branch `claude/reverent-goodall-504ec3`, not merged)
 
 Built from `.agents/STORAGE-BRIEF.md`: settings section "Storage" gathers every folder (data, models with probe and Check and repair, export, backups, logs, settings export/import, own paths under Advanced; modules add blocks through `into.storage` with `dataset.slot`); the probe result is a table, one row per component; switching the models folder keeps installed components where they are ("Copy into this folder" optional); `npm run app` builds use `%LOCALAPPDATA%\TrisprFlowLite-dev` and identifier `com.trispr.flow.lite.dev`, first start copies settings, history and logs. Details: `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT.md` "Development data". Rust budget raised to 17,442 for it.

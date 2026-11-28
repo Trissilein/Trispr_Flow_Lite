@@ -4,6 +4,10 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+- Paste when no text field has focus: before pasting, the app asks Windows what has the focus. On a button, the desktop, the taskbar or a read-only page it sends nothing and leaves your clipboard alone; the overlay says "No text field · Ctrl+Alt+V pastes it" with the first words of the dictation, and History shows "Held". Where the app cannot tell (games, some Qt programs) it pastes as before.
+- New hotkey "Paste last dictation" (default Ctrl+Alt+V, Settings, Dictation) pastes your last dictation where the cursor is now; the tray item of the same name waits for the next text field and pastes there.
+- New setting "Paste when a text field gets focus" (off by default): a dictation that found no text field waits up to 20 seconds for the next one and pastes there once; never into a password field or this app's own windows. The overlay counts down ("Waiting for a text field · 14 s · Esc cancels"), and says "Pasted into <window>" when it did. Esc, a new dictation or the timeout ends the wait.
+
 ## 0.7.12 (2026-11-27)
 
 - Storage: under Models folder a table "In use" shows, for the speech engine, the speech model, the refinement runtime and the refinement model, the path really used (links and junctions resolved to their target, e.g. `… → D:\AIModels\…`), where it comes from (models folder, found, own path, development path) and whether it is there. Every path under Advanced says "In use: <path>". The empty line under Check and repair is gone.
