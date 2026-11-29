@@ -1,12 +1,15 @@
 //! Global hotkeys: push-to-talk (hold), toggle and "paste last dictation", plus Esc while recording or while a
 //! dictation waits for a text field.
 //! `global-hotkey` 0.8.0 reports the release by polling the held key every
-//! 50 ms on a short-lived thread (no hook, no timer at idle; up to 50 ms
-//! late, covered by the grace time). Re-registration is all or nothing: if
-//! a new set fails, the old set comes back and the error names the field.
+//! 50 ms (`GetAsyncKeyState`), which stays 0 while a game reads raw input: the
+//! library then "releases" at once, again and again. So the release of the PTT key comes from
+//! an own low-level keyboard hook (`platform::ptt_hook_start`) that exists only while a PTT take
+//! records; the library's release counts only when that hook could not be set. Re-registration is
+//! all or nothing: if a new set fails, the old set comes back and the error names the field.
 
 use crate::core::pending::PendingPaste;
 use crate::core::pipeline::{Input, Pipeline, PipelineState};
+use crate::core::platform::{ptt_hook_active, ptt_hook_start, ptt_hook_stop};
 use crate::core::settings::Settings;
 use crate::core::Lock;
 use serde::Serialize;
@@ -109,12 +112,29 @@ impl ShortcutHost for PluginHost {
 
     fn register(&self, shortcut: Shortcut, kind: Kind) -> Result<(), ()> {
         let p = self.1.clone();
+        let vk = vk_of(shortcut.key);
         self.0
             .global_shortcut()
             .on_shortcut(shortcut, move |_, _, ev| {
-                log::info!("hotkeys: {kind:?} {:?} at {} ms", ev.state, p.now_ms());
+                log::debug!("hotkeys: {kind:?} {:?} at {} ms", ev.state, p.now_ms());
                 match (kind, ev.state) {
-                    (Kind::Ptt, ShortcutState::Pressed) => p.send(Input::PttDown(p.now_ms())),
+                    (Kind::Ptt, ShortcutState::Pressed) => {
+                        // Only the press that starts a take; repeats while recording change nothing.
+                        if p.state() == PipelineState::Idle && !ptt_hook_active() {
+                            let up = p.clone();
+                            let set = vk.is_some_and(|vk| {
+                                ptt_hook_start(vk, move || up.send(Input::PttUp(up.now_ms())))
+                            });
+                            if !set {
+                                log::warn!(
+                                    "hotkeys: no release hook; the library's release ends the take"
+                                );
+                            }
+                        }
+                        p.send(Input::PttDown(p.now_ms()))
+                    }
+                    // The hook has the release; the library's is wrong in games.
+                    (Kind::Ptt, ShortcutState::Released) if ptt_hook_active() => {}
                     (Kind::Ptt, ShortcutState::Released) => p.send(Input::PttUp(p.now_ms())),
                     (Kind::Toggle, ShortcutState::Pressed) => p.send(Input::Toggle(p.now_ms())),
                     (Kind::PasteLast, ShortcutState::Pressed) => p.paste_last(),
@@ -123,6 +143,70 @@ impl ShortcutHost for PluginHost {
             })
             .map_err(|e| log::warn!("hotkeys: register failed: {e}"))
     }
+}
+
+/// The hook ends a PTT take when the take is no longer recording: time limit, Esc, error, key up.
+pub fn sync_ptt_hook(state: PipelineState) {
+    if state != PipelineState::Recording {
+        ptt_hook_stop();
+    }
+}
+
+/// Windows virtual key of a shortcut's main key, what the keyboard hook reports; `None` for keys
+/// without one here (the library's release is used then).
+pub fn vk_of(key: Code) -> Option<u32> {
+    use Code::*;
+    // The variant names are `KeyY`, `Digit5`, `Numpad5`, `F12`.
+    let name = format!("{key:?}");
+    Some(match key {
+        KeyA | KeyB | KeyC | KeyD | KeyE | KeyF | KeyG | KeyH | KeyI | KeyJ | KeyK | KeyL
+        | KeyM | KeyN | KeyO | KeyP | KeyQ | KeyR | KeyS | KeyT | KeyU | KeyV | KeyW | KeyX
+        | KeyY | KeyZ => name.chars().nth(3)? as u32,
+        Digit0 | Digit1 | Digit2 | Digit3 | Digit4 | Digit5 | Digit6 | Digit7 | Digit8 | Digit9 => {
+            name.chars().nth(5)? as u32
+        }
+        Numpad0 | Numpad1 | Numpad2 | Numpad3 | Numpad4 | Numpad5 | Numpad6 | Numpad7 | Numpad8
+        | Numpad9 => 0x60 + name.chars().nth(6)?.to_digit(10)?,
+        F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 | F11 | F12 | F13 | F14 | F15 | F16
+        | F17 | F18 | F19 | F20 | F21 | F22 | F23 | F24 => 0x6F + name[1..].parse::<u32>().ok()?,
+        Backspace => 0x08,
+        Tab => 0x09,
+        Enter | NumpadEnter => 0x0D,
+        Pause => 0x13,
+        CapsLock => 0x14,
+        Escape => 0x1B,
+        Space => 0x20,
+        PageUp => 0x21,
+        PageDown => 0x22,
+        End => 0x23,
+        Home => 0x24,
+        ArrowLeft => 0x25,
+        ArrowUp => 0x26,
+        ArrowRight => 0x27,
+        ArrowDown => 0x28,
+        PrintScreen => 0x2C,
+        Insert => 0x2D,
+        Delete => 0x2E,
+        NumpadMultiply => 0x6A,
+        NumpadAdd => 0x6B,
+        NumpadSubtract => 0x6D,
+        NumpadDecimal => 0x6E,
+        NumpadDivide => 0x6F,
+        NumLock => 0x90,
+        ScrollLock => 0x91,
+        Semicolon => 0xBA,
+        Equal => 0xBB,
+        Comma => 0xBC,
+        Minus => 0xBD,
+        Period => 0xBE,
+        Slash => 0xBF,
+        Backquote => 0xC0,
+        BracketLeft => 0xDB,
+        Backslash => 0xDC,
+        BracketRight => 0xDD,
+        Quote => 0xDE,
+        _ => return None,
+    })
 }
 
 /// True when `combo` can be used: free, or already ours. Registers it for a
@@ -245,6 +329,23 @@ mod tests {
             assert_ne!(parse(&s.hotkey_toggle).unwrap(), parse(old).unwrap());
             assert_ne!(parse(&s.hotkey_paste_last).unwrap(), parse(old).unwrap());
         }
+    }
+
+    /// The key whose release ends a PTT take is the main key of the stored combination.
+    #[test]
+    fn ptt_release_key_is_the_main_key_of_the_shortcut() {
+        let vk = |s: &str| vk_of(parse(s).unwrap().key);
+        assert_eq!(vk("Ctrl+Y"), Some(0x59));
+        assert_eq!(vk("Ctrl+Alt+Shift+Digit5"), Some(0x35));
+        assert_eq!(vk("Alt+Numpad3"), Some(0x63));
+        assert_eq!(vk("F9"), Some(0x78));
+        assert_eq!(vk("Ctrl+F12"), Some(0x7B));
+        assert_eq!(vk("Ctrl+Space"), Some(0x20));
+        assert_eq!(vk("Ctrl+Alt+ArrowLeft"), Some(0x25));
+        // No virtual key here: the library's release is used.
+        assert_eq!(vk("MediaPlayPause"), None);
+        // Every default PTT-capable key of the settings window maps.
+        assert!(vk(&Settings::default().hotkey_ptt).is_some());
     }
 
     #[test]

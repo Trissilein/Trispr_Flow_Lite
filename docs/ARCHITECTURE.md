@@ -28,12 +28,12 @@ Trispr Flow Lite is a Tauri 2 tray app. Rust does all the work; the frontend is 
 | `settings.rs` | `settings.json`, defaults only here, tolerant load, strict merge-patch update, per-module settings, `edit_module(name, f)` (read, change, save a module's settings under the write lock) |
 | `events.rs` | `Event` enum and `EventBus` (synchronous listeners; carries the `CoreHandles` that modules reach through `ModuleContext`) |
 | `audio.rs` | cpal capture thread, ring-buffer pre-roll, grace time, resampling to 16 kHz mono, live tap, microphone info |
-| `hotkey.rs` | Push-to-talk (press and release), toggle, "paste last dictation", Esc while recording or while a dictation waits for a text field, probe; all-or-nothing re-registration of the three |
+| `hotkey.rs` | Push-to-talk (press; the release comes from `platform::ptt_hook_start`, see "Game input"), toggle, "paste last dictation", Esc while recording or while a dictation waits for a text field, probe; all-or-nothing re-registration of the three |
 | `focus.rs` | Is the focused element a text field? Pure `classify(props, foreground class, own) -> Field` (Text, Password, NotText, Unknown), `field_now()` (a thread of its own with UI Automation, answer within 150 ms or Unknown), `watch()` (WinEvent focus hook, one timer and a message loop; exists only while a dictation waits). See "Paste when no text field has focus" |
 | `pending.rs` | Stage 2: pure `Pending` (arm, on_focus, cancel, tick) and `PendingPaste`, which runs it with the watcher and the events |
 | `engine.rs` | `whisper-server` child: lazy start without holding the lock, port and random request path, health check, warm-up, idle stop, exit watcher, `/inference` request with prompt and a time limit from the audio length, one restart and retry when a dictation request fails, background requests for modules |
 | `cleanup.rs` | Tag removal, spacing, capitalisation, hallucination and silence filter |
-| `paste.rs` | Asks `focus` where the focus is (`Delivery::Held` on a non-text element: nothing touched), then clipboard snapshot, text, Ctrl+V, restore after 350 ms; `paste_now` skips the question; keeps the user's original across quick dictations; restores what was copied even when a format was not; a paste into the same window within 30 s of the last, whose text did not end in whitespace, gets a leading space (history and `last_text` keep the text without it); logs the window class and the SendInput count |
+| `paste.rs` | Asks `focus` where the focus is (`Delivery::Held` on a non-text element: nothing touched), then clipboard snapshot, text, Ctrl+V, restore after 350 ms; `paste_now` skips the question; keeps the user's original across quick dictations; restores what was copied even when a format was not; a paste into the same window within 30 s of the last, whose text did not end in whitespace, gets a leading space (history and `last_text` keep the text without it); logs the window class and the SendInput count (debug); Ctrl as virtual key and V by scan code only, 20 ms apart (`MapVirtualKeyW`) |
 | `pipeline.rs` | The state machine (pure `Machine`) and its runner (`Pipeline`) |
 | `dictation.rs` | The protocol of one take (`Dictation`, `StageTrace`) and the running figures (`Stats`, last 20 dictations) |
 | `window.rs` | App windows on demand (settings, module windows): centred on the monitor under the pointer, `TFL_WINDOW_POS` |
@@ -143,6 +143,13 @@ Rust `core::events::Event`, sent to every enabled module (on its own thread, que
 | `settings_changed` | after `update_settings` |
 | `engine { running }` | engine started or stopped |
 | `tray_changed` | a module's tray entries changed; the tray menu is rebuilt |
+
+## Game input (2026-11-29)
+
+- **Why.** Owner test in WoW (0.7.16 log): while the game is in front `GetAsyncKeyState(key)` stays 0 (raw input), so `global-hotkey` 0.8.0, which sends `Released` after polling that state, reported press and release in the same millisecond, again at the key-repeat rate; `MOD_NOREPEAT` does not hold the repeats back. Ctrl+V sent as virtual keys only (`wScan` 0) was ignored by the game.
+- **Paste.** The recipe of the old Trispr Flow (`enigo` 0.1.3, `win_impl.rs` `key_click`), which is proven to paste into WoW: Ctrl down as plain virtual key (`wScan` 0), V as `KEYEVENTF_SCANCODE` with `wVk` 0 and `wScan` = `MapVirtualKeyW('V', MAPVK_VK_TO_VSC)` (0x2F), 20 ms between V down and V up, then Ctrl up. Two `SendInput` calls (Ctrl down + V down, pause, V up + Ctrl up). Unit-tested on `paste_inputs()`. The new app has not been tried in a game by the developers.
+- **PTT release.** On the `Pressed` that starts a take (pipeline Idle, no hook yet) `PluginHost` calls `platform::ptt_hook_start(vk, on_up)` before it sends `PttDown`: a `WH_KEYBOARD_LL` hook on its own thread with its own message loop (`ptt-hook`; the call waits up to 2 s for the thread). `vk` is `hotkey::vk_of` of the shortcut's main key (a modifier does not end the take). The hook callback asks the pure `PttKey::takes(vk, up, injected)`: the first real key-up (`LLKHF_INJECTED` ignored) of that key, once; it sends `Input::PttUp`. All keys are passed on. The library's `Released` for PTT is ignored while the hook runs; if the hook could not be set (or the key has no VK here), it still counts, as before.
+- **End of the hook.** `app.rs` calls `hotkey::sync_ptt_hook(state)` on every `StateChanged`; any state but Recording (key up, time limit, Esc, error) posts `WM_QUIT` to the hook thread, which unhooks itself. Nothing runs at idle. Not tested in a game by the developers.
 
 ## Paste when no text field has focus (2026-11-28)
 

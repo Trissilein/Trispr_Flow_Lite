@@ -4,6 +4,11 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.17 (2026-11-29)
+
+- Games: Ctrl+V is sent like the old Trispr Flow did (V by scan code, 20 ms hold), and the push-to-talk key is released by an own keyboard hook that exists only while a take records. Before, the hold ended at once in some games (many "too short" takes) and Ctrl+V was ignored. Not tested in a game by the developers.
+- The log no longer lists every hotkey press (debug level only).
+
 ## 0.7.16 (2026-11-29)
 
 - Hands-free: the pause that ends a take is 1.5 s (was 0.9 s), so a short thinking pause no longer cuts a sentence.

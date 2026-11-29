@@ -5,10 +5,11 @@ use super::{
     is_ole_plumbing, release_after_partial_paste, without_synthesized, ClipboardSnapshot, Key,
     HANDLE_FORMATS,
 };
+use crate::core::Lock;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL};
 use windows_sys::Win32::System::DataExchange::{
@@ -25,8 +26,9 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+    VK_SHIFT,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -453,13 +455,24 @@ pub fn wait_modifiers_released(timeout: Duration) -> bool {
 }
 
 fn key(vk: u16, up: bool) -> INPUT {
+    keybd(vk, 0, if up { KEYEVENTF_KEYUP } else { 0 })
+}
+
+/// A key by scan code only (`wVk` 0): games read the scan code (raw input) and ignore virtual-key input.
+fn scan_key(vk: u16, up: bool) -> INPUT {
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+    let up = if up { KEYEVENTF_KEYUP } else { 0 };
+    keybd(0, scan, KEYEVENTF_SCANCODE | up)
+}
+
+fn keybd(vk: u16, scan: u16, flags: u32) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
-                wScan: 0,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                wScan: scan,
+                dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -467,28 +480,39 @@ fn key(vk: u16, up: bool) -> INPUT {
     }
 }
 
+const V: u16 = b'V' as u16;
+/// Between V down and V up, as the old app's `enigo` 0.1.3 does (`key_click`): a game polls the key.
+const V_HOLD: Duration = Duration::from_millis(20);
+
+/// Ctrl down and V down, then (after `V_HOLD`) V up and Ctrl up. The recipe of the old Trispr Flow,
+/// proven in WoW: Ctrl as virtual key, V by scan code only.
+fn paste_inputs() -> ([INPUT; 2], [INPUT; 2]) {
+    (
+        [key(VK_CONTROL, false), scan_key(V, false)],
+        [scan_key(V, true), key(VK_CONTROL, true)],
+    )
+}
+
 pub fn send_ctrl_v() -> Result<(), String> {
-    let v = b'V' as u16;
-    let inputs = [
-        key(VK_CONTROL, false),
-        key(v, false),
-        key(v, true),
-        key(VK_CONTROL, true),
-    ];
-    let sent = send(&inputs);
-    log::info!(
+    let (down, up) = paste_inputs();
+    let mut sent = send(&down);
+    if sent as usize == down.len() {
+        std::thread::sleep(V_HOLD);
+        sent += send(&up);
+    }
+    log::debug!(
         "paste: window class {}, SendInput {sent}/{}",
         foreground_class(),
-        inputs.len()
+        down.len() + up.len()
     );
-    if sent as usize == inputs.len() {
+    if sent as usize == down.len() + up.len() {
         return Ok(());
     }
     // Never leave Ctrl or V virtually held after a partial send.
     let ups: Vec<INPUT> = release_after_partial_paste(sent)
         .iter()
         .map(|k| match k {
-            Key::VUp => key(v, true),
+            Key::VUp => scan_key(V, true),
             Key::CtrlUp => key(VK_CONTROL, true),
         })
         .collect();
@@ -807,6 +831,123 @@ unsafe extern "system" fn on_key(code: i32, w: usize, l: isize) -> isize {
     CallNextHookEx(std::ptr::null_mut(), code, w, l)
 }
 
+// ------------------------------------------------------- push-to-talk release
+
+/// Which key-up ends a push-to-talk take, and once only. Pure.
+pub struct PttKey {
+    vk: u32,
+    fired: bool,
+}
+
+impl PttKey {
+    pub fn new(vk: u32) -> Self {
+        Self { vk, fired: false }
+    }
+
+    /// True once: the first key-up of the watched key that this keyboard sent (an injected one, from
+    /// another program's SendInput, is not the user letting go).
+    pub fn takes(&mut self, vk: u32, up: bool, injected: bool) -> bool {
+        let hit = up && !injected && vk == self.vk && !self.fired;
+        self.fired |= hit;
+        hit
+    }
+}
+
+/// The watched key and what to do on its release; set while the hook runs.
+static PTT: Mutex<Option<Watch>> = Mutex::new(None);
+type Watch = (PttKey, Box<dyn Fn() + Send>);
+/// Thread id of the hook thread (its message loop), 0 when none runs.
+static PTT_THREAD: Mutex<u32> = Mutex::new(0);
+
+/// Is the release of the PTT key watched by the hook right now?
+pub fn ptt_hook_active() -> bool {
+    PTT.locked().is_some()
+}
+
+/// The library reports a release by polling `GetAsyncKeyState`, which stays 0 while a game reads raw
+/// input (owner test in WoW, 2026-11-29). A low-level keyboard hook sees the key go up. Runs on its own
+/// thread with a message loop; `on_up` is called once, on that thread, and must return quickly. Only
+/// while a PTT take records: `ptt_hook_stop` removes it. False when Windows refused the hook.
+pub fn ptt_hook_start(vk: u32, on_up: impl Fn() + Send + 'static) -> bool {
+    ptt_hook_stop();
+    *PTT.locked() = Some((PttKey::new(vk), Box::new(on_up)));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = crate::core::spawn("ptt-hook", move || ptt_hook_thread(tx));
+    let tid = spawned
+        .ok()
+        .and_then(|()| rx.recv_timeout(Duration::from_secs(2)).ok())
+        .filter(|&t| t != 0);
+    match tid {
+        Some(t) => *PTT_THREAD.locked() = t,
+        None => *PTT.locked() = None,
+    }
+    tid.is_some()
+}
+
+/// Removes the hook (no-op when none runs). Does not wait for the thread.
+pub fn ptt_hook_stop() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+    *PTT.locked() = None;
+    let tid = std::mem::take(&mut *PTT_THREAD.locked());
+    if tid != 0 {
+        // SAFETY: asks the hook thread to leave its message loop.
+        unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) };
+    }
+}
+
+/// Sets the hook, tells `ready` the thread id (0: failed), pumps messages until WM_QUIT, removes it.
+fn ptt_hook_thread(ready: std::sync::mpsc::Sender<u32>) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetMessageW, PeekMessageW, SetWindowsHookExW, UnhookWindowsHookEx, MSG, PM_NOREMOVE,
+        WH_KEYBOARD_LL, WM_USER,
+    };
+    // SAFETY: this process's own hook procedure, set and removed on this thread, which pumps its messages.
+    unsafe {
+        let hook = SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            Some(on_ptt_key),
+            GetModuleHandleW(std::ptr::null()),
+            0,
+        );
+        if hook.is_null() {
+            log::warn!("hotkeys: push-to-talk release hook refused by Windows");
+            let _ = ready.send(0);
+            return;
+        }
+        // Creates the thread's message queue before anyone posts WM_QUIT to it.
+        let mut msg: MSG = std::mem::zeroed();
+        PeekMessageW(
+            &mut msg,
+            std::ptr::null_mut(),
+            WM_USER,
+            WM_USER,
+            PM_NOREMOVE,
+        );
+        // Nobody waits any more: do not leave a hook behind.
+        if ready.send(GetCurrentThreadId()).is_ok() {
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+        }
+        UnhookWindowsHookEx(hook);
+    }
+}
+
+/// The key-up of the PTT key ends the take; every key goes on to the program in front.
+unsafe extern "system" fn on_ptt_key(code: i32, w: usize, l: isize) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if code >= 0 {
+        let k = &*(l as *const KBDLLHOOKSTRUCT);
+        let up = matches!(w as u32, WM_KEYUP | WM_SYSKEYUP);
+        if let Some((key, on_up)) = PTT.locked().as_mut() {
+            if key.takes(k.vkCode, up, k.flags & LLKHF_INJECTED != 0) {
+                on_up();
+            }
+        }
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, w, l)
+}
+
 /// Test helper: the clipboard text.
 #[cfg(test)]
 pub mod test_clipboard {
@@ -847,5 +988,42 @@ pub mod test_clipboard {
             GlobalUnlock(h);
             bytes
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The old app's recipe, proven in WoW: Ctrl as virtual key, V by scan code only (wVk 0).
+    #[test]
+    fn paste_is_ctrl_by_vk_and_v_by_scan_code() {
+        let (down, up) = paste_inputs();
+        let ki = |i: &INPUT| unsafe {
+            (
+                i.Anonymous.ki.wVk,
+                i.Anonymous.ki.wScan,
+                i.Anonymous.ki.dwFlags,
+            )
+        };
+        let (ctrl_d, v_d, v_u, ctrl_u) = (ki(&down[0]), ki(&down[1]), ki(&up[0]), ki(&up[1]));
+        assert_eq!(ctrl_d, (VK_CONTROL, 0, 0));
+        assert_eq!(ctrl_u, (VK_CONTROL, 0, KEYEVENTF_KEYUP));
+        // US and German layout: the scan code of V is 0x2F.
+        assert_eq!(v_d, (0, 0x2F, KEYEVENTF_SCANCODE));
+        assert_eq!(v_u, (0, 0x2F, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP));
+    }
+
+    #[test]
+    fn only_the_user_releasing_the_ptt_key_ends_the_take_and_only_once() {
+        const Y: u32 = 0x59;
+        const CTRL: u32 = 0x11;
+        let mut k = PttKey::new(Y);
+        assert!(!k.takes(Y, false, false), "key down");
+        assert!(!k.takes(CTRL, true, false), "modifier up");
+        assert!(!k.takes(0x58, true, false), "another key up");
+        assert!(!k.takes(Y, true, true), "injected key up");
+        assert!(k.takes(Y, true, false), "the key up");
+        assert!(!k.takes(Y, true, false), "a second key up of the same take");
     }
 }

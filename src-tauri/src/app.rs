@@ -170,6 +170,10 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> tauri::Result<()> {
                 ) {
                     pend.cancel("replaced");
                 }
+                // The push-to-talk release hook lives only while a take records.
+                if let Event::StateChanged { state } = e {
+                    hotkey::sync_ptt_hook(*state);
+                }
                 let esc = hotkey::PluginEscape(handle.clone(), p.clone(), pend.clone());
                 let _ = spawn("esc", move || hotkey::sync_escape(&esc));
             }

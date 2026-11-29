@@ -4816,7 +4816,7 @@ dependencies = [
 
 [[package]]
 name = "trispr-flow-lite"
-version = "0.7.16"
+version = "0.7.17"
 dependencies = [
  "base64 0.22.1",
  "cpal",
