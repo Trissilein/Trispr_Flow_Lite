@@ -41,6 +41,15 @@ Plan: `C:\Users\trist\.claude\plans\serene-splashing-wigderson.md` (owner approv
   ends the take. The library's `Released` is ignored for PTT. Repeated `Pressed` while recording stay ignored
   (pipeline already does). Safety net: the existing take time limit. Nothing runs at idle.
 
+## Result 2026-11-29 (0.7.17 field test)
+
+- WoW is not elevated. A standalone script with the scan-code recipe and no clipboard access pasted nothing; the
+  owner's real Ctrl+V works. The old Trispr Flow fails the same way in the current WoW (it worked in an older WoW
+  version). So current WoW ignores injected keystrokes: no SendInput variant can fix it. Owner decision: build nothing
+  further; he pastes himself. Scan-code recipe stays (harmless, matches the old app).
+- PTT release hook (0.7.17): unproven in WoW, the test ran with hands-free on, so the PTT presses landed in a
+  hands-free take and were ignored.
+
 ## Rules
 
 CLAUDE.md. No visible windows, no focus theft, never write the owner's clipboard or data, never kill his processes
