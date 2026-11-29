@@ -111,12 +111,15 @@ impl ShortcutHost for PluginHost {
         let p = self.1.clone();
         self.0
             .global_shortcut()
-            .on_shortcut(shortcut, move |_, _, ev| match (kind, ev.state) {
-                (Kind::Ptt, ShortcutState::Pressed) => p.send(Input::PttDown(p.now_ms())),
-                (Kind::Ptt, ShortcutState::Released) => p.send(Input::PttUp(p.now_ms())),
-                (Kind::Toggle, ShortcutState::Pressed) => p.send(Input::Toggle(p.now_ms())),
-                (Kind::PasteLast, ShortcutState::Pressed) => p.paste_last(),
-                (Kind::Toggle | Kind::PasteLast, ShortcutState::Released) => {}
+            .on_shortcut(shortcut, move |_, _, ev| {
+                log::info!("hotkeys: {kind:?} {:?} at {} ms", ev.state, p.now_ms());
+                match (kind, ev.state) {
+                    (Kind::Ptt, ShortcutState::Pressed) => p.send(Input::PttDown(p.now_ms())),
+                    (Kind::Ptt, ShortcutState::Released) => p.send(Input::PttUp(p.now_ms())),
+                    (Kind::Toggle, ShortcutState::Pressed) => p.send(Input::Toggle(p.now_ms())),
+                    (Kind::PasteLast, ShortcutState::Pressed) => p.paste_last(),
+                    (Kind::Toggle | Kind::PasteLast, ShortcutState::Released) => {}
+                }
             })
             .map_err(|e| log::warn!("hotkeys: register failed: {e}"))
     }

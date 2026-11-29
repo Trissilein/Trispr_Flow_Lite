@@ -13,10 +13,12 @@ use crate::core::platform::{self, ClipboardSnapshot};
 use crate::core::{spawn, Lock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const RESTORE_DELAY: Duration = Duration::from_millis(350);
 const MODIFIER_WAIT: Duration = Duration::from_millis(1000);
+/// Hands-free takes follow each other: a paste into the same window within this gets a leading space.
+const JOIN_WITHIN: Duration = Duration::from_secs(30);
 
 /// What `paste` did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +77,8 @@ pub struct Paster<C: Clip> {
     /// The user's original clipboard while a restore is pending.
     pending: Mutex<Option<(u64, ClipboardSnapshot)>>,
     generation: AtomicU64,
+    /// The last paste: window, when, and whether its text ended in whitespace.
+    last: Mutex<Option<(isize, Instant, bool)>>,
 }
 
 impl<C: Clip> Paster<C> {
@@ -84,6 +88,7 @@ impl<C: Clip> Paster<C> {
             delay,
             pending: Mutex::new(None),
             generation: AtomicU64::new(0),
+            last: Mutex::new(None),
         })
     }
 
@@ -132,9 +137,19 @@ impl<C: Clip> Paster<C> {
             },
         };
         let target = self.clip.target();
+        let joined = target.is_some_and(|t| {
+            self.last
+                .locked()
+                .is_some_and(|(w, at, ws)| w == t && !ws && at.elapsed() < JOIN_WITHIN)
+        });
+        let out = if joined {
+            format!(" {text}")
+        } else {
+            text.to_string()
+        };
         let sent = self
             .clip
-            .set_text(text)
+            .set_text(&out)
             .and_then(|()| self.clip.send_paste());
         if let Err(e) = sent {
             if let Some(o) = original {
@@ -142,6 +157,8 @@ impl<C: Clip> Paster<C> {
             }
             return Err(e);
         }
+        *self.last.locked() =
+            target.map(|t| (t, Instant::now(), text.ends_with(char::is_whitespace)));
         let Some(original) = original else {
             return Ok(target);
         };
@@ -201,6 +218,7 @@ mod tests {
         snapshot_fails: bool,
         paste_fails: bool,
         restores: Mutex<usize>,
+        target: Mutex<Option<isize>>,
     }
 
     impl Clip for Fake {
@@ -210,6 +228,9 @@ mod tests {
         fn wait_modifiers_released(&self) -> bool {
             *self.touched.lock().unwrap() += 1;
             true
+        }
+        fn target(&self) -> Option<isize> {
+            *self.target.lock().unwrap()
         }
         fn snapshot(&self) -> Result<ClipboardSnapshot, String> {
             *self.touched.lock().unwrap() += 1;
@@ -386,6 +407,52 @@ mod tests {
         });
         assert!(p.paste("one").is_err());
         assert_eq!(text(&p), "user");
+    }
+
+    fn into_window(p: &Paster<Fake>, w: isize) {
+        *p.clip.target.lock().unwrap() = Some(w);
+    }
+
+    #[test]
+    fn same_window_within_30_s_gets_a_leading_space() {
+        let p = fake(Fake::default());
+        into_window(&p, 1);
+        p.paste_now("one").unwrap();
+        assert_eq!(text(&p), "one", "the first paste has none");
+        p.paste_now("two").unwrap();
+        assert_eq!(text(&p), " two");
+    }
+
+    #[test]
+    fn no_space_for_another_window_an_old_paste_or_ending_whitespace() {
+        let p = fake(Fake::default());
+        into_window(&p, 1);
+        p.paste_now("one").unwrap();
+        into_window(&p, 2);
+        p.paste_now("two").unwrap();
+        assert_eq!(text(&p), "two", "other window");
+        // older than 30 s
+        into_window(&p, 2);
+        let old = Instant::now().checked_sub(Duration::from_secs(31)).unwrap();
+        *p.last.locked() = Some((2, old, false));
+        p.paste_now("three").unwrap();
+        assert_eq!(text(&p), "three", "too old");
+        for end in [
+            "four ", "four
+",
+        ] {
+            p.paste_now(end).unwrap();
+            p.paste_now("five").unwrap();
+            assert_eq!(text(&p), "five", "after {end:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_window_gets_no_space() {
+        let p = fake(Fake::default());
+        p.paste_now("one").unwrap();
+        p.paste_now("two").unwrap();
+        assert_eq!(text(&p), "two");
     }
 
     /// The clipboard is shared: its tests run one at a time, or one restores

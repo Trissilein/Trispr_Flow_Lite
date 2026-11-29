@@ -476,6 +476,11 @@ pub fn send_ctrl_v() -> Result<(), String> {
         key(VK_CONTROL, true),
     ];
     let sent = send(&inputs);
+    log::info!(
+        "paste: window class {}, SendInput {sent}/{}",
+        foreground_class(),
+        inputs.len()
+    );
     if sent as usize == inputs.len() {
         return Ok(());
     }
@@ -518,6 +523,14 @@ pub fn foreground_window() -> Option<isize> {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
     (pid != 0 && pid != std::process::id()).then_some(hwnd as isize)
+}
+
+/// Class name of the foreground window, for the log.
+fn foreground_class() -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(GetForegroundWindow(), buf.as_mut_ptr(), 128) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
 /// The system "exclamation" sound, once (time limit ended a take). Returns at once.

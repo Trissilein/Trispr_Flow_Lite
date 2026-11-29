@@ -4,6 +4,12 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.16 (2026-11-29)
+
+- Hands-free: the pause that ends a take is 1.5 s (was 0.9 s), so a short thinking pause no longer cuts a sentence.
+- Dictations pasted one after another into the same window within 30 s are separated by a space.
+- The log records hotkey press and release and the paste (window class, keys sent), to find why games drop input.
+
 ## 0.7.15 (2026-11-28)
 
 - Settings, Dictation: a closed fold "When there is no text field" holds the paste switch, a new "Wait up to" choice (5, 10, 20 or 30 seconds; default 10, was a fixed 20) and the Paste last dictation hotkey. Closed, it shows the state, e.g. "On · 10 s · Ctrl+Alt+V". The overlay countdown follows the chosen wait.

@@ -341,7 +341,7 @@ fn clean_clip_one_take_nothing_cut() {
         assert_eq!(m.cut_start_ms, 0.0, "first word cut");
         assert_eq!(m.cut_end_ms, 0.0, "last word cut");
         assert!(m.delay_ms < 450.0, "{}", m.delay_ms);
-        assert!(m.tail_ms <= 1100.0, "tail {}", m.tail_ms);
+        assert!(m.tail_ms <= 1700.0, "tail {}", m.tail_ms);
     }
     // Digital silence around the clip.
     let sig = scene(&clip, 2000, 3000, |n| vec![0.0; n]);
@@ -608,8 +608,8 @@ fn grace_is_part_of_the_wait_for_the_end() {
         );
         row(&format!("grace {grace} ms"), &m);
         assert_eq!(m.cut_end_ms, 0.0, "grace {grace}");
-        // 900 ms total wait, but never less than 300 ms of silence before the stop.
-        let want = (900u32.saturating_sub(grace)).max(300) + grace;
+        // The hangover is the total wait, but never less than 300 ms of silence before the stop.
+        let want = (super::detect::HANGOVER_MS.saturating_sub(grace)).max(300) + grace;
         assert!(
             (m.tail_ms - want as f32).abs() < 450.0,
             "grace {grace}: tail {} want about {want}",
