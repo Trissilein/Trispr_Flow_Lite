@@ -1213,7 +1213,8 @@ mod tests {
         drop(s);
         let bytes = std::fs::read(&p).unwrap();
         let text = String::from_utf8_lossy(&bytes);
-        assert!(!text.contains("Geheim") && !text.contains("raw") && !text.contains('{'));
+        // Not "raw": three letters turn up in random base64 now and then (failed 2026-11-29).
+        assert!(!text.contains("Geheim") && !text.contains('{'));
         assert!(text.lines().all(|l| l.starts_with(PREFIX)));
         assert_eq!(text.lines().count(), 2);
         let s = open(&d);
