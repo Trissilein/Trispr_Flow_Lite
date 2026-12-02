@@ -101,6 +101,7 @@ function stopMeter(): void {
 function render(v: View): void {
   // The level survives a new view of the same take (text appeared), or the meter would twitch.
   if (v.kind !== "recording" || view?.kind !== "recording" || v.style !== view.style || v.still !== view.still) stopMeter();
+  const was = view?.kind;
   view = v;
   if (v.still) level = 0.6; // drawn once below, no frame loop
   const card = v.style === "card";
@@ -133,6 +134,12 @@ function render(v: View): void {
   }
   draw();
   pulse(v);
+  // A call to action: when a paste waits for the user, the card or meter flashes three times, once (also under
+  // reduced motion: it is a short flash, not travel).
+  if ((v.kind === "pending" || v.kind === "held") && was !== v.kind) {
+    box.animate([{ filter: "brightness(1)" }, { filter: "brightness(2.4)", offset: 0.35 }, { filter: "brightness(1)" }], { duration: 420, iterations: 3 });
+    (card ? pill.querySelector(".dot") : hal.querySelector(".core"))?.animate([{ transform: "scale(1)" }, { transform: "scale(2.2)", offset: 0.35 }, { transform: "scale(1)" }], { duration: 420, iterations: 3 });
+  }
 }
 
 // Working states move with the Web Animations API, not CSS: it runs on the compositor (no frame loop in this

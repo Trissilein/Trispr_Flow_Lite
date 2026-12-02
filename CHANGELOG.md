@@ -4,6 +4,10 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.18 (2026-12-02)
+
+- When a dictation waits for a text field or is held back, the card or meter now flashes three times so you notice the call to action.
+
 ## 0.7.17 (2026-11-29)
 
 - Games: Ctrl+V is sent like the old Trispr Flow did (V by scan code, 20 ms hold), and the push-to-talk key is released by an own keyboard hook that exists only while a take records. Before, the hold ended at once in some games (many "too short" takes) and Ctrl+V was ignored. Not tested in a game by the developers.
