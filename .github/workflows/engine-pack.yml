@@ -5,8 +5,9 @@
 #
 # Recipe = the pack the app was tested with (components/manifest.json, `whisper-vulkan`): MSVC, no native CPU
 # flags but AVX2/FMA/F16C/BMI2, no OpenMP, shared libraries (whisper-server.exe, whisper.dll, ggml.dll,
-# ggml-base.dll, ggml-cpu.dll, ggml-vulkan.dll). The pack needs the VC++ runtime and the system Vulkan loader
-# (vulkan-1.dll), like the app itself. Checked on the home PC with the same flags: it builds in under two
+# ggml-base.dll, ggml-cpu.dll, ggml-vulkan.dll) plus the VC++ runtime copied from the runner's MSVC redist folder
+# (vcruntime140.dll, vcruntime140_1.dll, msvcp140.dll: app-local, so a clean PC needs no installer). The pack still
+# needs the system Vulkan loader (vulkan-1.dll). Checked on the home PC with the same flags: it builds in under two
 # minutes and transcribes a clip on Vulkan.
 #
 # The release is a draft AND a pre-release on purpose: a pre-release can never become "latest", and
@@ -111,7 +112,23 @@ jobs:
           $bin = "C:\w\b\bin\Release"
           $names = "ggml-base.dll", "ggml-cpu.dll", "ggml-vulkan.dll", "ggml.dll", "whisper-server.exe", "whisper.dll"
           foreach ($n in $names) { Copy-Item (Join-Path $bin $n) $out }
+          # The VC++ runtime, app-local, from the runner's MSVC redist folder (x64, Microsoft.VC*.CRT).
+          $crtNames = "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"
+          $crtDir = $null
+          if ($env:VCToolsRedistDir) { $crtDir = Get-ChildItem (Join-Path $env:VCToolsRedistDir "x64") -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue | Select-Object -First 1 }
+          if (-not $crtDir) {
+            # Plain pwsh has no VS developer environment: ask vswhere for the newest install instead.
+            $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+            if ($vs) { $crtDir = Get-ChildItem (Join-Path $vs "VC\Redist\MSVC\*\x64") -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1 }
+          }
+          if (-not $crtDir) { throw "MSVC redist folder (Microsoft.VC*.CRT, x64) not found on the runner" }
+          foreach ($n in $crtNames) {
+            if (-not (Test-Path (Join-Path $crtDir.FullName $n))) { throw "$n not found in $($crtDir.FullName)" }
+            Copy-Item (Join-Path $crtDir.FullName $n) $out
+          }
+          "VC++ runtime from $($crtDir.FullName)"
           # Any other file the build put there would be a surprise: say so, do not ship it silently.
+          # (The three runtime DLLs come from the redist folder, not from $bin, so they are not extras.)
           $extra = Get-ChildItem $bin -File | Where-Object { $names -notcontains $_.Name -and $_.Extension -in ".dll", ".exe" }
           if ($extra) { Write-Warning ("Not in the pack: " + ($extra.Name -join ", ")) }
           Copy-Item C:\w\s\LICENSE (Join-Path $out "LICENSE-whisper.cpp")
@@ -135,7 +152,7 @@ jobs:
               sha256 = & $hash $zip
               unpack = "zip"
             })
-            contents = @($names | ForEach-Object { [ordered]@{ name = $_; size = (Get-Item (Join-Path $out $_)).Length; sha256 = & $hash (Join-Path $out $_) } })
+            contents = @($names + $crtNames | ForEach-Object { [ordered]@{ name = $_; size = (Get-Item (Join-Path $out $_)).Length; sha256 = & $hash (Join-Path $out $_) } })
             upstream = [ordered]@{ kind = "github"; repo = "ggml-org/whisper.cpp"; version = $env:WHISPER_TAG }
             build = [ordered]@{
               whisper_cpp_version = $env:WHISPER_TAG
