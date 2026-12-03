@@ -217,9 +217,17 @@ impl Server {
         probe: &dyn Fn(u16) -> bool,
     ) -> Result<(), String> {
         let died = |status: ExitStatus| {
-            let msg = format!(
+            let full = format!(
                 "Refinement runtime stopped during start ({status}). Last log lines: {}",
                 child::log_tail(log_path)
+            );
+            let dir =
+                (self.lock().key.as_ref()).and_then(|p| p.exe.parent().map(Path::to_path_buf));
+            let msg = crate::core::engine::start_failure(
+                "refinement runtime",
+                status,
+                dir.as_deref(),
+                full,
             );
             Self::kill(&mut self.lock());
             msg
@@ -670,6 +678,31 @@ pub mod tests {
             .wait_started(&foreign, &log, Instant::now(), &child::health_ok)
             .unwrap();
         server.stop();
+    }
+
+    /// A runtime that dies at once with "library not found" is named in plain
+    /// words; the raw status and log lines are for the log.
+    #[test]
+    fn a_runtime_that_cannot_load_a_library_says_so() {
+        let server: &'static Server = Box::leak(Box::default());
+        let (conn, _) = fake_server(Duration::ZERO, "x");
+        let mut c = Command::new("cmd");
+        c.args(["/c", "exit", "3221225781"]); // 0xC0000135
+        platform::hide_console(&mut c);
+        server.lock().child = Some(c.spawn().unwrap());
+        let log = std::env::temp_dir().join("tfl-dll-missing.log");
+        let e = server
+            .wait_started(&conn, &log, Instant::now(), &|_| false)
+            .unwrap_err();
+        assert!(
+            e.contains("The refinement runtime cannot start")
+                || e == crate::core::engine::NO_VULKAN,
+            "{e}"
+        );
+        assert!(
+            !e.contains("exit code"),
+            "no raw status in the message: {e}"
+        );
     }
 
     /// The idle watcher started with a long time; a shorter one stops the

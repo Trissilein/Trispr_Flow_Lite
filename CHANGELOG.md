@@ -4,6 +4,14 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.19 (2026-12-03)
+
+- A PC without the Microsoft Visual C++ runtime now gets a plain message ("The speech engine cannot start: the Microsoft Visual C++ runtime is missing") with a "Get the runtime" button that opens Microsoft's download page in the browser. The refinement runtime says the same.
+- No graphics driver with Vulkan: "No graphics driver with Vulkan found. Install the driver of your graphics card (NVIDIA, AMD, Intel), then restart the app."
+- Before a download over 200 MB the app checks the free space of the models folder and says how much is needed and where to choose another folder.
+- A speech engine file removed by a virus scanner now names Check and repair under Storage.
+- Not tested on a clean PC yet: the exit code and the missing-library messages are covered by tests with fake values.
+
 ## 0.7.18 (2026-12-02)
 
 - When a dictation waits for a text field or is held back, the card or meter now flashes three times so you notice the call to action.

@@ -496,10 +496,15 @@ pub fn run_test(
         }
         Err(e) => {
             log::warn!("updater: {} {} self-test failed: {e}", c.id, c.version);
-            Err(format!(
-                "{} {} failed its self-test, the version in use stays: {e}",
-                c.title, c.version
-            ))
+            // A cause in plain words needs no wrapper around it.
+            Err(if engine::is_plain(&e) {
+                e
+            } else {
+                format!(
+                    "{} {} failed its self-test, the version in use stays: {e}",
+                    c.title, c.version
+                )
+            })
         }
     }
 }
@@ -542,20 +547,20 @@ fn spawn(exe: &Path, args: &[&str], model: &Path, log: &Path) -> Result<(Kid, u1
     Ok((Kid(child::spawn_logged(cmd, log, &name)?), port))
 }
 
-/// Poll `ok` every 200 ms while the child lives, at most `limit`.
+/// Poll `ok` every 200 ms while the child lives, at most `limit`. `of`: what it is (for the plain words of an exit
+/// cause) and its exe.
 fn wait_for(
     kid: &mut Kid,
     limit: Duration,
     log: &Path,
+    of: (&str, &Path),
     ok: impl Fn() -> bool,
 ) -> Result<(), String> {
     let t = Instant::now();
     loop {
         if let Ok(Some(st)) = kid.0.try_wait() {
-            return Err(format!(
-                "exited during start ({st}): {}",
-                child::log_tail(log)
-            ));
+            let full = format!("exited during start ({st}): {}", child::log_tail(log));
+            return Err(engine::start_failure(of.0, st, of.1.parent(), full));
         }
         if ok() {
             return Ok(());
@@ -574,9 +579,13 @@ fn whisper_test(exe: &Path, model: &Path, log_dir: &Path) -> Result<(), String> 
     let (mut kid, port) = spawn(exe, &["--request-path", &format!("/{token}")], model, &log)?;
     let base = format!("http://127.0.0.1:{port}/{token}");
     let pid = kid.0.id();
-    wait_for(&mut kid, Duration::from_secs(90), &log, || {
-        child::owns_port(pid, port) && engine::is_whisper_server(&base)
-    })?;
+    wait_for(
+        &mut kid,
+        Duration::from_secs(90),
+        &log,
+        ("speech engine", exe),
+        || child::owns_port(pid, port) && engine::is_whisper_server(&base),
+    )?;
     let wav = engine::encode_wav(&vec![0.0; 16_000]);
     engine::post_inference(&base, &wav, "en", None, Duration::from_secs(60)).map(drop)
 }
@@ -591,9 +600,13 @@ fn llama_test(exe: &Path, model: &Path, log_dir: &Path) -> Result<(), String> {
         &log,
     )?;
     let pid = kid.0.id();
-    wait_for(&mut kid, Duration::from_secs(120), &log, || {
-        child::owns_port(pid, port) && child::health_ok(port)
-    })
+    wait_for(
+        &mut kid,
+        Duration::from_secs(120),
+        &log,
+        ("refinement runtime", exe),
+        || child::owns_port(pid, port) && child::health_ok(port),
+    )
 }
 
 pub fn get_path<'a>(v: &'a Value, dotted: &str) -> Option<&'a Value> {
@@ -808,6 +821,28 @@ pub(crate) mod tests {
         let qwen = root.join("llama/models/Qwen3.5-4B-Q4_K_M.gguf");
         llama_test(&root.join("llama/server/llama-server.exe"), &qwen, &logs).unwrap();
         let _ = std::fs::remove_dir_all(logs);
+    }
+
+    /// A self-test child that ends at once with "library not found" is named in plain words, the raw status goes to
+    /// the log; the plain sentence is not wrapped again.
+    #[test]
+    fn a_self_test_that_cannot_load_a_library_says_so() {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "exit", "3221225781"]); // 0xC0000135
+        platform::hide_console(&mut cmd);
+        let mut kid = Kid(cmd.spawn().unwrap());
+        let log = std::env::temp_dir().join("tfl-selftest-dll.log");
+        let exe = Path::new(r"C:\x\whisper-server.exe");
+        let e = wait_for(
+            &mut kid,
+            Duration::from_secs(10),
+            &log,
+            ("speech engine", exe),
+            || false,
+        )
+        .unwrap_err();
+        assert!(engine::is_plain(&e), "{e}");
+        assert!(!e.contains("exited during start"), "{e}");
     }
 
     pub fn zip_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {

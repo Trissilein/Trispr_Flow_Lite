@@ -37,6 +37,8 @@ export interface UpdaterStatus {
   busy: boolean;
   live: { phase: "idle" | "checking" | "downloading" | "testing"; title: string; done: number; total: number; error: string | null; note: string | null };
   setup_needed: boolean;
+  /** The error names the Visual C++ runtime: "Get the runtime" opens Microsoft's page. */
+  runtime_missing: boolean;
   setup_ready: boolean;
   setup_size: number;
   /** The folder the components live in, and the last look into a folder (null before one). */
@@ -222,7 +224,8 @@ function storageCard(): HTMLElement {
   const note = h("p", { class: "hint" });
   const fail = h("p", { class: "err", role: "alert" });
   const logs = button("Open log folder", () => openPath(last?.log_dir ?? ""), "btn sub sm");
-  const tail = h("div", { class: "pad up", hidden: true }, bar.node, note, fail, h("div", { class: "up-actions" }, logs));
+  const runtime = button("Get the runtime", () => call("runtime"), "btn sub sm");
+  const tail = h("div", { class: "pad up", hidden: true }, bar.node, note, fail, h("div", { class: "up-actions" }, runtime, logs));
   let last: UpdaterStatus | undefined;
   let err = "";
   const done = (s: UpdaterStatus): void => void ((err = ""), paint(s));
@@ -272,6 +275,7 @@ function storageCard(): HTMLElement {
     const e = s.busy ? "" : (err || (p ? "" : (s.live.error ?? "")));
     fail.textContent = e;
     fail.hidden = logs.hidden = !e;
+    runtime.hidden = !e || !s.runtime_missing;
     note.textContent = s.busy || e || p ? "" : (s.live.note ?? "");
     tail.hidden = bar.node.hidden && !note.textContent && !e; // no empty row
   }
@@ -314,6 +318,7 @@ export async function mountSetupCard(host: HTMLElement, onNeeded: (needed: boole
   // A failed download stays on the card with its cause, "Try again" and the way to Storage.
   const fail = h("p", { class: "err", role: "alert" });
   const storage = button("Open storage", () => document.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section: "storage" } })));
+  const runtime = button("Get the runtime", () => call("runtime"), "btn sub sm");
 
   function render(n: UpdaterStatus): void {
     s = n;
@@ -321,7 +326,7 @@ export async function mountSetupCard(host: HTMLElement, onNeeded: (needed: boole
     if (!n.setup_needed) {
       title.textContent = "Ready";
       text.textContent = "Everything is installed. Hold the dictation key and speak.";
-      go.hidden = fail.hidden = storage.hidden = true;
+      go.hidden = fail.hidden = storage.hidden = runtime.hidden = true;
       bar.node.hidden = true;
       return;
     }
@@ -332,12 +337,13 @@ export async function mountSetupCard(host: HTMLElement, onNeeded: (needed: boole
     fail.textContent = err;
     fail.hidden = !err;
     storage.hidden = false;
+    runtime.hidden = !err || !n.runtime_missing;
     go.textContent = err ? "Try again" : "Download";
     go.hidden = !n.setup_ready || n.busy;
     bar.show(n);
   }
 
-  host.append(h("section", { class: "card pad up" }, title, text, fail, bar.node, h("div", { class: "up-actions" }, storage, go)));
+  host.append(h("section", { class: "card pad up" }, title, text, fail, bar.node, h("div", { class: "up-actions" }, runtime, storage, go)));
   render(s);
   onStatus(render);
   return s.setup_needed;

@@ -633,6 +633,25 @@ pub fn remote_drive(p: &std::path::Path) -> bool {
     unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
 }
 
+/// Bytes free for this user on the drive of `p` (its nearest folder that exists); `None` when Windows cannot say.
+pub fn free_space(p: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let dir = p.ancestors().find(|a| a.is_dir())?;
+    let w: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: a NUL-terminated folder path that lives through the call; the two totals are not wanted (null).
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            w.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
 /// The local fixed drives (`C:\`, `D:\`...), never network, removable or optical ones.
 pub fn fixed_drives() -> Vec<std::path::PathBuf> {
     use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};

@@ -24,6 +24,7 @@ mod probe;
 mod selfupdate;
 
 use super::{Module, ModuleContext};
+use crate::core::engine::{self, vulkan_present};
 use crate::core::events::{Event, EventBus};
 use crate::core::paths::normalize;
 use crate::core::pipeline::PipelineState;
@@ -244,16 +245,6 @@ fn folder_of(p: &Path) -> Option<PathBuf> {
     (if p.is_dir() { Some(p) } else { p.parent() }).map(Path::to_path_buf)
 }
 
-/// The loader file, not a device: a GPU without a Vulkan driver still fails
-/// at the engine self-test with the engine's own message.
-fn vulkan_present() -> bool {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    Path::new(&root)
-        .join("System32")
-        .join("vulkan-1.dll")
-        .is_file()
-}
-
 fn plan(m: &Manifest, st: &State, l: &Layout, s: &Settings, vulkan: bool, ask: Ask) -> Vec<Item> {
     m.components
         .iter()
@@ -270,10 +261,7 @@ fn plan(m: &Manifest, st: &State, l: &Layout, s: &Settings, vulkan: bool, ask: A
                 "pending"
             } else if c.requires.vulkan && !vulkan {
                 // A Vulkan loader is the only requirement a component can have.
-                reason = Some(
-                    "No Vulkan driver was found. Install the current driver for your graphics card."
-                        .into(),
-                );
+                reason = Some(engine::NO_VULKAN.into());
                 "blocked"
             } else if st.failed.get(&c.id) == Some(&c.version)
                 && installed.as_ref() != Some(&c.version)
@@ -508,6 +496,17 @@ fn run(ctx: &ModuleContext, job: Job) {
         Job::Setup | Job::Repair => to_install(&items, Take::Setup, true),
         _ => to_install(&items, Take::Auto, job != Job::Check),
     };
+    let need = m
+        .components
+        .iter()
+        .filter(|c| todo.contains(&c.id))
+        .map(Component::size)
+        .sum();
+    if let Some(e) = space_short(need, crate::core::platform::free_space(&l.root), &l.root) {
+        log::warn!("updater: {e}");
+        set_live(ctx, true, |x| x.error = Some(e));
+        return;
+    }
     for c in m.components.iter().filter(|c| todo.contains(&c.id)) {
         set_live(ctx, true, |x| {
             x.phase = "downloading";
@@ -548,6 +547,21 @@ fn run(ctx: &ModuleContext, job: Job) {
         log::info!("updater: done");
         ctx.bus.publish(Event::TrayChanged); // the tray's setup entry goes or stays
     }
+}
+
+/// Room for a download over `LARGE`: the sentence when `free` is known and short. A free size the system could
+/// not tell never blocks.
+fn space_short(need: u64, free: Option<u64>, dir: &Path) -> Option<String> {
+    let free = free.filter(|f| need > LARGE && *f < need)?;
+    let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
+    let drive = dir.components().next().map_or_else(String::new, |c| {
+        c.as_os_str().to_string_lossy().into_owned()
+    });
+    Some(format!(
+        "Needs about {}, {} free on {drive}. Choose another folder under Storage.",
+        gb(need),
+        gb(free)
+    ))
 }
 
 /// "Check and repair": every installed component against the manifest (size and sha256 of its files) and its
@@ -1043,6 +1057,8 @@ fn status(ctx: &ModuleContext) -> Value {
     let probe = rt().probe.locked().clone();
     json!({
         "line": line,
+        // The error names the Visual C++ runtime: the setup and storage cards offer "Get the runtime".
+        "runtime_missing": live.error.as_deref().is_some_and(engine::runtime_missing),
         "busy": rt().busy.load(Ordering::Relaxed),
         "live": live,
         "setup_needed": setup_needed,
@@ -1351,6 +1367,8 @@ impl Module for Updater {
                 spawn(ctx, Job::Setup)
             }
             "app_install" => spawn(ctx, Job::AppInstall),
+            // The Visual C++ runtime: the browser opens Microsoft's page; nothing is downloaded or run here.
+            "runtime" => crate::core::platform::open_url(engine::VC_RUNTIME_URL)?,
             "repair" => spawn(ctx, Job::Repair),
             "copy" => spawn(ctx, Job::Copy),
             // A folder to look in (`look`, nothing changes; an empty path clears the answer) or to use (`folder`).
@@ -1631,7 +1649,7 @@ mod tests {
         let items = plan(&m, &State::default(), &l, &s, false, &|_| None);
         let e = items.iter().find(|i| i.id == "whisper-vulkan").unwrap();
         assert_eq!(e.state, "blocked");
-        assert!(e.reason.as_ref().unwrap().contains("Vulkan"));
+        assert_eq!(e.reason.as_deref(), Some(engine::NO_VULKAN));
         // Refinement on: its two components are wanted.
         s.modules
             .insert("refinement".into(), json!({"enabled": true}));
@@ -3038,5 +3056,39 @@ one"
             made,
             json!({ "modules": { "updater": { "models_dir": mine.display().to_string() } } })
         );
+    }
+
+    #[test]
+    fn a_big_download_checks_the_room_and_a_failed_check_never_blocks() {
+        let dir = Path::new(r"C:\Users\x\models");
+        let (two_gb, half_gb) = (2_000_000_000, 500_000_000);
+        let e = space_short(two_gb, Some(half_gb), dir).unwrap();
+        assert_eq!(
+            e,
+            "Needs about 2.0 GB, 0.5 GB free on C:. Choose another folder under Storage."
+        );
+        assert_eq!(
+            space_short(two_gb, Some(two_gb), dir),
+            None,
+            "exactly enough"
+        );
+        assert_eq!(space_short(two_gb, Some(2 * two_gb), dir), None);
+        assert_eq!(
+            space_short(two_gb, None, dir),
+            None,
+            "the check itself failed"
+        );
+        assert_eq!(
+            space_short(LARGE, Some(0), dir),
+            None,
+            "not over 200 MB: no check"
+        );
+    }
+
+    #[test]
+    fn the_free_space_of_a_folder_that_does_not_exist_yet_is_its_drive() {
+        let there = std::env::temp_dir();
+        let free = crate::core::platform::free_space(&there.join("tfl-not-yet").join("a"));
+        assert!(free.is_some_and(|f| f > 0), "{free:?}");
     }
 }

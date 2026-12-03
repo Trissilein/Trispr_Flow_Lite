@@ -14,7 +14,7 @@ use crate::core::settings::Settings;
 use crate::core::{child, errors, platform, spawn_or_log, Lock};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -137,7 +137,7 @@ pub fn check_paths(p: &EnginePaths) -> Result<(), String> {
     }
     if !p.exe.is_file() {
         return Err(format!(
-            "Speech engine not found at {}. Set engine_dir in settings.",
+            "Speech engine not found at {}. A virus scanner may have removed it: open Settings, Storage and use Check and repair (or set engine_dir).",
             p.exe.display()
         ));
     }
@@ -148,6 +148,95 @@ pub fn check_paths(p: &EnginePaths) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// STATUS_DLL_NOT_FOUND: the exe needs a library this PC does not have.
+const DLL_NOT_FOUND: u32 = 0xC000_0135;
+/// Where the Microsoft Visual C++ runtime comes from; the browser opens it, the app never downloads or runs it.
+pub const VC_RUNTIME_URL: &str = "https://aka.ms/vs/17/release/vc_redist.x64.exe";
+const VC_MISSING: &str = "the Microsoft Visual C++ runtime is missing";
+pub const NO_VULKAN: &str = "No graphics driver with Vulkan found. Install the driver of your graphics card (NVIDIA, AMD, Intel), then restart the app.";
+
+/// What a PC must have for the speech engine and the refinement runtime to start.
+pub struct Host {
+    pub vulkan: bool,
+    pub vc_runtime: bool,
+}
+
+fn system32() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    Path::new(&root).join("System32")
+}
+
+/// The loader file, not a device: a GPU without a Vulkan driver still fails at the engine self-test.
+fn vulkan_in(dir: &Path) -> bool {
+    dir.join("vulkan-1.dll").is_file()
+}
+
+pub fn vulkan_present() -> bool {
+    vulkan_in(&system32())
+}
+
+/// The three libraries the packs link, each in one of `dirs` (the system folder, or next to the exe).
+fn vc_runtime_in(dirs: &[&Path]) -> bool {
+    ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"]
+        .iter()
+        .all(|f| dirs.iter().any(|d| d.join(f).is_file()))
+}
+
+impl Host {
+    pub fn probe(exe_dir: Option<&Path>) -> Host {
+        let sys = system32();
+        let dirs: Vec<&Path> = [Some(sys.as_path()), exe_dir]
+            .into_iter()
+            .flatten()
+            .collect();
+        Host {
+            vulkan: vulkan_in(&sys),
+            vc_runtime: vc_runtime_in(&dirs),
+        }
+    }
+}
+
+/// Plain words for a runtime that ended at once with "a library is missing"; `None` for any other exit.
+pub fn explain_exit(who: &str, code: Option<i32>, host: &Host) -> Option<String> {
+    if code? as u32 != DLL_NOT_FOUND {
+        return None;
+    }
+    Some(if !host.vulkan {
+        NO_VULKAN.into()
+    } else if !host.vc_runtime {
+        format!("The {who} cannot start: {VC_MISSING}.")
+    } else {
+        format!("The {who} cannot start: one of its files is missing (a virus scanner may have removed it). Open Settings, Storage and use Check and repair.")
+    })
+}
+
+/// A runtime that ended during its start: the plain words when the cause is known (`full`, with the log lines,
+/// goes to the log), else `full` itself.
+pub fn start_failure(
+    who: &str,
+    status: ExitStatus,
+    exe_dir: Option<&Path>,
+    full: String,
+) -> String {
+    match explain_exit(who, status.code(), &Host::probe(exe_dir)) {
+        Some(plain) => {
+            log::warn!("{who}: {full}");
+            plain
+        }
+        None => full,
+    }
+}
+
+/// An error that `explain_exit` made: it needs no wrapper sentence.
+pub fn is_plain(e: &str) -> bool {
+    e == NO_VULKAN || e.contains(" cannot start: ")
+}
+
+/// The one that has a fix button: the Visual C++ runtime.
+pub fn runtime_missing(e: &str) -> bool {
+    e.contains(VC_MISSING)
 }
 
 /// Result of one request.
@@ -420,10 +509,12 @@ impl Engine {
                 match g.child.as_mut().map(Child::try_wait) {
                     Some(Ok(None)) => {}
                     Some(Ok(Some(status))) => {
-                        return Err(format!(
+                        let dir = g.paths.as_ref().and_then(|p| p.exe.parent());
+                        let full = format!(
                             "Speech engine stopped during start ({status}). Last log lines: {}",
                             child::log_tail(log_path)
-                        ))
+                        );
+                        return Err(start_failure("speech engine", status, dir, full));
                     }
                     _ => return stopped(),
                 }
@@ -1535,6 +1626,107 @@ Connection: close
         assert_eq!(
             (res.unwrap().text.as_str(), restarts, r.launches()),
             ("ok", 1, 2)
+        );
+    }
+
+    fn host(vulkan: bool, vc_runtime: bool) -> Host {
+        Host { vulkan, vc_runtime }
+    }
+
+    #[test]
+    fn a_missing_library_exit_is_named_in_plain_words() {
+        let code = Some(0xC000_0135u32 as i32);
+        let vc = explain_exit("speech engine", code, &host(true, false)).unwrap();
+        assert_eq!(
+            vc,
+            "The speech engine cannot start: the Microsoft Visual C++ runtime is missing."
+        );
+        assert!(runtime_missing(&vc) && is_plain(&vc));
+        let llama = explain_exit("refinement runtime", code, &host(true, false)).unwrap();
+        assert!(
+            llama.starts_with("The refinement runtime cannot start"),
+            "{llama}"
+        );
+        // The runtime is there: the missing file is one of the pack's own.
+        let own = explain_exit("speech engine", code, &host(true, true)).unwrap();
+        assert!(
+            own.contains("Check and repair") && !runtime_missing(&own),
+            "{own}"
+        );
+    }
+
+    #[test]
+    fn no_vulkan_loader_says_so_first_and_other_exits_stay_raw() {
+        let code = Some(0xC000_0135u32 as i32);
+        let m = explain_exit("speech engine", code, &host(false, false)).unwrap();
+        assert_eq!(m, NO_VULKAN);
+        assert!(is_plain(&m) && !runtime_missing(&m));
+        for other in [Some(1), Some(0), Some(0xC000_0005u32 as i32), None] {
+            assert_eq!(
+                explain_exit("speech engine", other, &host(false, false)),
+                None
+            );
+        }
+        let dir = std::env::temp_dir().join(format!("tfl-vk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!vulkan_in(&dir), "no vulkan-1.dll here");
+        std::fs::write(dir.join("vulkan-1.dll"), b"x").unwrap();
+        assert!(vulkan_in(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_runtime_counts_as_present_system_wide_or_next_to_the_exe() {
+        use std::os::windows::process::ExitStatusExt;
+        let a = std::env::temp_dir().join(format!("tfl-vc-a-{}", std::process::id()));
+        let b = std::env::temp_dir().join(format!("tfl-vc-b-{}", std::process::id()));
+        for d in [&a, &b] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let (sys, app): (&Path, &Path) = (&a, &b);
+        assert!(!vc_runtime_in(&[sys, app]));
+        std::fs::write(a.join("msvcp140.dll"), b"x").unwrap();
+        std::fs::write(b.join("vcruntime140.dll"), b"x").unwrap();
+        assert!(!vc_runtime_in(&[sys, app]), "one of three is still missing");
+        std::fs::write(b.join("vcruntime140_1.dll"), b"x").unwrap();
+        assert!(
+            vc_runtime_in(&[sys, app]),
+            "split over both folders is enough"
+        );
+        assert!(!vc_runtime_in(&[sys]));
+        // The whole path: exit status in, plain sentence out; any other exit keeps the raw text.
+        let full = "Speech engine stopped during start (x). Last log lines: ".to_string();
+        let m = start_failure(
+            "speech engine",
+            ExitStatus::from_raw(0xC000_0135),
+            Some(&a),
+            full.clone(),
+        );
+        assert!(is_plain(&m), "{m}");
+        let other = start_failure(
+            "speech engine",
+            ExitStatus::from_raw(1),
+            Some(&a),
+            full.clone(),
+        );
+        assert_eq!(other, full);
+        for d in [&a, &b] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn a_removed_engine_file_names_the_repair() {
+        let p = EnginePaths {
+            exe: std::env::temp_dir()
+                .join("tfl-gone")
+                .join("whisper-server.exe"),
+            model: PathBuf::from("m.bin"),
+        };
+        let e = check_paths(&p).unwrap_err();
+        assert!(
+            e.contains("Check and repair") && e.contains("tfl-gone"),
+            "{e}"
         );
     }
 }
