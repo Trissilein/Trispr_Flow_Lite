@@ -863,10 +863,11 @@ impl PttKey {
         Self { vk, fired: false }
     }
 
-    /// True once: the first key-up of the watched key that this keyboard sent (an injected one, from
-    /// another program's SendInput, is not the user letting go).
-    pub fn takes(&mut self, vk: u32, up: bool, injected: bool) -> bool {
-        let hit = up && !injected && vk == self.vk && !self.fired;
+    /// True once: the first key-up of the watched key. Injected ones count: the Stream Dock, Sunshine,
+    /// G Hub or PowerToys send the owner's key that way, and ignoring them left takes recording
+    /// (2026-12-04: three takes merged into one).
+    pub fn takes(&mut self, vk: u32, up: bool) -> bool {
+        let hit = up && vk == self.vk && !self.fired;
         self.fired |= hit;
         hit
     }
@@ -959,7 +960,13 @@ unsafe extern "system" fn on_ptt_key(code: i32, w: usize, l: isize) -> isize {
         let k = &*(l as *const KBDLLHOOKSTRUCT);
         let up = matches!(w as u32, WM_KEYUP | WM_SYSKEYUP);
         if let Some((key, on_up)) = PTT.locked().as_mut() {
-            if key.takes(k.vkCode, up, k.flags & LLKHF_INJECTED != 0) {
+            if up && k.vkCode == key.vk {
+                log::debug!(
+                    "hotkeys: hook saw the key up (injected: {})",
+                    k.flags & LLKHF_INJECTED != 0
+                );
+            }
+            if key.takes(k.vkCode, up) {
                 on_up();
             }
         }
@@ -1038,11 +1045,10 @@ mod tests {
         const Y: u32 = 0x59;
         const CTRL: u32 = 0x11;
         let mut k = PttKey::new(Y);
-        assert!(!k.takes(Y, false, false), "key down");
-        assert!(!k.takes(CTRL, true, false), "modifier up");
-        assert!(!k.takes(0x58, true, false), "another key up");
-        assert!(!k.takes(Y, true, true), "injected key up");
-        assert!(k.takes(Y, true, false), "the key up");
-        assert!(!k.takes(Y, true, false), "a second key up of the same take");
+        assert!(!k.takes(Y, false), "key down");
+        assert!(!k.takes(CTRL, true), "modifier up");
+        assert!(!k.takes(0x58, true), "another key up");
+        assert!(k.takes(Y, true), "the key up");
+        assert!(!k.takes(Y, true), "a second key up of the same take");
     }
 }

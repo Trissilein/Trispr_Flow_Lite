@@ -134,7 +134,9 @@ impl ShortcutHost for PluginHost {
                         p.send(Input::PttDown(p.now_ms()))
                     }
                     // The hook has the release; the library's is wrong in games.
-                    (Kind::Ptt, ShortcutState::Released) if ptt_hook_active() => {}
+                    (Kind::Ptt, ShortcutState::Released) if ptt_hook_active() => {
+                        log::debug!("hotkeys: library release left to the hook");
+                    }
                     (Kind::Ptt, ShortcutState::Released) => p.send(Input::PttUp(p.now_ms())),
                     (Kind::Toggle, ShortcutState::Pressed) => p.send(Input::Toggle(p.now_ms())),
                     (Kind::PasteLast, ShortcutState::Pressed) => p.paste_last(),

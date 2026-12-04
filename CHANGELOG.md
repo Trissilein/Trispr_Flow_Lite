@@ -4,6 +4,10 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.23 (2026-12-04)
+
+- Fixed (probable cause, not yet proven): a push-to-talk take could keep recording after you let go of the key, so the next take was swallowed and both ended up as one entry. The release hook ignored key-ups that another program sends for you (Stream Dock, Sunshine, G Hub, PowerToys); it now counts them. The log (debug) shows whether the hook saw the key up and whether it was injected.
+
 ## 0.7.22 (2026-12-04)
 
 - Fixed: the screen flash could show the faint lines of the Move overlay grid for a moment after you had used Move overlay. The grid window now switches its lines off when move mode ends, before it is hidden, and a flash always clears them; only the tint is drawn.
