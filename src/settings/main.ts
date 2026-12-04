@@ -37,7 +37,7 @@ const MODE_TEXT: Record<MicMode, [string, (preroll: number) => string, string]> 
   ],
   push_to_talk: [
     "Start on key press",
-    () => "The microphone opens when you press the key and is free for other apps the rest of the time. The very first syllable can be cut.",
+    () => "Opens the microphone on key press, free for other apps otherwise. The first syllable can be cut.",
     "Everything said before the key press and about 50 ms after it is lost.",
   ],
 };
@@ -50,7 +50,7 @@ function dictationGroup(): HTMLElement {
   const noField = fold(
     { key: "dictation.nofield", title: "When there is no text field" },
     row("Paste when a text field gets focus", "Holds the dictation and pastes it into the next text field. Esc cancels.", toggle((s) => s.paste_on_focus, (on) => ({ paste_on_focus: on }), "paste_on_focus"), "paste_on_focus").el,
-    row("Wait up to", "How long the dictation is held.", select("paste_wait_s", WAITS, (v) => String(v), (v) => Number(v), (v) => `${v} s`), "paste_wait_s").el,
+    row("Wait up to", "How long a dictation waits for a text field.", select("paste_wait_s", WAITS, (v) => String(v), (v) => Number(v), (v) => `${v} s`), "paste_wait_s").el,
     hotkeyRow("hotkey_paste_last", "Paste last dictation", "Pastes your last dictation where the cursor is now.").el,
   );
   bind((s) => noField.setNote(pasteSummary(s.paste_on_focus, s.paste_wait_s, s.hotkey_paste_last)));
@@ -59,7 +59,7 @@ function dictationGroup(): HTMLElement {
     card(
       hotkeyRow("hotkey_ptt", "Push-to-talk", "Hold to record, release to paste. Esc cancels.").el,
       hotkeyRow("hotkey_toggle", "Toggle", "Press once to start, again to stop and paste.").el,
-      row("Language", "Your language gives better results on short phrases.", select("language", languageOptions, (v) => v, (v) => v, (v) => v), "language").el,
+      row("Language", "Language you speak. Setting it improves short phrases.", select("language", languageOptions, (v) => v, (v) => v, (v) => v), "language").el,
     ),
     card(noField.el),
     card(row("Start with Windows", "Starts Trispr Flow Lite in the tray when you sign in.", toggle((s) => s.autostart, (on) => ({ autostart: on }), "autostart"), "autostart").el),

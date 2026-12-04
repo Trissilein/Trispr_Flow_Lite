@@ -279,7 +279,7 @@ function storageCard(): HTMLElement {
     note.textContent = s.busy || e || p ? "" : (s.live.note ?? "");
     tail.hidden = bar.node.hidden && !note.textContent && !e; // no empty row
   }
-  const folder = row("Models folder", "", pick, undefined, "The speech engine and the models, one subfolder each. Choose a folder that already holds models: they are found and used where they are.");
+  const folder = row("Models folder", "", pick, undefined, "Where the engine and models live, one subfolder each. A folder that already holds models is used as it is.");
   const where = h("span", { class: "mono" });
   folder.el.querySelector(".hint")!.prepend(where);
   const card = h(

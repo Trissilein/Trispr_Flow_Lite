@@ -35,8 +35,8 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   const colour = colourInput(cfg["flash_color"], () => "#ffb030", (v) => ((tinted = !!v), sample({ flash_color: v }).then(sync)));
   const flash = fold(
     { key: "overlay.flash", title: "Flash options", note: "" },
-    row("Flash colour", "The colour of the screen flash. It blinks once when a paste is held or not confirmed, or something went wrong, so you notice it without looking at the overlay.", colour).el,
-    row("Flash duration", "How long the one blink takes to fade.", length).el,
+    row("Flash colour", "Colour of the screen flash.", colour).el,
+    row("Flash duration", "How long the flash lasts.", length).el,
   );
   function sync(): void {
     const on = alert.value.startsWith("screen");
@@ -58,7 +58,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   const colours = fold(
     { key: "overlay.colours", title: "Colours", note: "Pulse while refining; the accent" },
     row("Pulse colour", "Dot and bar while refining.", colourInput(cfg["pulse_color"], () => settings.accent_color, (v) => patch({ pulse_color: v }).then(() => v && preview()))).el,
-    row("Accent", "Meter and marker. One colour for the whole app.", h("div", { class: "slider" }, accent, linkTo("Change in Appearance", "appearance"))).el,
+    row("Accent", "Meter and marker colour, shared with the whole app.", h("div", { class: "slider" }, accent, linkTo("Change in Appearance", "appearance"))).el,
   );
 
   host.replaceChildren(
@@ -66,7 +66,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     row("Opacity", "A card stays at 60 % or more while active; idle, about half.", opacity).el,
     row("Show when idle", "Keeps a small marker on screen between dictations.", showIdle).el,
     row("Move", "Drag it; a card's edges set its width. Snaps to the middle.", move).el,
-    row("Alert style", "When a paste is held or waits, or something went wrong. The screen flash is one soft blink; it cannot show over a game in exclusive fullscreen, the sound still plays.", alert).el,
+    row("Alert style", "How you are alerted when something may need your action.", alert).el,
     flash.el,
     colours.el,
   );

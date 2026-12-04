@@ -20,8 +20,8 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     h("p", { class: "pad hint" }, "Reads your recording about once a second while you speak."),
     notices,
     row("Text width", "How much live text fits in one line.", rangeInput(240, 800, 20, num("live_width", 360), "px", (v) => void patch({ live_width: v }).then(preview))).el,
-    row("Text size", "Of the live text.", rangeInput(11, 16, 1, num("live_size", 12), "px", (v) => void patch({ live_size: v }).then(preview))).el,
-    row("Text colour", "Of the live text.", colourInput(cfg["live_color"], muted, (v) => patch({ live_color: v }).then(() => v && preview()))).el,
+    row("Text size", "Font size of the live text.", rangeInput(11, 16, 1, num("live_size", 12), "px", (v) => void patch({ live_size: v }).then(preview))).el,
+    row("Text colour", "Colour of the live text.", colourInput(cfg["live_color"], muted, (v) => patch({ live_color: v }).then(() => v && preview()))).el,
   );
 
   async function refresh(): Promise<void> {
@@ -49,6 +49,6 @@ export const liveTranscript: FrontendModule = {
   section: "overlay",
   title: "Live transcript",
   description: "Shows the text in the overlay while you speak.",
-  help: "The pasted text is made from the whole recording afterwards, so its wording can differ a little. Nothing runs between dictations. If a request takes more than about a second, the preview switches itself off.",
+  help: "The pasted text comes from the full recording and can differ a little.",
   mountSettings,
 };

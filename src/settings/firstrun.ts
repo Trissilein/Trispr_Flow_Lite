@@ -26,7 +26,7 @@ export function firstRunCard(hasRefinement: boolean, onDone: () => void): HTMLEl
           "module:refinement",
         ),
         "module:refinement",
-        "The download starts only when you click Download under Engine, Updates. The model uses graphics memory while it works. If it translates or rewrites too much, the plain text is pasted instead.",
+        "Download the model under Engine, Updates. If it changes your words too much, the plain text is pasted.",
       ).el
     : null;
 

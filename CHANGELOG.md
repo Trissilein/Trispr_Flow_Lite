@@ -4,6 +4,10 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.30 (2026-12-04)
+
+- Shorter setting descriptions: Alert style, Flash colour and duration, Accent, Vocabulary learning, Live transcript (help, text size and colour), the model note on first start, Start on key press, Language, Wait up to, Longest recording and Models folder now say in one or two short sentences what you see or set and what it is for.
+
 ## 0.7.29 (2026-12-04)
 
 - The Flash colour setting text now says what the flash is for instead of describing defaults.
