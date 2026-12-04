@@ -4,6 +4,11 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.29 (2026-12-04)
+
+- The Flash colour setting text now says what the flash is for instead of describing defaults.
+- The refinement server restarts after two time-outs in a row instead of three. When Windows has pushed the model out of video memory (a game was using it) refinement stays slow until it is loaded again; a restart loads it back. Not proven as the cause of the slowdown seen on 2026-12-04, but the speed went from 18 to 160 tokens per second after a reload.
+
 ## 0.7.28 (2026-12-04)
 
 - Dictating with WoW in front now ends 1.5 seconds after you stop speaking instead of 4. When the library reports the key as released the instant it is pressed (which it does only in WoW), the app knows the release will never be seen and uses the shorter wait. In other programs the 4-second safety net is unchanged.

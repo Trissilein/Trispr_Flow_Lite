@@ -35,7 +35,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   const colour = colourInput(cfg["flash_color"], () => "#ffb030", (v) => ((tinted = !!v), sample({ flash_color: v }).then(sync)));
   const flash = fold(
     { key: "overlay.flash", title: "Flash options", note: "" },
-    row("Flash colour", "Soft amber by default. White is your choice to make: the flash stays under 30 % opaque and never repeats within a second, so it cannot strobe.", colour).el,
+    row("Flash colour", "The colour of the screen flash. It blinks once when a paste is held or not confirmed, or something went wrong, so you notice it without looking at the overlay.", colour).el,
     row("Flash duration", "How long the one blink takes to fade.", length).el,
   );
   function sync(): void {

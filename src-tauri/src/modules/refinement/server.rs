@@ -20,8 +20,9 @@ const PREFERRED_PORT: u16 = 8232;
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 /// Time-outs in a row after which the server is restarted (old app: recovery
 /// ladder). A time-out alone proves little: a cold model or a long text may
-/// miss the deadline on a healthy server.
-const RESTART_AFTER_FAILURES: u32 = 3;
+/// miss the deadline on a healthy server. Two, not three: when Windows pushes the model out of video memory
+/// (a game needs it) the server stays slow until it is loaded again, and a restart does exactly that.
+const RESTART_AFTER_FAILURES: u32 = 2;
 
 /// A failure that a healthy server does not produce: refused or broken
 /// connection, a 5xx answer, an unreadable answer. After a graphics driver
