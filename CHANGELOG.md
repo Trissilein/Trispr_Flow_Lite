@@ -4,6 +4,10 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.26 (2026-12-04)
+
+- Fixed: a push-to-talk take whose key release the app never saw (the key is held but neither Windows polling nor the hook report the release) kept recording, and the next dictations merged into it. Now 4 seconds of quiet after you spoke end the take, like a release. A microphone too quiet to register as speech is unaffected; hands-free and toggle takes are untouched. A pause of more than 4 seconds while you hold the key now ends the take too.
+
 ## 0.7.25 (2026-12-04)
 
 - Fixed: the paste confirmation of 0.7.24 never switched on (the clipboard call that promises the text later returns NULL on success, and that was read as a failure), so every paste fell back to the old way without a check. It now works as described for 0.7.24.

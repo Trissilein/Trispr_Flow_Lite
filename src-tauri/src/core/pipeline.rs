@@ -98,6 +98,8 @@ pub enum Input {
     Cancel,
     /// The take reached `max_take_s`.
     TimeLimit(u64),
+    /// `SILENT_END` of quiet after speech (`Quiet`); ends a push-to-talk take whose release was not seen.
+    Silent(u64),
     CaptureFailed(String),
     Captured(Captured),
     Transcribed(Result<Transcript, String>),
@@ -239,6 +241,11 @@ impl Machine {
             (S::Idle, Input::Toggle(t)) => self.begin(T::Toggle, t, stage, o),
             (S::Idle, Input::ExternalStart(t)) => self.begin(T::External, t, stage, o),
             (S::Recording, Input::PttUp(t)) if self.trigger == T::Ptt => self.end(t, o),
+            // The release was never seen (a game or another program hides it): speech, then silence, ends it.
+            (S::Recording, Input::Silent(t)) if self.trigger == T::Ptt => {
+                log::info!("pipeline: push-to-talk take ended by silence, no key release seen");
+                self.end(t, o)
+            }
             // The toggle key also ends a take a module started (hands-free).
             (S::Recording, Input::Toggle(t) | Input::ExternalStop(t)) if self.trigger != T::Ptt => {
                 self.end(t, o)
@@ -555,15 +562,44 @@ fn level_loop(
     take: u64,
 ) {
     let started = Instant::now();
+    let (mut quiet, mut told) = (Quiet::default(), false);
     while *st.locked() == PipelineState::Recording && capture.is_take(take) {
         if started.elapsed() >= limit {
             let _ = tx.send(Input::TimeLimit(epoch.elapsed().as_millis() as u64));
             return;
         }
-        bus.publish(Event::Level {
-            rms: capture.level(),
-        });
+        let rms = capture.level();
+        bus.publish(Event::Level { rms });
+        if !told && quiet.hear(rms, Instant::now()) {
+            told = true;
+            let _ = tx.send(Input::Silent(epoch.elapsed().as_millis() as u64));
+        }
         std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Quiet after speech: the safety net for a push-to-talk release nobody saw. Only a level above `VOICED` counts
+/// as speech; a mic too quiet for that never triggers it (today's behaviour).
+const VOICED: f32 = 0.02;
+const SILENT_END: Duration = Duration::from_secs(4);
+
+#[derive(Default)]
+struct Quiet {
+    spoke: bool,
+    last_voiced: Option<Instant>,
+}
+
+impl Quiet {
+    /// True once `SILENT_END` has passed since the last voiced level, after some speech.
+    fn hear(&mut self, rms: f32, now: Instant) -> bool {
+        if rms >= VOICED {
+            self.spoke = true;
+            self.last_voiced = Some(now);
+        }
+        self.spoke
+            && self
+                .last_voiced
+                .is_some_and(|t| now.duration_since(t) >= SILENT_END)
     }
 }
 
@@ -865,6 +901,39 @@ mod tests {
         m.on(Input::PttDown(0), false);
         assert!(m.on(Input::Toggle(500), false).is_empty());
         assert_eq!(m.state, S::Recording);
+    }
+
+    #[test]
+    fn silence_ends_a_ptt_take_but_not_a_toggle_take() {
+        let mut m = Machine::default();
+        m.on(Input::PttDown(0), false);
+        let a = m.on(Input::Silent(6000), false);
+        assert!(a.contains(&Action::FinishCapture));
+        assert_eq!(m.state, S::Transcribing);
+        let mut t = Machine::default();
+        t.on(Input::Toggle(0), false);
+        assert!(t.on(Input::Silent(6000), false).is_empty());
+        assert_eq!(t.state, S::Recording);
+    }
+
+    #[test]
+    fn quiet_needs_speech_first_and_then_four_seconds() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut q = Quiet::default();
+        assert!(
+            !q.hear(0.001, at(0)),
+            "silence before any speech never ends it"
+        );
+        assert!(!q.hear(0.001, at(10)), "a mic too quiet to count as speech");
+        assert!(!q.hear(0.2, at(11)), "speech");
+        assert!(!q.hear(0.001, at(14)), "3 s of quiet");
+        assert!(q.hear(0.001, at(15)), "4 s of quiet after the speech");
+        let mut p = Quiet::default();
+        p.hear(0.2, at(0));
+        assert!(!p.hear(0.001, at(3)));
+        assert!(!p.hear(0.2, at(3)), "speech again restarts the count");
+        assert!(!p.hear(0.001, at(6)));
     }
 
     #[test]
