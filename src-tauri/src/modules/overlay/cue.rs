@@ -62,17 +62,49 @@ pub fn cue_for(alert: Alert, event: &Event, waiting: bool) -> Cue {
     }
 }
 
-/// The screen flash is one decay of this length, the window stays a little longer (`HIDE_AFTER`) and goes.
-const FLASH_MS: u64 = 150;
-pub const HIDE_AFTER: Duration = Duration::from_millis(FLASH_MS + 100);
+/// The screen flash is one decay of `modules.overlay.flash_ms`, one of these; the window stays a little longer
+/// (`hide_after`) and goes.
+pub const FLASH_CHOICES: [u32; 5] = [100, 150, 250, 400, 600];
+pub const FLASH_MS: u32 = 150;
 /// At most one screen flash in this time, so nothing repeats (photosensitivity: under three flashes a second).
 pub const FLASH_GAP: Duration = Duration::from_secs(1);
-/// A soft amber, at most 30 % opaque: never white, and a dark screen stays dark.
+/// The default tint, a soft amber. At most 30 % opaque whatever the colour: a dark screen stays dark.
 const TINT: (u8, u8, u8) = (255, 176, 48);
 const PEAK: f64 = 0.30;
 const STEPS: usize = 10;
 /// How fast the logarithmic fall-off drops: under 40 % of the peak after a quarter of the time.
 const BEND: f64 = 40.0;
+
+/// The stored duration if it is one of the choices, else the default.
+pub fn flash_ms(stored: u32) -> u32 {
+    if FLASH_CHOICES.contains(&stored) {
+        stored
+    } else {
+        FLASH_MS
+    }
+}
+
+/// When the window goes again.
+pub fn hide_after(stored: u32) -> Duration {
+    Duration::from_millis(u64::from(flash_ms(stored)) + 100)
+}
+
+/// `#rrggbb` as stored by the colour input; anything else is the default amber.
+fn tint(hex: &str) -> (u8, u8, u8) {
+    let byte = |i: usize| {
+        hex.get(i..i + 2)
+            .and_then(|h| u8::from_str_radix(h, 16).ok())
+    };
+    match (
+        hex.len() == 7 && hex.starts_with('#'),
+        byte(1),
+        byte(3),
+        byte(5),
+    ) {
+        (true, Some(r), Some(g), Some(b)) => (r, g, b),
+        _ => TINT,
+    }
+}
 
 /// 1 at the start, 0 at the end (`t` 0 to 1): falls fast first, then lingers.
 fn decay(t: f64) -> f64 {
@@ -88,13 +120,16 @@ fn frames() -> Vec<[f64; 2]> {
         .collect()
 }
 
-/// The grid window shows its lines (move mode); the flash turns them off (`flash` in main.ts).
-pub const GRID_ON: &str = "document.documentElement.toggleAttribute('data-grid',true)";
+/// The grid window shows its lines (move mode, and nothing else); every other state is the tint only. The window is
+/// hidden with the lines off (`GRID_OFF`, before `hide`), so a flash never shows a leftover frame of them.
+pub const GRID_ON: &str = "document.documentElement.toggleAttribute('data-grid',true);document.getAnimations().forEach(a=>a.cancel())";
+pub const GRID_OFF: &str = "document.documentElement.toggleAttribute('data-grid',false)";
 
-/// The script that plays the flash in the page of the grid window (`flash` in main.ts).
-pub fn flash_script() -> String {
-    let (r, g, b) = TINT;
-    let args = json!({"ms": FLASH_MS, "rgb": format!("rgb({r} {g} {b})"), "frames": frames()});
+/// The script that plays the flash in the page of the grid window (`flash` in main.ts): in `hex`, over `stored` ms.
+pub fn flash_script(hex: &str, stored: u32) -> String {
+    let (r, g, b) = tint(hex);
+    let args =
+        json!({"ms": flash_ms(stored), "rgb": format!("rgb({r} {g} {b})"), "frames": frames()});
     format!("window.flash&&window.flash({args})")
 }
 
@@ -181,26 +216,58 @@ mod tests {
     }
 
     #[test]
-    fn the_flash_is_one_soft_amber_decay() {
+    fn the_flash_is_one_soft_decay() {
         let f = frames();
         assert_eq!(f.first(), Some(&[0.0, PEAK]), "starts at its peak");
         assert_eq!(f.last(), Some(&[1.0, 0.0]), "ends clear");
         assert!(f.windows(2).all(|w| w[1][1] < w[0][1]), "only falls");
         assert!(
             f.iter().all(|[_, a]| *a <= 0.35),
-            "soft: at most 35 % opaque"
+            "soft: at most 35 % opaque, whatever the colour"
         );
         assert!(decay(0.25) < 0.4, "the fall-off is fast: {}", decay(0.25));
         assert!(decay(0.25) > decay(0.5), "and goes on");
-        let (r, g, b) = TINT;
-        assert!(r > g && g > b && b <= 80, "amber, never white");
-        assert!(FLASH_MS <= 150 && HIDE_AFTER < Duration::from_millis(300));
         assert!(
             FLASH_GAP >= Duration::from_millis(500),
             "under three a second"
         );
-        let script = flash_script();
+        assert!(FLASH_CHOICES.iter().all(|ms| *ms <= 600));
+    }
+
+    #[test]
+    fn colour_and_duration_default_and_tolerate_junk() {
+        // The default is the soft amber and 150 ms.
+        let script = flash_script("", 150);
         assert!(script.starts_with("window.flash&&window.flash({"));
         assert!(script.contains("\"ms\":150") && script.contains("rgb(255 176 48)"));
+        let (r, g, b) = TINT;
+        assert!(r > g && g > b && b <= 80, "amber");
+        // Junk colours fall back; the owner's own choice, white too, is kept.
+        for junk in [
+            "amber",
+            "#fff",
+            "#12345",
+            "#12345g",
+            "ffffff",
+            "#ffffffff",
+            "é",
+        ] {
+            assert_eq!(tint(junk), TINT, "{junk}");
+        }
+        assert_eq!(tint("#FFFFFF"), (255, 255, 255));
+        assert_eq!(tint("#0a0B0c"), (10, 11, 12));
+        assert!(flash_script("#ffffff", 150).contains("rgb(255 255 255)"));
+        // Only the listed durations; the hide deadline follows with a margin.
+        for ms in FLASH_CHOICES {
+            assert_eq!(flash_ms(ms), ms);
+            assert_eq!(hide_after(ms), Duration::from_millis(u64::from(ms) + 100));
+        }
+        for junk in [0, 1, 99, 151, 5000, u32::MAX] {
+            assert_eq!(flash_ms(junk), 150, "{junk}");
+        }
+        assert!(flash_script("#ffffff", 600).contains("\"ms\":600"));
+        assert!(flash_script("#ffffff", 7).contains("\"ms\":150"));
+        // The peak never changes with the colour or the length.
+        assert_eq!(frames().first(), Some(&[0.0, 0.30]));
     }
 }

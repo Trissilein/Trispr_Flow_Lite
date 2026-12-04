@@ -1,5 +1,5 @@
 // Settings section of the overlay module. The host (settings window) already draws the module's title and
-// its on/off switch. Daily: style, opacity, show when idle, move, alert style. One closed fold "Colours": the pulse colour
+// its on/off switch. Daily: style, opacity, show when idle, move, alert style. A closed fold "Flash options" (colour, duration of the screen flash). One closed fold "Colours": the pulse colour
 // and the accent (read-only here, set under Appearance). The live text options sit in the Live transcript fold.
 import { getSettings, moduleCall, onAppEvent, updateSettings } from "../../core/ipc";
 import { colourInput, rangeInput, row } from "../../settings/controls";
@@ -23,7 +23,27 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   const alert = h("select", { class: "select" }, ...alertStyles.map(([value, text]) => h("option", { value }, text)));
   alert.value = alertStyles.some(([value]) => value === cfg["alert"]) ? String(cfg["alert"]) : "bar";
   // Chosen: give it once, so the sound is heard and the flash seen.
-  alert.addEventListener("change", () => void patch({ alert: alert.value }).then(() => moduleCall("overlay", "preview", { what: "alert" })).catch(() => undefined));
+  const sample = (fields: Record<string, unknown>): Promise<unknown> => patch(fields).then(() => moduleCall("overlay", "preview", { what: "alert" })).catch(() => undefined);
+  alert.addEventListener("change", () => void sample({ alert: alert.value }).then(sync));
+
+  // The screen flash's own options, in a closed fold; they matter only while the alert style shows the screen flash.
+  const lengths = [100, 150, 250, 400, 600];
+  const length = h("select", { class: "select" }, ...lengths.map((ms) => h("option", { value: String(ms) }, `${ms} ms`)));
+  length.value = lengths.includes(Number(cfg["flash_ms"])) ? String(cfg["flash_ms"]) : "150";
+  length.addEventListener("change", () => void sample({ flash_ms: Number(length.value) }).then(sync));
+  let tinted = typeof cfg["flash_color"] === "string" && /^#[0-9a-f]{6}$/i.test(cfg["flash_color"]);
+  const colour = colourInput(cfg["flash_color"], () => "#ffb030", (v) => ((tinted = !!v), sample({ flash_color: v }).then(sync)));
+  const flash = fold(
+    { key: "overlay.flash", title: "Flash options", note: "" },
+    row("Flash colour", "Soft amber by default. White is your choice to make: the flash stays under 30 % opaque and never repeats within a second, so it cannot strobe.", colour).el,
+    row("Flash duration", "How long the one blink takes to fade.", length).el,
+  );
+  function sync(): void {
+    const on = alert.value.startsWith("screen");
+    for (const el of flash.el.querySelectorAll<HTMLInputElement>("input, select, button.btn")) el.disabled = !on;
+    flash.setNote(on ? `Screen flash, ${length.value} ms${tinted ? ", own colour" : ""}` : "Only for the screen flash styles");
+  }
+  sync();
 
   const showIdle = h("input", { type: "checkbox", class: "switch", role: "switch", checked: cfg["show_idle"] === true });
   showIdle.addEventListener("change", () => void patch({ show_idle: showIdle.checked }));
@@ -46,7 +66,8 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     row("Opacity", "A card stays at 60 % or more while active; idle, about half.", opacity).el,
     row("Show when idle", "Keeps a small marker on screen between dictations.", showIdle).el,
     row("Move", "Drag it; a card's edges set its width. Snaps to the middle.", move).el,
-    row("Alert style", "When a paste is held or waits, or something went wrong. The screen flash is one soft amber blink; it cannot show over a game in exclusive fullscreen, the sound still plays.", alert).el,
+    row("Alert style", "When a paste is held or waits, or something went wrong. The screen flash is one soft blink; it cannot show over a game in exclusive fullscreen, the sound still plays.", alert).el,
+    flash.el,
     colours.el,
   );
 }

@@ -78,6 +78,9 @@ struct Config {
     opacity: u8,
     /// How something that needs the user is signalled (`cue.rs`).
     alert: Alert,
+    /// The screen flash: `#rrggbb` (empty = the default amber) and its length in ms (`cue::FLASH_CHOICES`).
+    flash_color: String,
+    flash_ms: u32,
 }
 
 impl Default for Config {
@@ -90,6 +93,8 @@ impl Default for Config {
             anchor: None,
             opacity: OPACITY_DEFAULT,
             alert: Alert::default(),
+            flash_color: String::new(),
+            flash_ms: cue::FLASH_MS,
         }
     }
 }
@@ -358,7 +363,7 @@ struct Worker {
     grid: Option<WebviewWindow>,
     /// Move mode: the monitor the grid covers.
     grid_on: Option<String>,
-    /// The grid window doubles as the screen flash: when the last one began, and when the window goes again.
+    /// The grid window doubles as the screen flash: when the last one began, and when the window goes again (also after move mode).
     tint_last: Option<Instant>,
     tint_until: Option<Instant>,
 }
@@ -461,11 +466,11 @@ impl Worker {
         let _ = grid.set_ignore_cursor_events(true);
         let _ = grid.set_position(PhysicalPosition::new(b.x, b.y));
         let _ = grid.set_size(PhysicalSize::new(b.w as u32, b.h as u32));
+        let _ = grid.eval(cue::flash_script(&self.cfg.flash_color, self.cfg.flash_ms)); // before it shows: no leftover frame
         let _ = grid.show();
         pin(&grid);
         pin(&self.window); // the overlay stays above the tint
-        let _ = grid.eval(cue::flash_script());
-        self.tint_until = Some(now + cue::HIDE_AFTER);
+        self.tint_until = Some(now + cue::hide_after(self.cfg.flash_ms));
     }
 
     /// The screen flash is over: the window goes, unless move mode took it over meanwhile.
@@ -587,8 +592,11 @@ impl Worker {
     fn sync_grid(&mut self) {
         let Some(grid) = &self.grid else { return };
         if self.shown.kind != Kind::Move {
+            // The lines go first, the window a moment later (`end_tint`): it is never shown again with them on.
             if self.grid_on.take().is_some() {
-                let _ = grid.hide();
+                let _ = grid.set_ignore_cursor_events(true);
+                let _ = grid.eval(cue::GRID_OFF);
+                self.tint_until = Some(Instant::now() + Duration::from_millis(100));
             }
             return;
         }
@@ -927,6 +935,25 @@ mod tests {
             &json!({"alert": "loud"}),
         );
         assert_eq!(a.alert, Alert::Bar, "an unknown choice keeps the default");
+        assert_eq!(
+            (c.flash_color.as_str(), c.flash_ms),
+            ("", 150),
+            "amber, 150 ms"
+        );
+        let f: Config = crate::core::settings::tolerant_from_value(
+            Config::default(),
+            &json!({"flash_color": "#ffffff", "flash_ms": 400}),
+        );
+        assert_eq!((f.flash_color.as_str(), f.flash_ms), ("#ffffff", 400));
+        let f: Config = crate::core::settings::tolerant_from_value(
+            Config::default(),
+            &json!({"flash_color": 7, "flash_ms": "long"}),
+        );
+        assert_eq!(
+            (f.flash_color.as_str(), f.flash_ms),
+            ("", 150),
+            "wrong types keep the defaults"
+        );
         let o: Config =
             crate::core::settings::tolerant_from_value(Config::default(), &json!({"opacity": 35}));
         assert_eq!(options(&o, false).opacity, 35);

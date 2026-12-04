@@ -4,6 +4,13 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.22 (2026-12-04)
+
+- Fixed: the screen flash could show the faint lines of the Move overlay grid for a moment after you had used Move overlay. The grid window now switches its lines off when move mode ends, before it is hidden, and a flash always clears them; only the tint is drawn.
+- The screen flash colour can be changed: Overlay > Flash options > Flash colour (default the soft amber; white is allowed because you choose it). The flash stays under 30 % opaque and never repeats within a second, so it cannot strobe, whatever the colour.
+- The screen flash duration can be chosen: 100, 150 (default), 250, 400 or 600 ms. Both settings sit in a closed fold under Alert style and are greyed out for Off, Bar flash and Sound. Changing one plays the flash once.
+- Not seen on a real monitor by the developers: checked as a page (DOM state, screenshots of the window page) and by tests.
+
 ## 0.7.21 (2026-12-04)
 
 - New setting Overlay > Alert style: how the app tells you that something needs you when you are not looking at the screen. Off, Bar flash (as before, the default), Sound, Screen flash, or Screen flash and sound. It fires once for: a paste held back, a dictation waiting for a text field, the "Repeated words cut" note, and an error of the microphone, the transcription or the paste. Not for a dropped take, the time limit (it has its own sound) or a refused setting.

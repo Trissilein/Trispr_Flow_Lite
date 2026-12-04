@@ -253,9 +253,9 @@ async function main(): Promise<void> {
 
 // The same page is the move grid (window `module-overlay-grid`, mod.rs): CSS only; a click on it ends move mode.
 // The window is also the screen flash of the alert style: Rust shows it over the monitor, calls `flash` (one decay
-// of a tint, `cue.rs` holds the curve) and hides it. The flash turns the grid lines off, move mode turns them on.
+// of a tint, `cue.rs` holds the curve) and hides it. The grid lines exist only while Rust says so (`GRID_ON` in
+// move mode, `GRID_OFF` when it ends); the page starts without them and a flash always clears them.
 if (getCurrentWindow().label === "module-overlay-grid") {
-  document.documentElement.toggleAttribute("data-grid", true);
   addEventListener("pointerdown", endMove);
   const tint = document.body.appendChild(document.createElement("div"));
   tint.id = "tint";
