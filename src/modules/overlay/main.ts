@@ -30,6 +30,8 @@ interface View {
   centred: boolean;
   /** A sample of a setting being tuned: the meter stands still at a fixed level. */
   still: boolean;
+  /** Something needs the user and the alert style is the bar flash. */
+  alert: boolean;
 }
 
 const byId = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -102,6 +104,7 @@ function render(v: View): void {
   // The level survives a new view of the same take (text appeared), or the meter would twitch.
   if (v.kind !== "recording" || view?.kind !== "recording" || v.style !== view.style || v.still !== view.still) stopMeter();
   const was = view?.kind;
+  const wasAlert = view?.alert;
   view = v;
   if (v.still) level = 0.6; // drawn once below, no frame loop
   const card = v.style === "card";
@@ -134,9 +137,9 @@ function render(v: View): void {
   }
   draw();
   pulse(v);
-  // A call to action: when a paste waits for the user, the card or meter flashes three times, once (also under
-  // reduced motion: it is a short flash, not travel).
-  if ((v.kind === "pending" || v.kind === "held") && was !== v.kind) {
+  // A call to action (the bar flash of the alert style, `cue.rs`): the card or meter flashes three times, once (also
+  // under reduced motion: it is a short flash, not travel).
+  if (v.alert && (!wasAlert || was !== v.kind)) {
     box.animate([{ filter: "brightness(1)" }, { filter: "brightness(2.4)", offset: 0.35 }, { filter: "brightness(1)" }], { duration: 420, iterations: 3 });
     (card ? pill.querySelector(".dot") : hal.querySelector(".core"))?.animate([{ transform: "scale(1)" }, { transform: "scale(2.2)", offset: 0.35 }, { transform: "scale(1)" }], { duration: 420, iterations: 3 });
   }
@@ -249,7 +252,17 @@ async function main(): Promise<void> {
 }
 
 // The same page is the move grid (window `module-overlay-grid`, mod.rs): CSS only; a click on it ends move mode.
+// The window is also the screen flash of the alert style: Rust shows it over the monitor, calls `flash` (one decay
+// of a tint, `cue.rs` holds the curve) and hides it. The flash turns the grid lines off, move mode turns them on.
 if (getCurrentWindow().label === "module-overlay-grid") {
   document.documentElement.toggleAttribute("data-grid", true);
   addEventListener("pointerdown", endMove);
+  const tint = document.body.appendChild(document.createElement("div"));
+  tint.id = "tint";
+  const flash = (f: { ms: number; rgb: string; frames: [number, number][] }): void => {
+    document.documentElement.toggleAttribute("data-grid", false);
+    tint.style.background = f.rgb;
+    tint.animate(f.frames.map(([offset, opacity]) => ({ offset, opacity })), { duration: f.ms });
+  };
+  Object.assign(window, { flash });
 } else void main();

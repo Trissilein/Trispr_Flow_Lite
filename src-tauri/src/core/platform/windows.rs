@@ -557,7 +557,7 @@ fn foreground_class() -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-/// The system "exclamation" sound, once (time limit ended a take). Returns at once.
+/// The system "exclamation" sound, once (time limit ended a take; the overlay's attention cue). Returns at once.
 pub fn limit_cue() {
     // windows-sys has it only behind the Diagnostics_Debug feature: declared here instead.
     #[link(name = "user32")]

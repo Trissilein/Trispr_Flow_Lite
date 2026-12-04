@@ -15,6 +15,7 @@
 //! resizing the window. A grey line under the meter carries live text, a short
 //! message (dropped take, error) or the move hint.
 
+use super::cue::{self, Alert};
 use crate::core::events::Event;
 use crate::core::pipeline::PipelineState;
 use serde::{Deserialize, Serialize};
@@ -139,6 +140,8 @@ pub struct Options {
     pub opacity: u8,
     /// Plain card width, inside `CARD_MIN..=CARD_MAX`; `None` = fit the text.
     pub card_width: Option<u32>,
+    /// What tells the user that something needs them; here only the bar flash matters.
+    pub alert: Alert,
 }
 
 impl Options {
@@ -150,7 +153,12 @@ impl Options {
             live_width: live_width.clamp(LIVE_MIN, LIVE_MAX),
             opacity: OPACITY_DEFAULT,
             card_width: None,
+            alert: Alert::default(),
         }
+    }
+
+    pub fn with_alert(self, alert: Alert) -> Self {
+        Self { alert, ..self }
     }
 
     pub fn with_card_width(self, w: Option<u32>) -> Self {
@@ -214,6 +222,8 @@ pub struct View {
     pub centred: bool,
     /// A sample: the meter stands at a fixed level.
     pub still: bool,
+    /// Something needs the user and the alert style is the bar flash: the page flashes once when this turns on.
+    pub alert: bool,
     /// The point of the window that sits on the anchor, logical px: the centre
     /// of the meter, or of the card (it grows to both sides).
     #[serde(skip)]
@@ -296,6 +306,7 @@ impl View {
             opacity: f64::from(OPACITY_DEFAULT) / 100.0,
             centred: false,
             still: false,
+            alert: false,
             origin: (w / 2.0, HEAD / 2.0),
         }
     }
@@ -356,6 +367,8 @@ struct Flash {
     duration: Duration,
     /// Set when the flash first becomes visible.
     until: Option<Instant>,
+    /// It calls for the user (`cue::needs_user`): the bar flashes with it.
+    attention: bool,
 }
 
 impl Flash {
@@ -384,6 +397,7 @@ impl Flash {
             short: text.into(),
             duration,
             until: None,
+            attention: false,
         }
     }
 }
@@ -445,7 +459,13 @@ impl Model {
         }
     }
 
+    /// A dictation waits for a text field.
+    pub fn waiting(&self) -> bool {
+        self.waiting.is_some()
+    }
+
     pub fn on_event(&mut self, event: &Event, now: Instant) {
+        let attention = cue::needs_user(event, self.waiting());
         match event {
             Event::StateChanged { state } => {
                 self.state = *state;
@@ -507,6 +527,9 @@ impl Model {
                 self.flash = Some(error_flash(stage, message));
             }
             _ => {}
+        }
+        if let Some(f) = self.flash.as_mut().filter(|_| attention) {
+            f.attention = true;
         }
         self.arm_flash(now);
     }
@@ -652,7 +675,10 @@ impl Model {
         if let Some((_, secs)) = self.waiting {
             let text = format!("Waiting for a text field · {secs} s · Esc cancels");
             let short = format!("Waiting for a text field · {secs} s");
-            let f = Flash::message(Kind::Pending, &text, &short, &self.head, Duration::ZERO);
+            let f = Flash {
+                attention: true,
+                ..Flash::message(Kind::Pending, &text, &short, &self.head, Duration::ZERO)
+            };
             return self.flash_view(&f);
         }
         if self.opts.show_idle {
@@ -667,14 +693,18 @@ impl Model {
         } else {
             (&f.short, 1)
         };
-        View::build(
+        let view = View::build(
             self.opts.style,
             f.kind,
             &f.text,
             note,
             lines,
             self.opts.live_width,
-        )
+        );
+        View {
+            alert: f.attention && self.opts.alert.cue().bar,
+            ..view
+        }
     }
 }
 
@@ -768,6 +798,7 @@ fn error_flash(stage: &str, message: &str) -> Flash {
         short: cut_at(&one, NOTE_CHARS),
         duration: ERROR_FLASH,
         until: None,
+        attention: false,
     }
 }
 
@@ -783,6 +814,7 @@ mod tests {
             live_width: LIVE_DEFAULT,
             opacity: OPACITY_DEFAULT,
             card_width: None,
+            alert: Alert::Bar,
         }
     }
     const COMPACT: Options = opts(Style::Card, false);
@@ -1511,6 +1543,64 @@ mod tests {
             t0,
         );
         assert_eq!(m.view().kind, Kind::Error);
+    }
+
+    /// The bar flash (`View::alert`) is on for what needs the user, and only under the "bar" alert style.
+    #[test]
+    fn the_bar_flash_follows_the_alert_style_and_the_event() {
+        let t0 = Instant::now();
+        let err = |stage: &str, message: &str| Event::Error {
+            stage: stage.into(),
+            message: message.into(),
+        };
+        let held = Event::PasteHeld {
+            hotkey: "Ctrl+V".into(),
+        };
+        let wait = Event::PendingPaste {
+            until_ms: crate::core::unix_ms() + 10_000,
+        };
+        let repeat = err("transcription", crate::core::pipeline::REPEAT_NOTE);
+        let limit = err("recording", crate::core::pipeline::LIMIT_NOTE);
+        let dropped = Event::Dropped {
+            reason: "too_short".into(),
+        };
+        let cases = [
+            (&held, true),
+            (&wait, true),
+            (&repeat, true),
+            (&err("paste", "No window"), true),
+            (&limit, false),
+            (&err("hotkey", "Taken"), false),
+            (&dropped, false),
+        ];
+        for style in [
+            Alert::Bar,
+            Alert::Off,
+            Alert::Sound,
+            Alert::Screen,
+            Alert::ScreenSound,
+        ] {
+            for (event, needs) in cases {
+                let mut m = Model::new(COMPACT.with_alert(style));
+                m.on_event(event, t0);
+                assert!(m.view().visible(), "{event:?} shows");
+                assert_eq!(
+                    m.view().alert,
+                    needs && style == Alert::Bar,
+                    "{event:?} under {style:?}"
+                );
+            }
+        }
+        // A held paste while one already waits is no new call (the countdown shows it).
+        let mut m = Model::new(COMPACT);
+        m.on_event(&wait, t0);
+        m.on_event(&held, t0);
+        assert!(m.view().alert, "the countdown flashes");
+        assert_eq!(m.view().kind, Kind::Pending);
+        // Messages that are no call stay quiet in every style.
+        let mut m = Model::new(DOTS);
+        m.on_event(&dropped, t0);
+        assert!(!m.view().alert);
     }
 
     #[test]

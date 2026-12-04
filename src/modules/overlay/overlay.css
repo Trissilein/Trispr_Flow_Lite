@@ -171,6 +171,13 @@ html[data-grid] body {
     var(--gy) 0 calc(50% + 20px) / 100% 40px;
 }
 
+/* The screen flash (the grid window, main.ts): a tint over the whole monitor, invisible until it is animated. */
+#tint {
+  position: fixed;
+  inset: 0;
+  opacity: 0;
+}
+
 /* The call to action of move mode: accent, and the window is fully opaque there (main.ts). */
 .done {
   display: none;

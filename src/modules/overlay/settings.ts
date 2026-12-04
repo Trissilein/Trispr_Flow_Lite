@@ -1,5 +1,5 @@
 // Settings section of the overlay module. The host (settings window) already draws the module's title and
-// its on/off switch. Daily: style, opacity, show when idle, move. One closed fold "Colours": the pulse colour
+// its on/off switch. Daily: style, opacity, show when idle, move, alert style. One closed fold "Colours": the pulse colour
 // and the accent (read-only here, set under Appearance). The live text options sit in the Live transcript fold.
 import { getSettings, moduleCall, onAppEvent, updateSettings } from "../../core/ipc";
 import { colourInput, rangeInput, row } from "../../settings/controls";
@@ -18,6 +18,12 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   const style = h("select", { class: "select" }, h("option", { value: "card" }, "Card"), h("option", { value: "dot" }, "Dot"), h("option", { value: "bar" }, "Bar"));
   style.value = cfg["style"] === "dot" || cfg["style"] === "bar" ? cfg["style"] : "card";
   style.addEventListener("change", () => void patch({ style: style.value }));
+
+  const alertStyles: [string, string][] = [["off", "Off"], ["bar", "Bar flash"], ["sound", "Sound"], ["screen", "Screen flash"], ["screen_sound", "Screen flash and sound"]];
+  const alert = h("select", { class: "select" }, ...alertStyles.map(([value, text]) => h("option", { value }, text)));
+  alert.value = alertStyles.some(([value]) => value === cfg["alert"]) ? String(cfg["alert"]) : "bar";
+  // Chosen: give it once, so the sound is heard and the flash seen.
+  alert.addEventListener("change", () => void patch({ alert: alert.value }).then(() => moduleCall("overlay", "preview", { what: "alert" })).catch(() => undefined));
 
   const showIdle = h("input", { type: "checkbox", class: "switch", role: "switch", checked: cfg["show_idle"] === true });
   showIdle.addEventListener("change", () => void patch({ show_idle: showIdle.checked }));
@@ -40,6 +46,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     row("Opacity", "A card stays at 60 % or more while active; idle, about half.", opacity).el,
     row("Show when idle", "Keeps a small marker on screen between dictations.", showIdle).el,
     row("Move", "Drag it; a card's edges set its width. Snaps to the middle.", move).el,
+    row("Alert style", "When a paste is held or waits, or something went wrong. The screen flash is one soft amber blink; it cannot show over a game in exclusive fullscreen, the sound still plays.", alert).el,
     colours.el,
   );
 }

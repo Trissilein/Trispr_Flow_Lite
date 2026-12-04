@@ -4,6 +4,12 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.21 (2026-12-04)
+
+- New setting Overlay > Alert style: how the app tells you that something needs you when you are not looking at the screen. Off, Bar flash (as before, the default), Sound, Screen flash, or Screen flash and sound. It fires once for: a paste held back, a dictation waiting for a text field, the "Repeated words cut" note, and an error of the microphone, the transcription or the paste. Not for a dropped take, the time limit (it has its own sound) or a refused setting.
+- The screen flash is one soft amber blink of about 150 ms over the monitor with the mouse cursor, never white, at most once a second. It lets clicks through, takes no focus and has no taskbar button. It cannot show over a game in exclusive fullscreen (borderless windowed is fine); the sound works there. Choosing a style plays it once as a sample.
+- Not seen on a real screen by the developers: the flash was only checked as a page and by tests.
+
 ## 0.7.20 (2026-12-04)
 
 - Long takes no longer lose their end to a stuck speech engine. Whisper could loop on one sentence and repeat it dozens of times, which swallowed the rest of the speech (seen once: a 136 s take, the last 40 % lost). The engine now lets Whisper retry a failing passage at a higher temperature by itself. If the text still loops, the take is transcribed once more; if that loops too, the repeated words are cut down to one and the overlay says "Repeated words cut, part may be missing". History keeps the cut text and a "Repeats" step in the details.
