@@ -737,6 +737,10 @@ fn error_flash(stage: &str, message: &str) -> Flash {
         let text = "Time limit reached, take pasted";
         return Flash::line(Kind::Dropped, text, ERROR_FLASH);
     }
+    if message == crate::core::pipeline::REPEAT_NOTE {
+        let text = "Repeated words cut, part may be missing";
+        return Flash::line(Kind::Dropped, text, ERROR_FLASH);
+    }
     let mut stage = stage.trim().to_string();
     if let Some(first) = stage.get(..1) {
         stage = first.to_uppercase() + &stage[1..];
@@ -1470,6 +1474,43 @@ mod tests {
             Kind::Error,
             "other recording errors stay errors"
         );
+    }
+
+    #[test]
+    fn the_repeated_words_note_is_no_error() {
+        let t0 = Instant::now();
+        let note = Event::Error {
+            stage: "transcription".into(),
+            message: crate::core::pipeline::REPEAT_NOTE.into(),
+        };
+        for style in [DOTS, COMPACT] {
+            let mut m = Model::new(style);
+            m.on_event(&note, t0);
+            let v = m.view();
+            assert_eq!(v.kind, Kind::Dropped, "neutral, not the error colour");
+            assert_eq!(v.text, "Repeated words cut, part may be missing");
+            assert!(
+                v.text.chars().count() <= NOTE_CHARS,
+                "one line for the meters"
+            );
+            assert_eq!(m.deadline(), Some(t0 + ERROR_FLASH));
+        }
+        // Held back until the take is over, like every flash.
+        let mut m = Model::new(COMPACT);
+        state(&mut m, PipelineState::Pasting, t0);
+        m.on_event(&note, t0);
+        assert_eq!(m.deadline(), None);
+        state(&mut m, PipelineState::Idle, t0);
+        assert_eq!(m.deadline(), Some(t0 + ERROR_FLASH));
+        // Other transcription errors stay errors.
+        m.on_event(
+            &Event::Error {
+                stage: "transcription".into(),
+                message: "The engine stopped".into(),
+            },
+            t0,
+        );
+        assert_eq!(m.view().kind, Kind::Error);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 use crate::core::audio::{Capture, Captured};
 use crate::core::cleanup::{self, AudioInfo};
 use crate::core::dictation::{Dictation, RunningStats, StageTrace, Stats};
-use crate::core::engine::{Engine, Transcript};
+use crate::core::engine::{Engine, Transcript, RETRY_TEMPERATURE};
 use crate::core::events::{Event, EventBus};
 use crate::core::paste::Delivery;
 use crate::core::settings::SettingsStore;
@@ -21,6 +21,49 @@ use std::time::{Duration, Instant};
 pub const MIN_HOLD_MS: u64 = 250;
 pub const LIMIT_NOTE: &str =
     "Time limit reached — the take was pasted. Start a new take to continue.";
+/// After a take whose repeated words had to be cut (the overlay shows it shorter).
+pub const REPEAT_NOTE: &str = "Repeated words cut. Part of the recording may be missing.";
+
+/// What the repeated-words guard did to a take (trace module `repeats`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Repeats {
+    /// The text looped; a second, hotter try came back clean.
+    Retried,
+    /// It looped again; the repeats were cut and the speech after them is probably lost.
+    Cut,
+}
+
+/// Whisper can loop inside its 30 s windows and never leave. A loop in `first`
+/// gets one more try (`retry`); a loop that stays is cut to one occurrence,
+/// from the longer of the two texts. A failed retry keeps `first`: the guard
+/// never loses the take.
+pub fn guard_loops(
+    first: Transcript,
+    retry: impl FnOnce() -> Result<Transcript, String>,
+) -> (Transcript, Option<Repeats>) {
+    if !cleanup::has_loop(&first.text) {
+        return (first, None);
+    }
+    let second = retry().ok();
+    let ms = first.ms + second.as_ref().map_or(0, |t| t.ms);
+    let second = match second {
+        Some(t) if !cleanup::has_loop(&t.text) => {
+            return (Transcript { ms, ..t }, Some(Repeats::Retried));
+        }
+        other => other,
+    };
+    let cut = |t: Transcript| Transcript {
+        text: cleanup::cut_loops(&t.text).unwrap_or_else(|| t.text.clone()),
+        ms,
+        ..t
+    };
+    let (a, b) = (cut(first), second.map(cut));
+    let best = match b {
+        Some(b) if b.text.len() > a.text.len() => b,
+        _ => a,
+    };
+    (best, Some(Repeats::Cut))
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,6 +103,8 @@ pub enum Input {
     Transcribed(Result<Transcript, String>),
     /// The engine was restarted for this dictation (it failed or had ended).
     EngineRestarted,
+    /// The repeated-words guard changed the text; sent before `Transcribed`.
+    Repeats(Repeats),
     /// The text after all stages, and what each stage did.
     Refined(String, Vec<StageTrace>),
     /// What the paste did: sent to a window, or held (no text field).
@@ -146,6 +191,8 @@ pub struct Machine {
     stats: RunningStats,
     /// The time limit ended the running take: cue now, note after the paste.
     limited: bool,
+    /// Repeated words were cut from the running take: note after the paste.
+    cut: bool,
 }
 
 impl Machine {
@@ -218,6 +265,20 @@ impl Machine {
                 o.push(Action::Transcribe(c.samples));
             }
             (S::Transcribing, Input::EngineRestarted) => self.take.engine_restarts += 1,
+            (S::Transcribing, Input::Repeats(g)) => {
+                self.cut = g == Repeats::Cut;
+                self.take.stages.push(StageTrace {
+                    module: "repeats",
+                    outcome: "changed",
+                    reason: Some(match g {
+                        Repeats::Retried => "repeated words, the second try was clean".into(),
+                        Repeats::Cut => {
+                            "repeated words cut, part of the recording may be missing".into()
+                        }
+                    }),
+                    ..StageTrace::default()
+                });
+            }
             (S::Transcribing, Input::Transcribed(Err(m))) => self.fail("transcription", m, o),
             (S::Transcribing, Input::Transcribed(Ok(t))) => {
                 let text = cleanup::clean(&t.text);
@@ -254,7 +315,7 @@ impl Machine {
                 let ms: Vec<f64> = ran.map(|t| t.ms).collect();
                 self.take.refine_ms =
                     (!ms.is_empty()).then(|| ms.iter().sum::<f64>().round() as u64);
-                self.take.stages = traces;
+                self.take.stages.extend(traces);
                 self.deliver(text, o);
             }
             // Nothing was sent: the take ends "held"; the text waits (`Pipeline::last_text`). The hotkey that
@@ -275,6 +336,12 @@ impl Machine {
                         message: LIMIT_NOTE.into(),
                     }));
                 }
+                if self.cut {
+                    o.push(Action::Publish(Event::Error {
+                        stage: "transcription".into(),
+                        message: REPEAT_NOTE.into(),
+                    }));
+                }
                 self.finish("pasted", None, o)
             }
             (S::Pasting, Input::Pasted(Err(msg))) => self.fail("paste", msg, o),
@@ -289,6 +356,7 @@ impl Machine {
         self.pressed_at = at_ms;
         self.stage = stage;
         self.limited = false;
+        self.cut = false;
         self.take = Dictation {
             at_ms: crate::core::unix_ms(),
             ..Dictation::default()
@@ -551,7 +619,25 @@ fn execute(
                 let restarted = || {
                     let _ = tx2.send(Input::EngineRestarted);
                 };
-                let r = engine.transcribe_with(&settings, &samples, prompt.as_deref(), &restarted);
+                let r = engine
+                    .transcribe_with(&settings, &samples, prompt.as_deref(), &restarted)
+                    .map(|first| {
+                        let retry = || {
+                            let p = prompt.as_deref();
+                            engine.transcribe_at(
+                                &settings,
+                                &samples,
+                                p,
+                                RETRY_TEMPERATURE,
+                                &restarted,
+                            )
+                        };
+                        let (text, guard) = guard_loops(first, retry);
+                        if let Some(g) = guard {
+                            let _ = tx2.send(Input::Repeats(g));
+                        }
+                        text
+                    });
                 let _ = tx2.send(Input::Transcribed(r));
             };
             worker(
@@ -916,6 +1002,101 @@ mod tests {
         let all: Vec<_> = a.iter().chain(&a2).collect();
         assert!(!all.contains(&&Action::LimitCue));
         assert!(!all.contains(&&note));
+    }
+
+    const SENTENCE: &str = "We ship it on Friday.";
+
+    fn looping(times: usize, tail: &str) -> Transcript {
+        tr(&format!(
+            " First part. {}{tail}",
+            [SENTENCE; 40][..times].join(" ")
+        ))
+    }
+
+    #[test]
+    fn the_guard_leaves_a_clean_text_alone_and_never_asks_again() {
+        let (t, g) = guard_loops(tr(JFK), || panic!("no loop, no second try"));
+        assert_eq!((t.text.as_str(), g), (JFK, None));
+    }
+
+    #[test]
+    fn the_guard_takes_a_clean_second_try() {
+        let first = Transcript {
+            ms: 100,
+            ..looping(30, "")
+        };
+        let clean = Transcript {
+            ms: 150,
+            ..tr("First part. We ship it on Friday. Then more.")
+        };
+        let (t, g) = guard_loops(first, || Ok(clean));
+        assert_eq!(g, Some(Repeats::Retried));
+        assert_eq!(t.text, "First part. We ship it on Friday. Then more.");
+        assert_eq!(t.ms, 250, "both requests count");
+    }
+
+    #[test]
+    fn the_guard_cuts_a_loop_that_stays() {
+        let (t, g) = guard_loops(looping(30, ""), || Ok(looping(35, "")));
+        assert_eq!(g, Some(Repeats::Cut));
+        assert_eq!(t.text, format!(" First part. {SENTENCE}"));
+        // The longer cut text wins: the second try got further before it looped.
+        let second = tr(&format!(
+            "First part. {SENTENCE} Then it goes on. {}",
+            [SENTENCE; 9].join(" ")
+        ));
+        let (t, _) = guard_loops(looping(30, ""), || Ok(second));
+        assert!(t.text.contains("Then it goes on."), "{}", t.text);
+        assert!(!cleanup::has_loop(&t.text));
+    }
+
+    #[test]
+    fn a_failed_second_try_still_gives_the_cut_text() {
+        let (t, g) = guard_loops(looping(30, ""), || Err("engine stopped".into()));
+        assert_eq!(g, Some(Repeats::Cut));
+        assert_eq!(t.text, format!(" First part. {SENTENCE}"));
+    }
+
+    #[test]
+    fn a_cut_leaves_a_note_after_the_paste_and_a_trace() {
+        let mut m = Machine::default();
+        m.on(Input::PttDown(0), true);
+        m.on(Input::PttUp(2000), true);
+        m.on(Input::Captured(loud(16)), true);
+        m.on(Input::Repeats(Repeats::Cut), true);
+        m.on(Input::Transcribed(Ok(tr(JFK))), true);
+        let a = m.on(Input::Refined("Refined.".into(), vec![]), true);
+        let note = Action::Publish(Event::Error {
+            stage: "transcription".into(),
+            message: REPEAT_NOTE.into(),
+        });
+        assert!(!a.contains(&note), "nothing before the paste");
+        let a = m.on(Input::Pasted(Ok(Delivery::Pasted(None))), true);
+        let at = |x: &Action| a.iter().position(|y| y == x).unwrap();
+        assert!(at(&Action::Publish(Event::Pasted { target: None })) < at(&note));
+        let Some(Action::Publish(Event::DictationDone(d))) = a
+            .iter()
+            .find(|x| matches!(x, Action::Publish(Event::DictationDone(_))))
+        else {
+            panic!("no protocol");
+        };
+        assert_eq!(
+            (d.stages[0].module, d.stages[0].outcome),
+            ("repeats", "changed")
+        );
+        assert!(d.stages[0].reason.as_deref().unwrap().contains("cut"));
+        assert_eq!(d.outcome, "pasted");
+        // The next take starts clean; a retry that worked leaves a trace but no note.
+        let mut all = ptt_run(&mut m, false, JFK);
+        all.extend(m.on(Input::Pasted(Ok(Delivery::Pasted(None))), false));
+        assert!(!all.contains(&note));
+        m.on(Input::PttDown(0), false);
+        m.on(Input::PttUp(2000), false);
+        m.on(Input::Captured(loud(16)), false);
+        m.on(Input::Repeats(Repeats::Retried), false);
+        m.on(Input::Transcribed(Ok(tr(JFK))), false);
+        let a = m.on(Input::Pasted(Ok(Delivery::Pasted(None))), false);
+        assert!(!a.contains(&note));
     }
 
     #[test]

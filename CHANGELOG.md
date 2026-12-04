@@ -4,6 +4,12 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.20 (2026-12-04)
+
+- Long takes no longer lose their end to a stuck speech engine. Whisper could loop on one sentence and repeat it dozens of times, which swallowed the rest of the speech (seen once: a 136 s take, the last 40 % lost). The engine now lets Whisper retry a failing passage at a higher temperature by itself. If the text still loops, the take is transcribed once more; if that loops too, the repeated words are cut down to one and the overlay says "Repeated words cut, part may be missing". History keeps the cut text and a "Repeats" step in the details.
+- Only a real loop counts: the same words five times in a row and at least ten words in all. "No no no" or "very very good" stay as spoken.
+- Tested only with made-up transcripts so far; no recording that really loops was available.
+
 ## 0.7.19 (2026-12-03)
 
 - A PC without the Microsoft Visual C++ runtime now gets a plain message ("The speech engine cannot start: the Microsoft Visual C++ runtime is missing") with a "Get the runtime" button that opens Microsoft's download page in the browser. The refinement runtime says the same.

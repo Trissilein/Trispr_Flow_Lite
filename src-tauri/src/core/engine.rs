@@ -321,10 +321,15 @@ struct Inner {
 type Launcher = Arc<dyn Fn(&EnginePaths, u16, &str) -> Command + Send + Sync>;
 /// True when (base, port, child pid) answers as our server; replaced in tests.
 type Probe = fn(&str, u16, u32) -> bool;
-/// One `/inference` request (base, wav, language, prompt, time limit); replaced in tests.
+/// One `/inference` request (base, wav, language, prompt, start temperature, time limit); replaced in tests.
 type Requester = Arc<
-    dyn Fn(&str, &[u8], &str, Option<&str>, Duration) -> Result<Transcript, String> + Send + Sync,
+    dyn Fn(&str, &[u8], &str, Option<&str>, f32, Duration) -> Result<Transcript, String>
+        + Send
+        + Sync,
 >;
+
+/// The repeated-words guard's second try: hotter than the first, so the decoder leaves its loop.
+pub const RETRY_TEMPERATURE: f32 = 0.4;
 
 pub struct Engine {
     inner: Mutex<Inner>,
@@ -537,7 +542,7 @@ impl Engine {
         // cache): paid here, while the user still speaks. A stop fails it fast.
         let silence = vec![0.0f32; TARGET_RATE as usize];
         let limit = request_timeout(silence.len());
-        if let Err(e) = (self.request)(base, &encode_wav(&silence), "en", None, limit) {
+        if let Err(e) = (self.request)(base, &encode_wav(&silence), "en", None, 0.0, limit) {
             log::warn!("engine: warm-up request failed: {e}");
         }
         Ok(())
@@ -643,8 +648,20 @@ impl Engine {
         prompt: Option<&str>,
         on_restart: &dyn Fn(),
     ) -> Result<Transcript, String> {
+        self.transcribe_at(settings, samples, prompt, 0.0, on_restart)
+    }
+
+    /// `transcribe_with` starting at `temperature` (the guard's second try).
+    pub fn transcribe_at(
+        self: &Arc<Self>,
+        settings: &Settings,
+        samples: &[f32],
+        prompt: Option<&str>,
+        temperature: f32,
+        on_restart: &dyn Fn(),
+    ) -> Result<Transcript, String> {
         self.lock().busy += 1;
-        let result = self.heal_request(settings, samples, prompt, on_restart);
+        let result = self.heal_request(settings, samples, prompt, temperature, on_restart);
         let mut g = self.lock();
         g.busy -= 1;
         g.last_used = Some(Instant::now());
@@ -659,13 +676,15 @@ impl Engine {
         settings: &Settings,
         samples: &[f32],
         prompt: Option<&str>,
+        temperature: f32,
         on_restart: &dyn Fn(),
     ) -> Result<Transcript, String> {
         let wav = encode_wav(samples);
         let limit = request_timeout(samples.len());
         let send = |base: String| {
             let t = Instant::now();
-            let mut r = (self.request)(&base, &wav, &settings.language, prompt, limit)?;
+            let mut r =
+                (self.request)(&base, &wav, &settings.language, prompt, temperature, limit)?;
             r.ms = t.elapsed().as_millis() as u64;
             Ok::<_, String>(r)
         };
@@ -710,7 +729,7 @@ impl Engine {
             g.base.clone()
         };
         let (wav, limit) = (encode_wav(samples), request_timeout(samples.len()));
-        let result = (self.request)(&base, &wav, &settings.language, prompt, limit);
+        let result = (self.request)(&base, &wav, &settings.language, prompt, 0.0, limit);
         let mut g = self.lock();
         g.background = false;
         g.last_used = Some(Instant::now());
@@ -760,7 +779,13 @@ pub fn encode_wav(samples: &[f32]) -> Vec<u8> {
 }
 
 /// Multipart body for `POST /inference`. `prompt` biases the decoder (vocabulary).
-fn inference_body(wav: &[u8], language: &str, prompt: Option<&str>, boundary: &str) -> Vec<u8> {
+fn inference_body(
+    wav: &[u8],
+    language: &str,
+    prompt: Option<&str>,
+    temperature: f32,
+    boundary: &str,
+) -> Vec<u8> {
     let mut body = Vec::with_capacity(wav.len() + 1024);
     let _ = write!(
         body,
@@ -769,14 +794,17 @@ fn inference_body(wav: &[u8], language: &str, prompt: Option<&str>, boundary: &s
     body.extend_from_slice(wav);
     body.extend_from_slice(b"\r\n");
     let prompt = prompt.map(str::trim).filter(|p| !p.is_empty());
-    // Deterministic, no timestamps, no fallback loops. Not verbose_json: it
-    // names the language but costs 35 to 45 ms per request (jfk.wav).
+    // No timestamps. The temperature fallback is on (whisper's default
+    // entropy and log probability limits): a decoder that loops inside a 30 s
+    // window leaves it at a higher temperature. Not verbose_json: it names the
+    // language but costs 35 to 45 ms per request (jfk.wav).
+    let temperature = format!("{temperature:.1}");
     let fields = [
         ("response_format", "json"),
         ("language", language),
         ("no_timestamps", "true"),
-        ("temperature", "0.0"),
-        ("temperature_inc", "0.0"),
+        ("temperature", temperature.as_str()),
+        ("temperature_inc", "0.2"),
         ("best_of", "1"),
         ("suppress_nst", "true"),
     ];
@@ -811,10 +839,11 @@ pub fn post_inference(
     wav: &[u8],
     language: &str,
     prompt: Option<&str>,
+    temperature: f32,
     limit: Duration,
 ) -> Result<Transcript, String> {
     let boundary = "----tfl7d3c1b9a";
-    let body = inference_body(wav, language, prompt, boundary);
+    let body = inference_body(wav, language, prompt, temperature, boundary);
     let response = ureq::AgentBuilder::new()
         .timeout(limit)
         .build()
@@ -1027,12 +1056,12 @@ mod tests {
         assert_eq!(post("/load", load.as_bytes()), 404, "/load swaps the model");
         let wav = encode_wav(&[0.0; 1600]);
         assert_eq!(
-            post("/inference", &inference_body(&wav, "en", None, "B")),
+            post("/inference", &inference_body(&wav, "en", None, 0.0, "B")),
             404
         );
         // Below the random path everything works, `/load` included.
         assert_eq!(code(http.get(&format!("{base}/")).call()), 200);
-        assert!(post_inference(&base, &wav, "en", None, Duration::from_secs(30)).is_ok());
+        assert!(post_inference(&base, &wav, "en", None, 0.0, Duration::from_secs(30)).is_ok());
         let url = format!("{base}/load");
         let r = http
             .post(&url)
@@ -1083,7 +1112,7 @@ mod tests {
             c.args(["-n", "30", "127.0.0.1"]);
             c
         });
-        let requester: Requester = Arc::new(move |base, _, _, _, _| {
+        let requester: Requester = Arc::new(move |base, _, _, _, _, _| {
             s2.lock().unwrap().push(base.to_string());
             Ok(text(""))
         });
@@ -1151,7 +1180,7 @@ Connection: close
             c.args(["-n", "3", "127.0.0.1"]);
             c
         });
-        let requester: Requester = Arc::new(|_, _, _, _, _| Ok(text("hijacked")));
+        let requester: Requester = Arc::new(|_, _, _, _, _, _| Ok(text("hijacked")));
         let e = Engine::with(
             Arc::new(EventBus::default()),
             dir.clone(),
@@ -1183,11 +1212,16 @@ Connection: close
             }
         );
         assert!(parse_answer(&serde_json::json!({"error": "x"})).is_err());
-        let body = inference_body(b"", "auto", Some("Trispr, Codex"), "B");
+        let body = inference_body(b"", "auto", Some("Trispr, Codex"), 0.0, "B");
         let body = String::from_utf8_lossy(&body);
         assert!(body.contains("name=\"prompt\"\r\n\r\nTrispr, Codex"));
-        let body = inference_body(b"", "auto", Some("  "), "B");
+        let body = inference_body(b"", "auto", Some("  "), 0.0, "B");
         assert!(!String::from_utf8_lossy(&body).contains("prompt"));
+        // Fallback on (0.2 steps) from the temperature asked for; never "no fallback".
+        let body = inference_body(b"", "en", None, RETRY_TEMPERATURE, "B");
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("name=\"temperature\"\r\n\r\n0.4\r\n"));
+        assert!(body.contains("name=\"temperature_inc\"\r\n\r\n0.2\r\n"));
     }
 
     #[test]
@@ -1428,7 +1462,7 @@ Connection: close
         let plan = Mutex::new(std::collections::VecDeque::from(plan));
         let limits = Arc::new(Mutex::new(Vec::new()));
         let l3 = limits.clone();
-        let requester: Requester = Arc::new(move |_, wav, _, _, limit| {
+        let requester: Requester = Arc::new(move |_, wav, _, _, _, limit| {
             if is_warm_up(wav) {
                 return Ok(text(""));
             }
@@ -1479,6 +1513,7 @@ Connection: close
             &encode_wav(&[0.0; 16]),
             "en",
             None,
+            0.0,
             Duration::from_millis(400),
         );
         assert!(r.is_err());

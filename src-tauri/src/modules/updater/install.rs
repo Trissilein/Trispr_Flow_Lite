@@ -587,7 +587,7 @@ fn whisper_test(exe: &Path, model: &Path, log_dir: &Path) -> Result<(), String> 
         || child::owns_port(pid, port) && engine::is_whisper_server(&base),
     )?;
     let wav = engine::encode_wav(&vec![0.0; 16_000]);
-    engine::post_inference(&base, &wav, "en", None, Duration::from_secs(60)).map(drop)
+    engine::post_inference(&base, &wav, "en", None, 0.0, Duration::from_secs(60)).map(drop)
 }
 
 /// Start with the model, wait until `/health` says 200.

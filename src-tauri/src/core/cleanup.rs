@@ -121,6 +121,61 @@ pub fn drop_reason(text: &str, audio: AudioInfo) -> Option<&'static str> {
     None
 }
 
+/// A loop: a run of words (1 to `LOOP_MAX_GRAM`) repeated back to back at
+/// least this often and over at least `LOOP_MIN_WORDS` words, so "no no no",
+/// "very very good" and "ha ha ha ha ha" stay speech.
+const LOOP_MIN_REPEATS: usize = 5;
+const LOOP_MIN_WORDS: usize = 10;
+const LOOP_MAX_GRAM: usize = 40;
+
+/// The first loop in `text` as byte offsets: where its first occurrence ends
+/// and where the whole run ends (a cut-off last repeat included).
+fn find_loop(text: &str) -> Option<(usize, usize)> {
+    let words: Vec<(usize, usize, String)> = text
+        .split_whitespace()
+        .filter_map(|w| {
+            let key: String = w
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect();
+            let start = w.as_ptr() as usize - text.as_ptr() as usize;
+            (!key.is_empty()).then(|| (start, start + w.len(), key))
+        })
+        .collect();
+    let same = |a: usize, b: usize| words[a].2 == words[b].2;
+    for i in 0..words.len() {
+        for n in 1..=LOOP_MAX_GRAM.min((words.len() - i) / 2) {
+            let mut k = 1;
+            while i + (k + 1) * n <= words.len() && (0..n).all(|j| same(i + j, i + k * n + j)) {
+                k += 1;
+            }
+            if k >= LOOP_MIN_REPEATS && k * n >= LOOP_MIN_WORDS {
+                let tail = i + k * n;
+                let partial =
+                    (0..n).take_while(|&j| tail + j < words.len() && same(tail + j, i + j));
+                return Some((words[i + n - 1].1, words[tail + partial.count() - 1].1));
+            }
+        }
+    }
+    None
+}
+
+pub fn has_loop(text: &str) -> bool {
+    find_loop(text).is_some()
+}
+
+/// `text` with every loop cut down to its first occurrence; `None` without a loop.
+pub fn cut_loops(text: &str) -> Option<String> {
+    let mut cut = text.to_string();
+    let mut found = false;
+    while let Some((keep, end)) = find_loop(&cut) {
+        cut = format!("{}{}", &cut[..keep], &cut[end..]);
+        found = true;
+    }
+    found.then_some(cut)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +263,66 @@ mod tests {
         assert_eq!(drop_reason("Tschüss.", quiet), Some("silence"));
         assert_eq!(drop_reason("Das ist ein ganzer Satz.", quiet), None);
         assert_eq!(drop_reason("Tschüss.", LOUD), None);
+    }
+
+    const LOOP: &str = "I will call you back later today.";
+
+    fn looped(times: usize) -> String {
+        format!("Hello there. {}", vec![LOOP; times].join(" "))
+    }
+
+    #[test]
+    fn a_looping_sentence_is_found_and_cut_to_one() {
+        let text = format!("{} And then more.", looped(43));
+        assert!(has_loop(&text));
+        assert_eq!(
+            cut_loops(&text).unwrap(),
+            format!("Hello there. {LOOP} And then more.")
+        );
+    }
+
+    #[test]
+    fn a_cut_off_last_repeat_goes_with_the_loop() {
+        let text = format!("{} I will call you", looped(8));
+        assert_eq!(cut_loops(&text).unwrap(), format!("Hello there. {LOOP}"));
+    }
+
+    #[test]
+    fn single_words_and_short_phrases_loop_too() {
+        assert!(has_loop(&"yes ".repeat(10)));
+        assert_eq!(cut_loops(&"Yes, ".repeat(12)).unwrap().trim(), "Yes,");
+        assert!(has_loop(&"a b, a b. A B ".repeat(5)));
+    }
+
+    #[test]
+    fn natural_repeats_are_no_loop() {
+        for text in [
+            "No no no, that is not what I meant.",
+            "It was very very good.",
+            "Ha ha ha ha ha, that was funny.",
+            "Go go go go go!",
+            "The the the the the the the the.",
+            "one two three four five six seven eight nine ten",
+            &[LOOP; 4].join(" "),
+        ] {
+            assert!(!has_loop(text), "{text}");
+            assert_eq!(cut_loops(text), None, "{text}");
+        }
+        assert!(!has_loop(""));
+    }
+
+    #[test]
+    fn two_loops_in_one_text_are_both_cut() {
+        let text = format!(
+            "{} Next topic. {}",
+            "yes ".repeat(11),
+            "so it goes. ".repeat(6)
+        );
+        let cut = cut_loops(&text).unwrap();
+        assert_eq!(
+            cut.split_whitespace().collect::<Vec<_>>().join(" "),
+            "yes Next topic. so it goes."
+        );
     }
 
     /// The phrase lists are one string each: 67 and 6 clean entries.
