@@ -4,6 +4,11 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.28 (2026-12-04)
+
+- Dictating with WoW in front now ends 1.5 seconds after you stop speaking instead of 4. When the library reports the key as released the instant it is pressed (which it does only in WoW), the app knows the release will never be seen and uses the shorter wait. In other programs the 4-second safety net is unchanged.
+- The figures at the top right are labelled: Whisper 517 ms · Refine 2.1 s. They are the averages of the last 20 dictations (transcription and refinement only, not the wait after you let go of the key); a refinement that times out counts with about 2.5 s, which keeps the average from moving much.
+
 ## 0.7.27 (2026-12-04)
 
 - An unconfirmed paste (a program such as WoW ignored Ctrl+V) now leaves the dictated text on the clipboard instead of restoring your old clipboard, so you can press Ctrl+V yourself. The message is shorter: Not confirmed. Press Ctrl+V yourself; the text is on the clipboard. The text is also in History. Your previous clipboard content is given up in this case only.

@@ -14,9 +14,19 @@ use crate::core::settings::Settings;
 use crate::core::Lock;
 use serde::Serialize;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::AppHandle;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
+
+/// When the running push-to-talk take began, and whether the library "released" the key at once (it cannot see
+/// the key in front of this program): then no release will be seen and `pipeline::Quiet` ends the take sooner.
+static TAKE_PRESS_MS: AtomicU64 = AtomicU64::new(0);
+static RELEASE_BLIND: AtomicBool = AtomicBool::new(false);
+
+pub fn release_blind() -> bool {
+    RELEASE_BLIND.load(Ordering::Relaxed)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -121,6 +131,8 @@ impl ShortcutHost for PluginHost {
                     (Kind::Ptt, ShortcutState::Pressed) => {
                         // Only the press that starts a take; repeats while recording change nothing.
                         if p.state() == PipelineState::Idle && !ptt_hook_active() {
+                            RELEASE_BLIND.store(false, Ordering::Relaxed);
+                            TAKE_PRESS_MS.store(p.now_ms(), Ordering::Relaxed);
                             let up = p.clone();
                             let set = vk.is_some_and(|vk| {
                                 ptt_hook_start(vk, move || up.send(Input::PttUp(up.now_ms())))
@@ -135,7 +147,16 @@ impl ShortcutHost for PluginHost {
                     }
                     // The hook has the release; the library's is wrong in games.
                     (Kind::Ptt, ShortcutState::Released) if ptt_hook_active() => {
-                        log::debug!("hotkeys: library release left to the hook");
+                        // A release within a few ms of the press is the library reading a key it cannot see
+                        // (WoW): the hook will not see the release either, so silence has to end the take.
+                        let early = p
+                            .now_ms()
+                            .saturating_sub(TAKE_PRESS_MS.load(Ordering::Relaxed))
+                            < 50;
+                        if early {
+                            RELEASE_BLIND.store(true, Ordering::Relaxed);
+                        }
+                        log::debug!("hotkeys: library release left to the hook (at once: {early})");
                     }
                     (Kind::Ptt, ShortcutState::Released) => p.send(Input::PttUp(p.now_ms())),
                     (Kind::Toggle, ShortcutState::Pressed) => p.send(Input::Toggle(p.now_ms())),

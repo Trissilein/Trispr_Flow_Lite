@@ -570,7 +570,12 @@ fn level_loop(
         }
         let rms = capture.level();
         bus.publish(Event::Level { rms });
-        if !told && quiet.hear(rms, Instant::now()) {
+        let end = if crate::core::hotkey::release_blind() {
+            BLIND_END
+        } else {
+            SILENT_END
+        };
+        if !told && quiet.hear(rms, Instant::now(), end) {
             told = true;
             let _ = tx.send(Input::Silent(epoch.elapsed().as_millis() as u64));
         }
@@ -582,6 +587,8 @@ fn level_loop(
 /// as speech; a mic too quiet for that never triggers it (today's behaviour).
 const VOICED: f32 = 0.02;
 const SILENT_END: Duration = Duration::from_secs(4);
+/// When the key release is known to be invisible (the library "released" at once, as in WoW) silence is the only end.
+const BLIND_END: Duration = Duration::from_millis(1500);
 
 #[derive(Default)]
 struct Quiet {
@@ -590,8 +597,8 @@ struct Quiet {
 }
 
 impl Quiet {
-    /// True once `SILENT_END` has passed since the last voiced level, after some speech.
-    fn hear(&mut self, rms: f32, now: Instant) -> bool {
+    /// True once `end` has passed since the last voiced level, after some speech.
+    fn hear(&mut self, rms: f32, now: Instant, end: Duration) -> bool {
         if rms >= VOICED {
             self.spoke = true;
             self.last_voiced = Some(now);
@@ -599,7 +606,7 @@ impl Quiet {
         self.spoke
             && self
                 .last_voiced
-                .is_some_and(|t| now.duration_since(t) >= SILENT_END)
+                .is_some_and(|t| now.duration_since(t) >= end)
     }
 }
 
@@ -922,18 +929,34 @@ mod tests {
         let at = |s: u64| t0 + Duration::from_secs(s);
         let mut q = Quiet::default();
         assert!(
-            !q.hear(0.001, at(0)),
+            !q.hear(0.001, at(0), SILENT_END),
             "silence before any speech never ends it"
         );
-        assert!(!q.hear(0.001, at(10)), "a mic too quiet to count as speech");
-        assert!(!q.hear(0.2, at(11)), "speech");
-        assert!(!q.hear(0.001, at(14)), "3 s of quiet");
-        assert!(q.hear(0.001, at(15)), "4 s of quiet after the speech");
+        assert!(
+            !q.hear(0.001, at(10), SILENT_END),
+            "a mic too quiet to count as speech"
+        );
+        assert!(!q.hear(0.2, at(11), SILENT_END), "speech");
+        assert!(!q.hear(0.001, at(14), SILENT_END), "3 s of quiet");
+        assert!(
+            q.hear(0.001, at(15), SILENT_END),
+            "4 s of quiet after the speech"
+        );
         let mut p = Quiet::default();
-        p.hear(0.2, at(0));
-        assert!(!p.hear(0.001, at(3)));
-        assert!(!p.hear(0.2, at(3)), "speech again restarts the count");
-        assert!(!p.hear(0.001, at(6)));
+        p.hear(0.2, at(0), SILENT_END);
+        assert!(!p.hear(0.001, at(3), SILENT_END));
+        assert!(
+            !p.hear(0.2, at(3), SILENT_END),
+            "speech again restarts the count"
+        );
+        assert!(!p.hear(0.001, at(6), SILENT_END));
+        let mut b = Quiet::default();
+        b.hear(0.2, at(0), BLIND_END);
+        assert!(!b.hear(0.001, at(1), BLIND_END), "1 s is not enough");
+        assert!(
+            b.hear(0.001, at(2), BLIND_END),
+            "a release known to be invisible waits 1.5 s"
+        );
     }
 
     #[test]
