@@ -24,9 +24,9 @@ const RESTORE_DELAY: Duration = Duration::from_millis(350);
 const MODIFIER_WAIT: Duration = Duration::from_millis(1000);
 /// How long a program may take to ask for the text after Ctrl+V.
 const CONFIRM_WAIT: Duration = Duration::from_millis(600);
-/// The error of a paste nobody asked the clipboard for: the text is in History and in `Pipeline::last_text`.
+/// The error of a paste nobody asked the clipboard for: the text stays on the clipboard, and is in History.
 pub const UNCONFIRMED_NOTE: &str =
-    "Paste not confirmed. The text is in History; Ctrl+Alt+V pastes it again.";
+    "Not confirmed. Press Ctrl+V yourself; the text is on the clipboard.";
 /// Hands-free takes follow each other: a paste into the same window within this gets a leading space.
 const JOIN_WITHIN: Duration = Duration::from_secs(30);
 
@@ -178,14 +178,15 @@ impl<C: Clip> Paster<C> {
         };
         // Before the restore is even scheduled: it must not take the text away from a slow program.
         let confirmed = !delayed || self.clip.requested();
-        let result = if confirmed {
-            *self.last.locked() =
-                target.map(|t| (t, Instant::now(), text.ends_with(char::is_whitespace)));
-            Ok(target)
-        } else {
+        if !confirmed {
+            // The text stays on the clipboard (no restore): the user can press Ctrl+V in the program that
+            // ignored ours. Their old clipboard is given up for it.
             log::warn!("paste: no program asked for the text within {CONFIRM_WAIT:?}");
-            Err(UNCONFIRMED_NOTE.to_string())
-        };
+            return Err(UNCONFIRMED_NOTE.to_string());
+        }
+        *self.last.locked() =
+            target.map(|t| (t, Instant::now(), text.ends_with(char::is_whitespace)));
+        let result = Ok(target);
         let Some(original) = original else {
             return result;
         };
@@ -465,7 +466,7 @@ mod tests {
     }
 
     #[test]
-    fn nobody_asking_is_an_unconfirmed_paste_and_the_clipboard_still_comes_back() {
+    fn nobody_asking_is_an_unconfirmed_paste_and_the_text_stays_on_the_clipboard() {
         let p = fake(Fake {
             delayed: true,
             asked: AtomicBool::new(false),
@@ -478,7 +479,7 @@ mod tests {
             "nothing landed: no joining space"
         );
         std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(text(&p), "user");
+        assert_eq!(text(&p), "one", "the user can press Ctrl+V themselves");
         // The next paste into the same window is not joined to the lost one.
         p.clip.order.lock().unwrap().clear();
         p.clip.asked.store(true, Ordering::Relaxed);
@@ -502,8 +503,11 @@ mod tests {
     }
 
     #[test]
-    fn the_restore_runs_after_the_wait_for_the_request() {
-        for asked in [true, false] {
+    fn the_restore_runs_after_the_wait_for_the_request_and_not_at_all_without_one() {
+        for (asked, order) in [
+            (true, vec!["set", "send", "wait", "restore"]),
+            (false, vec!["set", "send", "wait"]),
+        ] {
             let p = fake(Fake {
                 delayed: true,
                 asked: AtomicBool::new(asked),
@@ -511,11 +515,7 @@ mod tests {
             });
             let _ = p.paste("one");
             std::thread::sleep(Duration::from_millis(200));
-            assert_eq!(
-                *p.clip.order.lock().unwrap(),
-                ["set", "send", "wait", "restore"],
-                "asked: {asked}"
-            );
+            assert_eq!(*p.clip.order.lock().unwrap(), order, "asked: {asked}");
         }
     }
 

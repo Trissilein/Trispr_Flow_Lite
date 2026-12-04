@@ -4,6 +4,10 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.27 (2026-12-04)
+
+- An unconfirmed paste (a program such as WoW ignored Ctrl+V) now leaves the dictated text on the clipboard instead of restoring your old clipboard, so you can press Ctrl+V yourself. The message is shorter: Not confirmed. Press Ctrl+V yourself; the text is on the clipboard. The text is also in History. Your previous clipboard content is given up in this case only.
+
 ## 0.7.26 (2026-12-04)
 
 - Fixed: a push-to-talk take whose key release the app never saw (the key is held but neither Windows polling nor the hook report the release) kept recording, and the next dictations merged into it. Now 4 seconds of quiet after you spoke end the take, like a release. A microphone too quiet to register as speech is unaffected; hands-free and toggle takes are untouched. A pause of more than 4 seconds while you hold the key now ends the take too.
