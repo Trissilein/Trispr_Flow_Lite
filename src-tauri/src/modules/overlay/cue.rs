@@ -55,11 +55,16 @@ pub fn needs_user(event: &Event, waiting: bool) -> bool {
 
 /// The cue to give for `event` under `alert`: nothing when the event is no call for the user.
 pub fn cue_for(alert: Alert, event: &Event, waiting: bool) -> Cue {
-    if needs_user(event, waiting) {
-        alert.cue()
-    } else {
-        Cue::default()
+    if !needs_user(event, waiting) {
+        return Cue::default();
     }
+    let mut cue = alert.cue();
+    // A paste that may be lost: the overlay is not visible over a fullscreen game, so the sound is always on.
+    if matches!(event, Event::Error { message, .. } if message == crate::core::paste::UNCONFIRMED_NOTE)
+    {
+        cue.sound = true;
+    }
+    cue
 }
 
 /// The screen flash is one decay of `modules.overlay.flash_ms`, one of these; the window stays a little longer
@@ -195,6 +200,17 @@ mod tests {
         assert!(!needs_user(&ended, false));
         assert!(!needs_user(&Event::SettingsChanged, false));
         assert!(on(Alert::ScreenSound, &dropped, false).is_empty());
+    }
+
+    #[test]
+    fn an_unconfirmed_paste_always_sounds() {
+        let lost = error("paste", crate::core::paste::UNCONFIRMED_NOTE);
+        assert_eq!(on(Alert::Off, &lost, false), ["sound"]);
+        assert_eq!(on(Alert::Bar, &lost, false), ["bar", "sound"]);
+        assert_eq!(on(Alert::Screen, &lost, false), ["sound", "screen"]);
+        assert_eq!(on(Alert::ScreenSound, &lost, false), ["sound", "screen"]);
+        // Another paste error follows the setting.
+        assert!(on(Alert::Off, &error("paste", "blocked"), false).is_empty());
     }
 
     #[test]

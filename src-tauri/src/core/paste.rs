@@ -5,6 +5,11 @@
 //! delay-rendered ones) is still restored with what was copied; only when
 //! nothing could be copied the dictated text stays.
 //!
+//! The text goes on the clipboard delay-rendered: the target program has to ask for it, and that is the proof that
+//! the Ctrl+V arrived (some games ignore injected keys and nothing else tells). Nobody asked within
+//! `CONFIRM_WAIT`: `UNCONFIRMED_NOTE`, as an error. Delayed rendering that cannot be set up is today's immediate
+//! set, and counts as pasted.
+//!
 //! Before a paste the focus is asked (`core::focus`): on something that cannot take text (a button, the
 //! desktop) nothing is touched and the paste is `Delivery::Held`. Unknown is no reason to hold.
 
@@ -17,6 +22,11 @@ use std::time::{Duration, Instant};
 
 const RESTORE_DELAY: Duration = Duration::from_millis(350);
 const MODIFIER_WAIT: Duration = Duration::from_millis(1000);
+/// How long a program may take to ask for the text after Ctrl+V.
+const CONFIRM_WAIT: Duration = Duration::from_millis(600);
+/// The error of a paste nobody asked the clipboard for: the text is in History and in `Pipeline::last_text`.
+pub const UNCONFIRMED_NOTE: &str =
+    "Paste not confirmed. The text is in History; Ctrl+Alt+V pastes it again.";
 /// Hands-free takes follow each other: a paste into the same window within this gets a leading space.
 const JOIN_WITHIN: Duration = Duration::from_secs(30);
 
@@ -40,7 +50,10 @@ pub trait Clip: Send + Sync + 'static {
         None
     }
     fn snapshot(&self) -> Result<ClipboardSnapshot, String>;
-    fn set_text(&self, text: &str) -> Result<(), String>;
+    /// Put the text; `true`: delay-rendered, so `requested` can tell whether a program asked for it.
+    fn set_text(&self, text: &str) -> Result<bool, String>;
+    /// A program asked for the delay-rendered text (waits up to `CONFIRM_WAIT` for it).
+    fn requested(&self) -> bool;
     fn send_paste(&self) -> Result<(), String>;
     fn restore(&self, snapshot: ClipboardSnapshot) -> Result<(), String>;
 }
@@ -60,8 +73,11 @@ impl Clip for System {
     fn snapshot(&self) -> Result<ClipboardSnapshot, String> {
         platform::clipboard_snapshot()
     }
-    fn set_text(&self, text: &str) -> Result<(), String> {
+    fn set_text(&self, text: &str) -> Result<bool, String> {
         platform::clipboard_set_text(text)
+    }
+    fn requested(&self) -> bool {
+        platform::clipboard_text_requested(CONFIRM_WAIT)
     }
     fn send_paste(&self) -> Result<(), String> {
         platform::send_ctrl_v()
@@ -113,7 +129,7 @@ impl<C: Clip> Paster<C> {
     }
 
     /// Paste without asking where the focus is (the user said where: a hotkey, a text field that just got
-    /// focus). Returns the window the text went to, if known.
+    /// focus). Returns the window the text went to, if known; `UNCONFIRMED_NOTE` when no program asked for it.
     pub fn paste_now(self: &Arc<Self>, text: &str) -> Result<Option<isize>, String> {
         if !self.clip.wait_modifiers_released() {
             log::warn!("paste: modifier keys still held after 1 s, pasting anyway");
@@ -150,17 +166,28 @@ impl<C: Clip> Paster<C> {
         let sent = self
             .clip
             .set_text(&out)
-            .and_then(|()| self.clip.send_paste());
-        if let Err(e) = sent {
-            if let Some(o) = original {
-                self.restore(o);
+            .and_then(|delayed| self.clip.send_paste().map(|()| delayed));
+        let delayed = match sent {
+            Ok(d) => d,
+            Err(e) => {
+                if let Some(o) = original {
+                    self.restore(o);
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-        *self.last.locked() =
-            target.map(|t| (t, Instant::now(), text.ends_with(char::is_whitespace)));
+        };
+        // Before the restore is even scheduled: it must not take the text away from a slow program.
+        let confirmed = !delayed || self.clip.requested();
+        let result = if confirmed {
+            *self.last.locked() =
+                target.map(|t| (t, Instant::now(), text.ends_with(char::is_whitespace)));
+            Ok(target)
+        } else {
+            log::warn!("paste: no program asked for the text within {CONFIRM_WAIT:?}");
+            Err(UNCONFIRMED_NOTE.to_string())
+        };
         let Some(original) = original else {
-            return Ok(target);
+            return result;
         };
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         *pending = Some((generation, original));
@@ -181,7 +208,7 @@ impl<C: Clip> Paster<C> {
         if let Err(e) = spawn("clipboard-restore", restore) {
             log::warn!("paste: cannot spawn restore thread ({e}); the next paste restores");
         }
-        Ok(target)
+        result
     }
 }
 
@@ -203,6 +230,7 @@ pub fn paste_now(text: &str) -> Result<Option<isize>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     type Formats = Vec<(u32, Vec<u8>)>;
 
@@ -219,6 +247,12 @@ mod tests {
         paste_fails: bool,
         restores: Mutex<usize>,
         target: Mutex<Option<isize>>,
+        /// `set_text` delay-renders (false: it could not be set up and puts the text at once).
+        delayed: bool,
+        /// A program asks for the delay-rendered text after Ctrl+V.
+        asked: AtomicBool,
+        /// The order of set, send, wait for the request, restore.
+        order: Mutex<Vec<&'static str>>,
     }
 
     impl Clip for Fake {
@@ -245,14 +279,20 @@ mod tests {
                 missing,
             })
         }
-        fn set_text(&self, text: &str) -> Result<(), String> {
+        fn set_text(&self, text: &str) -> Result<bool, String> {
             *self.touched.lock().unwrap() += 1;
+            self.order.lock().unwrap().push("set");
             *self.formats.lock().unwrap() = vec![(13, text.as_bytes().to_vec())];
             self.unreadable.lock().unwrap().clear();
-            Ok(())
+            Ok(self.delayed)
+        }
+        fn requested(&self) -> bool {
+            self.order.lock().unwrap().push("wait");
+            self.asked.load(Ordering::Relaxed)
         }
         fn send_paste(&self) -> Result<(), String> {
             *self.touched.lock().unwrap() += 1;
+            self.order.lock().unwrap().push("send");
             if self.paste_fails {
                 Err("blocked".into())
             } else {
@@ -260,6 +300,7 @@ mod tests {
             }
         }
         fn restore(&self, s: ClipboardSnapshot) -> Result<(), String> {
+            self.order.lock().unwrap().push("restore");
             *self.restores.lock().unwrap() += 1;
             *self.formats.lock().unwrap() = s.formats;
             Ok(())
@@ -407,6 +448,86 @@ mod tests {
         });
         assert!(p.paste("one").is_err());
         assert_eq!(text(&p), "user");
+    }
+
+    #[test]
+    fn a_program_asking_for_the_text_confirms_the_paste() {
+        let p = fake(Fake {
+            delayed: true,
+            asked: AtomicBool::new(true),
+            ..Fake::default()
+        });
+        into_window(&p, 1);
+        assert_eq!(p.paste("one"), Ok(Delivery::Pasted(Some(1))));
+        assert!(p.last.locked().is_some(), "the paste counts for the join");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(text(&p), "user");
+    }
+
+    #[test]
+    fn nobody_asking_is_an_unconfirmed_paste_and_the_clipboard_still_comes_back() {
+        let p = fake(Fake {
+            delayed: true,
+            asked: AtomicBool::new(false),
+            ..Fake::default()
+        });
+        into_window(&p, 1);
+        assert_eq!(p.paste("one"), Err(UNCONFIRMED_NOTE.to_string()));
+        assert!(
+            p.last.locked().is_none(),
+            "nothing landed: no joining space"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(text(&p), "user");
+        // The next paste into the same window is not joined to the lost one.
+        p.clip.order.lock().unwrap().clear();
+        p.clip.asked.store(true, Ordering::Relaxed);
+        assert_eq!(p.paste("two"), Ok(Delivery::Pasted(Some(1))));
+        assert_eq!(text(&p), "two", "no leading space");
+    }
+
+    #[test]
+    fn delayed_rendering_that_cannot_be_set_up_counts_as_pasted() {
+        // `set_text` put the text at once (false): no request to wait for, never worse than before.
+        let p = fake(Fake {
+            delayed: false,
+            asked: AtomicBool::new(false),
+            ..Fake::default()
+        });
+        assert_eq!(p.paste("one"), Ok(Delivery::Pasted(None)));
+        assert!(
+            !p.clip.order.lock().unwrap().contains(&"wait"),
+            "it did not wait for a request"
+        );
+    }
+
+    #[test]
+    fn the_restore_runs_after_the_wait_for_the_request() {
+        for asked in [true, false] {
+            let p = fake(Fake {
+                delayed: true,
+                asked: AtomicBool::new(asked),
+                ..Fake::default()
+            });
+            let _ = p.paste("one");
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(
+                *p.clip.order.lock().unwrap(),
+                ["set", "send", "wait", "restore"],
+                "asked: {asked}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_keystroke_does_not_wait_for_a_request() {
+        let p = fake(Fake {
+            delayed: true,
+            paste_fails: true,
+            ..Fake::default()
+        });
+        assert_eq!(p.paste("one"), Err("blocked".to_string()));
+        assert_eq!(*p.clip.order.lock().unwrap(), ["set", "send", "restore"]);
     }
 
     fn into_window(p: &Paster<Fake>, w: isize) {

@@ -11,7 +11,7 @@ use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL};
+use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
     GetClipboardFormatNameW, OpenClipboard, SetClipboardData,
@@ -252,9 +252,14 @@ struct OpenGuard;
 impl OpenGuard {
     /// Other apps hold the clipboard briefly; retry for up to `wait`.
     fn open(wait: Duration) -> Result<Self, String> {
+        Self::open_as(wait, std::ptr::null_mut())
+    }
+
+    /// Open it for `owner` (a window): what is put there on its behalf may be delay-rendered by it.
+    fn open_as(wait: Duration, owner: HWND) -> Result<Self, String> {
         let start = Instant::now();
         loop {
-            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            if unsafe { OpenClipboard(owner) } != 0 {
                 return Ok(Self);
             }
             if start.elapsed() > wait {
@@ -381,18 +386,18 @@ impl Drop for Global {
     }
 }
 
-/// Replace the clipboard with `formats`. All memory is prepared before the
-/// clipboard is emptied, so an allocation failure leaves it untouched.
-fn write_formats(formats: &[(u32, Vec<u8>)], wait: Duration) -> Result<(), String> {
+/// Memory for every format, before the clipboard is touched: an allocation failure leaves it as it was.
+fn prepare(formats: &[(u32, Vec<u8>)]) -> Result<Vec<(u32, Global)>, String> {
     let mut prepared = Vec::with_capacity(formats.len());
     for (format, bytes) in formats {
         let g = Global::new(bytes).ok_or("out of memory for the clipboard")?;
         prepared.push((*format, g));
     }
-    let _guard = OpenGuard::open(wait)?;
-    if unsafe { EmptyClipboard() } == 0 {
-        return Err("could not empty the clipboard".into());
-    }
+    Ok(prepared)
+}
+
+/// Hand the prepared formats to the open clipboard.
+fn hand_over(prepared: Vec<(u32, Global)>) -> Result<(), String> {
     let failed: Vec<u32> = prepared
         .into_iter()
         .filter_map(|(format, g)| (!g.hand_to_clipboard(format)).then_some(format))
@@ -404,14 +409,147 @@ fn write_formats(formats: &[(u32, Vec<u8>)], wait: Duration) -> Result<(), Strin
     }
 }
 
+/// Replace the clipboard with `formats`. All memory is prepared before the
+/// clipboard is emptied, so an allocation failure leaves it untouched.
+fn write_formats(formats: &[(u32, Vec<u8>)], wait: Duration) -> Result<(), String> {
+    let prepared = prepare(formats)?;
+    let _guard = OpenGuard::open(wait)?;
+    if unsafe { EmptyClipboard() } == 0 {
+        return Err("could not empty the clipboard".into());
+    }
+    hand_over(prepared)
+}
+
 /// Puts back what the snapshot copied, also when it is incomplete.
 pub fn clipboard_restore(snapshot: ClipboardSnapshot) -> Result<(), String> {
     write_formats(&snapshot.formats, RESTORE_WAIT)
 }
 
+// ----------------------------------------------------- delayed rendering (paste confirmation)
+
+/// The dictated text while it waits on the clipboard unrendered (UTF-16, NUL ended), and when a program first
+/// asked for it. Who asks for the text has pressed Ctrl+V (or is a clipboard manager that reads at once).
+static RENDER_TEXT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+static RENDER_ASKED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The window that owns the delayed text (a hidden message-only window on its own thread, the only one that
+/// answers `WM_RENDERFORMAT`); `None` when it could not be made: the text is then set at once.
+fn render_owner() -> Option<HWND> {
+    static OWNER: OnceLock<Option<usize>> = OnceLock::new();
+    let owner = OWNER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::core::spawn("clipboard-owner", move || render_owner_thread(tx)).ok()?;
+        rx.recv_timeout(Duration::from_secs(2))
+            .ok()
+            .filter(|&h| h != 0)
+    });
+    owner.map(|h| h as HWND)
+}
+
+/// Makes the window, reports it (0: failed), then pumps its messages for the life of the app.
+fn render_owner_thread(ready: std::sync::mpsc::Sender<usize>) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DispatchMessageW, GetMessageW, RegisterClassExW, HWND_MESSAGE, MSG,
+        WNDCLASSEXW,
+    };
+    let class = wide("TrisprFlowLiteClipboardOwner");
+    // SAFETY: a window class and window of this thread, which pumps its messages below.
+    unsafe {
+        let instance = GetModuleHandleW(std::ptr::null());
+        let mut c: WNDCLASSEXW = std::mem::zeroed();
+        c.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+        c.lpfnWndProc = Some(render_proc);
+        c.hInstance = instance;
+        c.lpszClassName = class.as_ptr();
+        RegisterClassExW(&c);
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() || ready.send(hwnd as usize).is_err() {
+            let _ = ready.send(0);
+            return;
+        }
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// `WM_RENDERFORMAT`: a program wants the text now; note it and hand it over (the requester holds the clipboard
+/// open: no `OpenClipboard` here). `WM_DESTROYCLIPBOARD`: somebody else took the clipboard, the text is not needed.
+unsafe extern "system" fn render_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, WM_DESTROYCLIPBOARD, WM_RENDERFORMAT,
+    };
+    match msg {
+        WM_RENDERFORMAT if w as u32 == CF_UNICODETEXT as u32 => {
+            RENDER_ASKED.locked().get_or_insert_with(Instant::now);
+            let text = RENDER_TEXT.locked().clone();
+            if let Some(g) = text.and_then(|t| Global::new(&t)) {
+                g.hand_to_clipboard(CF_UNICODETEXT as u32);
+            }
+            0
+        }
+        WM_DESTROYCLIPBOARD => {
+            *RENDER_TEXT.locked() = None;
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+
+/// Like `write_formats`, but the first format (the text) is only promised: `render_proc` provides it when a program
+/// asks. The other formats are put at once.
+fn write_delayed(formats: &[(u32, Vec<u8>)], wait: Duration) -> Result<(), String> {
+    let ((text_format, text), rest) = formats.split_first().ok_or("nothing to put")?;
+    let owner = render_owner().ok_or("no clipboard owner window")?;
+    let prepared = prepare(rest)?;
+    let _guard = OpenGuard::open_as(wait, owner)?;
+    if unsafe { EmptyClipboard() } == 0 {
+        return Err("could not empty the clipboard".into());
+    }
+    // After the empty: it tells the old owner, maybe this window, to drop its text.
+    *RENDER_TEXT.locked() = Some(text.clone());
+    *RENDER_ASKED.locked() = None;
+    if unsafe { SetClipboardData(*text_format, std::ptr::null_mut()) }.is_null() {
+        *RENDER_TEXT.locked() = None;
+        return Err("clipboard refused the delayed text".into());
+    }
+    hand_over(prepared)
+}
+
+/// Did a program ask for the delayed text since it was put? Waits up to `within`, checking every 20 ms.
+pub fn clipboard_text_requested(within: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        if RENDER_ASKED.locked().is_some() {
+            return true;
+        }
+        if start.elapsed() >= within {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The dictated text, marked "do not record": Win+V history, Cloud Clipboard
 /// and clipboard managers skip content that carries these three formats.
-pub fn clipboard_set_text(text: &str) -> Result<(), String> {
+/// Delay-rendered when possible (`Ok(true)`, see `clipboard_text_requested`); if that cannot be set up it is put at
+/// once (`Ok(false)`), as before 0.7.24.
+pub fn clipboard_set_text(text: &str) -> Result<bool, String> {
     use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
     let bytes: Vec<u8> = (text.encode_utf16().chain(std::iter::once(0)))
         .flat_map(u16::to_le_bytes)
@@ -427,7 +565,13 @@ pub fn clipboard_set_text(text: &str) -> Result<(), String> {
             id => formats.push((id, vec![0; 4])),
         }
     }
-    write_formats(&formats, BRIEF)
+    match write_delayed(&formats, BRIEF) {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            log::warn!("paste: delayed rendering unavailable ({e}); the text is put at once");
+            write_formats(&formats, BRIEF).map(|()| false)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------- input

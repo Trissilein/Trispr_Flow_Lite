@@ -4,6 +4,12 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.24 (2026-12-04)
+
+- New: the app now notices a paste that did not arrive. The text goes on the clipboard as a promise that is only filled in when a program asks for it (what Ctrl+V does); if nobody asks within 0.6 s, the overlay and the header say "Paste not confirmed. The text is in History; Ctrl+Alt+V pastes it again." and a sound plays whatever the Alert style is (the overlay is invisible over a fullscreen game). The History entry is marked not pasted, with the reason. Your own clipboard still comes back as before.
+- Known weakness: a clipboard manager that reads every new text at once makes a lost paste look confirmed. If the promise cannot be set up, the text is put on the clipboard at once as in 0.7.23 and counts as pasted.
+- Not tried in WoW or another real program by the developers: only tests with a fake clipboard.
+
 ## 0.7.23 (2026-12-04)
 
 - Fixed (probable cause, not yet proven): a push-to-talk take could keep recording after you let go of the key, so the next take was swallowed and both ended up as one entry. The release hook ignored key-ups that another program sends for you (Stream Dock, Sunshine, G Hub, PowerToys); it now counts them. The log (debug) shows whether the hook saw the key up and whether it was injected.
