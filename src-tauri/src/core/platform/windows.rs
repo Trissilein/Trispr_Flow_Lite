@@ -524,7 +524,13 @@ fn write_delayed(formats: &[(u32, Vec<u8>)], wait: Duration) -> Result<(), Strin
     // After the empty: it tells the old owner, maybe this window, to drop its text.
     *RENDER_TEXT.locked() = Some(text.clone());
     *RENDER_ASKED.locked() = None;
-    if unsafe { SetClipboardData(*text_format, std::ptr::null_mut()) }.is_null() {
+    // A NULL handle promises the data later and returns NULL on success too: only the error code tells.
+    let failed = unsafe {
+        windows_sys::Win32::Foundation::SetLastError(0);
+        SetClipboardData(*text_format, std::ptr::null_mut()).is_null()
+            && windows_sys::Win32::Foundation::GetLastError() != 0
+    };
+    if failed {
         *RENDER_TEXT.locked() = None;
         return Err("clipboard refused the delayed text".into());
     }
@@ -1106,8 +1112,9 @@ unsafe extern "system" fn on_ptt_key(code: i32, w: usize, l: isize) -> isize {
         if let Some((key, on_up)) = PTT.locked().as_mut() {
             if up && k.vkCode == key.vk {
                 log::debug!(
-                    "hotkeys: hook saw the key up (injected: {})",
-                    k.flags & LLKHF_INJECTED != 0
+                    "hotkeys: hook saw the key up (injected: {}, in front: {})",
+                    k.flags & LLKHF_INJECTED != 0,
+                    foreground_class()
                 );
             }
             if key.takes(k.vkCode, up) {

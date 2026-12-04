@@ -4,6 +4,11 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.7.25 (2026-12-04)
+
+- Fixed: the paste confirmation of 0.7.24 never switched on (the clipboard call that promises the text later returns NULL on success, and that was read as a failure), so every paste fell back to the old way without a check. It now works as described for 0.7.24.
+- The log (debug) now says which window was in front when the hook saw the push-to-talk key go up. Two takes can still merge when WoW is in front; this is for finding out why.
+
 ## 0.7.24 (2026-12-04)
 
 - New: the app now notices a paste that did not arrive. The text goes on the clipboard as a promise that is only filled in when a program asks for it (what Ctrl+V does); if nobody asks within 0.6 s, the overlay and the header say "Paste not confirmed. The text is in History; Ctrl+Alt+V pastes it again." and a sound plays whatever the Alert style is (the overlay is invisible over a fullscreen game). The History entry is marked not pasted, with the reason. Your own clipboard still comes back as before.
