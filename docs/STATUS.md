@@ -4,6 +4,12 @@ This file is the handover between sessions and machines. Read it first. Update i
 
 Last update: 2026-11-24 afternoon, home PC. Version 0.5.3: fixes on top of 0.5.0 (R7), nothing released.
 
+## Setup flow 0.8.0 (2026-12-08, on `build/mvp-1`, not released)
+
+Install test on the office notebook (0.7.30): models from the old Trispr Flow were found, but the engine download returned 404 (private repository) and every take failed. Analysis and plan: `docs/PLAN-SETUP-FLOW.md`; brief: `.agents/SETUP-FLOW-BRIEF.md`. Built: the engine ships in the installer (`tools/fetch-engine.mjs`, `Source::Bundled`), readiness check at start and after settings change (`engine_status` event, `get_status.engine`), no recording without an engine (overlay message, tray "setup needed", header "Whisper missing"), installer models page with radio buttons and a searching message, the `--setup` exit code on the finish page, typed download errors with a manual-download sentence, one result per component in Setup and Repair, folder picker with start folder and a model-file picker. `release.yml` fetches the engine and fails while any manifest URL is not reachable without a token (a release gate: it fails until the repository or a public releases repository serves the engine).
+
+Not proven: the installer and the app window were not run (no real dialog, tray or overlay seen); a clean-PC install. The owner decides whether the repository goes public or the engine moves to a public releases repository.
+
 ## Paste when no text field has focus (2026-11-28, on `build/mvp-1`, not released)
 
 Built from `.agents/PASTE-FOCUS-BRIEF.md` (stage 1 and 2): the focus is asked through UI Automation before every paste (`core/focus.rs`); on a button, the desktop or a read-only page nothing is sent and the take ends `held`; hotkey "Paste last dictation" (Ctrl+Alt+V), tray item of the same name, setting "Paste when a text field gets focus" (`core/pending.rs`), overlay messages with a countdown. Details and test names: `docs/ARCHITECTURE.md`, "Paste when no text field has focus". Not proven: stage 2 against a text field of another program (the focus would have to move in the owner's session); the overlay messages were seen in an isolated instance with injected events. Budgets raised (Rust 18,368, TypeScript 4,111).

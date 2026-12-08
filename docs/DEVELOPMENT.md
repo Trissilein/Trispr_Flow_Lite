@@ -20,7 +20,10 @@ The app embeds the built frontend (`dist/`) at compile time, so the frontend is 
 |---|---|
 | Frontend | `npm run build` |
 | App, release | `npm run app` (same as `npm run build` then `cargo build --manifest-path src-tauri/Cargo.toml --release -j 4`), then `out\trispr-flow-lite-dev.exe` |
-| Installer (NSIS, all users or current user, without `dev-paths`) | `npm run bundle` → `out\Trispr Flow Lite_<version>_x64-setup.exe` (about 2 MB) |
+| Installer (NSIS, all users or current user, without `dev-paths`) | `npm run bundle` → `out\Trispr Flow Lite_<version>_x64-setup.exe` (about 17 MB with the engine) |
+| Speech engine for the installer | `node tools/fetch-engine.mjs` (runs by itself before `npm run bundle`) |
+
+The installer ships the speech engine (since 0.8.0). `tools/fetch-engine.mjs` downloads the engine zip of the release named in `components/manifest.json`, checks size and sha256 against the manifest and unpacks it to `src-tauri/resources/engine/` (gitignored; a second run does nothing). It needs `gh auth login` while the repository is private; CI uses `GH_TOKEN`. The folder is shipped as `engine\` next to the exe, and `cargo build` copies it to `target/<profile>/engine`, so dev builds and `--setup` find it too.
 | App without optional modules | `cargo build --manifest-path src-tauri/Cargo.toml --release -j 4 --no-default-features --target-dir src-tauri/target/nodef` |
 | Frontend while editing | `npm run dev` (rebuilds `dist/` on change), then rebuild or rerun the app |
 

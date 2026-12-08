@@ -4,6 +4,15 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.8.0 (2026-12-08)
+
+- The installer now ships the speech engine. A fresh install no longer depends on downloading it, so the first dictation works without a visit to the settings (the engine download failed for everyone while the release repository is private).
+- Installer: the models page shows a searching message, then offers to use models found on the PC (chosen by default) or to download a fresh copy. If setup fails during the install, the finish page says the app finishes it on its Setup page.
+- Without a speech engine the hotkey no longer records into nothing: the overlay says "Speech engine missing. Click to set up." and the click opens Setup. The tray says "setup needed", and the header shows "Whisper missing" before a take. The app checks the engine at start and after settings change instead of on the first take.
+- Setup is a clear call to action: an accent card, a download button that names what is missing and its size, a dot on the Setup tab, one short pulse when it appears.
+- Setup and Check and repair report one result per component and turn red only when dictation cannot work. A download that is gone for good (HTTP 401, 403, 404) says where to get the file and where to put it; busy servers and lost connections still say to try again.
+- Storage: Choose folder opens in the current models folder, a model file can be picked directly, and a folder with valid models is used at once. A missing component reads "Not installed", the shipped engine "included".
+
 ## 0.7.30 (2026-12-04)
 
 - Shorter setting descriptions: Alert style, Flash colour and duration, Accent, Vocabulary learning, Live transcript (help, text size and colour), the model note on first start, Start on key press, Language, Wait up to, Longest recording and Models folder now say in one or two short sentences what you see or set and what it is for.

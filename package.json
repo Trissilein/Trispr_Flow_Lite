@@ -2,7 +2,7 @@
   "name": "trispr-flow-lite",
   "private": true,
   "license": "MIT",
-  "version": "0.7.30",
+  "version": "0.8.0",
   "type": "module",
   "engines": {
     "node": ">=24.11.1"
@@ -19,6 +19,8 @@
     "check": "npm run build && npm run lint && npm run test",
     "budget": "node tools/check-budgets.mjs",
     "audit": "npm audit --audit-level=high && cargo audit --file src-tauri/Cargo.lock",
+    "prebundle": "node tools/fetch-engine.mjs",
+    "prebundle:release": "node tools/fetch-engine.mjs",
     "bundle": "tauri build --ci -- -j 4 --target-dir target/installer --no-default-features --features overlay,refinement,vad,history,vocab,live_transcript,updater && node tools/collect-out.mjs bundle",
     "bundle:release": "tauri build --ci --config src-tauri/tauri.release.conf.json -- -j 4 --target-dir target/installer --no-default-features --features overlay,refinement,vad,history,vocab,live_transcript,updater && node tools/collect-out.mjs bundle",
     "tauri": "tauri"
