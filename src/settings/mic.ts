@@ -11,9 +11,10 @@ const SILENT = "This device delivers silence. Pick another one.";
 // ---- level bars: every bar made here follows the `level` events
 const bars: ((rms: number | null) => void)[] = [];
 
-export function levelMeter(cls = "meter"): HTMLElement {
+export function levelMeter(cls = "meter", onPeak?: () => void): HTMLElement {
   const m = meter(cls);
-  bars.push(m.feed);
+  // 0.003 rms is about a tenth of the bar: above the noise floor.
+  bars.push((rms) => (m.feed(rms), rms !== null && rms > 0.003 && onPeak?.()));
   return m.el;
 }
 

@@ -122,3 +122,8 @@ fieldset.module-body:disabled :disabled { opacity: 1; }
   .side .ext { margin: 0 0 0 auto; }
 }
 .legal p { margin: 0 0 8px; max-width: 70ch; } .legal p:last-child { margin: 0; }
+.fr-n { display: inline-grid; place-items: center; width: 20px; height: 20px; margin-right: var(--s2); border: 1px solid var(--line-strong); border-radius: 50%; font-size: 12px; font-weight: 600; color: var(--muted); }
+[data-step="done"] .fr-n { border-color: var(--accent-ink); color: var(--accent-ink); }
+[data-step="open"] { box-shadow: inset 3px 0 0 var(--ext); }
+[data-step="open"] .fr-n { border-color: var(--ext); color: var(--ext); }
+.fr-foot .fr-ask { margin: 0 auto 0 0; }
