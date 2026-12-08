@@ -543,6 +543,7 @@ fn spawn(exe: &Path, args: &[&str], model: &Path, log: &Path) -> Result<(Kid, u1
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
         .args(args)
         .current_dir(exe.parent().unwrap_or(Path::new(".")));
+    engine::pin_gpu(&mut cmd);
     let name = exe.display().to_string();
     Ok((Kid(child::spawn_logged(cmd, log, &name)?), port))
 }

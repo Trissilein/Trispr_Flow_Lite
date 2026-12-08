@@ -146,6 +146,7 @@ impl Server {
             .args(["-c", "4096", "--parallel", "1", "-ngl", "99"])
             .args(["--reasoning-budget", "0", "--no-webui"])
             .current_dir(paths.exe.parent().unwrap_or(Path::new(".")));
+        crate::core::engine::pin_gpu(&mut cmd);
         let started = Instant::now();
         let ms = || started.elapsed().as_millis();
         let child = child::spawn_logged(cmd, &log_path, "Refinement runtime")

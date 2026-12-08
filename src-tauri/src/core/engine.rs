@@ -15,7 +15,7 @@ use crate::core::{child, errors, platform, spawn_or_log, Lock};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Preferred port. The old app uses 8178; both run side by side.
@@ -201,6 +201,45 @@ pub fn vulkan_present() -> bool {
     vulkan_in(&system32())
 }
 
+/// ggml's devices in `whisper-server --help`: `ggml_vulkan: 1 = NVIDIA RTX ... | uma: 0 | ...`, as (index, name, integrated).
+fn vk_devices(help: &str) -> impl Iterator<Item = (u32, &str, bool)> {
+    help.lines().filter_map(|l| {
+        let (idx, rest) = l.split_once("ggml_vulkan:")?.1.split_once(" = ")?;
+        let (name, props) = rest.split_once(" |")?;
+        Some((idx.trim().parse().ok()?, name, props.contains("uma: 1")))
+    })
+}
+
+/// Index of the first device with its own memory (not an integrated GPU).
+fn dedicated_index(help: &str) -> Option<u32> {
+    vk_devices(help).find(|d| !d.2).map(|d| d.0)
+}
+
+/// Both servers use device 0 or split over all of them: on a notebook with an Intel and an NVIDIA GPU the slow
+/// one. Pin the dedicated GPU, found with one `--help` run per process; no change when there is none, the run
+/// fails, or the user set the variable.
+pub fn pin_gpu(cmd: &mut Command) {
+    const VAR: &str = "GGML_VK_VISIBLE_DEVICES";
+    static PICK: OnceLock<Option<String>> = OnceLock::new();
+    let pick = PICK.get_or_init(|| {
+        let exe = bundled_dir().or_else(|| DEV.map(|d| d.0.into()))?;
+        let mut help = Command::new(exe.join("whisper-server.exe"));
+        help.arg("--help").current_dir(&exe);
+        platform::hide_console(&mut help);
+        let out = help.output().ok()?;
+        let help = String::from_utf8_lossy(&[out.stderr, out.stdout].concat()).into_owned();
+        let idx = dedicated_index(&help);
+        let name = vk_devices(&help)
+            .find(|d| Some(d.0) == idx)
+            .map_or("none dedicated", |d| d.1);
+        log::info!("gpu: {name}");
+        idx.map(|i| i.to_string())
+    });
+    if let (Some(i), None) = (pick, std::env::var_os(VAR)) {
+        cmd.env(VAR, i);
+    }
+}
+
 /// The three libraries the packs link, each in one of `dirs` (the system folder, or next to the exe).
 fn vc_runtime_in(dirs: &[&Path]) -> bool {
     ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"]
@@ -377,6 +416,7 @@ fn whisper_command(paths: &EnginePaths, port: u16, token: &str) -> Command {
         // Moves `/inference`, `/load` and the page below a path only we know.
         .args(["--request-path", &format!("/{token}")])
         .current_dir(paths.exe.parent().unwrap_or(Path::new(".")));
+    pin_gpu(&mut cmd);
     cmd
 }
 
@@ -970,6 +1010,40 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const IGPU: &str = "ggml_vulkan: 0 = Intel(R) Arc(TM) Pro 140T GPU (16GB) (Intel Corporation) | uma: 1 | fp16: 1 | bf16: 0\n";
+    const DGPU: &str = "ggml_vulkan: 1 = NVIDIA RTX PRO 2000 Blackwell Generation Laptop GPU (NVIDIA) | uma: 0 | fp16: 1 | bf16: 1\n";
+
+    #[test]
+    fn dedicated_gpu_is_the_first_one_with_its_own_memory() {
+        let found = "ggml_vulkan: Found 2 Vulkan devices:\n";
+        assert_eq!(dedicated_index(&format!("{found}{IGPU}{DGPU}")), Some(1));
+        assert_eq!(
+            dedicated_index(&format!(
+                "{found}{}{IGPU}",
+                DGPU.replace("vulkan: 1", "vulkan: 0")
+            )),
+            Some(0)
+        );
+        assert_eq!(dedicated_index(&format!("{found}{IGPU}")), None);
+        assert_eq!(dedicated_index("usage: whisper-server [options]\n"), None);
+        let name = vk_devices(DGPU).next().map(|d| d.1);
+        assert_eq!(
+            name,
+            Some("NVIDIA RTX PRO 2000 Blackwell Generation Laptop GPU (NVIDIA)")
+        );
+    }
+
+    /// The installed engine on this PC (read only): `cargo test -- --ignored gpu_of_this_pc --nocapture`.
+    #[test]
+    #[ignore = "needs the installed engine"]
+    fn gpu_of_this_pc() {
+        let exe = r"C:\Program Files\Trispr Flow Lite\engine\whisper-server.exe";
+        let out = Command::new(exe).arg("--help").output().unwrap();
+        let help = String::from_utf8_lossy(&out.stderr).into_owned()
+            + &String::from_utf8_lossy(&out.stdout);
+        println!("dedicated index: {:?}", dedicated_index(&help));
+    }
 
     impl Engine {
         /// An engine with its launcher, probe and requester replaced.
