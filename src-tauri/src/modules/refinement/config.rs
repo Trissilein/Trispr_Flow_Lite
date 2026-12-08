@@ -129,13 +129,13 @@ pub fn check_paths(p: &Paths) -> Result<(), String> {
     };
     if !p.exe.is_file() {
         return Err(format!(
-            "Refinement runtime not found{}. Set server_dir in the refinement settings.",
+            "Refinement is not set up yet (runtime missing{}). It downloads on the Setup page.",
             at(&p.exe)
         ));
     }
     if !p.model.is_file() {
         return Err(format!(
-            "Refinement model not found{}. Set model_path in the refinement settings.",
+            "Refinement is not set up yet (model missing{}). It downloads on the Setup page.",
             at(&p.model)
         ));
     }
@@ -251,7 +251,7 @@ mod tests {
         assert_eq!(p.model, PathBuf::new());
         assert_eq!(
             check_paths(&p).unwrap_err(),
-            "Refinement runtime not found. Set server_dir in the refinement settings."
+            "Refinement is not set up yet (runtime missing). It downloads on the Setup page."
         );
     }
 
@@ -263,7 +263,10 @@ mod tests {
         };
         if std::env::var_os("TFL_REFINE_DIR").is_none() {
             let e = check_paths(&resolve_paths(&c)).unwrap_err();
-            assert!(e.starts_with("Refinement runtime not found at Z:"), "{e}");
+            assert!(
+                e.starts_with("Refinement is not set up yet (runtime missing at Z:"),
+                "{e}"
+            );
         }
         let exe = std::env::current_exe().unwrap();
         let p = Paths {
@@ -272,7 +275,7 @@ mod tests {
         };
         assert!(check_paths(&p)
             .unwrap_err()
-            .starts_with("Refinement model not found"));
+            .starts_with("Refinement is not set up yet (model missing"));
     }
 
     #[test]

@@ -135,6 +135,8 @@ struct Runtime {
     /// `--setup`: progress goes to stdout, one line per step (`said`: the last one).
     cli: AtomicBool,
     said: Mutex<(String, String)>,
+    /// The modules that were on at the last settings change (`on_modules`).
+    mods: Mutex<Vec<String>>,
 }
 
 fn rt() -> &'static Runtime {
@@ -397,7 +399,7 @@ fn plan(m: &Manifest, st: &State, l: &Layout, s: &Settings, vulkan: bool, ask: A
 #[derive(Clone, Copy, PartialEq)]
 enum Take {
     /// Startup, daily or settings change, "Check now": updates and missing
-    /// module components, nothing over `LARGE`.
+    /// module components, nothing over `LARGE`. (A module's own switch takes everything: `after_switch`.)
     Auto,
     /// The Setup page's click, `--setup` and "Check and repair": everything that is missing, any size.
     Setup,
@@ -405,7 +407,7 @@ enum Take {
 
 /// What a run takes. `asked`: a version that failed its self-test is tried
 /// again only when the user asked. No download over `LARGE` happens without a click that names it (setup card,
-/// model list).
+/// model list, or a module's switch that names its size).
 fn picked(items: &[Item], take: Take, asked: bool) -> Vec<&Item> {
     items
         .iter()
@@ -422,6 +424,31 @@ fn picked(items: &[Item], take: Take, asked: bool) -> Vec<&Item> {
             }
         })
         .collect()
+}
+
+/// The `when` of every module component whose module is switched on.
+fn on_modules(m: &Manifest, s: &Settings) -> Vec<String> {
+    let on = |w: &str| {
+        w.strip_prefix("module:")
+            .is_some_and(|n| s.module_enabled(n, false))
+    };
+    m.components
+        .iter()
+        .filter(|c| on(&c.when))
+        .map(|c| c.when.clone())
+        .collect()
+}
+
+/// A settings change while module components are missing. A module switched on since `before` is the user's
+/// consent (its switch names the size): it takes everything missing. Any other change, e.g. after a cancel,
+/// is a plain check (nothing over `LARGE`).
+fn after_switch(items: &[Item], before: &[String]) -> Option<Job> {
+    let mut miss = items
+        .iter()
+        .filter(|i| i.state == "missing" && i.when.starts_with("module:"));
+    let fresh = miss.clone().any(|i| !before.contains(&i.when));
+    miss.next()
+        .map(|_| if fresh { Job::Setup } else { Job::Check })
 }
 
 fn to_install(items: &[Item], take: Take, asked: bool) -> Vec<String> {
@@ -1412,6 +1439,7 @@ impl Module for Updater {
             return Ok(());
         }
         reconcile(ctx);
+        *rt().mods.locked() = on_modules(&current_manifest().0, &ctx.settings.get());
         let auto = dev_env("TFL_UPDATER_AUTO").is_some();
         spawn(ctx, if auto { Job::Setup } else { Job::Check });
         Ok(())
@@ -1430,11 +1458,10 @@ impl Module for Updater {
                 let st = l.load();
                 let s = ctx.settings.get();
                 let (m, _) = current_manifest();
-                if plan(&m, &st, &l, &s, vulkan_present(), &|k| ctx.resolve_path(k))
-                    .iter()
-                    .any(|i| i.state == "missing" && i.when.starts_with("module:"))
-                {
-                    spawn(ctx, Job::Check);
+                let items = plan(&m, &st, &l, &s, vulkan_present(), &|k| ctx.resolve_path(k));
+                let before = std::mem::replace(&mut *rt().mods.locked(), on_modules(&m, &s));
+                if let Some(job) = after_switch(&items, &before) {
+                    spawn(ctx, job);
                     return;
                 }
                 true
@@ -1696,6 +1723,15 @@ mod tests {
         Updater.on_event(&c, &Event::Engine { running: false });
         Updater.on_event(&c, &Event::SettingsChanged);
         assert!(!d.join("components").exists(), "no job, nothing written");
+    }
+
+    #[test]
+    fn a_module_switch_takes_everything_other_changes_do_not() {
+        let items = [item("refine-model", "missing", "module:refinement")];
+        let on = vec!["module:refinement".to_string()];
+        assert!(after_switch(&items, &[]) == Some(Job::Setup));
+        assert!(after_switch(&items, &on) == Some(Job::Check));
+        assert!(after_switch(&[item("m", "current", "module:refinement")], &[]).is_none());
     }
 
     #[test]

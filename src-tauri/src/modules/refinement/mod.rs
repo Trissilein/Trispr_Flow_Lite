@@ -112,8 +112,8 @@ fn edit<T>(
 fn failure_reason(e: &str) -> &'static str {
     #[rustfmt::skip]
     const REASONS: [(&str, &str); 9] = [
-        ("Refinement runtime not found", "refinement runtime not installed"),
-        ("Refinement model not found", "refinement model file not found"),
+        ("Refinement is not set up yet (runtime", "refinement runtime not installed"),
+        ("Refinement is not set up yet (model", "refinement model file not found"),
         ("Refinement runtime could not start", "refinement runtime could not start"),
         ("Refinement runtime stopped", "refinement runtime stopped during start"),
         ("Refinement runtime did not answer", "refinement runtime did not start in time"),
@@ -711,7 +711,10 @@ mod tests {
             Instant::now() + Duration::from_secs(1),
         )
         .unwrap_err();
-        assert!(e.starts_with("Refinement runtime not found at Z:"), "{e}");
+        assert!(
+            e.starts_with("Refinement is not set up yet (runtime missing at Z:"),
+            "{e}"
+        );
         let _ = run(
             &c,
             &config(&c),
@@ -1266,11 +1269,11 @@ mod tests {
     fn failure_reasons_cover_the_errors_of_the_server_module() {
         for (e, why) in [
             (
-                "Refinement runtime not found at C:\\x\\llama-server.exe. Set it.",
+                "Refinement is not set up yet (runtime missing at C:\\x\\llama-server.exe). It downloads on the Setup page.",
                 "refinement runtime not installed",
             ),
             (
-                "Refinement model not found at C:\\m.gguf. Set it.",
+                "Refinement is not set up yet (model missing at C:\\m.gguf). It downloads on the Setup page.",
                 "refinement model file not found",
             ),
             (
