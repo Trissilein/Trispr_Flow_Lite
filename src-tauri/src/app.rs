@@ -3,7 +3,7 @@
 
 use crate::core::audio::{self, AudioConfig, Capture};
 use crate::core::engine::Engine;
-use crate::core::events::{Event, EventBus, FRONTEND_EVENT};
+use crate::core::events::{EngineStatus, Event, EventBus, FRONTEND_EVENT};
 use crate::core::hotkey::{self, FieldError, PluginHost};
 use crate::core::pending::PendingPaste;
 use crate::core::pipeline::{Deps, Pipeline, PipelineState};
@@ -138,9 +138,14 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> tauri::Result<()> {
     let last_error = Arc::new(Mutex::new(None));
     let pending = PendingPaste::new(bus.clone());
     let (handle, errors, p) = (app.clone(), last_error.clone(), pipeline.clone());
-    let (pend, settings_now) = (pending.clone(), settings.clone());
+    let (pend, settings_now, eng) = (pending.clone(), settings.clone(), engine.clone());
     bus.subscribe(move |e| {
         match e {
+            // The engine's files may have changed (a setting, a download that finished): check them again; the
+            // check starts nothing when the paths are the ones already started.
+            Event::SettingsChanged | Event::TrayChanged => {
+                eng.check_ready_async(settings_now.get())
+            }
             Event::Error { stage, message } => {
                 *errors.locked() = Some(format!("{stage}: {message}"))
             }
@@ -208,7 +213,9 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> tauri::Result<()> {
     apply_autostart(s.autostart);
     register_or_report(app, &core);
     // First start, or setup still incomplete: the settings window opens on the first-run or Setup card.
-    let setup = crate::core::engine::check_paths(&core.engine.paths(&s)).is_err();
+    let setup = core.engine.missing(&s).is_some();
+    // Once at start: the files, and a first start of the server so the first take does not wait for it.
+    core.engine.check_ready_async(s.clone());
     app.manage(core);
     if !s.first_run_done || setup {
         open_settings_window(app);
@@ -321,6 +328,7 @@ fn setup_tray(
     (pipeline, pending, settings): (&Arc<Pipeline>, &Arc<PendingPaste>, &Arc<SettingsStore>),
 ) -> tauri::Result<()> {
     let (pipeline, pending, settings) = (pipeline.clone(), pending.clone(), settings.clone());
+    let live = pipeline.clone();
     let status = MenuItem::with_id(app, "status", "Status: idle", false, None::<&str>)?;
     let (menu, items) = build_menu(app, &status, registry)?;
     let items = Arc::new(Mutex::new(items));
@@ -389,19 +397,49 @@ fn setup_tray(
     #[cfg(windows)]
     let _ = tray.with_inner_tray_icon(|t| t.set_show_menu_on_right_click(false));
     let (handle, reg, errors) = (app.clone(), registry.clone(), last_error.clone());
+    // While the speech engine is missing every take is refused: "setup needed" replaces "idle" in the text and the
+    // tooltip (no icon of its own: the idle icon stays).
+    let missing = Arc::new(AtomicBool::new(false));
+    let show = {
+        let (tray, status, errors, missing) = (
+            tray.clone(),
+            status.clone(),
+            errors.clone(),
+            missing.clone(),
+        );
+        move |state: PipelineState| {
+            let label = serde_json::to_value(state).unwrap_or_default();
+            let label = label.as_str().unwrap_or_default().to_string();
+            let idle = state == PipelineState::Idle;
+            let (text, tip) = if idle && missing.load(Ordering::Acquire) {
+                (
+                    "Status: setup needed".to_string(),
+                    "Trispr Flow Lite: setup needed, speech engine missing".to_string(),
+                )
+            } else {
+                let tip = match errors.locked().as_ref() {
+                    Some(err) if idle => format!("Trispr Flow Lite: {err}"),
+                    _ => format!("Trispr Flow Lite: {label}"),
+                };
+                (format!("Status: {label}"), tip)
+            };
+            let _ = status.set_text(text);
+            let _ = tray.set_tooltip(Some(tip));
+        }
+    };
     bus.subscribe(move |e| match e {
         Event::StateChanged { state } => {
             let _ = tray.set_icon(Some(tray_image(*state)));
-            let label = serde_json::to_value(state).unwrap_or_default();
-            let label = label.as_str().unwrap_or_default();
-            let _ = status.set_text(format!("Status: {label}"));
-            let tip = match errors.locked().as_ref() {
-                Some(err) if *state == PipelineState::Idle => format!("Trispr Flow Lite: {err}"),
-                _ => format!("Trispr Flow Lite: {label}"),
-            };
-            let _ = tray.set_tooltip(Some(tip));
+            show(*state);
+        }
+        Event::EngineStatus { status, .. } => {
+            missing.store(*status == EngineStatus::Missing, Ordering::Release);
+            show(live.state());
         }
         Event::Error { stage, message } => {
+            if message == crate::core::pipeline::ENGINE_MISSING {
+                missing.store(true, Ordering::Release);
+            }
             let _ = status.set_text(format!("Status: {stage} error, see settings"));
             let _ = tray.set_tooltip(Some(format!("Trispr Flow Lite: {stage} error: {message}")));
         }
@@ -552,6 +590,8 @@ fn get_status(core: State<'_, Arc<Core>>) -> Value {
     json!({
         "version": env!("CARGO_PKG_VERSION"), "state": core.pipeline.state(),
         "engine_running": core.engine.is_running(), "last_error": *core.last_error.locked(),
+        // `status`: ready, missing, failed; null until the first check has finished.
+        "engine": core.engine.status().map(|(status, message)| json!({ "status": status, "message": message })),
         "data_dir": paths::normalize(&core.data_dir).display().to_string(),
         "backups": { "dir": paths::normalize(&bak).display().to_string(), "count": guard::backups(&bak).len() },
         "modules": core.registry.infos(),

@@ -771,6 +771,10 @@ fn error_flash(stage: &str, message: &str) -> Flash {
         let text = "Repeated words cut, part may be missing";
         return Flash::line(Kind::Dropped, text, ERROR_FLASH);
     }
+    // Already a sentence with its own call to act: no stage prefix. The error card is clickable (the settings, Setup).
+    if message == crate::core::pipeline::ENGINE_MISSING {
+        return Flash::line(Kind::Error, message, ERROR_FLASH);
+    }
     let mut stage = stage.trim().to_string();
     if let Some(first) = stage.get(..1) {
         stage = first.to_uppercase() + &stage[1..];
@@ -955,6 +959,25 @@ mod tests {
         assert_eq!((f.lines, f.preview.as_str()), (0, ""));
         assert_eq!(f.short, f.text);
         assert_eq!(error_flash("", "plain").text, "plain");
+    }
+
+    /// A take refused for a missing engine: the sentence as it is (no "Engine:" in front), and the card takes the
+    /// click that opens the settings.
+    #[test]
+    fn a_refused_take_shows_the_one_line_that_opens_setup() {
+        let t0 = Instant::now();
+        let mut m = Model::new(COMPACT);
+        let missing = Event::Error {
+            stage: "engine".into(),
+            message: crate::core::pipeline::ENGINE_MISSING.into(),
+        };
+        state(&mut m, PipelineState::Recording, t0);
+        m.on_event(&missing, t0);
+        state(&mut m, PipelineState::Idle, t0);
+        let v = m.view();
+        assert_eq!(v.kind, Kind::Error);
+        assert_eq!(v.text, "Speech engine missing. Click to set up.");
+        assert!(v.interactive, "a click on it opens the settings");
     }
 
     #[test]
@@ -1569,6 +1592,7 @@ mod tests {
             (&wait, true),
             (&repeat, true),
             (&err("paste", "No window"), true),
+            (&err("engine", crate::core::pipeline::ENGINE_MISSING), true),
             (&limit, false),
             (&err("hotkey", "Taken"), false),
             (&dropped, false),

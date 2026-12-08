@@ -39,7 +39,7 @@ impl Alert {
 
 /// Does this event need the user, whose eyes may be elsewhere? A paste held back, a dictation that waits for a text
 /// field (`waiting`: one already does, its countdown says so), and what fails or is cut during a take: the
-/// microphone, the transcription (the repeated-words note is one), the paste. Not: a dropped take (you released the
+/// microphone, the engine (missing: the take was refused), the transcription (the repeated-words note is one), the paste. Not: a dropped take (you released the
 /// key yourself), the time limit (it plays its own sound), a refused hotkey or setting (you are looking at the
 /// settings), refinement (the text is pasted anyway).
 pub fn needs_user(event: &Event, waiting: bool) -> bool {
@@ -47,7 +47,10 @@ pub fn needs_user(event: &Event, waiting: bool) -> bool {
         Event::PasteHeld { .. } => !waiting,
         Event::PendingPaste { .. } => true,
         Event::Error { stage, .. } => {
-            matches!(stage.as_str(), "microphone" | "transcription" | "paste")
+            matches!(
+                stage.as_str(),
+                "microphone" | "engine" | "transcription" | "paste"
+            )
         }
         _ => false,
     }

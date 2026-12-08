@@ -53,10 +53,37 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
 
+      # Gate (docs/PLAN-SETUP-FLOW.md, A3): every download URL of the manifest must answer an anonymous client, as it
+      # does for every user's app. While this repository is private the engine URL gives 404 and the release stops here
+      # on purpose; make the repository public or point the manifest at a public place first. No token in this step.
+      # The engine itself no longer depends on it (it ships inside the installer); the URL is the update path.
+      - name: Check that every manifest URL is public
+        shell: pwsh
+        run: |
+          $bad = @()
+          foreach ($c in (Get-Content components/manifest.json -Raw | ConvertFrom-Json).components) {
+            foreach ($f in $c.files) {
+              try {
+                $code = [int](Invoke-WebRequest -Uri $f.url -Method Head -MaximumRedirection 5 -SkipHttpErrorCheck).StatusCode
+              } catch { $code = $_.Exception.Message }
+              Write-Host "$($c.id): $code $($f.url)"
+              if ($code -ne 200) { $bad += "$($c.id): $($f.url) answered $code to an anonymous request" }
+            }
+          }
+          if ($bad) { throw ("Not downloadable without a login:`n" + ($bad -join "`n")) }
+
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
           cache: npm
+
+      # The speech engine goes into the installer (tauri.conf.json bundle.resources: src-tauri/resources/engine). The
+      # release it comes from is private, so this step needs the job token; it runs only our script and `gh`, before
+      # `npm ci` and the build, and the token is in no later step. Size and sha256 are checked against the manifest.
+      - name: Fetch the speech engine for the installer
+        run: node tools/fetch-engine.mjs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install pinned Rust toolchain
         shell: bash
@@ -73,6 +100,15 @@ jobs:
       # No key and no token in this step: it runs the third-party build code.
       - name: Build the installer
         run: npm run bundle
+
+      # An installer without the engine would send every fresh install to a download that may fail.
+      - name: Check that the engine is in the build
+        shell: pwsh
+        run: |
+          $dir = "src-tauri/target/installer/release/engine"
+          foreach ($f in "whisper-server.exe", "whisper.dll", "ggml-vulkan.dll") {
+            if (-not (Test-Path "$dir/$f")) { throw "$dir/$f is missing: the installer would ship without the speech engine" }
+          }
 
       # The only step with the signing key. It runs the Tauri CLI that `npm ci` installed and nothing else.
       # `--app-version` writes the version into the signature's trusted comment, which the app compares with the

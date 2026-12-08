@@ -26,7 +26,7 @@ mod selfupdate;
 use super::{Module, ModuleContext};
 use crate::core::engine::{self, vulkan_present};
 use crate::core::events::{Event, EventBus};
-use crate::core::paths::normalize;
+use crate::core::paths::{normalize, Source as PathSource};
 use crate::core::pipeline::PipelineState;
 use crate::core::settings::{Settings, SettingsStore};
 use crate::core::Lock;
@@ -193,21 +193,61 @@ fn needed(m: &Manifest, c: &Component, st: &State, s: &Settings) -> bool {
     }
 }
 
+/// The checks of `bundled_matches`: component, version and folder -> every file's sha256 matched. Hashing 48 MB is
+/// done once per run of the app; sizes are looked at every time (a file a virus scanner removed shows at once).
+static BUNDLED: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
+/// The engine that came with the app (`engine\` next to the exe) is the build `c` names: every file of its
+/// `contents` has the manifest's size and sha256. Only then does it count as installed; an older bundle than the
+/// manifest is downloaded like any missing engine.
+fn bundled_matches(c: &Component, dir: &Path) -> bool {
+    let sizes = c
+        .contents
+        .iter()
+        .all(|x| std::fs::metadata(dir.join(&x.name)).is_ok_and(|m| m.len() == x.size));
+    if !sizes {
+        return false;
+    }
+    let key = format!("{}@{}@{}", c.id, c.version, dir.display());
+    let known = BUNDLED
+        .locked()
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|k| k.1);
+    known.unwrap_or_else(|| {
+        let ok = install::verify(c, dir, &AtomicBool::new(false), false).is_ok();
+        log::info!(
+            "updater: {}: the bundled engine matches the manifest: {ok}",
+            c.id
+        );
+        BUNDLED.locked().push((key, ok));
+        ok
+    })
+}
+
 /// A path outside our folder already serves this component (manual
-/// setting, env variable, the development default, or what the module that
+/// setting, env variable, the development default, the engine shipped with the app, or what the module that
 /// uses it answers for its settings key).
 fn external_path(c: &Component, l: &Layout, s: &Settings, ask: Ask) -> Option<PathBuf> {
-    let mut core = crate::core::engine::resolve_paths(s);
+    let (mut core, mut dir_src, _) = engine::resolve_sources(s, None);
     if dev_env("TFL_UPDATER_AUTO").is_some() {
         // Dev hook "behave like a fresh machine": the build PC's default
-        // paths do not count, only env and the user's settings.
+        // paths do not count, only env, the user's settings and what the app ships.
         let own = |env: &str, set: &Option<String>| {
             std::env::var(env)
                 .ok()
                 .or_else(|| set.clone())
                 .map(PathBuf::from)
         };
+        let shipped =
+            engine::bundled_dir().filter(|_| own("TFL_ENGINE_DIR", &s.engine_dir).is_none());
+        dir_src = if shipped.is_some() {
+            PathSource::Bundled
+        } else {
+            PathSource::Dev
+        };
         core.exe = own("TFL_ENGINE_DIR", &s.engine_dir)
+            .or(shipped)
             .unwrap_or_default()
             .join("whisper-server.exe");
         core.model = own("TFL_MODEL", &s.model_path).unwrap_or_default();
@@ -221,7 +261,11 @@ fn external_path(c: &Component, l: &Layout, s: &Settings, ask: Ask) -> Option<Pa
                 .filter(|p| p.exists())
                 .or_else(|| ask(other)),
         }
-        .filter(|p| p.exists() && !l.owns(p))?;
+        .filter(|f| f.exists() && !l.owns(f))
+        .filter(|f| {
+            let shipped = p.setting == "engine_dir" && dir_src == PathSource::Bundled;
+            !shipped || f.parent().is_some_and(|d| bundled_matches(c, d))
+        })?;
         // An engine is shown by its folder, not by its exe.
         let shown = normalize(&if p.setting == "engine_dir" {
             path.parent().map(Path::to_path_buf)?
@@ -575,6 +619,7 @@ fn repair(ctx: &ModuleContext, m: &Manifest, l: &Layout) -> Option<Vec<String>> 
         return None;
     }
     let mut fixed = Vec::new();
+    BUNDLED.locked().clear(); // the shipped engine is hashed again
     for c in &m.components {
         let Some(dir) = l.active_dir(&l.load(), &c.id) else {
             continue;
@@ -683,6 +728,19 @@ fn folder(ctx: &ModuleContext, m: &Manifest, dir: &Path, apply: bool) {
                     Some(p) => st.found.insert(c.id.clone(), p.display().to_string()),
                     None => st.active.remove(&c.id).and(st.found.remove(&c.id)),
                 };
+            }
+            // A model of the folder serves the setting when the one in use is not there: the first found in the
+            // manifest's order, so `--setup` leaves a model selected (the user's pick, if there, stays).
+            for c in &m.components {
+                let Some(key) = c.group() else { continue };
+                let has = |st: &State, o: &Component| l.active_dir(st, &o.id).is_some();
+                let served = m
+                    .components
+                    .iter()
+                    .any(|o| o.group() == Some(key) && chosen(m, st, o) && has(st, o));
+                if !served && has(st, c) && found.iter().any(|(id, _)| *id == c.id) {
+                    st.chosen.insert(key.to_string(), c.id.clone());
+                }
             }
         });
         ctx.bus.publish(Event::SettingsChanged); // windows that show the engine facts read them again
@@ -2134,7 +2192,17 @@ one"
         use crate::core::pipeline::{Deps, Pipeline};
         use crate::core::settings::MicMode;
         use crate::core::CoreHandles;
-        let c = ctx(d);
+        // A take is refused without an engine: this one has files (never started) to get past that check.
+        let fake = d.join("fake-engine");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(fake.join("whisper-server.exe"), b"").unwrap();
+        std::fs::write(fake.join("m.bin"), b"").unwrap();
+        let mut c = ctx(d);
+        c.settings = Arc::new(SettingsStore::in_memory(Settings {
+            engine_dir: Some(fake.display().to_string()),
+            model_path: Some(fake.join("m.bin").display().to_string()),
+            ..Settings::default()
+        }));
         let config = AudioConfig {
             mode: MicMode::PushToTalk,
             device: None,
@@ -2870,6 +2938,92 @@ one"
             .error
             .as_ref()
             .is_some_and(|e| e.contains("outside")));
+        *rt().live.locked() = Live::default(); // the runtime is shared by all tests
+    }
+
+    /// The engine that ships with the app counts as installed only when it is the manifest's build, file by file;
+    /// anything else is downloaded like a missing engine. A file that goes later shows at once.
+    #[test]
+    fn the_shipped_engine_counts_only_when_it_is_the_manifest_build() {
+        let d = fetch::tests::tmp("bundled");
+        let mut c = manifest::tests::component(
+            "whisper-x",
+            "1",
+            "https://x/p.zip",
+            1,
+            &fetch::tests::sha(b"zip"),
+        );
+        let part = |n: &str, b: &[u8]| manifest::Content {
+            name: n.into(),
+            size: b.len() as u64,
+            sha256: fetch::tests::sha(b),
+        };
+        c.contents = vec![part("a.dll", b"AAA"), part("b.exe", b"BBBB")];
+        let put = |dir: &str, a: &[u8], b: &[u8]| {
+            let p = d.join(dir);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("a.dll"), a).unwrap();
+            std::fs::write(p.join("b.exe"), b).unwrap();
+            p
+        };
+        let (ok, same_size, short) = (
+            put("ok", b"AAA", b"BBBB"),
+            put("x", b"AAX", b"BBBB"),
+            put("s", b"AAA", b"BB"),
+        );
+        assert!(bundled_matches(&c, &ok));
+        assert!(!bundled_matches(&c, &same_size), "the checksum decides");
+        assert!(!bundled_matches(&c, &short));
+        assert!(!bundled_matches(&c, &d.join("nothing")));
+        std::fs::remove_file(ok.join("b.exe")).unwrap();
+        assert!(
+            !bundled_matches(&c, &ok),
+            "a file removed after the first look"
+        );
+    }
+
+    /// `--setup` leaves a model selected: the one found in the folder serves the setting when the default is not
+    /// there; a pick that is served stays.
+    #[test]
+    fn a_model_found_in_the_folder_is_selected_when_the_default_is_not_there() {
+        let d = fetch::tests::tmp("folder-pick");
+        let mine = d.join("models");
+        user_model(&mine, "small.bin", b"small model");
+        let comp = |id: &str, body: &[u8]| {
+            let mut c = model_component(id, body);
+            c.choice = Some(manifest::Choice {
+                name: id.into(),
+                note: None,
+            });
+            c
+        };
+        let m = Manifest {
+            schema: 1,
+            components: vec![
+                comp("whisper-model-a", b"big model"),
+                comp("whisper-model-b", b"small model"),
+            ],
+        };
+        let c = ctx(&d.join("data"));
+        folder(&c, &m, &mine, true);
+        let (l, key) = (layout(&c), "modules.test.model_path");
+        let st = l.load();
+        assert_eq!(
+            st.chosen.get(key).map(String::as_str),
+            Some("whisper-model-b")
+        );
+        let comps: Vec<&Component> = m.components.iter().filter(|c| chosen(&m, &st, c)).collect();
+        assert_eq!(
+            install::provided(&comps, &st, &l, key),
+            Some(mine.join("small.bin"))
+        );
+        // The default turns up later: the model in use stays in use.
+        user_model(&mine, "big.bin", b"big model");
+        folder(&c, &m, &mine, true);
+        assert_eq!(
+            l.load().chosen.get(key).map(String::as_str),
+            Some("whisper-model-b")
+        );
         *rt().live.locked() = Live::default(); // the runtime is shared by all tests
     }
 

@@ -7,7 +7,7 @@
 //! by itself as stopped at once. Background requests never restart.
 
 use crate::core::audio::TARGET_RATE;
-use crate::core::events::{Event, EventBus};
+use crate::core::events::{EngineStatus, Event, EventBus};
 use crate::core::paths::{PathInUse, Source};
 use crate::core::pipeline::TextStages;
 use crate::core::settings::Settings;
@@ -31,6 +31,9 @@ pub fn request_timeout(samples: usize) -> Duration {
     let audio = Duration::from_millis(samples as u64 * 1000 / TARGET_RATE as u64);
     (REQUEST_BASE + audio).min(REQUEST_MAX)
 }
+
+/// A start that `stop` overtook.
+const STOPPED: &str = "Speech engine was stopped while it started.";
 
 /// The message after the restart did not help either.
 pub const RESTART_FAILED: &str = "The speech engine stopped working and could not be restarted. Try again; if it keeps failing, quit and restart Trispr Flow Lite.";
@@ -73,16 +76,36 @@ fn pick(
         .unwrap_or_default()
 }
 
-/// Env (`TFL_ENGINE_DIR`, `TFL_MODEL`; dev builds only), settings, a module's answer (the
-/// updater's components), the development default: the first that exists.
+/// Folder of the engine the installer ships (Tauri `bundle.resources`, `tools/fetch-engine.mjs`): `engine\` next to
+/// the exe. Also where a `cargo build` copies it, so a developer build finds it too.
+const BUNDLED: &str = "engine";
+
+/// The shipped engine folder when it holds the server. Next to the exe, not through the Tauri resolver: the
+/// installer's `--setup` and the self-tests run without an app handle.
+pub fn bundled_dir() -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.join(BUNDLED);
+    dir.join("whisper-server.exe").is_file().then_some(dir)
+}
+
+/// Env (`TFL_ENGINE_DIR`, `TFL_MODEL`; dev builds only), settings, a module's answer (the updater's components), the
+/// engine shipped with the app (folder only), the development default: the first that exists.
 pub fn resolve_paths_with(s: &Settings, hooks: Option<&Arc<dyn TextStages>>) -> EnginePaths {
     resolve_sources(s, hooks).0
 }
 
 /// `resolve_paths_with` and where the folder and the model come from.
-fn resolve_sources(
+pub fn resolve_sources(
     s: &Settings,
     hooks: Option<&Arc<dyn TextStages>>,
+) -> (EnginePaths, Source, Source) {
+    sources_with(s, hooks, bundled_dir())
+}
+
+/// `resolve_sources` with the shipped engine folder given (tests).
+fn sources_with(
+    s: &Settings,
+    hooks: Option<&Arc<dyn TextStages>>,
+    bundled: Option<PathBuf>,
 ) -> (EnginePaths, Source, Source) {
     let hook = |key: &str| hooks.and_then(|h| h.resolve_path(key));
     let (dev, own, module) = (Source::Dev, Source::Own, Source::Provided);
@@ -92,6 +115,7 @@ fn resolve_sources(
             tag(non_empty(crate::core::dev_env("TFL_ENGINE_DIR")), dev),
             tag(non_empty(s.engine_dir.clone()), own),
             tag(hook(KEY_ENGINE_DIR), module),
+            tag(bundled, Source::Bundled),
             tag(DEV.map(|d| d.0.into()), dev),
         ],
         |d| d.join("whisper-server.exe").is_file(),
@@ -315,6 +339,10 @@ struct Inner {
     /// The server ended by itself (or was found dead) since the last
     /// dictation; that dictation counts the start as a restart.
     crashed: bool,
+    /// Readiness as last published (`None` until the first check); the sentence goes with `Missing` and `Failed`.
+    status: Option<(EngineStatus, Option<String>)>,
+    /// The paths of the last successful start: a check with the same paths starts nothing again.
+    warmed: Option<EnginePaths>,
 }
 
 /// Builds the server command (paths, port, request path); replaced in tests.
@@ -422,9 +450,76 @@ impl Engine {
         });
     }
 
+    /// Why a take cannot start: the sentence when the engine or the model is not there, `None` when both are.
+    /// Looks at the files now (a few stats), not at the last published status.
+    pub fn missing(&self, settings: &Settings) -> Option<String> {
+        check_paths(&self.paths(settings)).err()
+    }
+
+    /// Readiness as last published; `None` before the first check.
+    pub fn status(&self) -> Option<(EngineStatus, Option<String>)> {
+        self.lock().status.clone()
+    }
+
+    /// App start and after a settings change (no timer): check the files and publish `Missing`, or, when they are
+    /// there and no start has used these paths yet (or the last one failed), start the server once in the
+    /// background (`Ready` or `Failed` follows). Off the caller's thread: a module answers the paths.
+    pub fn check_ready_async(self: &Arc<Self>, settings: Settings) {
+        let me = self.clone();
+        spawn_or_log("engine-check", move || {
+            let paths = me.paths(&settings);
+            if let Err(e) = check_paths(&paths) {
+                me.set_status(EngineStatus::Missing, Some(e));
+                return;
+            }
+            let fresh = {
+                let g = me.lock();
+                g.warmed.as_ref() == Some(&paths)
+                    && matches!(g.status, Some((EngineStatus::Ready, _)))
+            };
+            if !fresh {
+                if let Err(e) = me.ensure_running(&settings) {
+                    log::warn!("engine: readiness check failed: {e}");
+                }
+            }
+        });
+    }
+
+    /// Publish a changed readiness; the same one again says nothing.
+    fn set_status(&self, status: EngineStatus, message: Option<String>) {
+        {
+            let mut g = self.lock();
+            let now = Some((status, message.clone()));
+            if g.status == now {
+                return;
+            }
+            g.status = now;
+        }
+        log::info!("engine: {status:?}");
+        self.bus.publish(Event::EngineStatus { status, message });
+    }
+
+    /// `start_or_reuse` that also tells the UI what came of it: `Ready`, `Missing` (a file is gone) or `Failed`.
+    pub fn ensure_running(self: &Arc<Self>, settings: &Settings) -> Result<String, String> {
+        let result = self.start_or_reuse(settings);
+        match &result {
+            Ok(_) => {
+                self.lock().warmed = Some(self.paths(settings));
+                self.set_status(EngineStatus::Ready, None);
+            }
+            // A stop that overtook the start says nothing about the engine.
+            Err(e) if e == STOPPED => {}
+            Err(e) => match self.missing(settings) {
+                Some(m) => self.set_status(EngineStatus::Missing, Some(m)),
+                None => self.set_status(EngineStatus::Failed, Some(e.clone())),
+            },
+        }
+        result
+    }
+
     /// Returns the base URL of a running, healthy server. Blocks while it
     /// starts, without holding the lock.
-    pub fn ensure_running(self: &Arc<Self>, settings: &Settings) -> Result<String, String> {
+    fn start_or_reuse(self: &Arc<Self>, settings: &Settings) -> Result<String, String> {
         let paths = self.paths(settings);
         let mut g = self.lock();
         while g.phase == Phase::Starting {
@@ -473,7 +568,7 @@ impl Engine {
 
         let mut g = self.lock();
         if g.generation != generation {
-            return Err("Speech engine was stopped while it started.".into());
+            return Err(STOPPED.into());
         }
         match ready {
             Ok(()) => {
@@ -504,7 +599,7 @@ impl Engine {
         log_path: &Path,
         started: Instant,
     ) -> Result<(), String> {
-        let stopped = || Err("Speech engine was stopped while it started.".to_string());
+        let stopped = || Err(STOPPED.to_string());
         loop {
             let pid = {
                 let mut g = self.lock();
@@ -1748,6 +1843,161 @@ Connection: close
         for d in [&a, &b] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    /// The engine that ships with the app comes after the user's settings and an installed component, before the
+    /// development default; without a server in it, it is not a candidate at all.
+    #[test]
+    fn the_shipped_engine_sits_between_the_installed_one_and_the_dev_default() {
+        if std::env::var_os("TFL_ENGINE_DIR").is_some() || std::env::var_os("TFL_MODEL").is_some() {
+            return;
+        }
+        struct Answer(PathBuf);
+        impl TextStages for Answer {
+            fn resolve_path(&self, key: &str) -> Option<PathBuf> {
+                (key == KEY_ENGINE_DIR).then(|| self.0.clone())
+            }
+        }
+        let base = std::env::temp_dir().join(format!("tfl-ship-{}", std::process::id()));
+        let dir = |name: &str| {
+            let d = base.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("whisper-server.exe"), b"x").unwrap();
+            d
+        };
+        let (shipped, installed, mine) = (dir("shipped"), dir("installed"), dir("mine"));
+        let hooks: Arc<dyn TextStages> = Arc::new(Answer(installed.clone()));
+        let own = |d: &Path| Settings {
+            engine_dir: Some(d.display().to_string()),
+            ..Settings::default()
+        };
+        let dir_of = |s: &Settings, h: Option<&Arc<dyn TextStages>>, b: &Path| {
+            let (p, src, _) = sources_with(s, h, Some(b.to_path_buf()));
+            (p.exe.parent().unwrap().to_path_buf(), src)
+        };
+        let none = Settings::default();
+        assert_eq!(
+            dir_of(&none, None, &shipped),
+            (shipped.clone(), Source::Bundled)
+        );
+        assert_eq!(
+            dir_of(&none, Some(&hooks), &shipped),
+            (installed.clone(), Source::Provided),
+            "an installed component (an update) beats the shipped one"
+        );
+        assert_eq!(
+            dir_of(&own(&mine), Some(&hooks), &shipped),
+            (mine.clone(), Source::Own)
+        );
+        let gone = own(&base.join("gone"));
+        assert_eq!(
+            dir_of(&gone, None, &shipped),
+            (shipped.clone(), Source::Bundled),
+            "a dead setting falls through to the shipped engine"
+        );
+        // A folder without the server is no candidate (`bundled_dir`): the test exe has no `engine\` next to it.
+        assert_eq!(bundled_dir(), None);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    fn wait_status(e: &Engine, want: EngineStatus) -> Option<String> {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            if let Some((s, m)) = e.status() {
+                if s == want {
+                    return m;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("status stays {:?}, not {want:?}", e.status());
+    }
+
+    /// App start and settings changes: `missing` for files that are not there, `ready` after one start, which the
+    /// next check with the same paths does not repeat, `failed` for a server that does not stay up.
+    #[test]
+    fn readiness_is_missing_ready_or_failed() {
+        if std::env::var_os("TFL_ENGINE_DIR").is_some() || std::env::var_os("TFL_MODEL").is_some() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("tfl-ready-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("whisper-server.exe"), b"").unwrap();
+        std::fs::write(dir.join("m.bin"), b"").unwrap();
+        let there = Settings {
+            engine_dir: Some(dir.display().to_string()),
+            model_path: Some(dir.join("m.bin").display().to_string()),
+            ..Settings::default()
+        };
+        let bus = Arc::new(EventBus::default());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        bus.subscribe(move |e| {
+            if let Event::EngineStatus { status, .. } = e {
+                log.lock().unwrap().push(*status);
+            }
+        });
+        let launches = Arc::new(AtomicUsize::new(0));
+        let n = launches.clone();
+        let launcher: Launcher = Arc::new(move |_, _, _| {
+            n.fetch_add(1, Ordering::SeqCst);
+            let mut c = Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        });
+        let e = Engine::with(
+            bus.clone(),
+            dir.clone(),
+            launcher,
+            |_, _, _| true,
+            Arc::new(|_, _, _, _, _, _| Ok(text(""))),
+        );
+        // Before the first check nothing is known.
+        assert_eq!(e.status(), None);
+        if !cfg!(feature = "dev-paths") {
+            let gone = Settings {
+                engine_dir: Some(dir.join("gone").display().to_string()),
+                model_path: Some(dir.join("gone.bin").display().to_string()),
+                ..Settings::default()
+            };
+            assert!(e.missing(&gone).is_some());
+            e.check_ready_async(gone);
+            let why = wait_status(&e, EngineStatus::Missing).unwrap();
+            assert!(why.contains("not found"), "{why}");
+            assert_eq!(launches.load(Ordering::SeqCst), 0, "nothing to start");
+        }
+        assert_eq!(e.missing(&there), None);
+        e.check_ready_async(there.clone());
+        assert_eq!(wait_status(&e, EngineStatus::Ready), None);
+        assert!(e.is_running(), "the check started the server once");
+        e.stop();
+        e.check_ready_async(there.clone());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            launches.load(Ordering::SeqCst),
+            1,
+            "same paths: no second start"
+        );
+        assert!(!e.is_running());
+        assert_eq!(events.lock().unwrap().last(), Some(&EngineStatus::Ready));
+
+        // A server that ends during its start: failed, with the reason.
+        let crash: Launcher = Arc::new(|_, _, _| {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "exit", "1"]);
+            c
+        });
+        let bad = Engine::with(
+            Arc::new(EventBus::default()),
+            dir.clone(),
+            crash,
+            never,
+            Arc::new(post_inference),
+        );
+        bad.check_ready_async(there);
+        let why = wait_status(&bad, EngineStatus::Failed).unwrap();
+        assert!(why.contains("stopped during start"), "{why}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

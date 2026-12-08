@@ -5,3 +5,7 @@ target/
 spikes/
 src-tauri/gen/
 out/
+
+# Speech engine for the installer: tools/fetch-engine.mjs fills it (the .gitkeep keeps the folder for a fresh clone)
+src-tauri/resources/engine/*
+!src-tauri/resources/engine/.gitkeep

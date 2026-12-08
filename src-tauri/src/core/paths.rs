@@ -75,6 +75,8 @@ pub enum Source {
     #[default]
     Dev,
     Provided,
+    /// The engine the installer ships next to the exe (`engine\`).
+    Bundled,
 }
 
 /// One path the app runs from, for the "In use" table and the rows of Storage.

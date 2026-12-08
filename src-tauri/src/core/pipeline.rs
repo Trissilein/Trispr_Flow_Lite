@@ -24,6 +24,10 @@ pub const LIMIT_NOTE: &str =
 /// After a take whose repeated words had to be cut (the overlay shows it shorter).
 pub const REPEAT_NOTE: &str = "Repeated words cut. Part of the recording may be missing.";
 
+/// The take that was refused because the speech engine or its model is not there; the overlay shows it as the
+/// one-line "Speech engine missing. Click to set up." and the click opens the settings (stage `engine`).
+pub const ENGINE_MISSING: &str = "Speech engine missing. Click to set up.";
+
 /// What the repeated-words guard did to a take (trace module `repeats`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Repeats {
@@ -101,6 +105,8 @@ pub enum Input {
     /// `SILENT_END` of quiet after speech (`Quiet`); ends a push-to-talk take whose release was not seen.
     Silent(u64),
     CaptureFailed(String),
+    /// The engine (or its model) is not there: the take never records.
+    EngineMissing,
     Captured(Captured),
     Transcribed(Result<Transcript, String>),
     /// The engine was restarted for this dictation (it failed or had ended).
@@ -266,6 +272,7 @@ impl Machine {
             (S::Recording | S::Transcribing, Input::CaptureFailed(m)) => {
                 self.fail("microphone", m, o)
             }
+            (S::Recording, Input::EngineMissing) => self.fail("engine", ENGINE_MISSING.into(), o),
             (S::Transcribing, Input::Captured(c)) => {
                 self.peak_rms = c.peak_rms;
                 self.voiced_ms = c.voiced_ms;
@@ -620,6 +627,12 @@ fn execute(
     let no_thread = |what: &str| format!("could not start the {what} (system out of threads)");
     match action {
         Action::StartCapture => {
+            // Nothing is recorded for an engine that is not there: the take would end in an error anyway.
+            if let Some(why) = d.engine.missing(&d.settings.get()) {
+                log::warn!("pipeline: take refused: {why}");
+                let _ = tx.send(Input::EngineMissing);
+                return;
+            }
             let take = match d.capture.start() {
                 Ok(n) => n,
                 Err(e) => {
@@ -1007,6 +1020,79 @@ mod tests {
         // Next press works again.
         m.on(Input::PttDown(10), false);
         assert_eq!(m.state, S::Recording);
+    }
+
+    #[test]
+    fn a_missing_engine_ends_the_take_with_its_own_error() {
+        let mut m = Machine::default();
+        m.on(Input::PttDown(0), false);
+        let a = m.on(Input::EngineMissing, false);
+        assert!(a.contains(&Action::Publish(Event::Error {
+            stage: "engine".into(),
+            message: ENGINE_MISSING.into()
+        })));
+        assert_eq!(m.state, S::Idle);
+        m.on(Input::PttDown(10), false);
+        assert_eq!(m.state, S::Recording, "the next press starts again");
+    }
+
+    /// Without the speech engine a key press records nothing: no capture, no level meter, the one error the
+    /// overlay turns into "Click to set up", and back to idle.
+    #[cfg(not(feature = "dev-paths"))]
+    #[test]
+    fn a_take_without_an_engine_is_refused_before_it_records() {
+        use crate::core::audio::{AudioConfig, Capture};
+        use crate::core::settings::{MicMode, Settings};
+        struct NoStages;
+        impl TextStages for NoStages {}
+        if std::env::var_os("TFL_ENGINE_DIR").is_some() || std::env::var_os("TFL_MODEL").is_some() {
+            return;
+        }
+        let gone = std::env::temp_dir().join(format!("tfl-noengine-{}", std::process::id()));
+        let settings = Arc::new(SettingsStore::in_memory(Settings {
+            engine_dir: Some(gone.display().to_string()),
+            model_path: Some(gone.join("m.bin").display().to_string()),
+            ..Settings::default()
+        }));
+        let config = AudioConfig {
+            mode: MicMode::PushToTalk,
+            device: None,
+            preroll_ms: 0,
+        };
+        let (capture, _fed) = Capture::spawn_fed(config, vec![0.5; 16_000], 16_000);
+        let bus = Arc::new(EventBus::default());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        bus.subscribe(move |e| log.locked().push(e.clone()));
+        let pipeline = Pipeline::spawn(Deps {
+            capture: capture.clone(),
+            engine: Engine::new(bus.clone(), gone.clone()),
+            settings,
+            bus,
+            stages: Arc::new(NoStages),
+            paste: Arc::new(|_| Ok(Delivery::Pasted(None))),
+        });
+        pipeline.start_take();
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until
+            && !seen
+                .locked()
+                .iter()
+                .any(|e| matches!(e, Event::DictationDone(_)))
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let seen = seen.locked().clone();
+        assert!(seen.contains(&Event::Error {
+            stage: "engine".into(),
+            message: ENGINE_MISSING.into()
+        }));
+        assert!(
+            !seen.iter().any(|e| matches!(e, Event::Level { .. })),
+            "no level meter ran"
+        );
+        assert_eq!(pipeline.state(), PipelineState::Idle);
     }
 
     #[test]

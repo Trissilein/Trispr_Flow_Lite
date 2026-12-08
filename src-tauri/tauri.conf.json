@@ -37,7 +37,8 @@
     "resources": {
       "../LICENSE": "LICENSE",
       "../README.md": "README.md",
-      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md"
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+      "resources/engine/": "engine/"
     },
     "licenseFile": "../LICENSE",
     "license": "MIT",
