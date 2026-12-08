@@ -1,6 +1,7 @@
 // Copies the finished build output into the flat folder <repo>/out/.
 // Usage: node tools/collect-out.mjs app | bundle
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -65,6 +66,22 @@ if (mode === 'bundle') {
   for (const name of stale) {
     rmSync(join(outDir, name));
     console.log(`collect-out: removed older installer ${join(outDir, name)}`);
+  }
+
+  // Optional hand-out folder (TFL_DIST_DIR): <dir>/<version>/ with the installer and SHA256.txt,
+  // older version folders removed so only the current installer is handed out.
+  const dist = process.env.TFL_DIST_DIR;
+  if (dist) {
+    const versionDir = join(dist, version);
+    mkdirSync(versionDir, { recursive: true });
+    copyFileSync(target, join(versionDir, installerName));
+    const sha = createHash('sha256').update(readFileSync(target)).digest('hex');
+    writeFileSync(join(versionDir, 'SHA256.txt'), `${sha}  ${installerName}\n`);
+    for (const name of readdirSync(dist).filter((n) => /^\d+\.\d+\.\d+$/.test(n) && n !== version)) {
+      rmSync(join(dist, name), { recursive: true });
+      console.log(`collect-out: removed older hand-out ${join(dist, name)}`);
+    }
+    console.log(`collect-out: hand-out ${versionDir}`);
   }
 }
 
