@@ -462,7 +462,15 @@ Var AppStartMenuFolder
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW FinishShow
 !insertmacro MUI_PAGE_FINISH
+
+; One plain line when `--setup` failed (the install itself is fine, the app finishes the setup).
+Function FinishShow
+  ${If} $SetupFailed = 1
+    ${NSD_SetText} $mui.FinishPage.Text "${PRODUCTNAME} is installed.$\r$\n$\r$\nSetup will finish when the app starts. It opens on the Setup page."
+  ${EndIf}
+FunctionEnd
 
 Function RunMainBinary
   nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""

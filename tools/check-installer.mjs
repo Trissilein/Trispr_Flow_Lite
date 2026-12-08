@@ -70,3 +70,15 @@ test("the uninstall command is valid PowerShell and leaves a profile without our
   }
 });
 
+
+test("models page searches after it is shown, offers radios, and POSTINSTALL reads the setup exit code", () => {
+  const h = code(hooks);
+  assert.match(h, /NSD_CreateTimer\} ModelsSearchTick/);
+  assert.match(h, /Searching for existing Whisper models/);
+  assert.match(h, /Use the models found in \$ModelsFound/);
+  assert.match(h, /Download a fresh copy \(about 1\.6 GB\)/);
+  assert.match(h, /Function ModelsPageLeave[\s\S]*NSD_GetState\} \$ModelsRadioFound/);
+  const post = h.slice(h.indexOf("NSIS_HOOK_POSTINSTALL"));
+  assert.match(post, /--setup\$R1'\s+Pop \$0\s+[\s\S]*\$\{If\} \$0 != 0[\s\S]*StrCpy \$SetupFailed 1/);
+  assert.match(code(template), /MUI_PAGE_CUSTOMFUNCTION_SHOW FinishShow/);
+});
