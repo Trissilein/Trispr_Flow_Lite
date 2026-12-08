@@ -4,6 +4,15 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.8.1 (2026-12-08)
+
+- Switching Refinement on now downloads everything it needs, the 2.7 GB model included, without a second click on Setup. The switch names the size. A switch made while the startup check runs is no longer lost.
+- When setup becomes needed or a download starts, the window shows the Setup page (not while the Welcome card is open).
+- The Setup card keeps one steady sentence while it downloads instead of a half-empty one, and its buttons line up.
+- Storage, In use: the Status column names what runs (for example "whisper.cpp 1.9.5", "large-v3-turbo", "llama.cpp b12569") and shows it in green when it is there and working.
+- On a PC with two graphics cards the speech engine and refinement run on the dedicated one (it was the integrated one, and refinement split itself across both; on a test notebook refinement got about four times faster).
+- The refinement error no longer says "Set server_dir": it says refinement is not set up yet and downloads on the Setup page.
+
 ## 0.8.0 (2026-12-08)
 
 - The installer now ships the speech engine. A fresh install no longer depends on downloading it, so the first dictation works without a visit to the settings (the engine download failed for everyone while the release repository is private).

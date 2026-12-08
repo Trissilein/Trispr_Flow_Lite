@@ -4,6 +4,10 @@ This file is the handover between sessions and machines. Read it first. Update i
 
 Last update: 2026-11-24 afternoon, home PC. Version 0.5.3: fixes on top of 0.5.0 (R7), nothing released.
 
+## 0.8.1 (2026-12-08, on `build/mvp-1`, not released)
+
+From the owner's 0.8.0 test: switching Refinement on now runs the whole setup (the switch names 2.7 GB); the window shows Setup when it becomes needed (not during Welcome); steady Setup card text while downloading; the In use table names engine, models and runtime, green when working; on dual-GPU PCs both engines get `GGML_VK_VISIBLE_DEVICES` set to the first dedicated device found in `whisper-server --help` (no setting yet; add one only if a PC with an AI accelerator needs it). Installer copies go to `TFL_DIST_DIR` (owner: OneDrive `00_Distribution\trispr-flow-lite`). Not proven: the app window and a real refinement run after these changes.
+
 ## Setup flow 0.8.0 (2026-12-08, on `build/mvp-1`, not released)
 
 Install test on the office notebook (0.7.30): models from the old Trispr Flow were found, but the engine download returned 404 (private repository) and every take failed. Analysis and plan: `docs/PLAN-SETUP-FLOW.md`; brief: `.agents/SETUP-FLOW-BRIEF.md`. Built: the engine ships in the installer (`tools/fetch-engine.mjs`, `Source::Bundled`), readiness check at start and after settings change (`engine_status` event, `get_status.engine`), no recording without an engine (overlay message, tray "setup needed", header "Whisper missing"), installer models page with radio buttons and a searching message, the `--setup` exit code on the finish page, typed download errors with a manual-download sentence, one result per component in Setup and Repair, folder picker with start folder and a model-file picker. `release.yml` fetches the engine and fails while any manifest URL is not reachable without a token (a release gate: it fails until the repository or a public releases repository serves the engine).

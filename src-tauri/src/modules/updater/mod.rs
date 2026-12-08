@@ -137,6 +137,8 @@ struct Runtime {
     said: Mutex<(String, String)>,
     /// The modules that were on at the last settings change (`on_modules`).
     mods: Mutex<Vec<String>>,
+    /// A setup asked for while another run was busy: it runs when that one ends.
+    again: AtomicBool,
 }
 
 fn rt() -> &'static Runtime {
@@ -546,6 +548,8 @@ enum Job {
 
 fn spawn(ctx: &ModuleContext, job: Job) {
     if rt().busy.swap(true, Ordering::AcqRel) {
+        // A module switched on during the startup check: its setup is not lost.
+        rt().again.fetch_or(job == Job::Setup, Ordering::Relaxed);
         return;
     }
     rt().cancel.store(false, Ordering::Relaxed);
@@ -554,6 +558,9 @@ fn spawn(ctx: &ModuleContext, job: Job) {
         .name("updater".into())
         .spawn(move || {
             run(&ctx, job);
+            while rt().again.swap(false, Ordering::Relaxed) {
+                run(&ctx, Job::Setup);
+            }
             rt().busy.store(false, Ordering::Release);
             set_live(&ctx, true, |l| l.phase = "idle");
         });
