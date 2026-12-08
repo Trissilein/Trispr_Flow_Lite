@@ -254,7 +254,7 @@ export const refinement: FrontendModule = {
   name: "refinement",
   order: 110,
   title: "Refinement",
-  description: "Tidies or rewrites your text with a local model.",
+  description: "Tidies or rewrites your text with a local model (2.7 GB).",
   mountSettings,
   onEnabledChange: () => void refreshSection?.(),
   into: { storage: async () => files ?? h("span") },

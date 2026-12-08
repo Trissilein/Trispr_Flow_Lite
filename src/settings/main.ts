@@ -258,8 +258,12 @@ async function main(): Promise<void> {
 
   // Setup comes first, only while something is missing (it is back when something goes missing); Welcome until Done.
   const setup = h("section", { class: "group" }, h("h2", {}, "Setup"));
-  let setupNeeded = false;
-  const needed = (on: boolean): void => void ((setupNeeded = on), shell?.show("setup", on));
+  let [setupNeeded, setupBusy] = [false, false];
+  const needed = (on: boolean, busy: boolean): void => {
+    shell?.show("setup", on);
+    if (on && (!setupNeeded || (busy && !setupBusy)) && !document.getElementById("tab-welcome")) shell?.select("setup"); // not out of the first-run form
+    [setupNeeded, setupBusy] = [on, busy];
+  };
   for (const info of status.modules) {
     const mount = known.get(info.name)?.mountSetup;
     if (mount) await mount(setup, needed).catch(() => false);

@@ -16,3 +16,11 @@ export const shown = (p: PathInUse): string => (p.path ? (p.real ? `${p.path} â†
 
 /** The line under a path row; no entry means the module is switched off. */
 export const useLine = (p?: PathInUse): string => (!p ? "Off" : p.path ? `In use: ${shown(p)}${p.present ? "" : " (missing)"}` : "Nothing found or installed");
+
+/** What the Status column names: model file, engine with version, runtime folder; "Not installed" when missing. */
+export function statusName(p: PathInUse, engineVersion?: string, engine = false): string {
+  const last = p.path?.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? "";
+  if (!p.present || !last) return "Not installed";
+  if (/\.\w+$/.test(last)) return last.replace(/\.\w+$/, "").replace(/^ggml-/, "");
+  return engine ? (engineVersion && engineVersion !== "unknown" ? `whisper.cpp ${engineVersion.replace(" (tested build)", "")}` : last) : /llama/i.test(p.path!) ? `llama.cpp ${last}` : last;
+}

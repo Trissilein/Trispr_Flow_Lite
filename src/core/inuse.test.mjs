@@ -1,7 +1,7 @@
 // Run: node --test src/core   (Node 24 strips the types of inuse.ts itself)
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { shown, sourceText, useLine } from "./inuse.ts";
+import { shown, sourceText, statusName, useLine } from "./inuse.ts";
 
 const p = (extra = {}) => ({ label: "x", path: "D:\\AIModels\\speech\\m.bin", real: null, source: "provided", present: true, ...extra });
 
@@ -28,4 +28,15 @@ test("useLine: path, missing, nothing, off", () => {
   assert.equal(useLine(p({ present: false })), "In use: D:\\AIModels\\speech\\m.bin (missing)");
   assert.equal(useLine(p({ path: null, present: false })), "Nothing found or installed");
   assert.equal(useLine(undefined), "Off");
+});
+
+test("statusName: model file, engine with version, runtime folder, missing", () => {
+  const at = (path) => p({ path });
+  assert.equal(statusName(at("D:/M/ggml-large-v3-turbo.bin")), "large-v3-turbo");
+  assert.equal(statusName(at("D:/M/Qwen3.5-4B-Q4_K_M.gguf")), "Qwen3.5-4B-Q4_K_M");
+  assert.equal(statusName(at("D:/M/whisper//"), "v1.8.2 (tested build)", true), "whisper.cpp v1.8.2");
+  assert.equal(statusName(at("D:/M/whisper"), "unknown", true), "whisper");
+  assert.equal(statusName(at("D:/M/llama/b12569")), "llama.cpp b12569");
+  assert.equal(statusName(at("D:/M/other")), "other");
+  assert.equal(statusName(p({ present: false })), "Not installed");
 });

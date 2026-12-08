@@ -46,7 +46,7 @@ export interface FrontendModule {
    * The Setup page (the updater's): mounted always, `onNeeded` hears whether anything must still be done, so the window
    * shows the page only while it is needed. Resolves true when it is needed now.
    */
-  mountSetup?(host: HTMLElement, onNeeded: (needed: boolean) => void): Promise<boolean>;
+  mountSetup?(host: HTMLElement, onNeeded: (needed: boolean, busy: boolean) => void): Promise<boolean>;
   /** Blocks this module puts into other sections, by section id. A block with `dataset.slot` goes into the `[data-slot]` element of that section, else it ends the section. */
   into?: Record<string, () => Promise<HTMLElement>>;
 }

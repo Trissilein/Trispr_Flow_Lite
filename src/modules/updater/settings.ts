@@ -7,7 +7,7 @@
 // is the models folder (In use table, probe table, Copy) and "Check and repair": the block `models` of the Storage section. No timer: the section listens to `tfl:updater`, which the module sends on every change and at
 // most four times a second while downloading.
 import { listen } from "@tauri-apps/api/event";
-import { sourceText, shown } from "../../core/inuse";
+import { sourceText, shown, statusName } from "../../core/inuse";
 import { engineInfo, getStatus, moduleCall, onAppEvent, openPath, pickFile, pickFolder } from "../../core/ipc";
 import type { PathInUse } from "../../core/types";
 import { row } from "../../settings/controls";
@@ -254,8 +254,12 @@ function storageCard(): HTMLElement {
       const refinement = st.modules.find((m) => m.name === "refinement");
       const dir = last?.models_dir ?? "";
       const off = (t: string): [string, ...string[]] => ["pr-ok", t, "– Off", "", "Switched off"];
-      const line = (p: PathInUse): [string, ...string[]] => [p.present ? "pr-ok" : "pr-get", p.label, p.present ? "✓ present" : "– Not installed", sourceText(p, dir), shown(p)];
-      const rows = [...info.whisper.in_use.map(line), ...(refinement && !refinement.enabled ? [off(PACKS.refinement.item), off(PACKS.refinement.models)] : info.modules.flatMap((m) => (m.paths ?? []).map(line)))];
+      const line = (engine: boolean) => (p: PathInUse): [string, ...string[]] => {
+        const name = statusName(p, engine ? info.whisper.version : undefined, engine);
+        const good = p.present && (!engine || st.engine?.status === "ready");
+        return [good ? "pr-use-ok" : p.present ? "pr-ok" : "pr-get", p.label, !p.present ? `– ${name}` : good ? `✓ ${name}` : `${name} (not working)`, sourceText(p, dir), shown(p)];
+      };
+      const rows = [...info.whisper.in_use.map((p, i) => line(i === 0)(p)), ...(refinement && !refinement.enabled ? [off(PACKS.refinement.item), off(PACKS.refinement.models)] : info.modules.flatMap((m) => (m.paths ?? []).map(line(false))))];
       inUse.replaceChildren(h("p", { class: "hint" }, "In use"), table(["Component", "Status", "Source", "Where"], rows, "pr-use"));
     }).catch(() => undefined).finally(() => (reading = false));
   }
@@ -314,7 +318,7 @@ function storageCard(): HTMLElement {
  * it says what, with one Download and its failures; `onNeeded` hears every change, so the window shows the page only
  * while it is needed. Returns false when the module is not there.
  */
-export async function mountSetupCard(host: HTMLElement, onNeeded: (needed: boolean) => void): Promise<boolean> {
+export async function mountSetupCard(host: HTMLElement, onNeeded: (needed: boolean, busy: boolean) => void): Promise<boolean> {
   let s: UpdaterStatus;
   try {
     s = await call("status");
@@ -333,7 +337,7 @@ export async function mountSetupCard(host: HTMLElement, onNeeded: (needed: boole
 
   function render(n: UpdaterStatus): void {
     s = n;
-    onNeeded(n.setup_needed);
+    onNeeded(n.setup_needed, n.busy);
     card.classList.toggle("up-call", n.setup_needed);
     if (!n.setup_needed) {
       title.textContent = "Ready";
@@ -344,7 +348,7 @@ export async function mountSetupCard(host: HTMLElement, onNeeded: (needed: boole
     }
     title.textContent = "Setup needed";
     const names = n.setup_names.map((t, i) => (i ? t.toLowerCase() : t)).join(" and ");
-    text.textContent = n.setup_ready ? `${names} ${n.setup_names.length > 1 ? "are" : "is"} missing. One download of ${gb(n.setup_size)}, kept in ${n.models_dir}.` : n.line;
+    text.textContent = n.busy ? "Downloading and testing. This continues in the background; you can close the window." : n.setup_ready && names ? `${names} ${n.setup_names.length > 1 ? "are" : "is"} missing. One download of ${gb(n.setup_size)}, kept in ${n.models_dir}.` : n.line;
     const err = n.busy ? "" : partText(n).red;
     fail.textContent = err;
     fail.hidden = !err;

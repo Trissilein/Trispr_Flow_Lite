@@ -7,7 +7,8 @@
 @keyframes up-pulse { from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 60%, transparent); } to { box-shadow: 0 0 0 12px transparent; } }
 .up-live { display: flex; align-items: center; gap: var(--s3); }
 .up-progress { flex: 1; height: 8px; accent-color: var(--accent); }
-.up-actions { display: flex; justify-content: flex-end; gap: var(--s2); }
+.up-actions { display: flex; justify-content: flex-end; align-items: center; gap: var(--s2); }
+.up-call .up-actions .btn { display: inline-flex; align-items: center; justify-content: center; height: 36px; padding: 0 var(--s4); font-size: inherit; line-height: 1; }
 /* Model table inside the Speech model and Refinement model expanders. */
 .md-table { margin: 0; padding: 0; list-style: none; container-type: inline-size; }
 .md-table > * + * { border-top: 1px solid var(--line); }
@@ -27,5 +28,6 @@
 .pr-table td.mono { overflow-wrap: anywhere; }
 .pr-table td:nth-child(2) { white-space: nowrap; }
 .pr-ok td { color: var(--muted); }
+.pr-use-ok td:nth-child(2) { color: var(--accent-ink); }
 .pr-get td { color: var(--text); font-weight: 700; }
 .pr-use td:nth-child(3) { white-space: nowrap; }
