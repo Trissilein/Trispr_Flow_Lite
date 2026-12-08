@@ -283,7 +283,7 @@ fn pipeline_end_to_end() {
             settings: settings.clone(),
             bus: bus.clone(),
             stages: registry.clone(),
-            paste: Arc::new(|_| Ok(None)),
+            paste: Arc::new(|_| Ok(crate::core::paste::Delivery::Pasted(None))),
         });
         bus.attach(CoreHandles {
             pipeline: pipeline.clone(),

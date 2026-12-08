@@ -1,0 +1,138 @@
+# Packs the refinement runtime (llama-server, Vulkan) as our own copy: the upstream llama.cpp Windows Vulkan zip plus
+# the VC++ runtime. The upstream zip needs MSVCP140/VCRUNTIME140/VCRUNTIME140_1 but ships none, so a clean PC could not
+# start it. Nothing is compiled here. By hand only. Nothing here changes the manifest: the last step prints the snippet
+# for components/manifest.json (docs/RELEASING.md, step 7b).
+#
+# The upstream zip is pinned by sha256 (the value of `llama-server-vulkan` in components/manifest.json today). A zip
+# that differs stops the run: check upstream, then pass the new hash by hand.
+#
+# The VC++ runtime is copied from the runner's MSVC redist folder exactly as engine-pack.yml does it (app-local, so a
+# clean PC needs no installer). The pack still needs the system Vulkan loader (vulkan-1.dll).
+#
+# The release is a draft AND a pre-release on purpose: a pre-release can never become "latest", and
+# `releases/latest/download/latest.json` (the app updater endpoint) must keep pointing at the app release.
+#
+# The job token (`contents: write`) is set only on the two steps that run `gh`; the download, the unpacking and the
+# upstream binary (which runs for the smoke test) never see it.
+name: Runtime pack
+
+on:
+  workflow_dispatch:
+    inputs:
+      llama_tag:
+        description: "llama.cpp release tag (for example b12569)"
+        required: true
+        default: b12569
+      upstream_sha256:
+        description: "sha256 of llama-<tag>-bin-win-vulkan-x64.zip (the value in components/manifest.json for that tag; for another tag take it from the release page and check it by hand)"
+        required: true
+        default: ab6f201bb8a4ce4d4c80bf198126793e54a9ea5e37865acd9bf190c9a8f4e9d7
+
+permissions:
+  contents: write # creates the draft release
+
+jobs:
+  pack:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      LLAMA_TAG: ${{ inputs.llama_tag }}
+      UPSTREAM_SHA256: ${{ inputs.upstream_sha256 }}
+      RELEASE_TAG: runtime-llama-vulkan-${{ inputs.llama_tag }}
+    steps:
+      - name: Check the inputs and that the release does not exist yet
+        shell: pwsh
+        run: |
+          if ($env:LLAMA_TAG -notmatch '^b\d+$') { throw "llama_tag must look like b12569, got '$env:LLAMA_TAG'" }
+          if ($env:UPSTREAM_SHA256 -notmatch '^[0-9a-f]{64}$') { throw "upstream_sha256 must be 64 lowercase hex characters, got '$env:UPSTREAM_SHA256'" }
+          gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) { throw "Release $env:RELEASE_TAG exists. Delete the draft first, then run again." }
+          $global:LASTEXITCODE = 0
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Download the upstream zip and check its sha256
+        shell: pwsh
+        run: |
+          $zipName = "llama-$env:LLAMA_TAG-bin-win-vulkan-x64.zip"
+          $zip = Join-Path $env:RUNNER_TEMP $zipName
+          Invoke-WebRequest -Uri "https://github.com/ggml-org/llama.cpp/releases/download/$env:LLAMA_TAG/$zipName" -OutFile $zip
+          $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sha -ne $env:UPSTREAM_SHA256) { throw "$zipName sha256 is $sha, expected $env:UPSTREAM_SHA256. Check upstream, then pass the new hash." }
+          New-Item -ItemType Directory -Force C:\w\pack | Out-Null
+          Expand-Archive -Path $zip -DestinationPath C:\w\pack -Force
+          if (-not (Test-Path C:\w\pack\llama-server.exe)) { throw "llama-server.exe is not at the top level of $zipName" }
+          Get-ChildItem C:\w\pack | Select-Object Name, Length | Format-Table | Out-String
+
+      - name: Add the VC++ runtime and the licence, smoke test, hash
+        id: pack
+        shell: pwsh
+        run: |
+          $out = "C:\w\pack"
+          # The VC++ runtime, app-local, from the runner's MSVC redist folder (x64, Microsoft.VC*.CRT).
+          $crtNames = "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"
+          $crtDir = $null
+          if ($env:VCToolsRedistDir) { $crtDir = Get-ChildItem (Join-Path $env:VCToolsRedistDir "x64") -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue | Select-Object -First 1 }
+          if (-not $crtDir) {
+            # Plain pwsh has no VS developer environment: ask vswhere for the newest install instead.
+            $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+            if ($vs) { $crtDir = Get-ChildItem (Join-Path $vs "VC\Redist\MSVC\*\x64") -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1 }
+          }
+          if (-not $crtDir) { throw "MSVC redist folder (Microsoft.VC*.CRT, x64) not found on the runner" }
+          foreach ($n in $crtNames) {
+            if (-not (Test-Path (Join-Path $crtDir.FullName $n))) { throw "$n not found in $($crtDir.FullName)" }
+            Copy-Item (Join-Path $crtDir.FullName $n) $out -Force
+          }
+          "VC++ runtime from $($crtDir.FullName)"
+
+          # Upstream licence files stay in the pack. If the zip has none, take LICENSE of that tag.
+          if (-not (Get-ChildItem $out -File -Filter "LICENSE*")) {
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/ggml-org/llama.cpp/$env:LLAMA_TAG/LICENSE" -OutFile (Join-Path $out "LICENSE-llama.cpp")
+          }
+
+          # The server must start and print its version or usage (the runner has no GPU: the app's own self-test runs
+          # the real load on first install).
+          $exe = Join-Path $out "llama-server.exe"
+          $ver = & $exe --version 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            $ver = & $exe --help 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) { throw "llama-server --version and --help failed:`n$ver" }
+          }
+          $ver
+
+          $zip = "C:\w\llama-vulkan-win64.zip"
+          Compress-Archive -Path "$out\*" -DestinationPath $zip -CompressionLevel Optimal
+          $hash = { param($p) (Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant() }
+          # Every program file at the top level (exe and dll, upstream's and the three runtime DLLs).
+          $bins = Get-ChildItem $out -File | Where-Object { $_.Extension -in ".dll", ".exe" } | Sort-Object Name
+          $snippet = [ordered]@{
+            version = $env:LLAMA_TAG
+            min_safe_version = $env:LLAMA_TAG
+            files = @([ordered]@{
+              url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE_TAG/llama-vulkan-win64.zip"
+              size = (Get-Item $zip).Length
+              sha256 = & $hash $zip
+              unpack = "zip"
+            })
+            contents = @($bins | ForEach-Object { [ordered]@{ name = $_.Name; size = $_.Length; sha256 = & $hash $_.FullName } })
+            upstream = [ordered]@{ kind = "github"; repo = "ggml-org/llama.cpp"; version = $env:LLAMA_TAG }
+          }
+          $json = $snippet | ConvertTo-Json -Depth 6
+          Set-Content -Path C:\w\manifest-snippet.json -Value $json -Encoding utf8
+          "## Manifest snippet for ``llama-server-vulkan``" | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          "Replace these keys in the component and commit (docs/RELEASING.md, step 7b)." | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          '```json' | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          $json | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          '```' | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          $json
+
+      - name: Upload to a draft pre-release
+        shell: pwsh
+        run: |
+          gh release create $env:RELEASE_TAG C:\w\llama-vulkan-win64.zip C:\w\manifest-snippet.json `
+            --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --draft --prerelease `
+            --title "Refinement runtime $env:LLAMA_TAG (Vulkan)" `
+            --notes "llama.cpp $env:LLAMA_TAG upstream Windows Vulkan build (sha256 $env:UPSTREAM_SHA256) plus the VC++ runtime, packed by the Runtime pack workflow. Not an app release: the app downloads this file after checking its size and sha256 from components/manifest.json."
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+        env:
+          GH_TOKEN: ${{ github.token }}

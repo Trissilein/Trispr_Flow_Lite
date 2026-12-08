@@ -17,7 +17,7 @@ import { capFor, cardUnit, edgeWidth, frame, levelUnit, meterSize } from "./mete
 
 /** Mirror of `view::View` in Rust. */
 interface View {
-  kind: "hidden" | "idle" | "recording" | "transcribing" | "refining" | "dropped" | "error" | "move";
+  kind: "hidden" | "idle" | "recording" | "transcribing" | "refining" | "dropped" | "error" | "held" | "pending" | "pasted" | "move";
   style: "card" | "dot" | "bar";
   text: string;
   preview: string;
@@ -30,6 +30,8 @@ interface View {
   centred: boolean;
   /** A sample of a setting being tuned: the meter stands still at a fixed level. */
   still: boolean;
+  /** Something needs the user and the alert style is the bar flash. */
+  alert: boolean;
 }
 
 const byId = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -101,6 +103,8 @@ function stopMeter(): void {
 function render(v: View): void {
   // The level survives a new view of the same take (text appeared), or the meter would twitch.
   if (v.kind !== "recording" || view?.kind !== "recording" || v.style !== view.style || v.still !== view.still) stopMeter();
+  const was = view?.kind;
+  const wasAlert = view?.alert;
   view = v;
   if (v.still) level = 0.6; // drawn once below, no frame loop
   const card = v.style === "card";
@@ -108,7 +112,7 @@ function render(v: View): void {
   hal.hidden = card || v.kind === "hidden";
   const box = card ? pill : hal;
   box.dataset.kind = v.kind;
-  box.toggleAttribute("data-drag", v.interactive);
+  box.toggleAttribute("data-drag", v.interactive && v.kind !== "error"); // an error takes a click, not a drag
   box.toggleAttribute("data-centred", v.centred);
   // Move mode is chrome, always opaque (the Done button, the frame, the hint); the meter inside shows the chosen opacity.
   // A variable, not `opacity` itself: overlay.css lifts a card under the pointer to full.
@@ -133,6 +137,12 @@ function render(v: View): void {
   }
   draw();
   pulse(v);
+  // A call to action (the bar flash of the alert style, `cue.rs`): the card or meter flashes three times, once (also
+  // under reduced motion: it is a short flash, not travel).
+  if (v.alert && (!wasAlert || was !== v.kind)) {
+    box.animate([{ filter: "brightness(1)" }, { filter: "brightness(2.4)", offset: 0.35 }, { filter: "brightness(1)" }], { duration: 420, iterations: 3 });
+    (card ? pill.querySelector(".dot") : hal.querySelector(".core"))?.animate([{ transform: "scale(1)" }, { transform: "scale(2.2)", offset: 0.35 }, { transform: "scale(1)" }], { duration: 420, iterations: 3 });
+  }
 }
 
 // Working states move with the Web Animations API, not CSS: it runs on the compositor (no frame loop in this
@@ -199,6 +209,7 @@ let travel = 0;
 const resize = (done: boolean): void => call("width", { width: edgeWidth(edge.width, edge.side, travel), done });
 for (const el of [pill, hal]) {
   el.addEventListener("pointerdown", (e) => {
+    if (e.button === 0 && view?.kind === "error") return void moduleCall("overlay", "settings").catch(() => {}); // the settings that fix it
     if (e.button !== 0 || !el.hasAttribute("data-drag") || (e.target as HTMLElement).closest("button")) return;
     const grip = view?.kind === "move" && el === pill && (e.clientX < GRIP || e.clientX >= innerWidth - GRIP);
     el.setPointerCapture(e.pointerId);
@@ -241,7 +252,17 @@ async function main(): Promise<void> {
 }
 
 // The same page is the move grid (window `module-overlay-grid`, mod.rs): CSS only; a click on it ends move mode.
+// The window is also the screen flash of the alert style: Rust shows it over the monitor, calls `flash` (one decay
+// of a tint, `cue.rs` holds the curve) and hides it. The grid lines exist only while Rust says so (`GRID_ON` in
+// move mode, `GRID_OFF` when it ends); the page starts without them and a flash always clears them.
 if (getCurrentWindow().label === "module-overlay-grid") {
-  document.documentElement.toggleAttribute("data-grid", true);
   addEventListener("pointerdown", endMove);
+  const tint = document.body.appendChild(document.createElement("div"));
+  tint.id = "tint";
+  const flash = (f: { ms: number; rgb: string; frames: [number, number][] }): void => {
+    document.documentElement.toggleAttribute("data-grid", false);
+    tint.style.background = f.rgb;
+    tint.animate(f.frames.map(([offset, opacity]) => ({ offset, opacity })), { duration: f.ms });
+  };
+  Object.assign(window, { flash });
 } else void main();

@@ -3,15 +3,18 @@
 // a newer app is there and "Check now". Only the app is looked up online; the speech engine and the refinement
 // runtime are the build that comes with the app. `componentBlock` is what the module adds to the Engine and
 // Refinement sections: one line for the engine or runtime (what is installed, chip, Open folder) and the model
-// list. `mountSetupCard` is the first-run card ("setup needed" -> Download -> progress -> ready) for the top of the
-// settings window. No timer: the section listens to `tfl:updater`, which the module sends on every change and at
+// list. `mountSetupCard` is the Setup page ("setup needed" -> Download -> progress), shown only while something is missing; `storageCard`
+// is the models folder (In use table, probe table, Copy) and "Check and repair": the block `models` of the Storage section. No timer: the section listens to `tfl:updater`, which the module sends on every change and at
 // most four times a second while downloading.
 import { listen } from "@tauri-apps/api/event";
-import { moduleCall, openPath } from "../../core/ipc";
+import { sourceText, shown, statusName } from "../../core/inuse";
+import { engineInfo, getStatus, moduleCall, onAppEvent, openPath, pickFile, pickFolder } from "../../core/ipc";
+import type { PathInUse } from "../../core/types";
 import { row } from "../../settings/controls";
 import { button, errText, fold, h } from "../../ui/dom";
 import type { FrontendModule } from "../index";
 import { modelTable, type Model } from "./models";
+import { gb, place, status, summary, type ProbeRow } from "./probe";
 import "./updater.css";
 
 type ItemState =
@@ -29,13 +32,28 @@ interface Item {
   folder: string | null;
 }
 
+/** One line per component of the last run. A failure is red only while dictation cannot work; else it is a note. */
+function partText(s: UpdaterStatus): { red: string; note: string } {
+  const rows = s.live.parts.map((p) => ({ f: p.state === "failed", t: p.state === "failed" ? (p.message ?? "") : `${p.title}: ${p.state}` }));
+  const join = (red: boolean): string => rows.filter((r) => (r.f && s.setup_needed) === red).map((r) => r.t).join("\n");
+  return { red: [s.live.error, join(true)].filter(Boolean).join("\n"), note: join(false) };
+}
+
 export interface UpdaterStatus {
   line: string;
   busy: boolean;
-  live: { phase: "idle" | "checking" | "downloading" | "testing"; title: string; done: number; total: number; error: string | null; note: string | null };
+  live: { phase: "idle" | "checking" | "downloading" | "testing"; title: string; done: number; total: number; error: string | null; note: string | null; parts: { id: string; title: string; state: "ok" | "repaired" | "failed"; message: string | null }[] };
   setup_needed: boolean;
+  /** The error names the Visual C++ runtime: "Get the runtime" opens Microsoft's page. */
+  runtime_missing: boolean;
   setup_ready: boolean;
   setup_size: number;
+  /** The folder the components live in, and the last look into a folder (null before one). */
+  models_dir: string;
+  log_dir: string;
+  probe: { dir: string; apply: boolean; rows: ProbeRow[] } | null;
+  /** What a setup download fetches, by title: only what is missing. */
+  setup_names: string[];
   components: Item[];
   /** The model picker's entries (manifest components with `choice`). */
   models: Model[];
@@ -66,7 +84,7 @@ const call = (method: string, args: unknown = null) => moduleCall<UpdaterStatus>
 /** Status pushes from Rust; `fn` gets every new status. */
 export const onStatus = (fn: (s: UpdaterStatus) => void): void => void listen<UpdaterStatus>("tfl:updater", (e) => fn(e.payload));
 
-export const gb = (bytes: number) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`);
+export { gb };
 
 /** Progress bar plus text; hidden unless a download or test runs. */
 function progress(): { node: HTMLElement; show(s: UpdaterStatus): void } {
@@ -202,41 +220,151 @@ async function mountSettings(host: HTMLElement): Promise<void> {
 let reload: (() => Promise<void>) | undefined;
 
 /**
- * First-run card: renders into `host` only while the speech engine or model
- * is missing. One "Download" button, progress, then "Ready". Returns false
- * when nothing is needed (the caller may then remove `host`).
+ * Where the components live and the repair line: the models folder (Choose folder looks in it first: what it finds is
+ * used where it is, what is missing is downloaded), "Check and repair", and the outcome of the last of them.
+ * A look shows one row per component (found, installed, kept where it is, download); the result of an earlier repair
+ * goes while it shows.
  */
-export async function mountSetupCard(host: HTMLElement): Promise<boolean> {
+function storageCard(): HTMLElement {
+  const bar = progress();
+  const found = h("div", { class: "pad up", hidden: true });
+  const note = h("p", { class: "hint", style: "white-space: pre-line" });
+  const fail = h("p", { class: "err", role: "alert", style: "white-space: pre-line" });
+  const logs = button("Open log folder", () => openPath(last?.log_dir ?? ""), "btn sub sm");
+  const runtime = button("Get the runtime", () => call("runtime"), "btn sub sm");
+  const tail = h("div", { class: "pad up", hidden: true }, bar.node, note, fail, h("div", { class: "up-actions" }, runtime, logs));
+  let last: UpdaterStatus | undefined;
+  let err = "";
+  const done = (s: UpdaterStatus): void => void ((err = ""), paint(s));
+  const bad = (e: unknown): void => void ((err = errText(e)), last && paint(last));
+  const look = (d: string | null) => (d ? call("look", { dir: d }).then((s) => (s.probe?.rows.some((r) => r.state !== "download") ? call("folder", { dir: d }) : s)).then(done, bad) : undefined);
+  const pick = button("Choose folder", () => pickFolder("Folder for the speech engine and models", last?.models_dir).then(look), "btn sub sm");
+  const pickModel = button("Pick a model file", () => pickFile([{ name: "Whisper model", extensions: ["bin"] }], "Speech model file", last?.models_dir).then((f) => look(f && f.replace(/[\\/][^\\/]*$/, ""))), "btn sub sm");
+  const repair = button("Check and repair", () => call("repair").then(done, bad), "btn sub sm");
+  /** A table in the style of the probe: a header, then one row per entry (its class, then its cells; the last one is a path). */
+  const table = (head: string[], rows: [string, ...string[]][], cls = ""): HTMLElement =>
+    h("table", { class: `pr-table ${cls}` }, h("thead", {}, h("tr", {}, ...head.map((c) => h("th", {}, c)))), h("tbody", {}, ...rows.map(([c, ...cells]) => h("tr", { class: c }, ...cells.map((t, i) => h("td", i === cells.length - 1 ? { class: "mono" } : {}, t))))));
+  /** One row per component that runs now: the path as used (a junction with its real target), where it comes from, whether it is there. */
+  const inUse = h("div", { class: "pad up" });
+  let reading = false;
+  function readUse(): void {
+    if (reading) return;
+    reading = true;
+    void Promise.all([engineInfo(), getStatus()]).then(([info, st]) => {
+      const refinement = st.modules.find((m) => m.name === "refinement");
+      const dir = last?.models_dir ?? "";
+      const off = (t: string): [string, ...string[]] => ["pr-ok", t, "– Off", "", "Switched off"];
+      const line = (engine: boolean) => (p: PathInUse): [string, ...string[]] => {
+        const name = statusName(p, engine ? info.whisper.version : undefined, engine);
+        const good = p.present && (!engine || st.engine?.status === "ready");
+        return [good ? "pr-use-ok" : p.present ? "pr-ok" : "pr-get", p.label, !p.present ? `– ${name}` : good ? `✓ ${name}` : `${name} (not working)`, sourceText(p, dir), shown(p)];
+      };
+      const rows = [...info.whisper.in_use.map((p, i) => line(i === 0)(p)), ...(refinement && !refinement.enabled ? [off(PACKS.refinement.item), off(PACKS.refinement.models)] : info.modules.flatMap((m) => (m.paths ?? []).map(line(false))))];
+      inUse.replaceChildren(h("p", { class: "hint" }, "In use"), table(["Component", "Status", "Source", "Where"], rows, "pr-use"));
+    }).catch(() => undefined).finally(() => (reading = false));
+  }
+
+  function paint(s: UpdaterStatus): void {
+    last = s;
+    where.textContent = s.models_dir;
+    if (!s.busy) readUse(); // not on every progress push of a download
+    pick.disabled = pickModel.disabled = repair.disabled = s.busy;
+    const p = s.probe;
+    found.hidden = !p || s.busy;
+    if (p) {
+      const here = p.apply ? "Using" : "Looked in";
+      const use = button("Use this folder", () => call("folder", { dir: p.dir }).then(done, bad), "btn sm");
+      const close = button(p.apply ? "Close" : "Cancel", () => call("look", { dir: "" }).then(done, bad), "btn sub sm");
+      const copy = button("Copy into this folder", () => call("copy").then(done, bad), "btn sub sm");
+      copy.title = "Copies what is kept elsewhere into this folder, checks it and uses the copy. The old files stay.";
+      found.replaceChildren(
+        h("p", { class: "hint" }, `${here} ${p.dir}`),
+        table(["Component", "Status", "Where"], p.rows.map((r) => [r.state === "download" ? "pr-get" : "pr-ok", r.name, status(r), place(r)])),
+        h("p", { class: "hint" }, summary(p.rows)),
+        h("div", { class: "up-actions" }, close, ...(p.apply ? (p.rows.some((r) => r.state === "kept") ? [copy] : []) : [use])),
+      );
+    }
+    bar.show(s);
+    const lines = partText(s);
+    const e = s.busy ? "" : (err || (p ? "" : lines.red));
+    fail.textContent = e;
+    fail.hidden = logs.hidden = !e;
+    runtime.hidden = !e || !s.runtime_missing;
+    note.textContent = s.busy || p ? "" : [lines.note, s.live.note].filter(Boolean).join("\n");
+    tail.hidden = bar.node.hidden && !note.textContent && !e; // no empty row
+  }
+  const folder = row("Models folder", "", h("span", { class: "row-control" }, pickModel, pick), undefined, "Where the engine and models live, one subfolder each. A folder that already holds models is used as it is.");
+  const where = h("span", { class: "mono" });
+  folder.el.querySelector(".hint")!.prepend(where);
+  const card = h(
+    "section",
+    { class: "card", "data-slot": "models" },
+    folder.el,
+    inUse,
+    found,
+    row("Check and repair", "Every file against its checksum, then the engine test.", repair, undefined, "Downloads again what fails. Your settings, history and vocabulary are never touched.").el,
+    tail,
+  );
+  void call("status").then(paint, () => undefined);
+  onStatus(paint);
+  // Own paths and the module switches change what runs; the window coming to the front catches a finished download.
+  window.addEventListener("focus", readUse);
+  void onAppEvent((e) => e.type === "settings_changed" && readUse());
+  return card;
+}
+
+/**
+ * The Setup page: while something is missing (the speech engine or model, with refinement on its runtime and model)
+ * it says what, with one Download and its failures; `onNeeded` hears every change, so the window shows the page only
+ * while it is needed. Returns false when the module is not there.
+ */
+export async function mountSetupCard(host: HTMLElement, onNeeded: (needed: boolean, busy: boolean) => void): Promise<boolean> {
   let s: UpdaterStatus;
   try {
     s = await call("status");
   } catch {
     return false; // module switched off or not in this build: manual paths apply
   }
-  if (!s.setup_needed) return false;
   const title = h("h3", {}, "Setup needed");
   const text = h("p", { class: "hint" });
   const bar = progress();
   const go = button("Download", () => call("setup").then(render), "btn");
+  // A failed download stays on the card with its cause, "Try again" and the way to Storage.
+  const fail = h("p", { class: "err", role: "alert", style: "white-space: pre-line" });
+  const storage = button("Open storage", () => document.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section: "storage" } })), "btn sub sm");
+  const runtime = button("Get the runtime", () => call("runtime"), "btn sub sm");
+  const card = h("section", { class: "card pad up up-call" }, title, text, fail, bar.node, h("div", { class: "up-actions" }, runtime, storage, go));
 
   function render(n: UpdaterStatus): void {
     s = n;
+    onNeeded(n.setup_needed, n.busy);
+    card.classList.toggle("up-call", n.setup_needed);
     if (!n.setup_needed) {
       title.textContent = "Ready";
-      text.textContent = "Speech engine and model are installed. Hold the dictation key and speak.";
-      go.hidden = true;
+      text.textContent = "Everything is installed. Hold the dictation key and speak.";
+      go.hidden = fail.hidden = storage.hidden = runtime.hidden = true;
       bar.node.hidden = true;
       return;
     }
-    text.textContent = n.setup_ready ? `Speech engine and model are missing. One download of ${gb(n.setup_size)}, all kept on this PC.` : n.line;
+    title.textContent = "Setup needed";
+    const names = n.setup_names.map((t, i) => (i ? t.toLowerCase() : t)).join(" and ");
+    // Nothing left to fetch, only switching in (a take was running): it finishes by itself when dictation is idle.
+    const waiting = n.setup_ready && !names;
+    text.textContent = n.busy ? "Downloading and testing. This continues in the background; you can close the window." : waiting ? "Downloaded. Finishing setup when dictation is idle." : n.setup_ready && names ? `${names} ${n.setup_names.length > 1 ? "are" : "is"} missing. One download of ${gb(n.setup_size)}, kept in ${n.models_dir}.` : n.line;
+    const err = n.busy ? "" : partText(n).red;
+    fail.textContent = err;
+    fail.hidden = !err;
+    storage.hidden = false;
+    runtime.hidden = !err || !n.runtime_missing;
+    go.textContent = err ? "Try again" : waiting ? "Finish now" : `Download ${names.toLowerCase()} (${gb(n.setup_size)})`;
     go.hidden = !n.setup_ready || n.busy;
     bar.show(n);
   }
 
-  host.append(h("section", { class: "card pad up" }, title, text, bar.node, h("div", { class: "up-actions" }, go)));
+  host.append(card);
   render(s);
   onStatus(render);
-  return true;
+  return s.setup_needed;
 }
 
 export const updater: FrontendModule = {
@@ -248,5 +376,5 @@ export const updater: FrontendModule = {
   mountSettings,
   onEnabledChange: (on) => on && void reload?.(),
   mountSetup: mountSetupCard,
-  into: { engine: () => componentBlock("speech"), refinement: () => componentBlock("refinement") },
+  into: { engine: () => componentBlock("speech"), refinement: () => componentBlock("refinement"), storage: async () => storageCard() },
 };

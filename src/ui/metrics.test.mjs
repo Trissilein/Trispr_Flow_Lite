@@ -22,8 +22,8 @@ test("memory reads in MB below one GB, else GB", () => {
 });
 
 test("averages: both figures, refinement only when it ran, nothing before the first dictation", () => {
-  assert.deepEqual(averages(stats), { text: `Avg ${nb("412 ms")} · ${nb("1.8 s")}`, title: `Average of the last 7 dictations: transcription ${nb("412 ms")}, refinement ${nb("1.8 s")}` });
-  assert.equal(averages({ ...stats, avg_refine_ms: null }).text, `Avg ${nb("412 ms")}`);
+  assert.deepEqual(averages(stats), { text: `Whisper ${nb("412 ms")} · Refine ${nb("1.8 s")}`, title: `Average of the last 7 dictations: transcription ${nb("412 ms")}, refinement ${nb("1.8 s")}` });
+  assert.equal(averages({ ...stats, avg_refine_ms: null }).text, `Whisper ${nb("412 ms")}`);
   assert.match(averages({ ...stats, dictations: 50 }).title, /last 20 dictations/, "the window caps the count");
   assert.match(averages({ ...stats, dictations: 1 }).title, /last 1 dictation:/);
   assert.equal(averages({ ...stats, avg_transcribe_ms: null }), null);

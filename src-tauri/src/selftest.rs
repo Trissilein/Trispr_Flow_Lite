@@ -200,7 +200,9 @@ fn chain(path: &str, kill_engine: bool, free: bool) -> Result<Value, String> {
                     stages_ms = ms(t);
                     inputs.push_back(Input::Refined(text, traces));
                 }
-                Action::Paste(_) => inputs.push_back(Input::Pasted(Ok(None))),
+                Action::Paste(_) => inputs.push_back(Input::Pasted(Ok(
+                    crate::core::paste::Delivery::Pasted(None),
+                ))),
                 Action::Publish(Event::DictationDone(d)) => {
                     done = Some((*d).clone());
                     bus.publish(Event::DictationDone(d));
@@ -287,7 +289,7 @@ fn live_chain(path: &str) -> Result<Value, String> {
         stages: registry.clone(),
         paste: Arc::new(move |text: &str| {
             sink.locked().push(text.to_string());
-            Ok(None)
+            Ok(crate::core::paste::Delivery::Pasted(None))
         }),
     });
     bus.attach(CoreHandles {

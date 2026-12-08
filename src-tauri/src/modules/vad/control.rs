@@ -177,7 +177,7 @@ mod tests {
         let mut c = ctl();
         // Push-to-talk take in progress: speech and its end change nothing.
         assert!(acts(&mut c, &tone(100), env(S::Recording)).is_empty());
-        assert!(acts(&mut c, &vec![0.0; 100 * FRAME], env(S::Recording)).is_empty());
+        assert!(acts(&mut c, &vec![0.0; 200 * FRAME], env(S::Recording)).is_empty());
         assert!(!c.owns_take());
     }
 
@@ -188,7 +188,7 @@ mod tests {
         assert!(c.owns_take());
         assert!(acts(&mut c, &tone(60), env(S::Recording)).is_empty());
         assert_eq!(
-            acts(&mut c, &vec![0.0; 100 * FRAME], env(S::Recording)),
+            acts(&mut c, &vec![0.0; 200 * FRAME], env(S::Recording)),
             [Act::Stop]
         );
         assert!(!c.owns_take());
@@ -204,7 +204,7 @@ mod tests {
         assert!(!c.owns_take());
         // The user now takes a toggle take; the end of the speech must not end it.
         acts(&mut c, &tone(10), env(S::Recording));
-        assert!(acts(&mut c, &vec![0.0; 100 * FRAME], env(S::Recording)).is_empty());
+        assert!(acts(&mut c, &vec![0.0; 200 * FRAME], env(S::Recording)).is_empty());
     }
 
     #[test]
@@ -218,7 +218,7 @@ mod tests {
         assert!(acts(&mut c, &tone(60), env(S::Idle)).is_empty());
         assert!(!c.owns_take());
         // A pause and the next onset start one as usual.
-        assert!(acts(&mut c, &vec![0.0; 100 * FRAME], env(S::Idle)).is_empty());
+        assert!(acts(&mut c, &vec![0.0; 200 * FRAME], env(S::Idle)).is_empty());
         assert_eq!(acts(&mut c, &tone(60), env(S::Idle)), [Act::Start]);
     }
 

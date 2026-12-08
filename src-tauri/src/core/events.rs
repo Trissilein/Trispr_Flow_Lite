@@ -9,6 +9,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub const FRONTEND_EVENT: &str = "tfl:event";
 
+/// Can the speech engine serve a take? `Ready`: its files are found and the server started once. `Missing`: engine
+/// or model not installed or not found (a take is refused). `Failed`: the files are there, the server does not start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineStatus {
+    Ready,
+    Missing,
+    Failed,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -32,6 +42,21 @@ pub enum Event {
         /// Window the text went to (HWND as a number), if known.
         target: Option<isize>,
     },
+    /// No text field had the focus: nothing was pasted, the text waits (the paste hotkey, History).
+    /// `hotkey` is the one that pastes it.
+    PasteHeld {
+        hotkey: String,
+    },
+    /// A dictation waits for a text field to get focus (until this unix time in ms).
+    PendingPaste {
+        until_ms: u64,
+    },
+    /// The wait ended: `pasted`, `timeout`, `cancelled` (Esc) or `replaced` (a new dictation).
+    /// `window` is the title of the window a `pasted` text went to.
+    PendingEnded {
+        reason: String,
+        window: Option<String>,
+    },
     Dropped {
         reason: String,
     },
@@ -44,6 +69,12 @@ pub enum Event {
     TrayChanged,
     Engine {
         running: bool,
+    },
+    /// The engine's readiness changed (checked at app start and after a settings change, and by every start).
+    /// `message`: the sentence for `Missing` and `Failed`.
+    EngineStatus {
+        status: EngineStatus,
+        message: Option<String>,
     },
     /// The protocol of every take, before `state_changed(idle)`.
     DictationDone(Box<Dictation>),
@@ -110,6 +141,28 @@ mod tests {
         assert_eq!(
             *seen.lock().unwrap(),
             vec![Event::SettingsChanged, Event::Engine { running: true }]
+        );
+    }
+
+    #[test]
+    fn engine_status_serializes_for_the_frontend() {
+        let v = serde_json::to_value(Event::EngineStatus {
+            status: EngineStatus::Missing,
+            message: Some("Speech engine not installed.".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"type": "engine_status", "status": "missing", "message": "Speech engine not installed."})
+        );
+        let v = serde_json::to_value(Event::EngineStatus {
+            status: EngineStatus::Ready,
+            message: None,
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"type": "engine_status", "status": "ready", "message": null})
         );
     }
 

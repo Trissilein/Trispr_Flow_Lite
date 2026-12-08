@@ -8,10 +8,13 @@ pub mod dictation;
 pub mod engine;
 pub mod errors;
 pub mod events;
+pub mod focus;
+pub mod guard;
 pub mod hotkey;
 pub mod logging;
 pub mod paste;
 pub mod paths;
+pub mod pending;
 pub mod pipeline;
 pub mod platform;
 pub mod settings;
@@ -80,18 +83,28 @@ pub struct CoreHandles {
     pub capture: Arc<audio::Capture>,
 }
 
+/// A build for developers (debug or `dev-paths`), never one for others.
+const fn dev_build() -> bool {
+    cfg!(any(debug_assertions, feature = "dev-paths"))
+}
+
 /// A developer override from the environment (`TFL_ENGINE_DIR`, `TFL_DATA_DIR`,
 /// ...): only in debug builds and builds with `dev-paths`. A build for others
 /// ignores them, or whoever can set the environment could start a program of
 /// their own.
 pub fn dev_env(name: &str) -> Option<String> {
-    if !cfg!(any(debug_assertions, feature = "dev-paths")) {
+    if !dev_build() {
         return None;
     }
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
-/// `%LOCALAPPDATA%\TrisprFlowLite`, or `TFL_DATA_DIR` when set (`dev_env`).
+/// The installed app's folder under `%LOCALAPPDATA%`, and the one of developer builds: they never share data, so an
+/// uninstall can never reach the latter (2026-11-27).
+pub const DIR: &str = "TrisprFlowLite";
+pub const DEV_DIR: &str = "TrisprFlowLite-dev";
+
+/// `%LOCALAPPDATA%\TrisprFlowLite` (developer builds: `TrisprFlowLite-dev`), or `TFL_DATA_DIR` when set (`dev_env`).
 pub fn data_dir() -> PathBuf {
     if let Some(dir) = dev_env("TFL_DATA_DIR") {
         return PathBuf::from(dir);
@@ -99,7 +112,7 @@ pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("TrisprFlowLite")
+    base.join(if dev_build() { DEV_DIR } else { DIR })
 }
 
 #[cfg(test)]
@@ -117,5 +130,13 @@ mod tests {
         assert_eq!(dev_env("TFL_DEV_ENV_PROBE").is_some(), dev);
         assert_eq!(dev_env("TFL_DEV_ENV_BLANK"), None, "blank counts as unset");
         assert_eq!(dev_env("TFL_DEV_ENV_UNSET"), None);
+    }
+
+    /// Developer builds (these tests are one) never use the installed app's folder.
+    #[test]
+    fn dev_builds_have_their_own_data_folder() {
+        if std::env::var_os("TFL_DATA_DIR").is_none() {
+            assert_eq!(data_dir().file_name().unwrap(), DEV_DIR);
+        }
     }
 }

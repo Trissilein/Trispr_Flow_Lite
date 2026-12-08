@@ -30,6 +30,9 @@ pub enum Theme {
     Dark,
 }
 
+/// Seconds a dictation may wait for a text field; anything else becomes 10.
+pub const PASTE_WAITS_S: [u32; 4] = [5, 10, 20, 30];
+
 /// Microphone boost range in dB, whole steps.
 pub const MIC_GAIN_DB: std::ops::RangeInclusive<i32> = -12..=24;
 
@@ -39,6 +42,12 @@ pub struct Settings {
     pub schema: u32,
     pub hotkey_ptt: String,
     pub hotkey_toggle: String,
+    /// Pastes the last dictation where the focus is now (also what was held back: no text field).
+    pub hotkey_paste_last: String,
+    /// A dictation that found no text field waits for the next one that gets focus and pastes there.
+    pub paste_on_focus: bool,
+    /// How long it waits: one of `PASTE_WAITS_S`.
+    pub paste_wait_s: u32,
     pub mic_mode: MicMode,
     pub preroll_ms: u32,
     pub grace_ms: u32,
@@ -65,6 +74,9 @@ impl Default for Settings {
             // Ctrl+Alt+Space was taken by another program on the home PC (2026-11-21).
             hotkey_ptt: "Ctrl+Alt+D".into(),
             hotkey_toggle: "Ctrl+Alt+Shift+D".into(),
+            hotkey_paste_last: "Ctrl+Alt+V".into(),
+            paste_on_focus: false,
+            paste_wait_s: 10,
             mic_mode: MicMode::AlwaysOpen,
             preroll_ms: 1500,
             grace_ms: 300,
@@ -93,6 +105,9 @@ impl Settings {
         self.grace_ms = self.grace_ms.min(2000);
         self.engine_idle_timeout_s = self.engine_idle_timeout_s.clamp(10, 86_400);
         self.max_take_s = self.max_take_s.clamp(10, 3600);
+        if !PASTE_WAITS_S.contains(&self.paste_wait_s) {
+            self.paste_wait_s = 10;
+        }
         self.mic_gain_db = self
             .mic_gain_db
             .clamp(*MIC_GAIN_DB.start(), *MIC_GAIN_DB.end());
@@ -185,6 +200,15 @@ impl SettingsStore {
         store
     }
 
+    /// `--setup`: reads the file and never writes it (not even the tidy-up of `load`); `patch_file` writes the one
+    /// change. A missing or unreadable file gives the defaults in memory only.
+    pub fn read_only(path: &Path) -> Self {
+        let read = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| parse_tolerant(&t));
+        Self::with(read.unwrap_or_default(), PathBuf::new())
+    }
+
     /// In-memory store: tests and the self-test (never written to disk).
     pub fn in_memory(settings: Settings) -> Self {
         Self::with(settings, PathBuf::new())
@@ -272,17 +296,132 @@ impl SettingsStore {
             return Ok(());
         }
         let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-        let cause = |e: std::io::Error| {
-            log::warn!("settings: cannot write {}: {e}", self.path.display());
-            crate::core::errors::io_reason(&e).to_string()
-        };
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(cause)?;
-        }
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, text).map_err(cause)?;
-        std::fs::rename(&tmp, &self.path).map_err(cause)
+        write_atomic(&self.path, &text)
     }
+}
+
+/// Temp file, then rename: a failure leaves the old file.
+fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    let cause = |e: std::io::Error| {
+        log::warn!("settings: cannot write {}: {e}", path.display());
+        crate::core::errors::io_reason(&e).to_string()
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(cause)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(cause)?;
+    std::fs::rename(&tmp, path).map_err(cause)
+}
+
+/// Merge `patch` into the JSON object in `path` and write it back: every other key stays as it is, also one this
+/// version does not know. A file that is not a JSON object is never overwritten; a missing one is created holding
+/// only the patch (not the defaults).
+pub fn patch_file(path: &Path, patch: &Value) -> Result<(), String> {
+    let mut value = match std::fs::read_to_string(path) {
+        Ok(t) => serde_json::from_str::<Value>(&t)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or("settings.json is not readable; it was left as it is")?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
+        Err(e) => return Err(crate::core::errors::io_reason(&e).to_string()),
+    };
+    merge_patch(&mut value, patch);
+    write_atomic(
+        path,
+        &serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?,
+    )
+}
+
+/// Settings export: the whole file as written now, in `dir`. Returns the new file.
+pub fn export_to(settings: &Settings, dir: &Path) -> Result<PathBuf, String> {
+    let file = dir.join(format!(
+        "trispr-flow-lite-settings-{}.json",
+        crate::core::guard::stamp(crate::core::unix_ms())
+    ));
+    let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    write_atomic(&file, &text)?;
+    Ok(file)
+}
+
+/// A settings export, checked strictly: (the JSON as a merge patch, the typed settings, a sentence of what is in it).
+/// `Err`: one sentence; nothing is read into the app. Folders and files that do not exist on this PC are left out of
+/// the patch (the engine folder of another PC must not block the rest); the count is the last number.
+pub fn read_export(path: &Path) -> Result<(Value, Settings, String, usize), String> {
+    const NOT_OURS: &str = "This is not a Trispr Flow Lite settings file.";
+    if std::fs::metadata(path)
+        .map_err(|e| crate::core::errors::io_reason(&e).to_string())?
+        .len()
+        > 2_000_000
+    {
+        return Err(NOT_OURS.into());
+    }
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| crate::core::errors::io_reason(&e).to_string())?;
+    let mut value: Value = serde_json::from_str(&text).map_err(|_| NOT_OURS.to_string())?;
+    let ours = value["hotkey_ptt"].is_string() && value["modules"].is_object();
+    if !ours {
+        return Err(NOT_OURS.into());
+    }
+    let mut settings: Settings = serde_json::from_value(value.clone())
+        .map_err(|e| format!("A setting in this file is invalid: {e}"))?;
+    settings.normalize();
+    settings
+        .check_modules()
+        .map_err(|f| format!("A setting in this file is invalid: {f}"))?;
+    let lists: Vec<String> = settings
+        .modules
+        .iter()
+        .flat_map(|(m, v)| {
+            v.as_object()
+                .into_iter()
+                .flatten()
+                .map(move |(k, v)| (m, k, v))
+        })
+        .filter_map(|(m, k, v)| {
+            v.as_array()
+                .filter(|a| !a.is_empty())
+                .map(|a| format!("{m} {k}: {}", a.len()))
+        })
+        .collect();
+    let summary = format!(
+        "{} modules{}{}",
+        settings.modules.len(),
+        if lists.is_empty() { "" } else { ", " },
+        lists.join(", ")
+    );
+    let skipped = drop_missing_paths(&mut value);
+    Ok((value, settings, summary, skipped))
+}
+
+/// Remove every `*_dir` / `*_path` string (top level and per module) that names nothing on this PC; how many.
+fn drop_missing_paths(value: &mut Value) -> usize {
+    fn scrub(obj: &mut Map<String, Value>) -> usize {
+        let gone: Vec<String> = obj
+            .iter()
+            .filter(|(k, v)| {
+                (k.ends_with("_dir") || k.ends_with("_path"))
+                    && v.as_str()
+                        .is_some_and(|p| !p.trim().is_empty() && !Path::new(p).exists())
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        gone.iter().for_each(|k| drop(obj.remove(k)));
+        gone.len()
+    }
+    let Some(obj) = value.as_object_mut() else {
+        return 0;
+    };
+    let mut n = scrub(obj);
+    for m in obj
+        .get_mut("modules")
+        .and_then(Value::as_object_mut)
+        .into_iter()
+        .flat_map(|m| m.values_mut())
+    {
+        n += m.as_object_mut().map_or(0, scrub);
+    }
+    n
 }
 
 fn read_file(path: &Path) -> Settings {
@@ -371,6 +510,49 @@ mod tests {
         let s = parse_tolerant(r#"{"preroll_ms": 99999, "engine_idle_timeout_s": 1}"#).unwrap();
         assert_eq!(s.preroll_ms, 5000);
         assert_eq!(s.engine_idle_timeout_s, 10);
+    }
+
+    #[test]
+    fn paste_wait_defaults_and_is_validated() {
+        assert_eq!(Settings::default().paste_wait_s, 10);
+        // An old file has no key; a stranger value falls back.
+        assert_eq!(
+            parse_tolerant(r#"{"grace_ms": 100}"#).unwrap().paste_wait_s,
+            10
+        );
+        assert_eq!(
+            parse_tolerant(r#"{"paste_wait_s": 30}"#)
+                .unwrap()
+                .paste_wait_s,
+            30
+        );
+        assert_eq!(
+            parse_tolerant(r#"{"paste_wait_s": 7}"#)
+                .unwrap()
+                .paste_wait_s,
+            10
+        );
+        assert_eq!(
+            parse_tolerant(r#"{"paste_wait_s": "x"}"#)
+                .unwrap()
+                .paste_wait_s,
+            10
+        );
+        let store = SettingsStore::in_memory(Settings::default());
+        assert_eq!(
+            store
+                .preview(&json!({"paste_wait_s": 5}))
+                .unwrap()
+                .paste_wait_s,
+            5
+        );
+        assert_eq!(
+            store
+                .preview(&json!({"paste_wait_s": 99}))
+                .unwrap()
+                .paste_wait_s,
+            10
+        );
     }
 
     #[test]
@@ -518,5 +700,93 @@ mod tests {
         let again = SettingsStore::load(path);
         assert_eq!(again.get().language, "de");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tfl-settings-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// `read_only` never writes (not even a missing file); `patch_file` changes one key and keeps the rest, also
+    /// keys it does not know; a file that is no JSON object is never overwritten.
+    #[test]
+    fn read_only_and_patch_file_touch_only_what_they_must() {
+        let d = tmp("patch");
+        let file = d.join("settings.json");
+        let _ = SettingsStore::read_only(&file);
+        assert!(!file.exists(), "reading a missing file writes nothing");
+        let text = r#"{"language":"de","modules":{"vocab":{"terms":["a","b"]},"new_one":{"k":1}}}"#;
+        std::fs::write(&file, text).unwrap();
+        assert_eq!(SettingsStore::read_only(&file).get().language, "de");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            text,
+            "read_only left the file as it was"
+        );
+        patch_file(
+            &file,
+            &json!({"modules": {"updater": {"models_dir": r"D:\m"}}}),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(v["modules"]["vocab"]["terms"], json!(["a", "b"]));
+        assert_eq!(v["modules"]["new_one"], json!({"k": 1}));
+        assert_eq!(v["modules"]["updater"]["models_dir"], r"D:\m");
+        std::fs::write(&file, "{broken").unwrap();
+        assert!(patch_file(&file, &json!({"a": 1})).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{broken");
+    }
+
+    /// Export, read back: the same settings, vocabulary included; the summary names what is inside; a path of another
+    /// PC is left out of the patch. A file that is not an export is refused and nothing is read into the app.
+    #[test]
+    fn an_export_reads_back_the_same_and_a_broken_file_is_refused() {
+        let d = tmp("export");
+        let mut s = Settings {
+            language: "de".into(),
+            ..Settings::default()
+        };
+        s.modules.insert(
+            "vocab".into(),
+            json!({"enabled": true, "terms": ["Tauri", "Whisper"], "rules": []}),
+        );
+        s.modules.insert(
+            "updater".into(),
+            json!({"enabled": true, "models_dir": r"Z:\not\on\this\pc"}),
+        );
+        let file = export_to(&s, &d).unwrap();
+        assert!(file
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("trispr-flow-lite-settings-"));
+        let (patch, typed, summary, skipped) = read_export(&file).unwrap();
+        assert_eq!(typed, s);
+        assert_eq!(summary, "2 modules, vocab terms: 2");
+        assert_eq!(skipped, 1);
+        assert!(
+            patch["modules"]["updater"].get("models_dir").is_none(),
+            "the folder of another PC is not imported"
+        );
+        assert_eq!(
+            patch["modules"]["vocab"]["terms"],
+            json!(["Tauri", "Whisper"])
+        );
+        for (name, body) in [
+            ("a.json", "{ not json"),
+            ("b.json", "[1,2]"),
+            ("c.json", r#"{"hotkey_ptt": 5, "modules": {}}"#),
+            ("d.json", r#"{"hotkey_ptt": "Ctrl+D", "modules": {"x": 3}}"#),
+            (
+                "e.json",
+                r#"{"hotkey_ptt": "Ctrl+D", "modules": {}, "grace_ms": "soon"}"#,
+            ),
+        ] {
+            let bad = d.join(name);
+            std::fs::write(&bad, body).unwrap();
+            assert!(read_export(&bad).is_err(), "{name}");
+        }
     }
 }

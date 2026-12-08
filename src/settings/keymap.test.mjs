@@ -1,7 +1,7 @@
 // Run: node --test src/settings   (Node 24 strips the types of keymap.ts itself)
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { captureKey, modifierNames } from "./keymap.ts";
+import { captureKey, clash, modifierNames } from "./keymap.ts";
 
 // Unshifted characters per physical key (US position names), as getLayoutMap() reports them.
 const US = { KeyY: "y", KeyZ: "z", KeyQ: "q", Digit1: "1", Minus: "-", Equal: "=", Comma: ",", Period: ".", Semicolon: ";", BracketLeft: "[", Slash: "/" };
@@ -86,4 +86,12 @@ test("every key name the capture can return is one global-hotkey knows", () => {
 test("modifier names", () => {
   assert.deepEqual(modifierNames(ev("KeyY", "y", { ctrlKey: true, altKey: true, shiftKey: true, metaKey: true })), ["Ctrl", "Alt", "Shift", "Super"]);
   assert.deepEqual(modifierNames(ev("KeyY", "y")), []);
+});
+
+test("the paste hotkey must differ from the other two, in any letter case", () => {
+  const s = { hotkey_ptt: "Ctrl+Alt+D", hotkey_toggle: "Ctrl+Alt+Shift+D", hotkey_paste_last: "Ctrl+Alt+V" };
+  assert.equal(clash("ctrl+alt+d", "hotkey_paste_last", s), "Every hotkey needs its own combination.");
+  assert.equal(clash("Ctrl+Alt+Shift+D", "hotkey_paste_last", s), "Every hotkey needs its own combination.");
+  assert.equal(clash("Ctrl+Alt+V", "hotkey_paste_last", s), null, "its own current value is no clash");
+  assert.equal(clash("F9", "hotkey_ptt", s), null);
 });

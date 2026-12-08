@@ -128,7 +128,11 @@ pub struct Target {
 }
 
 /// Monitor for the window: under the cursor, else the one it is on, else the primary, else the first.
-fn pick<'a>(cursor: Option<(f64, f64)>, current: Option<&str>, mons: &'a [Mon]) -> Option<&'a Mon> {
+pub fn pick<'a>(
+    cursor: Option<(f64, f64)>,
+    current: Option<&str>,
+    mons: &'a [Mon],
+) -> Option<&'a Mon> {
     cursor
         .and_then(|c| monitor_at(c, mons))
         .or_else(|| mons.iter().find(|m| Some(m.name.as_str()) == current))

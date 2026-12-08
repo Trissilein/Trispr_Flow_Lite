@@ -2,9 +2,13 @@
 .up { display: grid; gap: var(--s2); }
 .up > * { min-width: 0; }
 .tag[data-tone="warn"] { border-color: var(--ext); color: var(--ext); }
+.up-call { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface)); animation: up-pulse 900ms ease-out 1; }
+.up-call .btn:not(.sub) { padding: var(--s3) var(--s5); font-size: 16px; font-weight: 600; }
+@keyframes up-pulse { from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 60%, transparent); } to { box-shadow: 0 0 0 12px transparent; } }
 .up-live { display: flex; align-items: center; gap: var(--s3); }
 .up-progress { flex: 1; height: 8px; accent-color: var(--accent); }
-.up-actions { display: flex; justify-content: flex-end; gap: var(--s2); }
+.up-actions { display: flex; justify-content: flex-end; align-items: center; gap: var(--s2); }
+.up-call .up-actions .btn { display: inline-flex; align-items: center; justify-content: center; height: 36px; padding: 0 var(--s4); font-size: inherit; line-height: 1; }
 /* Model table inside the Speech model and Refinement model expanders. */
 .md-table { margin: 0; padding: 0; list-style: none; container-type: inline-size; }
 .md-table > * + * { border-top: 1px solid var(--line); }
@@ -17,3 +21,13 @@
 .md-more .md-del { color: var(--danger); }
 .md-item .tag { justify-self: start; }
 @container (max-width: 560px) { .md-item { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s3); } .md-item > :first-child { flex: 1 0 100%; } .md-head { display: none; } .md-act .btn { width: auto; } .md-more { margin-left: auto; } }
+/* Probe table of a chosen models folder: what is there is muted, what is fetched stands out. */
+.pr-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.pr-table th { text-align: left; font-weight: 400; color: var(--muted); font-size: 12px; }
+.pr-table th, .pr-table td { padding: var(--s2) var(--s3); border-top: 1px solid var(--line); vertical-align: top; }
+.pr-table td.mono { overflow-wrap: anywhere; }
+.pr-table td:nth-child(2) { white-space: nowrap; }
+.pr-ok td { color: var(--muted); }
+.pr-use-ok td:nth-child(2) { color: var(--accent-ink); }
+.pr-get td { color: var(--text); font-weight: 700; }
+.pr-use td:nth-child(3) { white-space: nowrap; }

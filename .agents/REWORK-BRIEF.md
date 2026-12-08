@@ -168,3 +168,9 @@ Durable lessons for future agents:
 - Several agents on shared files: stage hunk by hunk (`git add -p`), never a whole shared file, never `-A`.
 - The Codex workspace was out of credits on 2026-11-23, so the reviews of that day (security, core, overlay, updater) ran on Opus agents. Code review stays a second pair of eyes, whichever model it is.
 - A guard or UI claim counts only after it ran on the real model or in the real window; a browser mock and stored answers are evidence, not proof. `TECH-CHECK.md`, "0.4.0 close" is the template for the headless part.
+
+## Finding FIRSTRUN (2026-11-27)
+
+- Claude Desktop is an MSIX app: every process an agent starts runs in its package context, and `%LOCALAPPDATA%` is virtualized. Reads of `%LOCALAPPDATA%\TrisprFlowLite` show `%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Local\TrisprFlowLite` wherever a file exists there (copies written by earlier agent runs: `settings.json` of 2026-11-23, an `app.log` ending 2026-11-25), and writes land there, never in the owner's folder. "No log line today" was this, not a bug. Read the owner's real files through `\localhost\C$\Users\trist\AppData\Local\TrisprFlowLite\...`. An isolated instance with `LOCALAPPDATA` (or `TFL_DATA_DIR`) pointed into the scratchpad is not affected.
+- A release-like isolated build: `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true` plus the installer's feature list keeps the release code paths (no `dev-paths`) but lets `TFL_WINDOW_POS` and `TFL_OVERLAY_TEST` work; give it `LOCALAPPDATA=<scratch>` so `data_dir()` takes the release path. Never click Download on an empty data dir: the speech model (1.6 GB) is public and downloads.
+- Closing the isolated settings window without taking focus: post `WM_CLOSE` to it (scratchpad `firstrun\closewin.ps1`). `open_settings_at` on an open window calls `set_focus` (wanted for a real click), so close it before testing an overlay click.

@@ -22,6 +22,9 @@ export function mountHeader(host: HTMLElement): () => void {
   let modules = "";
   /** Why the last take failed. The pipeline says "failed" and then "idle": the strip stays on "Error" until the next take. */
   let failure: string | null = null;
+  /** The engine is missing or failed (`engine_status`): the idle word says so before a take. */
+  let noEngine = false;
+  let cur: PipelineState = "idle";
 
   const dot = h("span", { class: "dot", "data-state": "idle" });
   const word = h("span", {}, STATE_TEXT.idle);
@@ -29,8 +32,9 @@ export function mountHeader(host: HTMLElement): () => void {
   const state = h("p", { class: "state", role: "status" }, dot, word, level.el);
   const flowEl = h("ol", { class: "flow", "aria-label": "Last dictation" });
   const avg = h("p", { class: "avg" });
+  const ver = h("p", { class: "avg", title: "Trispr Flow Lite version" });
   host.classList.add("hdr");
-  host.append(state, flowEl, avg);
+  host.append(state, flowEl, avg, ver);
 
   // Nothing wraps: when the steps do not fit, first the arrows go, then the steps that went normally.
   const fit = (): void => {
@@ -53,10 +57,11 @@ export function mountHeader(host: HTMLElement): () => void {
   };
 
   const setState = (s: PipelineState): void => {
+    cur = s;
     if (s !== "idle") failure = null;
     const bad = s === "idle" && failure !== null;
     dot.dataset.state = bad ? "error" : s;
-    word.textContent = bad ? "Error" : STATE_TEXT[s];
+    word.textContent = bad ? "Error" : s === "idle" && noEngine ? "Whisper missing" : STATE_TEXT[s];
     state.title = bad ? failure! : "";
     if (s !== "recording") level.feed(null);
     flow = onState(flow, s);
@@ -72,7 +77,9 @@ export function mountHeader(host: HTMLElement): () => void {
   async function refresh(first = false): Promise<void> {
     const st = await getStatus();
     paintAvg(st.stats);
+    ver.textContent = `v${st.version}`;
     if (first && st.state === "idle" && st.last?.outcome === "failed") failure = st.last.reason ?? "The dictation failed.";
+    noEngine = !!st.engine && st.engine.status !== "ready";
     if (first) setState(st.state);
     const names = st.modules.filter((m) => m.enabled).map((m) => m.name).join();
     if (names !== modules) {
@@ -86,6 +93,7 @@ export function mountHeader(host: HTMLElement): () => void {
   const onEvent = (e: AppEvent): void => {
     if (e.type === "state_changed") return setState(e.state);
     if (e.type === "level") return level.feed(e.rms);
+    if (e.type === "engine_status") return ((noEngine = e.status !== "ready"), setState(cur));
     if (e.type === "settings_changed") return void refresh().catch(() => undefined);
     if (e.type !== "dictation_done") return;
     failure = e.outcome === "failed" ? (e.reason ?? "The dictation failed.") : null;

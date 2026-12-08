@@ -2,10 +2,11 @@
 // saved at once. Each section shows what is needed day to day; everything else sits in closed folds.
 import "../core/base.css";
 import "./settings.css";
-import { getStatus, moduleCall, onAppEvent, holdHotkeys, openModuleWindow } from "../core/ipc";
+import { listen } from "@tauri-apps/api/event";
+import { freeMemory, getStatus, moduleCall, onAppEvent, holdHotkeys, openModuleWindow, openPath } from "../core/ipc";
 import type { AppEvent, MicMode, ModuleInfo, Status } from "../core/types";
 import { frontendModules, type FrontendModule } from "../modules";
-import { errText, fold, h, titleCase } from "../ui/dom";
+import { button, errText, fold, h, titleCase } from "../ui/dom";
 import { mountFooter } from "../ui/footer";
 import { mountHeader } from "../ui/header";
 import { applyLook } from "../ui/theme";
@@ -14,7 +15,8 @@ import { firstRunCard } from "./firstrun";
 import { hotkeyRow } from "./hotkey";
 import { engineGroup, type Engine } from "./engine";
 import { deviceRow, feedLevel, levelMeter, refreshMic } from "./mic";
-import { bodyState } from "./rules";
+import { bodyState, pasteSummary } from "./rules";
+import { storageGroup } from "./storage";
 import { buildShell, type Link, type Section, type Shell } from "./shell";
 import { bind, errorSlot, reload, save, setError, settings } from "./store";
 
@@ -35,21 +37,31 @@ const MODE_TEXT: Record<MicMode, [string, (preroll: number) => string, string]> 
   ],
   push_to_talk: [
     "Start on key press",
-    () => "The microphone opens when you press the key and is free for other apps the rest of the time. The very first syllable can be cut.",
+    () => "Opens the microphone on key press, free for other apps otherwise. The first syllable can be cut.",
     "Everything said before the key press and about 50 ms after it is lost.",
   ],
 };
 
+const WAITS: [string, string][] = [5, 10, 20, 30].map((n) => [String(n), `${n} seconds`]);
+
 // ---------------------------------------------------------------- sections
 
 function dictationGroup(): HTMLElement {
+  const noField = fold(
+    { key: "dictation.nofield", title: "When there is no text field" },
+    row("Paste when a text field gets focus", "Holds the dictation and pastes it into the next text field. Esc cancels.", toggle((s) => s.paste_on_focus, (on) => ({ paste_on_focus: on }), "paste_on_focus"), "paste_on_focus").el,
+    row("Wait up to", "How long a dictation waits for a text field.", select("paste_wait_s", WAITS, (v) => String(v), (v) => Number(v), (v) => `${v} s`), "paste_wait_s").el,
+    hotkeyRow("hotkey_paste_last", "Paste last dictation", "Pastes your last dictation where the cursor is now.").el,
+  );
+  bind((s) => noField.setNote(pasteSummary(s.paste_on_focus, s.paste_wait_s, s.hotkey_paste_last)));
   return group(
     "Dictation",
     card(
       hotkeyRow("hotkey_ptt", "Push-to-talk", "Hold to record, release to paste. Esc cancels.").el,
       hotkeyRow("hotkey_toggle", "Toggle", "Press once to start, again to stop and paste.").el,
-      row("Language", "Your language gives better results on short phrases.", select("language", languageOptions, (v) => v, (v) => v, (v) => v), "language").el,
+      row("Language", "Language you speak. Setting it improves short phrases.", select("language", languageOptions, (v) => v, (v) => v, (v) => v), "language").el,
     ),
+    card(noField.el),
     card(row("Start with Windows", "Starts Trispr Flow Lite in the tray when you sign in.", toggle((s) => s.autostart, (on) => ({ autostart: on }), "autostart"), "autostart").el),
   );
 }
@@ -130,9 +142,23 @@ function appearanceGroup(): HTMLElement {
 
 function aboutGroup(status: Status): { el: HTMLElement; setError(msg: string | null): void } {
   const last = h("span", { class: "val mono" });
+  const lastRow = h("div", { class: "row-control" });
+  const goto = (section: string) => (): void => void document.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section } }));
+  const sm = (text: string, run: () => unknown): HTMLElement => button(text, run, "btn sub sm");
+  const logs = sm("Open log folder", () => openPath(`${status.data_dir}\\logs`));
+  const SECTION: Record<string, string> = { refinement: "refinement", microphone: "microphone", recording: "microphone", hotkey: "dictation" };
+  /** One concrete action per kind of error: the section that fixes it; for the speech engine a restart and its log. */
+  const fixes = (msg: string): HTMLElement[] => {
+    const stage = msg.split(":")[0];
+    if (stage === "transcription" && msg.includes("not installed")) return [sm("Open setup", goto("welcome"))];
+    if (stage === "transcription") return [sm("Restart engine", () => freeMemory().then(() => setLast(null))), logs];
+    const to = SECTION[stage];
+    return [to ? sm(`Open ${to} settings`, goto(to)) : logs];
+  };
   const setLast = (msg: string | null): void => {
     last.textContent = msg ?? "None";
     last.classList.toggle("bad", !!msg);
+    lastRow.replaceChildren(last, ...(msg ? fixes(msg) : []));
   };
   setLast(status.last_error);
   const info = (label: string, value: HTMLElement): HTMLElement => h("div", { class: "row" }, h("p", { class: "label" }, label), h("div", { class: "row-control" }, value));
@@ -150,7 +176,7 @@ function aboutGroup(status: Status): { el: HTMLElement; setError(msg: string | n
     ),
   );
   return {
-    el: group("About", card(info("Version", h("span", { class: "val" }, status.version)), info("Data folder", h("span", { class: "mono", title: status.data_dir }, status.data_dir)), info("Last error", last)), card(legal.el)),
+    el: group("About", card(info("Version", h("span", { class: "val" }, status.version)), h("div", { class: "row" }, h("p", { class: "label" }, "Last error"), lastRow)), card(legal.el)),
     setError: setLast,
   };
 }
@@ -202,6 +228,7 @@ async function main(): Promise<void> {
     { id: "microphone", title: "Microphone", el: micGroup(), order: 20 },
     { id: "engine", title: "Engine", el: engine.el, order: 900 },
     { id: "appearance", title: "Appearance", el: appearanceGroup(), order: 910 },
+    { id: "storage", title: "Storage", el: storageGroup(status), order: 915 },
     { id: "about", title: "About", el: about.el, order: 920 },
   ];
   const known = new Map(frontendModules.map((m) => [m.name, m]));
@@ -212,7 +239,12 @@ async function main(): Promise<void> {
     placed.push({ id: info.name, title: mod?.title ?? titleCase(info.name), el: await moduleBlock(info, mod, false), order: mod?.order ?? 500 });
   }
   for (const { mod } of mods) {
-    for (const [id, build] of Object.entries(mod?.into ?? {})) placed.find((p) => p.id === id)?.el.append(await build().catch(() => h("span")));
+    for (const [id, build] of Object.entries(mod?.into ?? {})) {
+      const into = placed.find((p) => p.id === id)?.el;
+      const block = await build().catch(() => h("span"));
+      // A block with `dataset.slot` goes into that slot of the section; the core never names a module.
+      (into?.querySelector(`[data-slot="${block.dataset.slot}"]`) ?? into)?.append(block);
+    }
   }
   for (const { info, mod } of mods.filter((m) => m.mod?.section)) {
     const target = placed.find((p) => p.id === mod!.section);
@@ -224,25 +256,28 @@ async function main(): Promise<void> {
     links.push({ title: mod!.title ?? titleCase(info.name), open: () => void openModuleWindow(info.name).catch(() => undefined), shown: () => settings().modules[info.name]?.enabled ?? info.enabled });
   }
 
-  // Welcome and setup come first, for as long as they are needed.
-  const setup = h("div", {});
-  let setupNeeded = false;
+  // Setup comes first, only while something is missing (it is back when something goes missing); Welcome until Done.
+  const setup = h("section", { class: "group" }, h("h2", {}, "Setup"));
+  let [setupNeeded, setupBusy] = [false, false];
+  const needed = (on: boolean, busy: boolean): void => {
+    shell?.show("setup", on);
+    if (on && (!setupNeeded || (busy && !setupBusy)) && !document.getElementById("tab-welcome")) shell?.select("setup"); // not out of the first-run form
+    [setupNeeded, setupBusy] = [on, busy];
+  };
   for (const info of status.modules) {
     const mount = known.get(info.name)?.mountSetup;
-    if (mount && (await mount(setup).catch(() => false))) setupNeeded = true;
+    if (mount) await mount(setup, needed).catch(() => false);
   }
+  placed.push({ id: "setup", title: "Setup", el: setup, order: 0 });
   const welcome = firstRunCard(status.modules.some((m) => m.name === "refinement"), () => {
-    if (setupNeeded) shell?.rename("welcome", "Setup");
-    else shell?.remove("welcome");
-    shell?.select("dictation");
+    shell?.remove("welcome");
+    shell?.select(setupNeeded ? "setup" : "dictation");
   });
-  if (setupNeeded || welcome) {
-    // The welcome card carries its own heading.
-    const first = h("section", { class: "group" }, ...(welcome ? [] : [h("h2", {}, "Setup")]), ...(setupNeeded ? [setup] : []), ...(welcome ? [welcome] : []));
-    placed.push({ id: "welcome", title: welcome ? "Welcome" : "Setup", el: first, order: 0 });
-  }
+  // The welcome card carries its own heading.
+  if (welcome) placed.push({ id: "welcome", title: "Welcome", el: h("section", { class: "group" }, welcome), order: 1 });
   placed.sort((a, b) => a.order - b.order);
   shell = buildShell(placed, placed[0].id, links);
+  shell.show("setup", setupNeeded);
   app.append(shell.el);
   mountFooter(app);
   // "Change under Engine": a link elsewhere asks for a section and, in it, a fold to open.
@@ -252,6 +287,14 @@ async function main(): Promise<void> {
     const fold = foldKey ? document.querySelector<HTMLDetailsElement>(`[data-fold="${foldKey}"]`) : null;
     if (fold) ((fold.open = true), fold.scrollIntoView({ block: "nearest" }));
   });
+  // Asked from outside (a click on the overlay's error): `#section` of a new window, `tfl:goto` to an open one.
+  // While setup is incomplete nothing else helps: Setup wins.
+  const ask = (section: string): void => {
+    const to = setupNeeded ? "setup" : section;
+    if (document.getElementById(`tab-${to}`)) document.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section: to } }));
+  };
+  ask(location.hash.slice(1));
+  void listen<string>("tfl:goto", (e) => ask(e.payload));
   document.dispatchEvent(new Event("tfl:ready")); // a module that wanted to jump somewhere while loading may now
 }
 

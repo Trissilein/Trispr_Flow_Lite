@@ -60,7 +60,7 @@ body {
 .pill[data-lines] .preview {
   display: block;
 }
-.pill[data-kind="error"] .preview {
+.pill:is([data-kind="error"], [data-kind="held"], [data-kind="pending"], [data-kind="pasted"]) .preview {
   color: var(--muted);
 }
 
@@ -83,6 +83,9 @@ body {
 .pill[data-drag] {
   cursor: grab;
 }
+[data-kind="error"] {
+  cursor: pointer;
+}
 [data-drag] .grip {
   display: block;
 }
@@ -101,6 +104,13 @@ body {
 }
 .pill[data-kind="error"] .dot {
   background: var(--danger);
+}
+/* A paste held back or waiting: amber. Pasted by itself: green. Both stand out from the accent of a take. */
+.pill:is([data-kind="held"], [data-kind="pending"]) .dot {
+  background: var(--ext);
+}
+.pill[data-kind="pasted"] .dot {
+  background: var(--ok);
 }
 .pill[data-kind="refining"] .dot {
   background: var(--pulse, var(--accent));
@@ -159,6 +169,13 @@ html[data-grid] body {
     var(--Gy) 0 calc(50% + 100px) / 100% 200px,
     var(--g) calc(50% + 20px) 0 / 40px 100%,
     var(--gy) 0 calc(50% + 20px) / 100% 40px;
+}
+
+/* The screen flash (the grid window, main.ts): a tint over the whole monitor, invisible until it is animated. */
+#tint {
+  position: fixed;
+  inset: 0;
+  opacity: 0;
 }
 
 /* The call to action of move mode: accent, and the window is fully opaque there (main.ts). */
@@ -337,6 +354,12 @@ html[data-grid] body {
 }
 .hal[data-kind="error"] .core {
   background: var(--danger);
+}
+.hal:is([data-kind="held"], [data-kind="pending"]) .core {
+  background: var(--ext);
+}
+.hal[data-kind="pasted"] .core {
+  background: var(--ok);
 }
 
 /* Refinement: two rings spread from the resting meter and fade (the old app pulse, one fixed setting). main.ts

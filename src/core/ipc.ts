@@ -54,17 +54,23 @@ export const freeMemory = () => invoke<SystemStats>("free_memory");
 /** Speech engine and module technology (versions, backend, models, running). */
 export const engineInfo = () => invoke<EngineReport>("engine_info");
 
+/** Export all settings as a new file in `dir` (the folder dialog gives it); the path of the file. */
+export const exportSettings = (dir: string) => invoke<string>("export_settings", { dir });
+
+/** Import a settings export: `commit` false only reads it and says what it holds (`summary`); true applies it. */
+export const importSettings = (path: string, commit: boolean) => invoke<{ summary: string; skipped: number; committed: boolean }>("import_settings", { path, commit });
+
 /** Show an existing folder in Explorer. Rejects anything that is not a folder. */
 export const openPath = (path: string) => invoke<void>("open_path", { path });
 
 /** Windows folder dialog (settings window only). Null when cancelled. */
-export const pickFolder = async (title?: string) =>
-  (await open({ directory: true, multiple: false, title })) as string | null;
+export const pickFolder = async (title?: string, defaultPath?: string) =>
+  (await open({ directory: true, multiple: false, title, defaultPath: defaultPath || undefined })) as string | null;
 
 /** Windows file dialog (settings window only), e.g. filters
  * `[{ name: "Models", extensions: ["bin", "gguf"] }]`. Null when cancelled. */
-export const pickFile = async (filters: { name: string; extensions: string[] }[] = [], title?: string) =>
-  (await open({ directory: false, multiple: false, filters, title })) as string | null;
+export const pickFile = async (filters: { name: string; extensions: string[] }[] = [], title?: string, defaultPath?: string) =>
+  (await open({ directory: false, multiple: false, filters, title, defaultPath: defaultPath || undefined })) as string | null;
 
 /** Generic entry point into a module (`Module::command` in Rust). */
 export const moduleCall = <T = unknown>(module: string, method: string, args: unknown = null) =>

@@ -2,17 +2,19 @@
 //! snapshot and restore, Ctrl+V through SendInput, console for the self-test.
 
 use super::{
-    release_after_partial_paste, snapshot_complete, ClipboardSnapshot, Key, HANDLE_FORMATS,
+    is_ole_plumbing, release_after_partial_paste, without_synthesized, ClipboardSnapshot, Key,
+    HANDLE_FORMATS,
 };
+use crate::core::Lock;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL};
+use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard,
-    SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    GetClipboardFormatNameW, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -24,8 +26,9 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+    VK_SHIFT,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -240,18 +243,26 @@ pub fn tcp_listeners(port: u16) -> Vec<u32> {
 // ------------------------------------------------------------------- clipboard
 
 const SNAPSHOT_LIMIT: usize = 64 * 1024 * 1024;
+const BRIEF: Duration = Duration::from_secs(1);
+/// A restore waits longer: the user's content is at stake.
+const RESTORE_WAIT: Duration = Duration::from_secs(3);
 
 struct OpenGuard;
 
 impl OpenGuard {
-    /// Other apps hold the clipboard briefly; retry for up to one second.
-    fn open() -> Result<Self, String> {
+    /// Other apps hold the clipboard briefly; retry for up to `wait`.
+    fn open(wait: Duration) -> Result<Self, String> {
+        Self::open_as(wait, std::ptr::null_mut())
+    }
+
+    /// Open it for `owner` (a window): what is put there on its behalf may be delay-rendered by it.
+    fn open_as(wait: Duration, owner: HWND) -> Result<Self, String> {
         let start = Instant::now();
         loop {
-            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            if unsafe { OpenClipboard(owner) } != 0 {
                 return Ok(Self);
             }
-            if start.elapsed() > Duration::from_secs(1) {
+            if start.elapsed() > wait {
                 return Err("clipboard is busy".into());
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -265,11 +276,28 @@ impl Drop for OpenGuard {
     }
 }
 
-/// Copy every HGLOBAL format. `complete` says whether a restore is safe.
+/// The registered name of a format; empty for the predefined ones.
+fn format_name(format: u32) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClipboardFormatNameW(format, buf.as_mut_ptr(), 128) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// `15 "Name": why, ...` for the log: ids, names and reasons, never content.
+pub fn describe_formats(formats: &[(u32, &str)]) -> String {
+    let one = |(id, why): &(u32, &str)| match format_name(*id).as_str() {
+        "" => format!("{id}: {why}"),
+        name => format!("{id} \"{name}\": {why}"),
+    };
+    formats.iter().map(one).collect::<Vec<_>>().join(", ")
+}
+
+/// Copy every HGLOBAL format; `missing` says what could not be copied and why.
 pub fn clipboard_snapshot() -> Result<ClipboardSnapshot, String> {
-    let _guard = OpenGuard::open()?;
-    let mut listed = Vec::new();
+    let guard = OpenGuard::open(BRIEF)?;
+    let mut listed = 0;
     let mut formats = Vec::new();
+    let mut missing = Vec::new();
     let mut total = 0usize;
     let mut format = 0u32;
     loop {
@@ -277,21 +305,28 @@ pub fn clipboard_snapshot() -> Result<ClipboardSnapshot, String> {
         if format == 0 {
             break;
         }
-        listed.push(format);
+        if format >= 0xC000 && is_ole_plumbing(&format_name(format)) {
+            continue;
+        }
+        listed += 1;
         if HANDLE_FORMATS.contains(&format) {
+            missing.push((format, "handle"));
             continue;
         }
         unsafe {
             let h = GetClipboardData(format) as HGLOBAL;
             if h.is_null() {
+                missing.push((format, "null"));
                 continue;
             }
             let size = GlobalSize(h);
             if size == 0 || total + size > SNAPSHOT_LIMIT {
+                missing.push((format, "size"));
                 continue;
             }
             let p = GlobalLock(h) as *const u8;
             if p.is_null() {
+                missing.push((format, "lock"));
                 continue;
             }
             formats.push((format, std::slice::from_raw_parts(p, size).to_vec()));
@@ -299,10 +334,18 @@ pub fn clipboard_snapshot() -> Result<ClipboardSnapshot, String> {
             total += size;
         }
     }
+    drop(guard);
     let copied: Vec<u32> = formats.iter().map(|(f, _)| *f).collect();
+    let missing = without_synthesized(missing, &copied);
+    log::debug!(
+        "clipboard: snapshot: {listed} listed, {} copied, missing [{}]",
+        formats.len(),
+        describe_formats(&missing)
+    );
     Ok(ClipboardSnapshot {
-        complete: snapshot_complete(&listed, &copied),
         formats,
+        listed,
+        missing,
     })
 }
 
@@ -343,18 +386,18 @@ impl Drop for Global {
     }
 }
 
-/// Replace the clipboard with `formats`. All memory is prepared before the
-/// clipboard is emptied, so an allocation failure leaves it untouched.
-fn write_formats(formats: &[(u32, Vec<u8>)]) -> Result<(), String> {
+/// Memory for every format, before the clipboard is touched: an allocation failure leaves it as it was.
+fn prepare(formats: &[(u32, Vec<u8>)]) -> Result<Vec<(u32, Global)>, String> {
     let mut prepared = Vec::with_capacity(formats.len());
     for (format, bytes) in formats {
         let g = Global::new(bytes).ok_or("out of memory for the clipboard")?;
         prepared.push((*format, g));
     }
-    let _guard = OpenGuard::open()?;
-    if unsafe { EmptyClipboard() } == 0 {
-        return Err("could not empty the clipboard".into());
-    }
+    Ok(prepared)
+}
+
+/// Hand the prepared formats to the open clipboard.
+fn hand_over(prepared: Vec<(u32, Global)>) -> Result<(), String> {
     let failed: Vec<u32> = prepared
         .into_iter()
         .filter_map(|(format, g)| (!g.hand_to_clipboard(format)).then_some(format))
@@ -366,17 +409,153 @@ fn write_formats(formats: &[(u32, Vec<u8>)]) -> Result<(), String> {
     }
 }
 
-/// Only a complete snapshot is restored; see `ClipboardSnapshot::complete`.
-pub fn clipboard_restore(snapshot: ClipboardSnapshot) -> Result<(), String> {
-    if !snapshot.complete {
-        return Err("snapshot incomplete, not restored".into());
+/// Replace the clipboard with `formats`. All memory is prepared before the
+/// clipboard is emptied, so an allocation failure leaves it untouched.
+fn write_formats(formats: &[(u32, Vec<u8>)], wait: Duration) -> Result<(), String> {
+    let prepared = prepare(formats)?;
+    let _guard = OpenGuard::open(wait)?;
+    if unsafe { EmptyClipboard() } == 0 {
+        return Err("could not empty the clipboard".into());
     }
-    write_formats(&snapshot.formats)
+    hand_over(prepared)
+}
+
+/// Puts back what the snapshot copied, also when it is incomplete.
+pub fn clipboard_restore(snapshot: ClipboardSnapshot) -> Result<(), String> {
+    write_formats(&snapshot.formats, RESTORE_WAIT)
+}
+
+// ----------------------------------------------------- delayed rendering (paste confirmation)
+
+/// The dictated text while it waits on the clipboard unrendered (UTF-16, NUL ended), and when a program first
+/// asked for it. Who asks for the text has pressed Ctrl+V (or is a clipboard manager that reads at once).
+static RENDER_TEXT: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+static RENDER_ASKED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The window that owns the delayed text (a hidden message-only window on its own thread, the only one that
+/// answers `WM_RENDERFORMAT`); `None` when it could not be made: the text is then set at once.
+fn render_owner() -> Option<HWND> {
+    static OWNER: OnceLock<Option<usize>> = OnceLock::new();
+    let owner = OWNER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::core::spawn("clipboard-owner", move || render_owner_thread(tx)).ok()?;
+        rx.recv_timeout(Duration::from_secs(2))
+            .ok()
+            .filter(|&h| h != 0)
+    });
+    owner.map(|h| h as HWND)
+}
+
+/// Makes the window, reports it (0: failed), then pumps its messages for the life of the app.
+fn render_owner_thread(ready: std::sync::mpsc::Sender<usize>) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DispatchMessageW, GetMessageW, RegisterClassExW, HWND_MESSAGE, MSG,
+        WNDCLASSEXW,
+    };
+    let class = wide("TrisprFlowLiteClipboardOwner");
+    // SAFETY: a window class and window of this thread, which pumps its messages below.
+    unsafe {
+        let instance = GetModuleHandleW(std::ptr::null());
+        let mut c: WNDCLASSEXW = std::mem::zeroed();
+        c.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
+        c.lpfnWndProc = Some(render_proc);
+        c.hInstance = instance;
+        c.lpszClassName = class.as_ptr();
+        RegisterClassExW(&c);
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            std::ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() || ready.send(hwnd as usize).is_err() {
+            let _ = ready.send(0);
+            return;
+        }
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// `WM_RENDERFORMAT`: a program wants the text now; note it and hand it over (the requester holds the clipboard
+/// open: no `OpenClipboard` here). `WM_DESTROYCLIPBOARD`: somebody else took the clipboard, the text is not needed.
+unsafe extern "system" fn render_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, WM_DESTROYCLIPBOARD, WM_RENDERFORMAT,
+    };
+    match msg {
+        WM_RENDERFORMAT if w as u32 == CF_UNICODETEXT as u32 => {
+            RENDER_ASKED.locked().get_or_insert_with(Instant::now);
+            let text = RENDER_TEXT.locked().clone();
+            if let Some(g) = text.and_then(|t| Global::new(&t)) {
+                g.hand_to_clipboard(CF_UNICODETEXT as u32);
+            }
+            0
+        }
+        WM_DESTROYCLIPBOARD => {
+            *RENDER_TEXT.locked() = None;
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+
+/// Like `write_formats`, but the first format (the text) is only promised: `render_proc` provides it when a program
+/// asks. The other formats are put at once.
+fn write_delayed(formats: &[(u32, Vec<u8>)], wait: Duration) -> Result<(), String> {
+    let ((text_format, text), rest) = formats.split_first().ok_or("nothing to put")?;
+    let owner = render_owner().ok_or("no clipboard owner window")?;
+    let prepared = prepare(rest)?;
+    let _guard = OpenGuard::open_as(wait, owner)?;
+    if unsafe { EmptyClipboard() } == 0 {
+        return Err("could not empty the clipboard".into());
+    }
+    // After the empty: it tells the old owner, maybe this window, to drop its text.
+    *RENDER_TEXT.locked() = Some(text.clone());
+    *RENDER_ASKED.locked() = None;
+    // A NULL handle promises the data later and returns NULL on success too: only the error code tells.
+    let failed = unsafe {
+        windows_sys::Win32::Foundation::SetLastError(0);
+        SetClipboardData(*text_format, std::ptr::null_mut()).is_null()
+            && windows_sys::Win32::Foundation::GetLastError() != 0
+    };
+    if failed {
+        *RENDER_TEXT.locked() = None;
+        return Err("clipboard refused the delayed text".into());
+    }
+    hand_over(prepared)
+}
+
+/// Did a program ask for the delayed text since it was put? Waits up to `within`, checking every 20 ms.
+pub fn clipboard_text_requested(within: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        if RENDER_ASKED.locked().is_some() {
+            return true;
+        }
+        if start.elapsed() >= within {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// The dictated text, marked "do not record": Win+V history, Cloud Clipboard
 /// and clipboard managers skip content that carries these three formats.
-pub fn clipboard_set_text(text: &str) -> Result<(), String> {
+/// Delay-rendered when possible (`Ok(true)`, see `clipboard_text_requested`); if that cannot be set up it is put at
+/// once (`Ok(false)`), as before 0.7.24.
+pub fn clipboard_set_text(text: &str) -> Result<bool, String> {
     use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
     let bytes: Vec<u8> = (text.encode_utf16().chain(std::iter::once(0)))
         .flat_map(u16::to_le_bytes)
@@ -392,7 +571,13 @@ pub fn clipboard_set_text(text: &str) -> Result<(), String> {
             id => formats.push((id, vec![0; 4])),
         }
     }
-    write_formats(&formats)
+    match write_delayed(&formats, BRIEF) {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            log::warn!("paste: delayed rendering unavailable ({e}); the text is put at once");
+            write_formats(&formats, BRIEF).map(|()| false)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------- input
@@ -420,13 +605,24 @@ pub fn wait_modifiers_released(timeout: Duration) -> bool {
 }
 
 fn key(vk: u16, up: bool) -> INPUT {
+    keybd(vk, 0, if up { KEYEVENTF_KEYUP } else { 0 })
+}
+
+/// A key by scan code only (`wVk` 0): games read the scan code (raw input) and ignore virtual-key input.
+fn scan_key(vk: u16, up: bool) -> INPUT {
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+    let up = if up { KEYEVENTF_KEYUP } else { 0 };
+    keybd(0, scan, KEYEVENTF_SCANCODE | up)
+}
+
+fn keybd(vk: u16, scan: u16, flags: u32) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
-                wScan: 0,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                wScan: scan,
+                dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -434,23 +630,39 @@ fn key(vk: u16, up: bool) -> INPUT {
     }
 }
 
+const V: u16 = b'V' as u16;
+/// Between V down and V up, as the old app's `enigo` 0.1.3 does (`key_click`): a game polls the key.
+const V_HOLD: Duration = Duration::from_millis(20);
+
+/// Ctrl down and V down, then (after `V_HOLD`) V up and Ctrl up. The recipe of the old Trispr Flow,
+/// proven in WoW: Ctrl as virtual key, V by scan code only.
+fn paste_inputs() -> ([INPUT; 2], [INPUT; 2]) {
+    (
+        [key(VK_CONTROL, false), scan_key(V, false)],
+        [scan_key(V, true), key(VK_CONTROL, true)],
+    )
+}
+
 pub fn send_ctrl_v() -> Result<(), String> {
-    let v = b'V' as u16;
-    let inputs = [
-        key(VK_CONTROL, false),
-        key(v, false),
-        key(v, true),
-        key(VK_CONTROL, true),
-    ];
-    let sent = send(&inputs);
-    if sent as usize == inputs.len() {
+    let (down, up) = paste_inputs();
+    let mut sent = send(&down);
+    if sent as usize == down.len() {
+        std::thread::sleep(V_HOLD);
+        sent += send(&up);
+    }
+    log::debug!(
+        "paste: window class {}, SendInput {sent}/{}",
+        foreground_class(),
+        down.len() + up.len()
+    );
+    if sent as usize == down.len() + up.len() {
         return Ok(());
     }
     // Never leave Ctrl or V virtually held after a partial send.
     let ups: Vec<INPUT> = release_after_partial_paste(sent)
         .iter()
         .map(|k| match k {
-            Key::VUp => key(v, true),
+            Key::VUp => scan_key(V, true),
             Key::CtrlUp => key(VK_CONTROL, true),
         })
         .collect();
@@ -487,7 +699,15 @@ pub fn foreground_window() -> Option<isize> {
     (pid != 0 && pid != std::process::id()).then_some(hwnd as isize)
 }
 
-/// The system "exclamation" sound, once (time limit ended a take). Returns at once.
+/// Class name of the foreground window, for the log.
+fn foreground_class() -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(GetForegroundWindow(), buf.as_mut_ptr(), 128) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// The system "exclamation" sound, once (time limit ended a take; the overlay's attention cue). Returns at once.
 pub fn limit_cue() {
     // windows-sys has it only behind the Diagnostics_Debug feature: declared here instead.
     #[link(name = "user32")]
@@ -543,6 +763,60 @@ pub fn open_folder(path: &std::path::Path) -> Result<(), String> {
     shell_open(&path.display().to_string())
         .then_some(())
         .ok_or_else(|| format!("Explorer could not open {}", path.display()))
+}
+
+/// Is the drive letter of `p` a network drive? (UNC paths are `paths::is_network`.)
+pub fn remote_drive(p: &std::path::Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_REMOTE: u32 = 4;
+    let s = p.to_string_lossy();
+    let letter = s
+        .as_bytes()
+        .first()
+        .filter(|_| s.as_bytes().get(1) == Some(&b':'));
+    let Some(l) = letter else { return false };
+    let root: Vec<u16> = format!("{}:\\", *l as char)
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: a NUL-terminated root path that lives through the call.
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+}
+
+/// Bytes free for this user on the drive of `p` (its nearest folder that exists); `None` when Windows cannot say.
+pub fn free_space(p: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let dir = p.ancestors().find(|a| a.is_dir())?;
+    let w: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: a NUL-terminated folder path that lives through the call; the two totals are not wanted (null).
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            w.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
+/// The local fixed drives (`C:\`, `D:\`...), never network, removable or optical ones.
+pub fn fixed_drives() -> Vec<std::path::PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    const DRIVE_FIXED: u32 = 3;
+    // SAFETY: plain queries; the root is NUL-terminated and lives through the call.
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask >> i & 1 == 1)
+        .map(|i| format!("{}:\\", (b'A' + i) as char))
+        .filter(|r| {
+            let w: Vec<u16> = r.encode_utf16().chain([0]).collect();
+            unsafe { GetDriveTypeW(w.as_ptr()) == DRIVE_FIXED }
+        })
+        .map(Into::into)
+        .collect()
 }
 
 /// Open an `https://` page in the default browser. Anything else is refused.
@@ -726,13 +1000,138 @@ unsafe extern "system" fn on_key(code: i32, w: usize, l: isize) -> isize {
     CallNextHookEx(std::ptr::null_mut(), code, w, l)
 }
 
+// ------------------------------------------------------- push-to-talk release
+
+/// Which key-up ends a push-to-talk take, and once only. Pure.
+pub struct PttKey {
+    vk: u32,
+    fired: bool,
+}
+
+impl PttKey {
+    pub fn new(vk: u32) -> Self {
+        Self { vk, fired: false }
+    }
+
+    /// True once: the first key-up of the watched key. Injected ones count: the Stream Dock, Sunshine,
+    /// G Hub or PowerToys send the owner's key that way, and ignoring them left takes recording
+    /// (2026-12-04: three takes merged into one).
+    pub fn takes(&mut self, vk: u32, up: bool) -> bool {
+        let hit = up && vk == self.vk && !self.fired;
+        self.fired |= hit;
+        hit
+    }
+}
+
+/// The watched key and what to do on its release; set while the hook runs.
+static PTT: Mutex<Option<Watch>> = Mutex::new(None);
+type Watch = (PttKey, Box<dyn Fn() + Send>);
+/// Thread id of the hook thread (its message loop), 0 when none runs.
+static PTT_THREAD: Mutex<u32> = Mutex::new(0);
+
+/// Is the release of the PTT key watched by the hook right now?
+pub fn ptt_hook_active() -> bool {
+    PTT.locked().is_some()
+}
+
+/// The library reports a release by polling `GetAsyncKeyState`, which stays 0 while a game reads raw
+/// input (owner test in WoW, 2026-11-29). A low-level keyboard hook sees the key go up. Runs on its own
+/// thread with a message loop; `on_up` is called once, on that thread, and must return quickly. Only
+/// while a PTT take records: `ptt_hook_stop` removes it. False when Windows refused the hook.
+pub fn ptt_hook_start(vk: u32, on_up: impl Fn() + Send + 'static) -> bool {
+    ptt_hook_stop();
+    *PTT.locked() = Some((PttKey::new(vk), Box::new(on_up)));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = crate::core::spawn("ptt-hook", move || ptt_hook_thread(tx));
+    let tid = spawned
+        .ok()
+        .and_then(|()| rx.recv_timeout(Duration::from_secs(2)).ok())
+        .filter(|&t| t != 0);
+    match tid {
+        Some(t) => *PTT_THREAD.locked() = t,
+        None => *PTT.locked() = None,
+    }
+    tid.is_some()
+}
+
+/// Removes the hook (no-op when none runs). Does not wait for the thread.
+pub fn ptt_hook_stop() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+    *PTT.locked() = None;
+    let tid = std::mem::take(&mut *PTT_THREAD.locked());
+    if tid != 0 {
+        // SAFETY: asks the hook thread to leave its message loop.
+        unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) };
+    }
+}
+
+/// Sets the hook, tells `ready` the thread id (0: failed), pumps messages until WM_QUIT, removes it.
+fn ptt_hook_thread(ready: std::sync::mpsc::Sender<u32>) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetMessageW, PeekMessageW, SetWindowsHookExW, UnhookWindowsHookEx, MSG, PM_NOREMOVE,
+        WH_KEYBOARD_LL, WM_USER,
+    };
+    // SAFETY: this process's own hook procedure, set and removed on this thread, which pumps its messages.
+    unsafe {
+        let hook = SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            Some(on_ptt_key),
+            GetModuleHandleW(std::ptr::null()),
+            0,
+        );
+        if hook.is_null() {
+            log::warn!("hotkeys: push-to-talk release hook refused by Windows");
+            let _ = ready.send(0);
+            return;
+        }
+        // Creates the thread's message queue before anyone posts WM_QUIT to it.
+        let mut msg: MSG = std::mem::zeroed();
+        PeekMessageW(
+            &mut msg,
+            std::ptr::null_mut(),
+            WM_USER,
+            WM_USER,
+            PM_NOREMOVE,
+        );
+        // Nobody waits any more: do not leave a hook behind.
+        if ready.send(GetCurrentThreadId()).is_ok() {
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+        }
+        UnhookWindowsHookEx(hook);
+    }
+}
+
+/// The key-up of the PTT key ends the take; every key goes on to the program in front.
+unsafe extern "system" fn on_ptt_key(code: i32, w: usize, l: isize) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if code >= 0 {
+        let k = &*(l as *const KBDLLHOOKSTRUCT);
+        let up = matches!(w as u32, WM_KEYUP | WM_SYSKEYUP);
+        if let Some((key, on_up)) = PTT.locked().as_mut() {
+            if up && k.vkCode == key.vk {
+                log::debug!(
+                    "hotkeys: hook saw the key up (injected: {}, in front: {})",
+                    k.flags & LLKHF_INJECTED != 0,
+                    foreground_class()
+                );
+            }
+            if key.takes(k.vkCode, up) {
+                on_up();
+            }
+        }
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, w, l)
+}
+
 /// Test helper: the clipboard text.
 #[cfg(test)]
 pub mod test_clipboard {
     use super::*;
 
     pub fn get_text() -> Option<String> {
-        let _guard = OpenGuard::open().ok()?;
+        let _guard = OpenGuard::open(BRIEF).ok()?;
         unsafe {
             let h = GetClipboardData(CF_UNICODETEXT as u32) as HGLOBAL;
             if h.is_null() {
@@ -754,7 +1153,7 @@ pub mod test_clipboard {
     /// The bytes of a registered format (`None`: not on the clipboard).
     pub fn get_named(name: &str) -> Option<Vec<u8>> {
         use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
-        let _guard = OpenGuard::open().ok()?;
+        let _guard = OpenGuard::open(BRIEF).ok()?;
         unsafe {
             let h = GetClipboardData(RegisterClipboardFormatW(wide(name).as_ptr())) as HGLOBAL;
             if h.is_null() {
@@ -766,5 +1165,41 @@ pub mod test_clipboard {
             GlobalUnlock(h);
             bytes
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The old app's recipe, proven in WoW: Ctrl as virtual key, V by scan code only (wVk 0).
+    #[test]
+    fn paste_is_ctrl_by_vk_and_v_by_scan_code() {
+        let (down, up) = paste_inputs();
+        let ki = |i: &INPUT| unsafe {
+            (
+                i.Anonymous.ki.wVk,
+                i.Anonymous.ki.wScan,
+                i.Anonymous.ki.dwFlags,
+            )
+        };
+        let (ctrl_d, v_d, v_u, ctrl_u) = (ki(&down[0]), ki(&down[1]), ki(&up[0]), ki(&up[1]));
+        assert_eq!(ctrl_d, (VK_CONTROL, 0, 0));
+        assert_eq!(ctrl_u, (VK_CONTROL, 0, KEYEVENTF_KEYUP));
+        // US and German layout: the scan code of V is 0x2F.
+        assert_eq!(v_d, (0, 0x2F, KEYEVENTF_SCANCODE));
+        assert_eq!(v_u, (0, 0x2F, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP));
+    }
+
+    #[test]
+    fn only_the_user_releasing_the_ptt_key_ends_the_take_and_only_once() {
+        const Y: u32 = 0x59;
+        const CTRL: u32 = 0x11;
+        let mut k = PttKey::new(Y);
+        assert!(!k.takes(Y, false), "key down");
+        assert!(!k.takes(CTRL, true), "modifier up");
+        assert!(!k.takes(0x58, true), "another key up");
+        assert!(k.takes(Y, true), "the key up");
+        assert!(!k.takes(Y, true), "a second key up of the same take");
     }
 }

@@ -23,7 +23,7 @@ export function averages(s: DictationStats | null): { text: string; title: strin
   const n = Math.min(s.window, Math.max(s.dictations, 1));
   const refine = s.avg_refine_ms == null ? null : fmtMs(s.avg_refine_ms);
   return {
-    text: `Avg ${fmtMs(s.avg_transcribe_ms)}${refine ? ` · ${refine}` : ""}`,
+    text: `Whisper ${fmtMs(s.avg_transcribe_ms)}${refine ? ` · Refine ${refine}` : ""}`,
     title: `Average of the last ${n} dictation${n === 1 ? "" : "s"}: transcription ${fmtMs(s.avg_transcribe_ms)}${refine ? `, refinement ${refine}` : ""}`,
   };
 }

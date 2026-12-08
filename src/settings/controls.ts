@@ -93,17 +93,17 @@ export function toggle(read: (s: Settings) => boolean, patch: (on: boolean) => R
 }
 
 /**
- * Path field for an optional string setting (empty = use the default). Saves only on the Save button or Enter,
+ * Path field for an optional string setting (empty = use the default); `key` is its dotted path in the settings. Saves only on the Save button or Enter,
  * never while typing; Browse opens the Windows dialog and saves what was chosen. `row()` needs the id of the wrapper for its label.
  */
-export function pathField(key: "engine_dir" | "model_path", label: string, placeholder: string, pick: (() => Promise<string | null>) | undefined): HTMLElement {
+export function pathField(key: string, label: string, placeholder: string, pick: (() => Promise<string | null>) | undefined): HTMLElement {
   const id = uid("path");
   const input = h("input", { type: "text", class: "text", placeholder, spellcheck: false, autocomplete: "off", "aria-labelledby": `${id}-label`, "aria-describedby": `${id}-hint` });
   const ok = h("button", { type: "button", class: "btn sub sm", "aria-label": `Save ${label}` }, "Save");
   const browse = h("button", { type: "button", class: "btn sub" }, "Browse…");
   let edited = false;
   let flash: ReturnType<typeof setTimeout> | undefined;
-  const stored = (): string => settings()[key] ?? "";
+  const stored = (): string => (key.split(".").reduce<any>((o, k) => o?.[k], settings()) as string | null | undefined) ?? "";
   const paint = (): void => {
     const dirty = input.value.trim() !== stored();
     ok.dataset.state = flash ? "saved" : dirty ? "dirty" : "idle";
@@ -112,7 +112,7 @@ export function pathField(key: "engine_dir" | "model_path", label: string, place
   };
   const commit = async (value: string): Promise<void> => {
     if (value.trim() === stored()) return;
-    await save({ [key]: value.trim() || null }, key);
+    await save(key.split(".").reduceRight<unknown>((v, k) => ({ [k]: v }), value.trim() || null) as Record<string, unknown>, key);
     if (stored() !== value.trim()) return paint(); // refused: the row shows why, the text stays for correction
     edited = false;
     input.value = stored();
@@ -156,4 +156,13 @@ export function colourInput(stored: unknown, fallback: () => string, save: (v: s
   input.addEventListener("change", () => void save(input.value));
   const reset = button("Default", async () => ((input.value = fallback()), await save("")), "btn sub sm");
   return h("div", { class: "slider" }, input, reset);
+}
+
+/** A row with a path field below its text (engine folder, model file, runtime folder) and a line for what is in use: `use(text)`. */
+export function pathRow(key: string, label: string, hint: string, pick: () => Promise<string | null>): Row & { use(text: string): void } {
+  const r = row(label, hint, pathField(key, label.toLowerCase(), "Default", pick), key);
+  const inUse = h("p", { class: "hint" });
+  r.el.classList.add("stack");
+  r.el.querySelector(".row-text")!.append(inUse);
+  return { ...r, use: (text) => void (inUse.textContent = text) };
 }

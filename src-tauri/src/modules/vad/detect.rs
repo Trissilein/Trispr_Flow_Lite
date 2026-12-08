@@ -44,7 +44,7 @@ pub const MIN_SPEECH_FRAMES: u32 = 12;
 /// Silence after the last word before a take ends, counting the core's grace
 /// time: the take keeps recording for `grace_ms` after `stop_take`, so the
 /// detector waits this much less.
-pub const HANGOVER_MS: u32 = 900;
+pub const HANGOVER_MS: u32 = 1500;
 /// Shortest wait for the end, whatever the grace time (a breath inside a sentence is up to 250 ms).
 pub const MIN_HANG_MS: u32 = 300;
 const STUCK_FRAMES: usize = 300;

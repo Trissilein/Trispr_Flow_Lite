@@ -71,7 +71,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   );
   const learnFold = fold(
     { key: "vocab.learning", title: "Learn from my corrections", note: "Off: nothing is watched", control: learning },
-    h("p", { class: "pad hint" }, "After each paste, until 20 seconds pass without typing (2 minutes at most), the app notes that keys are pressed in that window, not which ones, and reads that text field after typing pauses. Password fields are never read. Nothing is learned without your OK."),
+    h("p", { class: "pad hint" }, "Learns spellings you correct after a paste. Reads only that text field, never password fields or which keys you press."),
   );
   const suggestFold = fold({ key: "vocab.suggest", title: "Suggestions", note: "Corrections you typed after a paste" }, suggestions);
 

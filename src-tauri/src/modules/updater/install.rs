@@ -1,13 +1,18 @@
 //! Folders, the state file, unpacking, self-tests and activation.
 //!
 //! ```text
-//! <data>\components\state.json              which version of each component is active
-//! <data>\components\downloads\<sha>.part    downloads (resumable)
-//! <data>\components\<id>\<version>.staging  unpacking; deleted when found later
-//! <data>\components\<id>\<version>\         unpacked and verified (the rename is the commit)
-//! <data>\components\<id>\<version>\.tfl-tested   self-test passed
-//! <data>\components\<id>\<version>\.tfl-active   last activated here
+//! <data>\components\state.json              which version of each component is active (always here)
+//! <models>\downloads\<sha>.part              downloads (resumable)
+//! <models>\<kind>\<id>\<version>.staging    unpacking; deleted when found later
+//! <models>\<kind>\<id>\<version>\           unpacked and verified (the rename is the commit)
+//! <models>\<kind>\<id>\<version>\.tfl-tested   self-test passed
+//! <models>\<kind>\<id>\<version>\.tfl-active   last activated here
 //! ```
+//!
+//! `<models>` is the folder the user chose (`modules.updater.models_dir`), by default `<data>\components`. `<kind>` is
+//! `speech-engine`, `speech-models`, `refinement-runtime` or `refinement-models`. Versions an older app put at
+//! `<data>\components\<id>\<version>` stay valid while the default folder is in use. A component the probe found in a
+//! folder of the user's is used in place (`State::found`); nothing in such a folder is ever written or deleted.
 //!
 //! A `state.json` that cannot be read goes to `state.json.bad`; the state is
 //! rebuilt from the markers and nothing is deleted in that run. A version
@@ -58,19 +63,27 @@ pub struct State {
     /// The model the user picked per setting (setting -> id); none: the default. Older files also hold a version
     /// picked by hand per engine or runtime (id -> version): it is read and ignored, the manifest's build wins.
     pub chosen: BTreeMap<String, String>,
+    /// Components the probe found in a folder of the user's, used in place: id -> the file (a model) or the folder
+    /// (an engine or runtime). Each also has an `active` entry.
+    pub found: BTreeMap<String, String>,
 }
 
 impl State {
     /// Every id and version must be a plain folder name: a state file that
     /// names `..` or a path is treated as broken (quarantine, rebuild).
     fn check(&self) -> Result<(), String> {
-        let mut names = self.active.iter().flat_map(|(k, a)| [k, &a.version]).chain(
-            self.pending
-                .iter()
-                .chain(&self.failed)
-                .chain(&self.chosen)
-                .flat_map(|(k, v)| [k, v]),
-        );
+        let mut names = self
+            .active
+            .iter()
+            .flat_map(|(k, a)| [k, &a.version])
+            .chain(
+                self.pending
+                    .iter()
+                    .chain(&self.failed)
+                    .chain(&self.chosen)
+                    .flat_map(|(k, v)| [k, v]),
+            )
+            .chain(self.found.keys());
         names
             .find(|n| !safe_name(n))
             .map_or(Ok(()), |n| Err(format!("unsafe name {n:?}")))
@@ -82,24 +95,93 @@ fn entries(dir: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
     std::fs::read_dir(dir).into_iter().flatten().flatten()
 }
 
+/// One folder per kind of component inside the models folder.
+const KINDS: [&str; 5] = [
+    "speech-engine",
+    "speech-models",
+    "refinement-runtime",
+    "refinement-models",
+    "other",
+];
+
+/// The folder of a component's kind. ponytail: by id prefix; a new kind of component needs its prefix here.
+fn kind(id: &str) -> &'static str {
+    match id {
+        i if i.starts_with("whisper-model") => KINDS[1],
+        i if i.starts_with("whisper") => KINDS[0],
+        i if i.starts_with("refine-model") => KINDS[3],
+        i if i.starts_with("llama") => KINDS[2],
+        _ => KINDS[4],
+    }
+}
+
+#[derive(Clone)]
 pub struct Layout {
+    /// The models folder: where downloads and new versions go.
     pub root: PathBuf,
+    /// `<data>\components`: `state.json`, and the versions of apps before the per-kind layout.
+    old: PathBuf,
+}
+
+/// The folder the user chose for the models (`modules.updater.models_dir`), if any.
+pub fn models_dir(s: &Settings) -> Option<PathBuf> {
+    let d = s
+        .modules
+        .get("updater")?
+        .get("models_dir")?
+        .as_str()?
+        .trim();
+    (!d.is_empty()).then(|| PathBuf::from(d))
 }
 
 impl Layout {
     pub fn new(data_dir: &Path) -> Self {
+        let old = data_dir.join("components");
         Self {
-            root: data_dir.join("components"),
+            root: old.clone(),
+            old,
         }
     }
+    /// With the models folder of the settings.
+    pub fn of(data_dir: &Path, s: &Settings) -> Self {
+        let mut l = Self::new(data_dir);
+        l.root = models_dir(s).unwrap_or_else(|| l.old.clone());
+        l
+    }
+    /// The same with another models folder.
+    pub fn at(&self, root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            ..self.clone()
+        }
+    }
+    pub fn id_dir(&self, id: &str) -> PathBuf {
+        self.root.join(kind(id)).join(id)
+    }
     pub fn version_dir(&self, id: &str, version: &str) -> PathBuf {
-        self.root.join(id).join(version)
+        let old = self.old.join(id).join(version);
+        // Versions of older apps stay where they are while the default folder is in use.
+        if self.root == self.old && old.exists() {
+            old
+        } else {
+            self.id_dir(id).join(version)
+        }
     }
     pub fn part(&self, sha256: &str) -> PathBuf {
         self.root.join("downloads").join(format!("{sha256}.part"))
     }
-    fn state_file(&self) -> PathBuf {
-        self.root.join("state.json")
+    pub fn state_file(&self) -> PathBuf {
+        self.old.join("state.json")
+    }
+    /// The folders whose children are component ids.
+    fn id_parents(&self) -> Vec<PathBuf> {
+        let mut v = vec![self.old.clone()];
+        v.extend(KINDS.iter().map(|k| self.root.join(k)));
+        v
+    }
+    /// Every folder a component may have versions in: the per-kind one, and the one of older apps.
+    pub fn id_dirs(&self, id: &str) -> [PathBuf; 2] {
+        [self.id_dir(id), self.old.join(id)]
     }
     pub fn load(&self) -> State {
         self.load_checked().0
@@ -130,17 +212,17 @@ impl Layout {
         }
     }
     fn any_versions(&self) -> bool {
-        std::fs::read_dir(&self.root).is_ok_and(|mut d| {
-            d.any(|e| e.is_ok_and(|e| e.path().is_dir() && e.file_name() != "downloads"))
+        self.id_parents().iter().any(|p| {
+            entries(p).any(|e| e.path().is_dir() && e.file_name() != "downloads" && !is_kind(&e))
         })
     }
     /// Active and previous version per component from the markers: the
     /// newest `.tfl-active`, else the highest tested version.
     fn rebuild(&self) -> (State, bool) {
         let mut st = State::default();
-        for e in entries(&self.root) {
+        for e in self.id_parents().iter().flat_map(|p| entries(p)) {
             let id = e.file_name().to_string_lossy().to_string();
-            if id == "downloads" || !e.path().is_dir() {
+            if id == "downloads" || !e.path().is_dir() || is_kind(&e) {
                 continue;
             }
             let mut tested: Vec<(Option<std::time::SystemTime>, String)> = entries(&e.path())
@@ -181,7 +263,7 @@ impl Layout {
         Ok(out)
     }
     pub fn save(&self, s: &State) -> Result<(), String> {
-        std::fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&self.old).map_err(|e| e.to_string())?;
         let tmp = self.state_file().with_extension("json.tmp");
         let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
@@ -189,6 +271,9 @@ impl Layout {
     }
     /// The active, unpacked folder of `id`, if any (see `checked_dir`).
     pub fn active_dir(&self, s: &State, id: &str) -> Option<PathBuf> {
+        if let Some(f) = s.found.get(id) {
+            return Some(PathBuf::from(f)).filter(|p| p.exists());
+        }
         let a = s.active.get(id)?;
         self.checked_dir(id, &a.version)
     }
@@ -200,12 +285,42 @@ impl Layout {
         }
         let dir = self.version_dir(id, version);
         let real = dir.canonicalize().ok()?;
-        let root = self.root.canonicalize().ok()?;
-        (real.starts_with(&root) && real.join(TESTED).is_file()).then_some(dir)
+        let ours = [&self.root, &self.old]
+            .iter()
+            .any(|r| r.canonicalize().is_ok_and(|r| real.starts_with(r)));
+        (ours && real.join(TESTED).is_file()).then_some(dir)
     }
+    /// Is `p` in a folder this app made (not just a folder the user chose for the models)?
     pub fn owns(&self, p: &Path) -> bool {
-        p.starts_with(&self.root)
+        p.starts_with(&self.old) || KINDS.iter().any(|k| p.starts_with(self.root.join(k)))
     }
+}
+
+fn is_kind(e: &std::fs::DirEntry) -> bool {
+    KINDS.contains(&e.file_name().to_string_lossy().as_ref())
+}
+
+/// The state without `id`, so the next run fetches it again. A folder of ours goes, a file or folder the user showed us
+/// never does.
+pub fn discard(l: &Layout, id: &str) -> Result<(), String> {
+    let _g = l.guard();
+    let mut st = l.load();
+    match (st.found.remove(id), st.active.remove(id)) {
+        (Some(p), _) => log::info!("updater: {id}: {p} is not used any more (left in place)"),
+        (None, Some(a)) => {
+            let dir = l.version_dir(id, &a.version);
+            if dir.exists() && inside_any(l, &dir) && std::fs::remove_dir_all(&dir).is_ok() {
+                log::info!("updater: {id}: removed {}", dir.display());
+            }
+        }
+        _ => {}
+    }
+    st.pending.remove(id);
+    l.save(&st)
+}
+
+fn inside_any(l: &Layout, p: &Path) -> bool {
+    [&l.root, &l.old].iter().any(|r| inside(r, p))
 }
 
 /// Everything a run needs to do one component, except the decision when.
@@ -224,17 +339,25 @@ pub fn prepare(
     for f in &c.files {
         let part = l.part(&f.sha256);
         fetch::download(f, &part, cancel, &mut |n| on(before + n, total))?;
+        log::info!(
+            "updater: {}: downloaded {} -> {} ({} bytes, sha256 ok)",
+            c.id,
+            f.url,
+            part.display(),
+            f.size
+        );
         before += f.size;
     }
-    let staging = l.root.join(&c.id).join(format!("{}.staging", c.version));
+    let staging = l.id_dir(&c.id).join(format!("{}.staging", c.version));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
-    let result = unpack_all(c, l, &staging).and_then(|()| verify_contents(c, &staging, cancel));
+    let result = unpack_all(c, l, &staging).and_then(|()| verify(c, &staging, cancel, false));
     if let Err(e) = result {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(e);
     }
     std::fs::rename(&staging, &dir).map_err(|e| format!("cannot finish {}: {e}", c.id))?;
+    log::info!("updater: {}: unpacked into {}", c.id, dir.display());
     for f in &c.files {
         let _ = std::fs::remove_file(l.part(&f.sha256));
     }
@@ -246,8 +369,16 @@ fn unpack_all(c: &Component, l: &Layout, staging: &Path) -> Result<(), String> {
         let part = l.part(&f.sha256);
         match (f.unpack.as_str(), &f.name) {
             // A move, not a copy: models are gigabytes and the part is done.
-            ("copy", Some(name)) => std::fs::rename(&part, staging.join(name))
-                .map_err(|e| format!("cannot move {name}: {e}"))?,
+            ("copy", Some(name)) => {
+                std::fs::rename(&part, staging.join(name))
+                    .map_err(|e| format!("cannot move {name}: {e}"))?;
+                log::info!(
+                    "updater: {}: moved {} -> {}",
+                    c.id,
+                    part.display(),
+                    staging.join(name).display()
+                );
+            }
             _ => unzip(&part, staging).map_err(|e| {
                 // A broken archive will not get better: download it again next time.
                 let _ = std::fs::remove_file(&part);
@@ -294,19 +425,31 @@ pub fn unzip(archive: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_contents(c: &Component, dir: &Path, cancel: &AtomicBool) -> Result<(), String> {
-    for x in &c.contents {
-        let p = dir.join(&x.name);
+/// Every file of the component against the manifest: size, then sha256. `dir` may be the file itself (a model found in
+/// place). `models`: the copied model files too (a download checked them already).
+pub fn verify(c: &Component, dir: &Path, cancel: &AtomicBool, models: bool) -> Result<(), String> {
+    let copies = c
+        .files
+        .iter()
+        .filter(|_| models)
+        .filter_map(|f| Some((f.name.as_ref()?, f.size, &f.sha256)));
+    let packed = c.contents.iter().map(|x| (&x.name, x.size, &x.sha256));
+    for (name, size, sha) in packed.chain(copies) {
+        let p = if dir.is_file() {
+            dir.to_path_buf()
+        } else {
+            dir.join(name)
+        };
         let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-        if len != x.size || fetch::sha256_file(&p, cancel)? != x.sha256 {
-            return Err(format!("{}: {} does not match the manifest", c.id, x.name));
+        if len != size || fetch::sha256_file(&p, cancel)? != *sha {
+            return Err(format!("{} does not match the manifest", p.display()));
         }
     }
     Ok(())
 }
 
-/// Run the component's self-test in `dir`; mark the folder on success,
-/// delete it on failure (the active version stays: rollback).
+/// The self-test of a new version: marks the folder on success, deletes it on failure (the active version stays:
+/// rollback). Already marked: nothing to do.
 pub fn test(
     c: &Component,
     dir: &Path,
@@ -316,6 +459,22 @@ pub fn test(
     if dir.join(TESTED).is_file() {
         return Ok(());
     }
+    match run_test(c, dir, model, log_dir) {
+        Ok(()) => std::fs::write(dir.join(TESTED), b"ok").map_err(|e| e.to_string()),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(dir);
+            Err(e)
+        }
+    }
+}
+
+/// Run the component's self-test in `dir`, whatever the folder is (a folder of the user's too: nothing is written).
+pub fn run_test(
+    c: &Component,
+    dir: &Path,
+    model: &dyn Fn(&str) -> Option<PathBuf>,
+    log_dir: &Path,
+) -> Result<(), String> {
     let t = Instant::now();
     let r =
         match &c.selftest {
@@ -333,15 +492,19 @@ pub fn test(
                 c.version,
                 t.elapsed().as_millis()
             );
-            std::fs::write(dir.join(TESTED), b"ok").map_err(|e| e.to_string())
+            Ok(())
         }
         Err(e) => {
             log::warn!("updater: {} {} self-test failed: {e}", c.id, c.version);
-            let _ = std::fs::remove_dir_all(dir);
-            Err(format!(
-                "{} {} failed its self-test, the version in use stays: {e}",
-                c.title, c.version
-            ))
+            // A cause in plain words needs no wrapper around it.
+            Err(if engine::is_plain(&e) {
+                e
+            } else {
+                format!(
+                    "{} {} failed its self-test, the version in use stays: {e}",
+                    c.title, c.version
+                )
+            })
         }
     }
 }
@@ -380,24 +543,25 @@ fn spawn(exe: &Path, args: &[&str], model: &Path, log: &Path) -> Result<(Kid, u1
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
         .args(args)
         .current_dir(exe.parent().unwrap_or(Path::new(".")));
+    engine::pin_gpu(&mut cmd);
     let name = exe.display().to_string();
     Ok((Kid(child::spawn_logged(cmd, log, &name)?), port))
 }
 
-/// Poll `ok` every 200 ms while the child lives, at most `limit`.
+/// Poll `ok` every 200 ms while the child lives, at most `limit`. `of`: what it is (for the plain words of an exit
+/// cause) and its exe.
 fn wait_for(
     kid: &mut Kid,
     limit: Duration,
     log: &Path,
+    of: (&str, &Path),
     ok: impl Fn() -> bool,
 ) -> Result<(), String> {
     let t = Instant::now();
     loop {
         if let Ok(Some(st)) = kid.0.try_wait() {
-            return Err(format!(
-                "exited during start ({st}): {}",
-                child::log_tail(log)
-            ));
+            let full = format!("exited during start ({st}): {}", child::log_tail(log));
+            return Err(engine::start_failure(of.0, st, of.1.parent(), full));
         }
         if ok() {
             return Ok(());
@@ -416,11 +580,15 @@ fn whisper_test(exe: &Path, model: &Path, log_dir: &Path) -> Result<(), String> 
     let (mut kid, port) = spawn(exe, &["--request-path", &format!("/{token}")], model, &log)?;
     let base = format!("http://127.0.0.1:{port}/{token}");
     let pid = kid.0.id();
-    wait_for(&mut kid, Duration::from_secs(90), &log, || {
-        child::owns_port(pid, port) && engine::is_whisper_server(&base)
-    })?;
+    wait_for(
+        &mut kid,
+        Duration::from_secs(90),
+        &log,
+        ("speech engine", exe),
+        || child::owns_port(pid, port) && engine::is_whisper_server(&base),
+    )?;
     let wav = engine::encode_wav(&vec![0.0; 16_000]);
-    engine::post_inference(&base, &wav, "en", None, Duration::from_secs(60)).map(drop)
+    engine::post_inference(&base, &wav, "en", None, 0.0, Duration::from_secs(60)).map(drop)
 }
 
 /// Start with the model, wait until `/health` says 200.
@@ -433,9 +601,13 @@ fn llama_test(exe: &Path, model: &Path, log_dir: &Path) -> Result<(), String> {
         &log,
     )?;
     let pid = kid.0.id();
-    wait_for(&mut kid, Duration::from_secs(120), &log, || {
-        child::owns_port(pid, port) && child::health_ok(port)
-    })
+    wait_for(
+        &mut kid,
+        Duration::from_secs(120),
+        &log,
+        ("refinement runtime", exe),
+        || child::owns_port(pid, port) && child::health_ok(port),
+    )
 }
 
 pub fn get_path<'a>(v: &'a Value, dotted: &str) -> Option<&'a Value> {
@@ -477,6 +649,7 @@ pub fn activate(
     );
     st.pending.remove(&c.id);
     st.failed.remove(&c.id);
+    st.found.remove(&c.id);
     // A leftover of an older version fails first: the new one stays pending.
     let kept = if write {
         apply_settings(c, l, settings)?
@@ -501,7 +674,7 @@ pub fn provided(comps: &[&Component], st: &State, l: &Layout, key: &str) -> Opti
         .filter_map(|c| {
             let dir = l.active_dir(st, &c.id)?;
             let p = c.provides.iter().find(|p| p.setting == key)?;
-            Some(if p.path.is_empty() {
+            Some(if p.path.is_empty() || st.found.contains_key(&c.id) {
                 dir
             } else {
                 dir.join(&p.path)
@@ -549,12 +722,6 @@ fn inside(root: &Path, p: &Path) -> bool {
 /// interrupted runs. Engine and runtime keep theirs: nothing of the user's is deleted. A folder in use stays until next time. A link (junction) that leads out of the components
 /// folder is left alone.
 pub fn cleanup(l: &Layout, id: &str, st: &State, keep_tested: bool) {
-    if !inside(&l.root, &l.root.join(id)) {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(l.root.join(id)) else {
-        return;
-    };
     let a = st.active.get(id);
     let keep: Vec<&str> = [
         a.map(|a| a.version.as_str()),
@@ -563,11 +730,17 @@ pub fn cleanup(l: &Layout, id: &str, st: &State, keep_tested: bool) {
     .into_iter()
     .flatten()
     .collect();
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        let tested = keep_tested && l.checked_dir(id, &name).is_some();
-        if !keep.contains(&name.as_str()) && !tested && inside(&l.root, &e.path()) {
-            let _ = std::fs::remove_dir_all(e.path());
+    for dir in l.id_dirs(id).iter().filter(|d| inside_any(l, d)) {
+        for e in entries(dir) {
+            let name = e.file_name().to_string_lossy().to_string();
+            let tested = keep_tested && l.checked_dir(id, &name).is_some();
+            if !keep.contains(&name.as_str())
+                && !tested
+                && inside_any(l, &e.path())
+                && std::fs::remove_dir_all(e.path()).is_ok()
+            {
+                log::info!("updater: {id}: removed {}", e.path().display());
+            }
         }
     }
 }
@@ -578,8 +751,14 @@ pub fn drop_parts(l: &Layout, claimed: &[String]) {
     for e in entries(&l.root.join("downloads")) {
         let p = e.path();
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-        if p.extension().is_some_and(|x| x == "part") && !claimed.iter().any(|c| c == stem) {
-            let _ = std::fs::remove_file(&p);
+        if p.extension().is_some_and(|x| x == "part")
+            && !claimed.iter().any(|c| c == stem)
+            && std::fs::remove_file(&p).is_ok()
+        {
+            log::info!(
+                "updater: removed {} (a download nobody waits for)",
+                p.display()
+            );
         }
     }
 }
@@ -601,12 +780,19 @@ pub fn remove(
     if in_use(&st) {
         return Err("This model cannot be deleted now.".into());
     }
-    let dir = l.root.join(id);
-    if dir.exists() && inside(&l.root, &dir) {
-        std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+    for dir in l
+        .id_dirs(id)
+        .iter()
+        .filter(|d| d.exists() && inside_any(l, d))
+    {
+        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        log::info!("updater: {id}: removed {}", dir.display());
     }
     for f in &c.files {
         let _ = std::fs::remove_file(l.part(&f.sha256));
+    }
+    if let Some(p) = st.found.remove(id) {
+        log::info!("updater: {id}: {p} is not used any more (left in place)");
     }
     st.active.remove(id);
     st.pending.remove(id);
@@ -638,6 +824,28 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(logs);
     }
 
+    /// A self-test child that ends at once with "library not found" is named in plain words, the raw status goes to
+    /// the log; the plain sentence is not wrapped again.
+    #[test]
+    fn a_self_test_that_cannot_load_a_library_says_so() {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "exit", "3221225781"]); // 0xC0000135
+        platform::hide_console(&mut cmd);
+        let mut kid = Kid(cmd.spawn().unwrap());
+        let log = std::env::temp_dir().join("tfl-selftest-dll.log");
+        let exe = Path::new(r"C:\x\whisper-server.exe");
+        let e = wait_for(
+            &mut kid,
+            Duration::from_secs(10),
+            &log,
+            ("speech engine", exe),
+            || false,
+        )
+        .unwrap_err();
+        assert!(engine::is_plain(&e), "{e}");
+        assert!(!e.contains("exited during start"), "{e}");
+    }
+
     pub fn zip_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
@@ -666,7 +874,7 @@ pub(crate) mod tests {
 
     /// The tested versions of `id` on this PC.
     pub(crate) fn versions(l: &Layout, id: &str) -> Vec<String> {
-        let mut v: Vec<String> = entries(&l.root.join(id))
+        let mut v: Vec<String> = entries(&l.id_dir(id))
             .filter_map(|e| e.file_name().into_string().ok())
             .filter(|v| l.checked_dir(id, v).is_some())
             .collect();
@@ -745,10 +953,13 @@ pub(crate) mod tests {
             3,
             "an engine keeps its tested versions"
         );
-        std::fs::create_dir_all(l.root.join("eng/0.9.staging")).unwrap();
+        std::fs::create_dir_all(l.id_dir("eng").join("0.9.staging")).unwrap();
         cleanup(&l, "eng", &st, true);
         assert_eq!(versions(&l, "eng").len(), 3);
-        assert!(!l.root.join("eng/0.9.staging").exists(), "leftovers go");
+        assert!(
+            !l.id_dir("eng").join("0.9.staging").exists(),
+            "leftovers go"
+        );
         cleanup(&l, "eng", &st, false);
         assert_eq!(
             versions(&l, "eng"),
@@ -771,7 +982,7 @@ pub(crate) mod tests {
         let e = prepare(&c, &l, &AtomicBool::new(false), &mut |_, _| {}).unwrap_err();
         assert!(e.contains("broken archive"), "{e}");
         assert!(!l.version_dir("eng", "1.0").exists());
-        assert!(!l.root.join("eng").join("1.0.staging").exists());
+        assert!(!l.id_dir("eng").join("1.0.staging").exists());
         assert!(
             !l.part(&c.files[0].sha256).exists(),
             "a broken archive is fetched again"
@@ -879,13 +1090,13 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("whisper-server.exe"), b"evil").unwrap();
         std::fs::write(outside.join(".tfl-tested"), b"ok").unwrap();
-        std::fs::create_dir_all(l.root.join("eng")).unwrap();
+        std::fs::create_dir_all(l.id_dir("eng")).unwrap();
         let state = r#"{"active": {"eng": {"version": "../../outside"}}}"#;
-        std::fs::write(l.root.join("state.json"), state).unwrap();
+        std::fs::write(l.state_file(), state).unwrap();
         let c = zip_component("eng", "1.0", "https://x", b"x");
         assert_eq!(provided(&[&c], &l.load(), &l, "engine_dir"), None);
         assert!(
-            l.root.join("state.json.bad").is_file(),
+            l.state_file().with_extension("json.bad").is_file(),
             "tampered state quarantined"
         );
         // A real version without a passed self-test is not handed out either.

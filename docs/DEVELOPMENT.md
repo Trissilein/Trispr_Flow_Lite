@@ -20,7 +20,10 @@ The app embeds the built frontend (`dist/`) at compile time, so the frontend is 
 |---|---|
 | Frontend | `npm run build` |
 | App, release | `npm run app` (same as `npm run build` then `cargo build --manifest-path src-tauri/Cargo.toml --release -j 4`), then `out\trispr-flow-lite-dev.exe` |
-| Installer (NSIS, all users or current user, without `dev-paths`) | `npm run bundle` → `out\Trispr Flow Lite_<version>_x64-setup.exe` (about 2 MB) |
+| Installer (NSIS, all users or current user, without `dev-paths`) | `npm run bundle` → `out\Trispr Flow Lite_<version>_x64-setup.exe` (about 8 MB with the engine); with `TFL_DIST_DIR` set, also `<TFL_DIST_DIR>\<version>\` with `SHA256.txt`, older version folders there are removed |
+| Speech engine for the installer | `node tools/fetch-engine.mjs` (runs by itself before `npm run bundle`) |
+
+The installer ships the speech engine (since 0.8.0). `tools/fetch-engine.mjs` downloads the engine zip of the release named in `components/manifest.json`, checks size and sha256 against the manifest and unpacks it to `src-tauri/resources/engine/` (gitignored; a second run does nothing). It needs `gh auth login` while the repository is private; CI uses `GH_TOKEN`. The folder is shipped as `engine\` next to the exe, and `cargo build` copies it to `target/<profile>/engine`, so dev builds and `--setup` find it too.
 | App without optional modules | `cargo build --manifest-path src-tauri/Cargo.toml --release -j 4 --no-default-features --target-dir src-tauri/target/nodef` |
 | Frontend while editing | `npm run dev` (rebuilds `dist/` on change), then rebuild or rerun the app |
 
@@ -28,7 +31,7 @@ Output: everything lands in one flat folder `out\` in the repository root. `npm 
 
 The deep paths are build intermediates only: `src-tauri/target/release/trispr-flow-lite.exe` (the `app` source) and `src-tauri/target/installer/release/bundle/nsis/` (the `bundle` source; `--target-dir` is relative to `src-tauri`, so it never overwrites the app exe). Do not run the installer for a test on a PC you care about without reading "Installer" in `docs/ARCHITECTURE.md`; it asks for administrator rights and writes into Program Files.
 
-Release builds have no console. Logs go to `%LOCALAPPDATA%\TrisprFlowLite\logs\app.log`; the engine writes `whisper-server.log` next to it.
+Release builds have no console. Logs go to `<data folder>\logs\app.log` (installed app `%LOCALAPPDATA%\TrisprFlowLite`, dev exe `%LOCALAPPDATA%\TrisprFlowLite-dev`, see "Development data"); the engine writes `whisper-server.log` next to it.
 
 ## Check
 
@@ -39,6 +42,7 @@ Release builds have no console. Logs go to `%LOCALAPPDATA%\TrisprFlowLite\logs\a
 | Rust tests | `npm run test` (both feature sets) |
 | Line budgets (report only, never fails) | `npm run budget`: Rust code and test lines per area (core, each module), TypeScript per folder, every stylesheet, against the PLAN budgets |
 | Clipboard test (needs a desktop session, restores your clipboard, runs the tests one at a time) | `cargo test --manifest-path src-tauri/Cargo.toml -- --ignored clipboard` |
+| Focus tests (need a desktop session; real Win32 EDIT, password and button controls through UI Automation, the answer time, the watcher timer; no window is shown or activated, nothing is typed) | `cargo test --manifest-path src-tauri/Cargo.toml -- --ignored focus` |
 
 ## CI
 
@@ -98,6 +102,15 @@ Developer overrides: `TFL_ENGINE_DIR`, `TFL_MODEL`, `TFL_REFINE_DIR`, `TFL_REFIN
 `TFL_WINDOW_POS=x,y` opens the settings window at that screen position without taking focus (agent tests: put it on the monitor without the game, e.g. `3540,100`). Without it the window opens centred on the monitor under the mouse pointer.
 
 Several agents building at once: give each its own `CARGO_TARGET_DIR` (for example `src-tauri/target/<agent>`); `npm run check` passes it on to cargo. The app is single-instance, so app starts of different agents must not overlap.
+
+## Development data
+
+The dev exe (`npm run app`, `dev-paths`) and every debug build (`cargo test`, `cargo run`) never share data or identity with the installed app (2026-11-27: an uninstall with "remove my data" wiped data the dev exe had shared).
+
+- **Folder:** `%LOCALAPPDATA%\TrisprFlowLite-dev` (`core::data_dir`; `TFL_DATA_DIR` still wins). Its backups go to `TrisprFlowLite-dev.backup` next to it. The installer's uninstaller only knows `TrisprFlowLite`, its `.backup` and the WebView folder of `com.trispr.flow.lite`.
+- **Identifier:** `npm run app` runs `tools/build-dev.mjs`, which sets `TAURI_CONFIG={"identifier":"com.trispr.flow.lite.dev"}` for cargo (tauri-build and `generate_context!` merge it into `tauri.conf.json`; the build script reruns when it changes). The single-instance lock and the WebView2 folder (`%LOCALAPPDATA%\com.trispr.flow.lite.dev`) key on it, so the dev exe and the installed app run side by side. `npm run bundle` does not set it and keeps `com.trispr.flow.lite`. A plain `cargo build --features dev-paths` or a debug build has the installed identifier (own data folder, but one running instance at a time with the installed app).
+- **First start:** when `TrisprFlowLite-dev` does not exist and `TrisprFlowLite` does, the app COPIES `settings.json`, `history\` and `logs\` into it (`guard::seed_dev`, before the log opens; the log gets one line per item and a summary). It never moves, deletes or overwrites, and a failure only adds a line. Settings come along as they are, including `modules.updater.models_dir`. Not copied: models and engines (`components\`), `app.lock`, backups. If `--selftest` or `--setup` of the dev exe made the folder first, nothing is copied.
+- **Reset:** close the dev exe, delete `%LOCALAPPDATA%\TrisprFlowLite-dev` (and `.backup` if wanted); the next start copies from the installed app again.
 
 ## Running the app
 

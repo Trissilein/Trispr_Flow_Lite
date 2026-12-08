@@ -20,8 +20,9 @@ const PREFERRED_PORT: u16 = 8232;
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 /// Time-outs in a row after which the server is restarted (old app: recovery
 /// ladder). A time-out alone proves little: a cold model or a long text may
-/// miss the deadline on a healthy server.
-const RESTART_AFTER_FAILURES: u32 = 3;
+/// miss the deadline on a healthy server. Two, not three: when Windows pushes the model out of video memory
+/// (a game needs it) the server stays slow until it is loaded again, and a restart does exactly that.
+const RESTART_AFTER_FAILURES: u32 = 2;
 
 /// A failure that a healthy server does not produce: refused or broken
 /// connection, a 5xx answer, an unreadable answer. After a graphics driver
@@ -145,6 +146,7 @@ impl Server {
             .args(["-c", "4096", "--parallel", "1", "-ngl", "99"])
             .args(["--reasoning-budget", "0", "--no-webui"])
             .current_dir(paths.exe.parent().unwrap_or(Path::new(".")));
+        crate::core::engine::pin_gpu(&mut cmd);
         let started = Instant::now();
         let ms = || started.elapsed().as_millis();
         let child = child::spawn_logged(cmd, &log_path, "Refinement runtime")
@@ -217,9 +219,17 @@ impl Server {
         probe: &dyn Fn(u16) -> bool,
     ) -> Result<(), String> {
         let died = |status: ExitStatus| {
-            let msg = format!(
+            let full = format!(
                 "Refinement runtime stopped during start ({status}). Last log lines: {}",
                 child::log_tail(log_path)
+            );
+            let dir =
+                (self.lock().key.as_ref()).and_then(|p| p.exe.parent().map(Path::to_path_buf));
+            let msg = crate::core::engine::start_failure(
+                "refinement runtime",
+                status,
+                dir.as_deref(),
+                full,
             );
             Self::kill(&mut self.lock());
             msg
@@ -670,6 +680,31 @@ pub mod tests {
             .wait_started(&foreign, &log, Instant::now(), &child::health_ok)
             .unwrap();
         server.stop();
+    }
+
+    /// A runtime that dies at once with "library not found" is named in plain
+    /// words; the raw status and log lines are for the log.
+    #[test]
+    fn a_runtime_that_cannot_load_a_library_says_so() {
+        let server: &'static Server = Box::leak(Box::default());
+        let (conn, _) = fake_server(Duration::ZERO, "x");
+        let mut c = Command::new("cmd");
+        c.args(["/c", "exit", "3221225781"]); // 0xC0000135
+        platform::hide_console(&mut c);
+        server.lock().child = Some(c.spawn().unwrap());
+        let log = std::env::temp_dir().join("tfl-dll-missing.log");
+        let e = server
+            .wait_started(&conn, &log, Instant::now(), &|_| false)
+            .unwrap_err();
+        assert!(
+            e.contains("The refinement runtime cannot start")
+                || e == crate::core::engine::NO_VULKAN,
+            "{e}"
+        );
+        assert!(
+            !e.contains("exit code"),
+            "no raw status in the message: {e}"
+        );
     }
 
     /// The idle watcher started with a long time; a shorter one stops the

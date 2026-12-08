@@ -8,6 +8,12 @@ export type PipelineState = "idle" | "recording" | "transcribing" | "refining" |
 export interface Settings {
   hotkey_ptt: string;
   hotkey_toggle: string;
+  /** Pastes the last dictation where the focus is now. */
+  hotkey_paste_last: string;
+  /** A held-back dictation waits for the next text field and pastes there. */
+  paste_on_focus: boolean;
+  /** Seconds it waits: 5, 10, 20 or 30. */
+  paste_wait_s: number;
   mic_mode: MicMode;
   preroll_ms: number;
   grace_ms: number;
@@ -52,6 +58,8 @@ export interface Status {
   state: PipelineState;
   last_error: string | null;
   data_dir: string;
+  /** The backup folder (`<data folder>.backup`) and how many backups it holds. */
+  backups: { dir: string; count: number };
   /** Modules compiled into this build. A module missing here was removed at build time. */
   modules: ModuleInfo[];
   /** `silent`: open for over half a second and every sample was 0. */
@@ -62,6 +70,8 @@ export interface Status {
   stats: DictationStats;
   /** The last take, `raw`/`cleaned` only as "same or not" and without stage outputs; null before the first. */
   last: Dictation | null;
+  /** Whisper engine readiness; null when no engine exists in this build. */
+  engine: { status: "ready" | "missing" | "failed"; message: string | null } | null;
 }
 
 /** Counters since app start; averages over the last `window` dictations. */
@@ -101,7 +111,7 @@ export interface Dictation {
   transcribe_ms: number | null;
   /** Engine restarts this take needed (failed request, or the engine had ended); 0 normally. */
   engine_restarts: number;
-  outcome: "pasted" | "cancelled" | "dropped" | "failed";
+  outcome: "pasted" | "held" | "cancelled" | "dropped" | "failed";
   /** dropped: too_short, silence, hallucination, empty; failed: "<stage>: <message>". */
   reason: string | null;
   stats: DictationStats;
@@ -120,9 +130,22 @@ export interface SystemStats {
   ram_app_mb: number | null;
 }
 
+/** A file or folder the app runs from. `provided`: a module answered; the window tells "models folder" from "found". */
+export interface PathInUse {
+  label: string;
+  /** Null: nothing found or installed. */
+  path: string | null;
+  /** Where a junction or symlink on the way leads, only when it differs from `path`. */
+  real: string | null;
+  source: "own" | "dev" | "provided" | "bundled";
+  present: boolean;
+}
+
 /** `engine_info`. */
 export interface EngineReport {
   whisper: {
+    /** The engine folder and the speech model. */
+    in_use: PathInUse[];
     /** "unknown" when nothing names it. */
     version: string;
     backend: "vulkan" | "cuda" | "cpu" | "unknown";
@@ -136,6 +159,8 @@ export interface EngineReport {
     /** Run state of what the module runs (refinement: its server); absent when it runs nothing. */
     state?: "running" | "starting" | "stopped";
     items: { label: string; value: string }[];
+    /** What the module runs from (`Module::paths`); absent when it has none. */
+    paths?: PathInUse[];
   }[];
 }
 
@@ -146,4 +171,5 @@ export type AppEvent =
   | { type: "error"; stage: string; message: string }
   | { type: "settings_changed" }
   | { type: "engine"; running: boolean }
+  | { type: "engine_status"; status: "ready" | "missing" | "failed"; message: string | null }
   | ({ type: "dictation_done" } & Dictation);

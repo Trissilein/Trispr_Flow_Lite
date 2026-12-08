@@ -5,11 +5,11 @@
 //! runs: both threads and the hook end with it. Password fields are never
 //! read. Injected input (our own Ctrl+V, other tools) is ignored.
 //!
-//! Stays in the module on purpose (wave 3c review): the hook and UI
-//! Automation serve only this learning window, need the `windows` crate
-//! (COM), which the core must not pull into `--no-default-features`, and
-//! work on the module's own `Obs` type. The generic part, "which window has
-//! the focus", is `core::platform::foreground_window`.
+//! Stays in the module on purpose (wave 3c review): the hook and the field
+//! reading serve only this learning window and work on the module's own `Obs`
+//! type. The generic parts are in the core: "which window has the focus"
+//! (`core::platform::foreground_window`) and "is it a text field"
+//! (`core::focus`, which brought the `windows` crate into the core).
 
 use super::learn::Obs;
 use std::cell::{Cell, RefCell};

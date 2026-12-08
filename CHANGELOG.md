@@ -4,6 +4,162 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.8.3 (2026-12-08)
+
+- After the refinement download nothing more needs a click: its runtime and model switch in as soon as no dictation runs (they waited for the speech engine to stop, which they never use). If setup still has to finish, the card says "Downloaded. Finishing setup when dictation is idle." with "Finish now", instead of a fake "Download (1 MB)".
+- Sizes under 1 MB read "<1 MB"; nothing with no size is listed as a download.
+
+## 0.8.2 (2026-12-08)
+
+- Welcome: the steps are numbered and get a green check once used (hotkey changed or pressed, refinement switched, the microphone bar moved, input device opened). Done with steps left asks once whether to keep them as they are ("Keep and finish").
+
+## 0.8.1 (2026-12-08)
+
+- Switching Refinement on now downloads everything it needs, the 2.7 GB model included, without a second click on Setup. The switch names the size. A switch made while the startup check runs is no longer lost.
+- When setup becomes needed or a download starts, the window shows the Setup page (not while the Welcome card is open).
+- The Setup card keeps one steady sentence while it downloads instead of a half-empty one, and its buttons line up.
+- Storage, In use: the Status column names what runs (for example "whisper.cpp 1.9.5", "large-v3-turbo", "llama.cpp b12569") and shows it in green when it is there and working.
+- On a PC with two graphics cards the speech engine and refinement run on the dedicated one (it was the integrated one, and refinement split itself across both; on a test notebook refinement got about four times faster).
+- The refinement error no longer says "Set server_dir": it says refinement is not set up yet and downloads on the Setup page.
+
+## 0.8.0 (2026-12-08)
+
+- The installer now ships the speech engine. A fresh install no longer depends on downloading it, so the first dictation works without a visit to the settings (the engine download failed for everyone while the release repository is private).
+- Installer: the models page shows a searching message, then offers to use models found on the PC (chosen by default) or to download a fresh copy. If setup fails during the install, the finish page says the app finishes it on its Setup page.
+- Without a speech engine the hotkey no longer records into nothing: the overlay says "Speech engine missing. Click to set up." and the click opens Setup. The tray says "setup needed", and the header shows "Whisper missing" before a take. The app checks the engine at start and after settings change instead of on the first take.
+- Setup is a clear call to action: an accent card, a download button that names what is missing and its size, a dot on the Setup tab, one short pulse when it appears.
+- Setup and Check and repair report one result per component and turn red only when dictation cannot work. A download that is gone for good (HTTP 401, 403, 404) says where to get the file and where to put it; busy servers and lost connections still say to try again.
+- Storage: Choose folder opens in the current models folder, a model file can be picked directly, and a folder with valid models is used at once. A missing component reads "Not installed", the shipped engine "included".
+
+## 0.7.30 (2026-12-04)
+
+- Shorter setting descriptions: Alert style, Flash colour and duration, Accent, Vocabulary learning, Live transcript (help, text size and colour), the model note on first start, Start on key press, Language, Wait up to, Longest recording and Models folder now say in one or two short sentences what you see or set and what it is for.
+
+## 0.7.29 (2026-12-04)
+
+- The Flash colour setting text now says what the flash is for instead of describing defaults.
+- The refinement server restarts after two time-outs in a row instead of three. When Windows has pushed the model out of video memory (a game was using it) refinement stays slow until it is loaded again; a restart loads it back. Not proven as the cause of the slowdown seen on 2026-12-04, but the speed went from 18 to 160 tokens per second after a reload.
+
+## 0.7.28 (2026-12-04)
+
+- Dictating with WoW in front now ends 1.5 seconds after you stop speaking instead of 4. When the library reports the key as released the instant it is pressed (which it does only in WoW), the app knows the release will never be seen and uses the shorter wait. In other programs the 4-second safety net is unchanged.
+- The figures at the top right are labelled: Whisper 517 ms · Refine 2.1 s. They are the averages of the last 20 dictations (transcription and refinement only, not the wait after you let go of the key); a refinement that times out counts with about 2.5 s, which keeps the average from moving much.
+
+## 0.7.27 (2026-12-04)
+
+- An unconfirmed paste (a program such as WoW ignored Ctrl+V) now leaves the dictated text on the clipboard instead of restoring your old clipboard, so you can press Ctrl+V yourself. The message is shorter: Not confirmed. Press Ctrl+V yourself; the text is on the clipboard. The text is also in History. Your previous clipboard content is given up in this case only.
+
+## 0.7.26 (2026-12-04)
+
+- Fixed: a push-to-talk take whose key release the app never saw (the key is held but neither Windows polling nor the hook report the release) kept recording, and the next dictations merged into it. Now 4 seconds of quiet after you spoke end the take, like a release. A microphone too quiet to register as speech is unaffected; hands-free and toggle takes are untouched. A pause of more than 4 seconds while you hold the key now ends the take too.
+
+## 0.7.25 (2026-12-04)
+
+- Fixed: the paste confirmation of 0.7.24 never switched on (the clipboard call that promises the text later returns NULL on success, and that was read as a failure), so every paste fell back to the old way without a check. It now works as described for 0.7.24.
+- The log (debug) now says which window was in front when the hook saw the push-to-talk key go up. Two takes can still merge when WoW is in front; this is for finding out why.
+
+## 0.7.24 (2026-12-04)
+
+- New: the app now notices a paste that did not arrive. The text goes on the clipboard as a promise that is only filled in when a program asks for it (what Ctrl+V does); if nobody asks within 0.6 s, the overlay and the header say "Paste not confirmed. The text is in History; Ctrl+Alt+V pastes it again." and a sound plays whatever the Alert style is (the overlay is invisible over a fullscreen game). The History entry is marked not pasted, with the reason. Your own clipboard still comes back as before.
+- Known weakness: a clipboard manager that reads every new text at once makes a lost paste look confirmed. If the promise cannot be set up, the text is put on the clipboard at once as in 0.7.23 and counts as pasted.
+- Not tried in WoW or another real program by the developers: only tests with a fake clipboard.
+
+## 0.7.23 (2026-12-04)
+
+- Fixed (probable cause, not yet proven): a push-to-talk take could keep recording after you let go of the key, so the next take was swallowed and both ended up as one entry. The release hook ignored key-ups that another program sends for you (Stream Dock, Sunshine, G Hub, PowerToys); it now counts them. The log (debug) shows whether the hook saw the key up and whether it was injected.
+
+## 0.7.22 (2026-12-04)
+
+- Fixed: the screen flash could show the faint lines of the Move overlay grid for a moment after you had used Move overlay. The grid window now switches its lines off when move mode ends, before it is hidden, and a flash always clears them; only the tint is drawn.
+- The screen flash colour can be changed: Overlay > Flash options > Flash colour (default the soft amber; white is allowed because you choose it). The flash stays under 30 % opaque and never repeats within a second, so it cannot strobe, whatever the colour.
+- The screen flash duration can be chosen: 100, 150 (default), 250, 400 or 600 ms. Both settings sit in a closed fold under Alert style and are greyed out for Off, Bar flash and Sound. Changing one plays the flash once.
+- Not seen on a real monitor by the developers: checked as a page (DOM state, screenshots of the window page) and by tests.
+
+## 0.7.21 (2026-12-04)
+
+- New setting Overlay > Alert style: how the app tells you that something needs you when you are not looking at the screen. Off, Bar flash (as before, the default), Sound, Screen flash, or Screen flash and sound. It fires once for: a paste held back, a dictation waiting for a text field, the "Repeated words cut" note, and an error of the microphone, the transcription or the paste. Not for a dropped take, the time limit (it has its own sound) or a refused setting.
+- The screen flash is one soft amber blink of about 150 ms over the monitor with the mouse cursor, never white, at most once a second. It lets clicks through, takes no focus and has no taskbar button. It cannot show over a game in exclusive fullscreen (borderless windowed is fine); the sound works there. Choosing a style plays it once as a sample.
+- Not seen on a real screen by the developers: the flash was only checked as a page and by tests.
+
+## 0.7.20 (2026-12-04)
+
+- Long takes no longer lose their end to a stuck speech engine. Whisper could loop on one sentence and repeat it dozens of times, which swallowed the rest of the speech (seen once: a 136 s take, the last 40 % lost). The engine now lets Whisper retry a failing passage at a higher temperature by itself. If the text still loops, the take is transcribed once more; if that loops too, the repeated words are cut down to one and the overlay says "Repeated words cut, part may be missing". History keeps the cut text and a "Repeats" step in the details.
+- Only a real loop counts: the same words five times in a row and at least ten words in all. "No no no" or "very very good" stay as spoken.
+- Tested only with made-up transcripts so far; no recording that really loops was available.
+
+## 0.7.19 (2026-12-03)
+
+- A PC without the Microsoft Visual C++ runtime now gets a plain message ("The speech engine cannot start: the Microsoft Visual C++ runtime is missing") with a "Get the runtime" button that opens Microsoft's download page in the browser. The refinement runtime says the same.
+- No graphics driver with Vulkan: "No graphics driver with Vulkan found. Install the driver of your graphics card (NVIDIA, AMD, Intel), then restart the app."
+- Before a download over 200 MB the app checks the free space of the models folder and says how much is needed and where to choose another folder.
+- A speech engine file removed by a virus scanner now names Check and repair under Storage.
+- Not tested on a clean PC yet: the exit code and the missing-library messages are covered by tests with fake values.
+
+## 0.7.18 (2026-12-02)
+
+- When a dictation waits for a text field or is held back, the card or meter now flashes three times so you notice the call to action.
+
+## 0.7.17 (2026-11-29)
+
+- Games: Ctrl+V is sent like the old Trispr Flow did (V by scan code, 20 ms hold), and the push-to-talk key is released by an own keyboard hook that exists only while a take records. Before, the hold ended at once in some games (many "too short" takes) and Ctrl+V was ignored. Not tested in a game by the developers.
+- The log no longer lists every hotkey press (debug level only).
+
+## 0.7.16 (2026-11-29)
+
+- Hands-free: the pause that ends a take is 1.5 s (was 0.9 s), so a short thinking pause no longer cuts a sentence.
+- Dictations pasted one after another into the same window within 30 s are separated by a space.
+- The log records hotkey press and release and the paste (window class, keys sent), to find why games drop input.
+
+## 0.7.15 (2026-11-28)
+
+- Settings, Dictation: a closed fold "When there is no text field" holds the paste switch, a new "Wait up to" choice (5, 10, 20 or 30 seconds; default 10, was a fixed 20) and the Paste last dictation hotkey. Closed, it shows the state, e.g. "On · 10 s · Ctrl+Alt+V". The overlay countdown follows the chosen wait.
+
+## 0.7.14 (2026-11-28)
+
+- The version number shows in the header strip of every window.
+
+## 0.7.13 (2026-11-28)
+
+- Paste when no text field has focus: before pasting, the app asks Windows what has the focus. On a button, the desktop, the taskbar or a read-only page it sends nothing and leaves your clipboard alone; the overlay says "No text field · Ctrl+Alt+V pastes it" with the first words of the dictation, and History shows "Held". Where the app cannot tell (games, some Qt programs) it pastes as before.
+- New hotkey "Paste last dictation" (default Ctrl+Alt+V, Settings, Dictation) pastes your last dictation where the cursor is now; the tray item of the same name waits for the next text field and pastes there.
+- New setting "Paste when a text field gets focus" (off by default): a dictation that found no text field waits up to 20 seconds for the next one and pastes there once; never into a password field or this app's own windows. The overlay counts down ("Waiting for a text field · 14 s · Esc cancels"), and says "Pasted into <window>" when it did. Esc, a new dictation or the timeout ends the wait.
+
+## 0.7.12 (2026-11-27)
+
+- Storage: under Models folder a table "In use" shows, for the speech engine, the speech model, the refinement runtime and the refinement model, the path really used (links and junctions resolved to their target, e.g. `… → D:\AIModels\…`), where it comes from (models folder, found, own path, development path) and whether it is there. Every path under Advanced says "In use: <path>". The empty line under Check and repair is gone.
+
+## 0.7.11 (2026-11-27)
+
+- Settings: new section "Storage" with every folder in one place: data folder, models folder (Choose folder, Check and repair), export folder for History exports, backups (where, how many), log folder, settings export and import, and under Advanced your own engine, speech model, refinement runtime and refinement model paths. Engine and Refinement now show only the model choice and status, About only version, last error and legal; the Setup page links to Storage; the History window shows the export folder and no longer chooses it.
+- Models folder: the result of looking into a folder is a table, one row per component (status found, installed, kept where it is, or download with its size; and the exact path where it is or will go, with a note when a new subfolder is made) plus a summary ("Nothing to download" or "2 downloads, 69 MB"). Switching folders keeps what is installed in the previous one in use instead of downloading it again; "Copy into this folder" copies it over (checksums verified, the old files stay). The old Check and repair line no longer stays under a new result.
+- Development builds (`npm run app`, `trispr-flow-lite-dev.exe`) keep their data in `%LOCALAPPDATA%TrisprFlowLite-dev` with their own app identifier, so an installed release and its uninstaller never touch them and both run side by side; the first start copies settings, history and logs from the installed app (never moves them).
+- Data safety: installing a new version over an old one never opens the old uninstaller's "remove my data" box any more (it deleted a user's history and settings after an upgrade); "Also remove my history, settings and downloaded models" now moves the folders to the Recycle Bin instead of deleting them.
+- A backup of your settings and history is made when the app starts (and before Check and repair and the installer's setup step) in `%LOCALAPPDATA%\TrisprFlowLite.backup`; the newest 5 are kept.
+- The installer's setup step no longer rewrites settings.json (only the models folder, and not at all while the app runs), so it cannot overwrite your vocabulary.
+- History: if the history folder disappears while the app runs, it is made again with all months from memory. New: History, "Import…" (an export in JSON, merged without duplicates).
+- Settings, Storage: "Export settings" and "Import settings" (all settings and your vocabulary as one file; import shows what is inside and asks before it applies).
+
+## 0.7.10 (2026-11-27)
+
+- Installer: the "Whisper models folder" page pre-selects the folder where you already keep Whisper models (a quick look at a short list of places: the default folder, the old Trispr Flow, `AIModels` and `models` on local drives, `.cache\whisper`, `GIT\*\models`; never a full disk scan or a network drive) and says "Found <model> in <folder>."; after Browse it checks the chosen folder and its subfolders and says what is found there or that about 1.6 GB will be downloaded. New hidden command `--find-models`.
+
+## 0.7.9 (2026-11-27)
+
+- The clipboard comes back after pasting when it held a file or a path copied in Explorer.
+- Installer: the "Whisper models folder" page now comes after the install location (Welcome, Licence, Install location, Whisper models folder, Install, Finish) instead of before Welcome; done with a copy of Tauri's NSIS template (`src-tauri/installer/installer.nsi`, one added line).
+
+## 0.7.8 (2026-11-27)
+
+- Setup, rebuilt: the installer has a first page "Models folder" (the default is filled in, most people click Next) and afterwards downloads the speech engine and the speech model itself, with progress in its details view and checksums verified; no network or a failed download never fails the installation, the app finishes it from its Setup page.
+- Models folder: the engine and the models are kept in one folder you can choose (in the installer, or later under Setup or About, "Choose folder"), one subfolder each. A folder you choose is searched first (a few levels deep, local drives only): models and the engine pack you already have are recognised by size and checksum, whatever they are called, and used where they are; only what is missing is downloaded, the old folder is never touched. Components of an earlier install in the default folder keep working without a download.
+- Setup page: appears only while something is missing (the speech engine, the speech model, and with refinement on its runtime and model), disappears when complete and is back when something goes missing.
+- About: "Check and repair" (also reachable when Setup is hidden) checks every component's files against their checksums and runs the engine test, downloads again what fails and shows the cause with "Open log folder" when it still fails. It never touches settings, history or vocabulary.
+- The log (`app.log`) names source and target of every component action: downloaded, found, left in place, removed, checked.
+- Uninstall with "remove my data" never deletes a models folder you chose.
+- Cancelling a download is no longer shown as an error.
+
+- Setup and errors: the setup card names only what is missing (an installed model no longer reads "engine and model"); a failed download stays visible with its cause in plain words, "Try again" and "Open Engine settings"; the settings open on Setup at every start until setup is complete, and the tray offers "Download speech engine (15 MB)" meanwhile. Clicking the red overlay opens the settings (Setup, or About), and About shows one fix next to the last error (Open setup, Restart engine and Open log folder, or the section that fixes it).
+
 ## 0.7.7 (2026-11-27)
 
 - About: new "Legal" section with privacy, your responsibility for other people's speech, no warranty, and links to the licence and third-party notices.

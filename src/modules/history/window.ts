@@ -5,8 +5,8 @@
 import "../../core/base.css";
 import "../../settings/settings.css";
 import "./history.css";
-import { getSettings, moduleCall, onAppEvent, openPath, pickFolder, updateSettings } from "../../core/ipc";
-import type { AppEvent, StageTrace } from "../../core/types";
+import { getSettings, moduleCall, onAppEvent, openPath, pickFile, updateSettings } from "../../core/ipc";
+import type { AppEvent, Settings, StageTrace } from "../../core/types";
 import { diffTags, wordDiff } from "../../ui/diff";
 import { errText, h } from "../../ui/dom";
 import { mountFooter } from "../../ui/footer";
@@ -92,7 +92,8 @@ async function main(app: HTMLElement): Promise<void> {
   const count = h("span", { class: "hint", role: "status" });
   const exportBtn = h("button", { type: "button", class: "btn sub", "aria-expanded": "false" }, "Export…");
   const storageBtn = h("button", { type: "button", class: "btn sub", "aria-expanded": "false" }, "Storage…");
-  const bar = h("div", { class: "h-bar" }, search, count, storageBtn, exportBtn);
+  const importBtn = h("button", { type: "button", class: "btn sub" }, "Import…");
+  const bar = h("div", { class: "h-bar" }, search, count, storageBtn, importBtn, exportBtn);
   const warn = h("p", { class: "bad", role: "status", hidden: true });
 
   // ---- export panel
@@ -107,16 +108,10 @@ async function main(app: HTMLElement): Promise<void> {
   const folder = h("button", { type: "button", class: "btn sub sm", hidden: true }, "Open folder");
   const result = h("p", { class: "hint", role: "status" });
   let exportDir = "";
-  /** The folder chosen for exports; null = Documents. Kept in `modules.history.export_dir`. */
-  let saveDir = typeof settings.modules["history"]?.["export_dir"] === "string" ? String(settings.modules["history"]["export_dir"]) : null;
-  const dest = h("span", { class: "hint" });
-  const choose = h("button", { type: "button", class: "btn sub sm" }, "Choose folder…");
-  const reset = h("button", { type: "button", class: "btn sub sm" }, "Use Documents");
-  const showDest = (): void => {
-    dest.textContent = saveDir ?? "Your Documents folder";
-    reset.hidden = !saveDir;
-  };
-  showDest();
+  /** The export folder (`modules.history.export_dir`, null = Documents) is chosen in Settings, Storage; here it is only shown. */
+  const dest = h("span", { class: "hint", title: "Change it in Settings, under Storage." });
+  const showDest = (s: Settings): void => void (dest.textContent = String(s.modules["history"]?.["export_dir"] || "Your Documents folder"));
+  showDest(settings);
   const field = (label: string, id: string, control: HTMLElement) => h("label", { class: "h-field", htmlFor: id }, label, control);
   const panel = h(
     "form",
@@ -124,7 +119,7 @@ async function main(app: HTMLElement): Promise<void> {
     field("Period", "h-range", range),
     field("Format", "h-format", format),
     h("label", { class: "h-field" }, original, "Include original text"),
-    h("div", { class: "h-line" }, h("span", {}, "Save to"), dest, choose, reset),
+    h("div", { class: "h-line" }, h("span", {}, "Save to"), dest),
     h("div", { class: "h-line" }, doExport, result, folder),
   );
   const syncOriginal = (): void => {
@@ -136,22 +131,6 @@ async function main(app: HTMLElement): Promise<void> {
     void updateSettings({ modules: { history: { export_format: format.value } } }).catch(() => {});
   });
   syncOriginal();
-  const saveFolder = async (dir: string | null): Promise<void> => {
-    try {
-      await updateSettings({ modules: { history: { export_dir: dir } } });
-      saveDir = dir;
-      showDest();
-    } catch (e) {
-      result.textContent = errText(e);
-    }
-  };
-  choose.addEventListener("click", () =>
-    pickFolder("Folder for the export").then(
-      (dir) => (dir ? saveFolder(dir) : undefined),
-      (e) => (result.textContent = `The folder dialog did not open: ${errText(e)}`),
-    ),
-  );
-  reset.addEventListener("click", () => void saveFolder(null));
   exportBtn.addEventListener("click", () => {
     panel.hidden = !panel.hidden;
     exportBtn.setAttribute("aria-expanded", String(!panel.hidden));
@@ -178,6 +157,31 @@ async function main(app: HTMLElement): Promise<void> {
     doExport.disabled = false;
   });
   folder.addEventListener("click", () => void openPath(exportDir).catch((e) => (result.textContent = errText(e))));
+
+  // ---- import: an export of this app (JSON), merged; the file is read and counted first, nothing is written until "Import"
+  const importPanel = h("div", { class: "card h-export", hidden: true });
+  importBtn.addEventListener("click", async () => {
+    const say = (text: string, ...btns: HTMLElement[]): void => ((importPanel.hidden = false), importPanel.replaceChildren(h("span", { role: "status" }, text), ...btns));
+    try {
+      const path = await pickFile([{ name: "History export", extensions: ["json"] }], "History export to import (JSON)");
+      if (!path) return;
+      const r = await moduleCall<{ added: number; duplicates: number; expired: number }>("history", "import", { path });
+      const n = (c: number, w: string): string => `${c} ${w}${c === 1 ? "" : "s"}`;
+      const text = `${n(r.added, "new dictation")}, ${r.duplicates} already here${r.expired ? `, ${r.expired} older than your retention (left out)` : ""}.`;
+      const close = h("button", { type: "button", class: "btn sub sm" }, r.added ? "Cancel" : "Close");
+      close.addEventListener("click", () => (importPanel.hidden = true));
+      const go = h("button", { type: "button", class: "btn sm" }, "Import");
+      go.addEventListener("click", () =>
+        moduleCall("history", "import", { path, commit: true }).then(
+          () => (say(`Imported ${n(r.added, "dictation")}.`), load()),
+          (e) => say(errText(e)),
+        ),
+      );
+      say(text, ...(r.added ? [go] : []), close);
+    } catch (e) {
+      say(errText(e));
+    }
+  });
 
   // ---- storage panel: one file per month; delete a month, or open the folder
   const monthRows = h("div", { class: "h-months" });
@@ -435,7 +439,7 @@ async function main(app: HTMLElement): Promise<void> {
   wide.addEventListener("change", () => select(wide.matches ? selected : null));
 
   await onAppEvent((e: AppEvent) => {
-    if (e.type === "settings_changed") return void getSettings().then(applyLook);
+    if (e.type === "settings_changed") return void getSettings().then((s) => (applyLook(s), showDest(s)));
     // The module writes on its own thread: give it a moment, once per event.
     if (e.type === "dictation_done" || (e.type === "error" && e.stage === "history")) {
       window.clearTimeout(reload);
@@ -443,7 +447,7 @@ async function main(app: HTMLElement): Promise<void> {
     }
   });
 
-  app.append(bar, warn, storage, panel, emptyNote, body);
+  app.append(bar, warn, storage, panel, importPanel, emptyNote, body);
   render();
   await load();
 }

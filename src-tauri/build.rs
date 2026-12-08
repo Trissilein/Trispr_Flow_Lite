@@ -15,6 +15,8 @@ const COMMANDS: &[&str] = &[
     "system_stats",
     "free_memory",
     "engine_info",
+    "export_settings",
+    "import_settings",
     "open_path",
     "open_module_window",
 ];

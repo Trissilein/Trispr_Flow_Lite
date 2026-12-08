@@ -16,13 +16,14 @@ h3 { font-size: 16px; font-weight: 500; }
 .side button:hover, .side [aria-selected="true"] { color: var(--text); }
 .side [aria-selected="true"] { background: var(--raised); }
 .tabs { display: contents; }
+.side [data-badge]::after { content: ""; display: inline-block; width: 8px; height: 8px; margin-left: var(--s2); border-radius: 50%; background: var(--accent); }
 .side .ext { display: flex; justify-content: space-between; margin-top: auto; border: 1px solid var(--ext); color: var(--ext); font-weight: 500; }
 .side .ext:hover { background: color-mix(in srgb, var(--ext) 14%, transparent); color: var(--ext); }
 /* Thin scrollbar and a gutter on both edges: the margin is the same left and right whether or not the bar shows. */
 .pane { flex: 1; min-width: 0; padding: var(--s5) var(--s4); overflow-y: auto; scrollbar-width: thin; scrollbar-gutter: stable both-edges; }
 .group { display: flex; flex-direction: column; gap: var(--s3); }
 .card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
-.card > * + *, .module-body > * + *, .fold-body > * + * { border-top: 1px solid var(--line); }
+.card > * + *, .module-body > * + *, .fold-body > * + *, .fold-body [data-slot] > * + * { border-top: 1px solid var(--line); }
 
 /* ---- rows ---- */
 .row { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: var(--s2) var(--s5); padding: var(--s3) var(--s4); }
@@ -35,7 +36,8 @@ h3 { font-size: 16px; font-weight: 500; }
 .err { grid-column: 1 / -1; color: var(--danger); }
 .link { padding: 0; border: 0; background: none; color: var(--accent-ink); font: inherit; text-decoration: underline; cursor: pointer; }
 .val { font-variant-numeric: tabular-nums; }
-.mono { font-family: var(--mono); font-size: 12px; }
+.mono { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+[data-slot]:empty { display: none; }
 .bad { color: var(--danger); }
 
 /* ---- the one disclosure: title, a half sentence, chevron; a switch may sit in the title line ---- */
@@ -120,3 +122,8 @@ fieldset.module-body:disabled :disabled { opacity: 1; }
   .side .ext { margin: 0 0 0 auto; }
 }
 .legal p { margin: 0 0 8px; max-width: 70ch; } .legal p:last-child { margin: 0; }
+.fr-n { display: inline-grid; place-items: center; width: 20px; height: 20px; margin-right: var(--s2); border: 1px solid var(--line-strong); border-radius: 50%; font-size: 12px; font-weight: 600; color: var(--muted); }
+[data-step="done"] .fr-n { border-color: var(--accent-ink); color: var(--accent-ink); }
+[data-step="open"] { box-shadow: inset 3px 0 0 var(--ext); }
+[data-step="open"] .fr-n { border-color: var(--ext); color: var(--ext); }
+.fr-foot .fr-ask { margin: 0 auto 0 0; }

@@ -4,6 +4,40 @@ This file is the handover between sessions and machines. Read it first. Update i
 
 Last update: 2026-11-24 afternoon, home PC. Version 0.5.3: fixes on top of 0.5.0 (R7), nothing released.
 
+## 0.8.3 (2026-12-08, on `build/mvp-1`, not released)
+
+Refinement parts activate as soon as dictation is idle (no engine stop, no second click); pending-only setup card says "Finishing setup" with "Finish now"; `gb()` shows "<1 MB". Known flaky tests under load: `modules::tests::repeated_misses_skip_the_stage`, `core::guard::tests::only_the_last_five_stay...` (pass when rerun).
+
+## 0.8.2 (2026-12-08, on `build/mvp-1`, not released)
+
+Welcome steps numbered and checked off; Done with untouched steps asks once. Owner confirmed on 0.8.1: refinement is fast, whisper runs on the dedicated NVIDIA GPU (log `gpu: NVIDIA RTX PRO 2000 Blackwell`). Not proven: the 0.8.2 Welcome card in the real window.
+
+## 0.8.1 (2026-12-08, on `build/mvp-1`, not released)
+
+From the owner's 0.8.0 test: switching Refinement on now runs the whole setup (the switch names 2.7 GB); the window shows Setup when it becomes needed (not during Welcome); steady Setup card text while downloading; the In use table names engine, models and runtime, green when working; on dual-GPU PCs both engines get `GGML_VK_VISIBLE_DEVICES` set to the first dedicated device found in `whisper-server --help` (no setting yet; add one only if a PC with an AI accelerator needs it). Installer copies go to `TFL_DIST_DIR` (owner: OneDrive `00_Distribution\trispr-flow-lite`). Not proven: the app window and a real refinement run after these changes.
+
+## Setup flow 0.8.0 (2026-12-08, on `build/mvp-1`, not released)
+
+Install test on the office notebook (0.7.30): models from the old Trispr Flow were found, but the engine download returned 404 (private repository) and every take failed. Analysis and plan: `docs/PLAN-SETUP-FLOW.md`; brief: `.agents/SETUP-FLOW-BRIEF.md`. Built: the engine ships in the installer (`tools/fetch-engine.mjs`, `Source::Bundled`), readiness check at start and after settings change (`engine_status` event, `get_status.engine`), no recording without an engine (overlay message, tray "setup needed", header "Whisper missing"), installer models page with radio buttons and a searching message, the `--setup` exit code on the finish page, typed download errors with a manual-download sentence, one result per component in Setup and Repair, folder picker with start folder and a model-file picker. `release.yml` fetches the engine and fails while any manifest URL is not reachable without a token (a release gate: it fails until the repository or a public releases repository serves the engine).
+
+Not proven: the installer and the app window were not run (no real dialog, tray or overlay seen); a clean-PC install. The owner decides whether the repository goes public or the engine moves to a public releases repository.
+
+## Paste when no text field has focus (2026-11-28, on `build/mvp-1`, not released)
+
+Built from `.agents/PASTE-FOCUS-BRIEF.md` (stage 1 and 2): the focus is asked through UI Automation before every paste (`core/focus.rs`); on a button, the desktop or a read-only page nothing is sent and the take ends `held`; hotkey "Paste last dictation" (Ctrl+Alt+V), tray item of the same name, setting "Paste when a text field gets focus" (`core/pending.rs`), overlay messages with a countdown. Details and test names: `docs/ARCHITECTURE.md`, "Paste when no text field has focus". Not proven: stage 2 against a text field of another program (the focus would have to move in the owner's session); the overlay messages were seen in an isolated instance with injected events. Budgets raised (Rust 18,368, TypeScript 4,111).
+
+## Storage section, probe table, dev data folder (2026-11-27, branch `claude/reverent-goodall-504ec3`, not merged)
+
+Built from `.agents/STORAGE-BRIEF.md`: settings section "Storage" gathers every folder (data, models with probe and Check and repair, export, backups, logs, settings export/import, own paths under Advanced; modules add blocks through `into.storage` with `dataset.slot`); the probe result is a table, one row per component; switching the models folder keeps installed components where they are ("Copy into this folder" optional); `npm run app` builds use `%LOCALAPPDATA%\TrisprFlowLite-dev` and identifier `com.trispr.flow.lite.dev`, first start copies settings, history and logs. Details: `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT.md` "Development data". Rust budget raised to 17,442 for it.
+
+## Data-loss guardrails (2026-11-27, on `build/mvp-1`, not released)
+
+After an upgrade erased a user's data: the reinstall page always runs the old uninstaller with `/UPDATE /P`; "remove my data" moves the folders to the Recycle Bin; automatic backup in `%LOCALAPPDATA%\TrisprFlowLite.backup` (5 kept); `--setup` writes only the models folder and never under a running app; the history folder is made again when it vanishes; export and import for settings and history. Details and test names: `docs/ARCHITECTURE.md`, "Data-loss guardrails". Not proven: the installer and the uninstaller were never run (rule: not on a PC with a real install); the NSIS text is checked as text and the PowerShell command on a scratch profile. Owner's last step: install over an older version once, and uninstall once with the box ticked, then look in the Recycle Bin.
+
+## Setup rework (2026-11-27, on `build/mvp-1`, not released)
+
+Built from `.agents/SETUP-BRIEF.md`: installer page "Models folder" and `--setup` (the installer downloads engine and model with the app's own code), per-kind folders in a chosen models folder, probing a folder for what is already there (used in place), a Setup page that exists only while setup is incomplete, "Check and repair" (now in Storage), a log line with source and target for every component action. Details: `docs/ARCHITECTURE.md`, "Setup, models folder and repair". Proof and gaps are in the task report: the installer itself was never run (it installs per user into `%LOCALAPPDATA%\Programs` and shares the data folder with a running install); the hook was compiled inside the generated installer script and run in a harness, the real download from GitHub and Hugging Face was not run (the engine pack 404s while the repository is private).
+
 ## Handover (read this first)
 
 State at HEAD of `build/mvp-1`: version 0.5.3 (never released; `CHANGELOG.md` has 0.5.1 to 0.5.3 on top of 0.5.0, "Unreleased" is empty). `npm run check` exit 0: 480 Rust tests with default features (14 ignored), 160 without modules (4 ignored), 65 frontend tests. `npm run budget`: Rust 16,163 of 16,600, TypeScript 3,675 of 4,000, CSS 714 of 800. `out\trispr-flow-lite-dev.exe` is 0.5.3 (e68f280); `out\trispr-flow-lite-dev-next.exe` is 0.5.2; `out\Trispr Flow Lite_0.2.0_x64-setup.exe` is a stale 0.2.0 installer.

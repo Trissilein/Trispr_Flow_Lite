@@ -7,14 +7,15 @@
 //! by itself as stopped at once. Background requests never restart.
 
 use crate::core::audio::TARGET_RATE;
-use crate::core::events::{Event, EventBus};
+use crate::core::events::{EngineStatus, Event, EventBus};
+use crate::core::paths::{PathInUse, Source};
 use crate::core::pipeline::TextStages;
 use crate::core::settings::Settings;
 use crate::core::{child, errors, platform, spawn_or_log, Lock};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
-use std::sync::{Arc, Condvar, Mutex};
+use std::process::{Child, Command, ExitStatus};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Preferred port. The old app uses 8178; both run side by side.
@@ -30,6 +31,9 @@ pub fn request_timeout(samples: usize) -> Duration {
     let audio = Duration::from_millis(samples as u64 * 1000 / TARGET_RATE as u64);
     (REQUEST_BASE + audio).min(REQUEST_MAX)
 }
+
+/// A start that `stop` overtook.
+const STOPPED: &str = "Speech engine was stopped while it started.";
 
 /// The message after the restart did not help either.
 pub const RESTART_FAILED: &str = "The speech engine stopped working and could not be restarted. Try again; if it keeps failing, quit and restart Trispr Flow Lite.";
@@ -59,45 +63,78 @@ fn non_empty(v: Option<String>) -> Option<PathBuf> {
 
 /// First candidate that exists; if none does, the first one there is (so the
 /// message names the path the user set); an empty path when there is none.
+/// Each candidate carries where it comes from.
 fn pick(
-    candidates: impl IntoIterator<Item = Option<PathBuf>>,
+    candidates: impl IntoIterator<Item = Option<(PathBuf, Source)>>,
     exists: impl Fn(&PathBuf) -> bool,
-) -> PathBuf {
-    let all: Vec<PathBuf> = candidates.into_iter().flatten().collect();
+) -> (PathBuf, Source) {
+    let all: Vec<(PathBuf, Source)> = candidates.into_iter().flatten().collect();
     all.iter()
-        .find(|p| exists(p))
+        .find(|(p, _)| exists(p))
         .or_else(|| all.first())
-        .map(|p| crate::core::paths::normalize(p))
+        .map(|(p, s)| (crate::core::paths::normalize(p), *s))
         .unwrap_or_default()
 }
 
-/// Env (`TFL_ENGINE_DIR`, `TFL_MODEL`; dev builds only), settings, a module's answer (the
-/// updater's components), the development default: the first that exists.
+/// Folder of the engine the installer ships (Tauri `bundle.resources`, `tools/fetch-engine.mjs`): `engine\` next to
+/// the exe. Also where a `cargo build` copies it, so a developer build finds it too.
+const BUNDLED: &str = "engine";
+
+/// The shipped engine folder when it holds the server. Next to the exe, not through the Tauri resolver: the
+/// installer's `--setup` and the self-tests run without an app handle.
+pub fn bundled_dir() -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.join(BUNDLED);
+    dir.join("whisper-server.exe").is_file().then_some(dir)
+}
+
+/// Env (`TFL_ENGINE_DIR`, `TFL_MODEL`; dev builds only), settings, a module's answer (the updater's components), the
+/// engine shipped with the app (folder only), the development default: the first that exists.
 pub fn resolve_paths_with(s: &Settings, hooks: Option<&Arc<dyn TextStages>>) -> EnginePaths {
+    resolve_sources(s, hooks).0
+}
+
+/// `resolve_paths_with` and where the folder and the model come from.
+pub fn resolve_sources(
+    s: &Settings,
+    hooks: Option<&Arc<dyn TextStages>>,
+) -> (EnginePaths, Source, Source) {
+    sources_with(s, hooks, bundled_dir())
+}
+
+/// `resolve_sources` with the shipped engine folder given (tests).
+fn sources_with(
+    s: &Settings,
+    hooks: Option<&Arc<dyn TextStages>>,
+    bundled: Option<PathBuf>,
+) -> (EnginePaths, Source, Source) {
     let hook = |key: &str| hooks.and_then(|h| h.resolve_path(key));
-    let dir = pick(
+    let (dev, own, module) = (Source::Dev, Source::Own, Source::Provided);
+    let tag = |p: Option<PathBuf>, s: Source| p.map(|p| (p, s));
+    let (dir, dir_src) = pick(
         [
-            non_empty(crate::core::dev_env("TFL_ENGINE_DIR")),
-            non_empty(s.engine_dir.clone()),
-            hook(KEY_ENGINE_DIR),
-            DEV.map(|d| d.0.into()),
+            tag(non_empty(crate::core::dev_env("TFL_ENGINE_DIR")), dev),
+            tag(non_empty(s.engine_dir.clone()), own),
+            tag(hook(KEY_ENGINE_DIR), module),
+            tag(bundled, Source::Bundled),
+            tag(DEV.map(|d| d.0.into()), dev),
         ],
         |d| d.join("whisper-server.exe").is_file(),
     );
-    let model = pick(
+    let (model, model_src) = pick(
         [
-            non_empty(crate::core::dev_env("TFL_MODEL")),
-            non_empty(s.model_path.clone()),
-            hook(KEY_MODEL_PATH),
-            DEV.map(|d| d.1.into()),
+            tag(non_empty(crate::core::dev_env("TFL_MODEL")), dev),
+            tag(non_empty(s.model_path.clone()), own),
+            tag(hook(KEY_MODEL_PATH), module),
+            tag(DEV.map(|d| d.1.into()), dev),
         ],
         |m| m.is_file(),
     );
     let exe = (!dir.as_os_str().is_empty()).then(|| dir.join("whisper-server.exe"));
-    EnginePaths {
+    let paths = EnginePaths {
         exe: exe.unwrap_or_default(),
         model,
-    }
+    };
+    (paths, dir_src, model_src)
 }
 
 /// Without module answers: env, settings, development default.
@@ -107,15 +144,24 @@ pub fn resolve_paths(s: &Settings) -> EnginePaths {
 
 /// One clear sentence when something is missing.
 pub fn check_paths(p: &EnginePaths) -> Result<(), String> {
-    if p.exe.as_os_str().is_empty() || p.model.as_os_str().is_empty() {
-        return Err(
-            "Setup needed: the speech engine and model are not installed. Open settings to download them."
-                .into(),
-        );
+    // Name only what is missing (an installed model with no engine is not "engine and model").
+    match (p.exe.as_os_str().is_empty(), p.model.as_os_str().is_empty()) {
+        (true, true) => {
+            return Err(
+                "Speech engine and model not installed. Open the settings to download them.".into(),
+            )
+        }
+        (true, false) => {
+            return Err("Speech engine not installed. Open the settings to download it.".into())
+        }
+        (false, true) => {
+            return Err("Speech model not installed. Open the settings to download it.".into())
+        }
+        _ => {}
     }
     if !p.exe.is_file() {
         return Err(format!(
-            "Speech engine not found at {}. Set engine_dir in settings.",
+            "Speech engine not found at {}. A virus scanner may have removed it: open Settings, Storage and use Check and repair (or set engine_dir).",
             p.exe.display()
         ));
     }
@@ -126,6 +172,134 @@ pub fn check_paths(p: &EnginePaths) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// STATUS_DLL_NOT_FOUND: the exe needs a library this PC does not have.
+const DLL_NOT_FOUND: u32 = 0xC000_0135;
+/// Where the Microsoft Visual C++ runtime comes from; the browser opens it, the app never downloads or runs it.
+pub const VC_RUNTIME_URL: &str = "https://aka.ms/vs/17/release/vc_redist.x64.exe";
+const VC_MISSING: &str = "the Microsoft Visual C++ runtime is missing";
+pub const NO_VULKAN: &str = "No graphics driver with Vulkan found. Install the driver of your graphics card (NVIDIA, AMD, Intel), then restart the app.";
+
+/// What a PC must have for the speech engine and the refinement runtime to start.
+pub struct Host {
+    pub vulkan: bool,
+    pub vc_runtime: bool,
+}
+
+fn system32() -> PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    Path::new(&root).join("System32")
+}
+
+/// The loader file, not a device: a GPU without a Vulkan driver still fails at the engine self-test.
+fn vulkan_in(dir: &Path) -> bool {
+    dir.join("vulkan-1.dll").is_file()
+}
+
+pub fn vulkan_present() -> bool {
+    vulkan_in(&system32())
+}
+
+/// ggml's devices in `whisper-server --help`: `ggml_vulkan: 1 = NVIDIA RTX ... | uma: 0 | ...`, as (index, name, integrated).
+fn vk_devices(help: &str) -> impl Iterator<Item = (u32, &str, bool)> {
+    help.lines().filter_map(|l| {
+        let (idx, rest) = l.split_once("ggml_vulkan:")?.1.split_once(" = ")?;
+        let (name, props) = rest.split_once(" |")?;
+        Some((idx.trim().parse().ok()?, name, props.contains("uma: 1")))
+    })
+}
+
+/// Index of the first device with its own memory (not an integrated GPU).
+fn dedicated_index(help: &str) -> Option<u32> {
+    vk_devices(help).find(|d| !d.2).map(|d| d.0)
+}
+
+/// Both servers use device 0 or split over all of them: on a notebook with an Intel and an NVIDIA GPU the slow
+/// one. Pin the dedicated GPU, found with one `--help` run per process; no change when there is none, the run
+/// fails, or the user set the variable.
+pub fn pin_gpu(cmd: &mut Command) {
+    const VAR: &str = "GGML_VK_VISIBLE_DEVICES";
+    static PICK: OnceLock<Option<String>> = OnceLock::new();
+    let pick = PICK.get_or_init(|| {
+        let exe = bundled_dir().or_else(|| DEV.map(|d| d.0.into()))?;
+        let mut help = Command::new(exe.join("whisper-server.exe"));
+        help.arg("--help").current_dir(&exe);
+        platform::hide_console(&mut help);
+        let out = help.output().ok()?;
+        let help = String::from_utf8_lossy(&[out.stderr, out.stdout].concat()).into_owned();
+        let idx = dedicated_index(&help);
+        let name = vk_devices(&help)
+            .find(|d| Some(d.0) == idx)
+            .map_or("none dedicated", |d| d.1);
+        log::info!("gpu: {name}");
+        idx.map(|i| i.to_string())
+    });
+    if let (Some(i), None) = (pick, std::env::var_os(VAR)) {
+        cmd.env(VAR, i);
+    }
+}
+
+/// The three libraries the packs link, each in one of `dirs` (the system folder, or next to the exe).
+fn vc_runtime_in(dirs: &[&Path]) -> bool {
+    ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"]
+        .iter()
+        .all(|f| dirs.iter().any(|d| d.join(f).is_file()))
+}
+
+impl Host {
+    pub fn probe(exe_dir: Option<&Path>) -> Host {
+        let sys = system32();
+        let dirs: Vec<&Path> = [Some(sys.as_path()), exe_dir]
+            .into_iter()
+            .flatten()
+            .collect();
+        Host {
+            vulkan: vulkan_in(&sys),
+            vc_runtime: vc_runtime_in(&dirs),
+        }
+    }
+}
+
+/// Plain words for a runtime that ended at once with "a library is missing"; `None` for any other exit.
+pub fn explain_exit(who: &str, code: Option<i32>, host: &Host) -> Option<String> {
+    if code? as u32 != DLL_NOT_FOUND {
+        return None;
+    }
+    Some(if !host.vulkan {
+        NO_VULKAN.into()
+    } else if !host.vc_runtime {
+        format!("The {who} cannot start: {VC_MISSING}.")
+    } else {
+        format!("The {who} cannot start: one of its files is missing (a virus scanner may have removed it). Open Settings, Storage and use Check and repair.")
+    })
+}
+
+/// A runtime that ended during its start: the plain words when the cause is known (`full`, with the log lines,
+/// goes to the log), else `full` itself.
+pub fn start_failure(
+    who: &str,
+    status: ExitStatus,
+    exe_dir: Option<&Path>,
+    full: String,
+) -> String {
+    match explain_exit(who, status.code(), &Host::probe(exe_dir)) {
+        Some(plain) => {
+            log::warn!("{who}: {full}");
+            plain
+        }
+        None => full,
+    }
+}
+
+/// An error that `explain_exit` made: it needs no wrapper sentence.
+pub fn is_plain(e: &str) -> bool {
+    e == NO_VULKAN || e.contains(" cannot start: ")
+}
+
+/// The one that has a fix button: the Visual C++ runtime.
+pub fn runtime_missing(e: &str) -> bool {
+    e.contains(VC_MISSING)
 }
 
 /// Result of one request.
@@ -151,6 +325,8 @@ pub struct EngineInfo {
     pub backend: &'static str,
     pub engine_dir: Option<String>,
     pub model: Option<String>,
+    /// The engine folder and the model file with where each comes from.
+    pub in_use: Vec<PathInUse>,
     pub running: bool,
     pub port: Option<u16>,
 }
@@ -202,16 +378,25 @@ struct Inner {
     /// The server ended by itself (or was found dead) since the last
     /// dictation; that dictation counts the start as a restart.
     crashed: bool,
+    /// Readiness as last published (`None` until the first check); the sentence goes with `Missing` and `Failed`.
+    status: Option<(EngineStatus, Option<String>)>,
+    /// The paths of the last successful start: a check with the same paths starts nothing again.
+    warmed: Option<EnginePaths>,
 }
 
 /// Builds the server command (paths, port, request path); replaced in tests.
 type Launcher = Arc<dyn Fn(&EnginePaths, u16, &str) -> Command + Send + Sync>;
 /// True when (base, port, child pid) answers as our server; replaced in tests.
 type Probe = fn(&str, u16, u32) -> bool;
-/// One `/inference` request (base, wav, language, prompt, time limit); replaced in tests.
+/// One `/inference` request (base, wav, language, prompt, start temperature, time limit); replaced in tests.
 type Requester = Arc<
-    dyn Fn(&str, &[u8], &str, Option<&str>, Duration) -> Result<Transcript, String> + Send + Sync,
+    dyn Fn(&str, &[u8], &str, Option<&str>, f32, Duration) -> Result<Transcript, String>
+        + Send
+        + Sync,
 >;
+
+/// The repeated-words guard's second try: hotter than the first, so the decoder leaves its loop.
+pub const RETRY_TEMPERATURE: f32 = 0.4;
 
 pub struct Engine {
     inner: Mutex<Inner>,
@@ -231,6 +416,7 @@ fn whisper_command(paths: &EnginePaths, port: u16, token: &str) -> Command {
         // Moves `/inference`, `/load` and the page below a path only we know.
         .args(["--request-path", &format!("/{token}")])
         .current_dir(paths.exe.parent().unwrap_or(Path::new(".")));
+    pin_gpu(&mut cmd);
     cmd
 }
 
@@ -266,13 +452,23 @@ impl Engine {
             let g = self.lock();
             (g.phase == Phase::Running, g.port)
         };
-        let paths = self.paths(settings);
+        let (paths, dir_src, model_src) = resolve_sources(settings, self.bus.stages());
         let dir = paths.exe.parent().filter(|d| !d.as_os_str().is_empty());
+        let folder = dir.unwrap_or(Path::new(""));
         EngineInfo {
             version: "unknown".into(),
             backend: dir.map(backend_of).unwrap_or("unknown"),
             engine_dir: dir.map(|d| d.display().to_string()),
             model: file_name(&paths.model),
+            in_use: vec![
+                PathInUse::new("Whisper engine", folder, dir_src, paths.exe.is_file()),
+                PathInUse::new(
+                    "Speech model",
+                    &paths.model,
+                    model_src,
+                    paths.model.is_file(),
+                ),
+            ],
             running,
             port: running.then_some(port),
         }
@@ -294,9 +490,76 @@ impl Engine {
         });
     }
 
+    /// Why a take cannot start: the sentence when the engine or the model is not there, `None` when both are.
+    /// Looks at the files now (a few stats), not at the last published status.
+    pub fn missing(&self, settings: &Settings) -> Option<String> {
+        check_paths(&self.paths(settings)).err()
+    }
+
+    /// Readiness as last published; `None` before the first check.
+    pub fn status(&self) -> Option<(EngineStatus, Option<String>)> {
+        self.lock().status.clone()
+    }
+
+    /// App start and after a settings change (no timer): check the files and publish `Missing`, or, when they are
+    /// there and no start has used these paths yet (or the last one failed), start the server once in the
+    /// background (`Ready` or `Failed` follows). Off the caller's thread: a module answers the paths.
+    pub fn check_ready_async(self: &Arc<Self>, settings: Settings) {
+        let me = self.clone();
+        spawn_or_log("engine-check", move || {
+            let paths = me.paths(&settings);
+            if let Err(e) = check_paths(&paths) {
+                me.set_status(EngineStatus::Missing, Some(e));
+                return;
+            }
+            let fresh = {
+                let g = me.lock();
+                g.warmed.as_ref() == Some(&paths)
+                    && matches!(g.status, Some((EngineStatus::Ready, _)))
+            };
+            if !fresh {
+                if let Err(e) = me.ensure_running(&settings) {
+                    log::warn!("engine: readiness check failed: {e}");
+                }
+            }
+        });
+    }
+
+    /// Publish a changed readiness; the same one again says nothing.
+    fn set_status(&self, status: EngineStatus, message: Option<String>) {
+        {
+            let mut g = self.lock();
+            let now = Some((status, message.clone()));
+            if g.status == now {
+                return;
+            }
+            g.status = now;
+        }
+        log::info!("engine: {status:?}");
+        self.bus.publish(Event::EngineStatus { status, message });
+    }
+
+    /// `start_or_reuse` that also tells the UI what came of it: `Ready`, `Missing` (a file is gone) or `Failed`.
+    pub fn ensure_running(self: &Arc<Self>, settings: &Settings) -> Result<String, String> {
+        let result = self.start_or_reuse(settings);
+        match &result {
+            Ok(_) => {
+                self.lock().warmed = Some(self.paths(settings));
+                self.set_status(EngineStatus::Ready, None);
+            }
+            // A stop that overtook the start says nothing about the engine.
+            Err(e) if e == STOPPED => {}
+            Err(e) => match self.missing(settings) {
+                Some(m) => self.set_status(EngineStatus::Missing, Some(m)),
+                None => self.set_status(EngineStatus::Failed, Some(e.clone())),
+            },
+        }
+        result
+    }
+
     /// Returns the base URL of a running, healthy server. Blocks while it
     /// starts, without holding the lock.
-    pub fn ensure_running(self: &Arc<Self>, settings: &Settings) -> Result<String, String> {
+    fn start_or_reuse(self: &Arc<Self>, settings: &Settings) -> Result<String, String> {
         let paths = self.paths(settings);
         let mut g = self.lock();
         while g.phase == Phase::Starting {
@@ -345,7 +608,7 @@ impl Engine {
 
         let mut g = self.lock();
         if g.generation != generation {
-            return Err("Speech engine was stopped while it started.".into());
+            return Err(STOPPED.into());
         }
         match ready {
             Ok(()) => {
@@ -376,7 +639,7 @@ impl Engine {
         log_path: &Path,
         started: Instant,
     ) -> Result<(), String> {
-        let stopped = || Err("Speech engine was stopped while it started.".to_string());
+        let stopped = || Err(STOPPED.to_string());
         loop {
             let pid = {
                 let mut g = self.lock();
@@ -386,10 +649,12 @@ impl Engine {
                 match g.child.as_mut().map(Child::try_wait) {
                     Some(Ok(None)) => {}
                     Some(Ok(Some(status))) => {
-                        return Err(format!(
+                        let dir = g.paths.as_ref().and_then(|p| p.exe.parent());
+                        let full = format!(
                             "Speech engine stopped during start ({status}). Last log lines: {}",
                             child::log_tail(log_path)
-                        ))
+                        );
+                        return Err(start_failure("speech engine", status, dir, full));
                     }
                     _ => return stopped(),
                 }
@@ -412,7 +677,7 @@ impl Engine {
         // cache): paid here, while the user still speaks. A stop fails it fast.
         let silence = vec![0.0f32; TARGET_RATE as usize];
         let limit = request_timeout(silence.len());
-        if let Err(e) = (self.request)(base, &encode_wav(&silence), "en", None, limit) {
+        if let Err(e) = (self.request)(base, &encode_wav(&silence), "en", None, 0.0, limit) {
             log::warn!("engine: warm-up request failed: {e}");
         }
         Ok(())
@@ -518,8 +783,20 @@ impl Engine {
         prompt: Option<&str>,
         on_restart: &dyn Fn(),
     ) -> Result<Transcript, String> {
+        self.transcribe_at(settings, samples, prompt, 0.0, on_restart)
+    }
+
+    /// `transcribe_with` starting at `temperature` (the guard's second try).
+    pub fn transcribe_at(
+        self: &Arc<Self>,
+        settings: &Settings,
+        samples: &[f32],
+        prompt: Option<&str>,
+        temperature: f32,
+        on_restart: &dyn Fn(),
+    ) -> Result<Transcript, String> {
         self.lock().busy += 1;
-        let result = self.heal_request(settings, samples, prompt, on_restart);
+        let result = self.heal_request(settings, samples, prompt, temperature, on_restart);
         let mut g = self.lock();
         g.busy -= 1;
         g.last_used = Some(Instant::now());
@@ -534,13 +811,15 @@ impl Engine {
         settings: &Settings,
         samples: &[f32],
         prompt: Option<&str>,
+        temperature: f32,
         on_restart: &dyn Fn(),
     ) -> Result<Transcript, String> {
         let wav = encode_wav(samples);
         let limit = request_timeout(samples.len());
         let send = |base: String| {
             let t = Instant::now();
-            let mut r = (self.request)(&base, &wav, &settings.language, prompt, limit)?;
+            let mut r =
+                (self.request)(&base, &wav, &settings.language, prompt, temperature, limit)?;
             r.ms = t.elapsed().as_millis() as u64;
             Ok::<_, String>(r)
         };
@@ -585,7 +864,7 @@ impl Engine {
             g.base.clone()
         };
         let (wav, limit) = (encode_wav(samples), request_timeout(samples.len()));
-        let result = (self.request)(&base, &wav, &settings.language, prompt, limit);
+        let result = (self.request)(&base, &wav, &settings.language, prompt, 0.0, limit);
         let mut g = self.lock();
         g.background = false;
         g.last_used = Some(Instant::now());
@@ -635,7 +914,13 @@ pub fn encode_wav(samples: &[f32]) -> Vec<u8> {
 }
 
 /// Multipart body for `POST /inference`. `prompt` biases the decoder (vocabulary).
-fn inference_body(wav: &[u8], language: &str, prompt: Option<&str>, boundary: &str) -> Vec<u8> {
+fn inference_body(
+    wav: &[u8],
+    language: &str,
+    prompt: Option<&str>,
+    temperature: f32,
+    boundary: &str,
+) -> Vec<u8> {
     let mut body = Vec::with_capacity(wav.len() + 1024);
     let _ = write!(
         body,
@@ -644,14 +929,17 @@ fn inference_body(wav: &[u8], language: &str, prompt: Option<&str>, boundary: &s
     body.extend_from_slice(wav);
     body.extend_from_slice(b"\r\n");
     let prompt = prompt.map(str::trim).filter(|p| !p.is_empty());
-    // Deterministic, no timestamps, no fallback loops. Not verbose_json: it
-    // names the language but costs 35 to 45 ms per request (jfk.wav).
+    // No timestamps. The temperature fallback is on (whisper's default
+    // entropy and log probability limits): a decoder that loops inside a 30 s
+    // window leaves it at a higher temperature. Not verbose_json: it names the
+    // language but costs 35 to 45 ms per request (jfk.wav).
+    let temperature = format!("{temperature:.1}");
     let fields = [
         ("response_format", "json"),
         ("language", language),
         ("no_timestamps", "true"),
-        ("temperature", "0.0"),
-        ("temperature_inc", "0.0"),
+        ("temperature", temperature.as_str()),
+        ("temperature_inc", "0.2"),
         ("best_of", "1"),
         ("suppress_nst", "true"),
     ];
@@ -686,10 +974,11 @@ pub fn post_inference(
     wav: &[u8],
     language: &str,
     prompt: Option<&str>,
+    temperature: f32,
     limit: Duration,
 ) -> Result<Transcript, String> {
     let boundary = "----tfl7d3c1b9a";
-    let body = inference_body(wav, language, prompt, boundary);
+    let body = inference_body(wav, language, prompt, temperature, boundary);
     let response = ureq::AgentBuilder::new()
         .timeout(limit)
         .build()
@@ -721,6 +1010,40 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const IGPU: &str = "ggml_vulkan: 0 = Intel(R) Arc(TM) Pro 140T GPU (16GB) (Intel Corporation) | uma: 1 | fp16: 1 | bf16: 0\n";
+    const DGPU: &str = "ggml_vulkan: 1 = NVIDIA RTX PRO 2000 Blackwell Generation Laptop GPU (NVIDIA) | uma: 0 | fp16: 1 | bf16: 1\n";
+
+    #[test]
+    fn dedicated_gpu_is_the_first_one_with_its_own_memory() {
+        let found = "ggml_vulkan: Found 2 Vulkan devices:\n";
+        assert_eq!(dedicated_index(&format!("{found}{IGPU}{DGPU}")), Some(1));
+        assert_eq!(
+            dedicated_index(&format!(
+                "{found}{}{IGPU}",
+                DGPU.replace("vulkan: 1", "vulkan: 0")
+            )),
+            Some(0)
+        );
+        assert_eq!(dedicated_index(&format!("{found}{IGPU}")), None);
+        assert_eq!(dedicated_index("usage: whisper-server [options]\n"), None);
+        let name = vk_devices(DGPU).next().map(|d| d.1);
+        assert_eq!(
+            name,
+            Some("NVIDIA RTX PRO 2000 Blackwell Generation Laptop GPU (NVIDIA)")
+        );
+    }
+
+    /// The installed engine on this PC (read only): `cargo test -- --ignored gpu_of_this_pc --nocapture`.
+    #[test]
+    #[ignore = "needs the installed engine"]
+    fn gpu_of_this_pc() {
+        let exe = r"C:\Program Files\Trispr Flow Lite\engine\whisper-server.exe";
+        let out = Command::new(exe).arg("--help").output().unwrap();
+        let help = String::from_utf8_lossy(&out.stderr).into_owned()
+            + &String::from_utf8_lossy(&out.stdout);
+        println!("dedicated index: {:?}", dedicated_index(&help));
+    }
 
     impl Engine {
         /// An engine with its launcher, probe and requester replaced.
@@ -902,12 +1225,12 @@ mod tests {
         assert_eq!(post("/load", load.as_bytes()), 404, "/load swaps the model");
         let wav = encode_wav(&[0.0; 1600]);
         assert_eq!(
-            post("/inference", &inference_body(&wav, "en", None, "B")),
+            post("/inference", &inference_body(&wav, "en", None, 0.0, "B")),
             404
         );
         // Below the random path everything works, `/load` included.
         assert_eq!(code(http.get(&format!("{base}/")).call()), 200);
-        assert!(post_inference(&base, &wav, "en", None, Duration::from_secs(30)).is_ok());
+        assert!(post_inference(&base, &wav, "en", None, 0.0, Duration::from_secs(30)).is_ok());
         let url = format!("{base}/load");
         let r = http
             .post(&url)
@@ -958,7 +1281,7 @@ mod tests {
             c.args(["-n", "30", "127.0.0.1"]);
             c
         });
-        let requester: Requester = Arc::new(move |base, _, _, _, _| {
+        let requester: Requester = Arc::new(move |base, _, _, _, _, _| {
             s2.lock().unwrap().push(base.to_string());
             Ok(text(""))
         });
@@ -1026,7 +1349,7 @@ Connection: close
             c.args(["-n", "3", "127.0.0.1"]);
             c
         });
-        let requester: Requester = Arc::new(|_, _, _, _, _| Ok(text("hijacked")));
+        let requester: Requester = Arc::new(|_, _, _, _, _, _| Ok(text("hijacked")));
         let e = Engine::with(
             Arc::new(EventBus::default()),
             dir.clone(),
@@ -1058,11 +1381,16 @@ Connection: close
             }
         );
         assert!(parse_answer(&serde_json::json!({"error": "x"})).is_err());
-        let body = inference_body(b"", "auto", Some("Trispr, Codex"), "B");
+        let body = inference_body(b"", "auto", Some("Trispr, Codex"), 0.0, "B");
         let body = String::from_utf8_lossy(&body);
         assert!(body.contains("name=\"prompt\"\r\n\r\nTrispr, Codex"));
-        let body = inference_body(b"", "auto", Some("  "), "B");
+        let body = inference_body(b"", "auto", Some("  "), 0.0, "B");
         assert!(!String::from_utf8_lossy(&body).contains("prompt"));
+        // Fallback on (0.2 steps) from the temperature asked for; never "no fallback".
+        let body = inference_body(b"", "en", None, RETRY_TEMPERATURE, "B");
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("name=\"temperature\"\r\n\r\n0.4\r\n"));
+        assert!(body.contains("name=\"temperature_inc\"\r\n\r\n0.2\r\n"));
     }
 
     #[test]
@@ -1102,19 +1430,23 @@ Connection: close
     fn pick_prefers_the_first_existing_path() {
         let here = std::env::temp_dir();
         let gone = PathBuf::from(r"Z:\gone");
-        assert_eq!(
-            pick([Some(gone.clone()), Some(here.clone())], |p| p.exists()),
-            here
-        );
+        let first = |c: [Option<PathBuf>; 2]| {
+            pick(c.map(|p| p.map(|p| (p, Source::Own))), |p| p.exists()).0
+        };
+        assert_eq!(first([Some(gone.clone()), Some(here.clone())]), here);
         // Nothing exists: the first one, so the message names it.
-        assert_eq!(pick([None, Some(gone.clone())], |p| p.exists()), gone);
-        assert_eq!(pick([None, None], |p| p.exists()), PathBuf::new());
-        assert!(check_paths(&EnginePaths {
-            exe: PathBuf::new(),
-            model: PathBuf::new()
-        })
-        .unwrap_err()
-        .starts_with("Setup needed"));
+        assert_eq!(first([None, Some(gone.clone())]), gone);
+        assert_eq!(first([None, None]), PathBuf::new());
+        let missing = |exe: &str, model: &str| {
+            check_paths(&EnginePaths {
+                exe: exe.into(),
+                model: model.into(),
+            })
+            .unwrap_err()
+        };
+        assert!(missing("", "").starts_with("Speech engine and model not installed"));
+        assert!(missing("", "m.bin").starts_with("Speech engine not installed"));
+        assert!(missing("x.exe", "").starts_with("Speech model not installed"));
     }
 
     /// The installed component (a module's answer) comes between the
@@ -1160,6 +1492,34 @@ Connection: close
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Where a path comes from: the user's setting, a module's answer.
+    #[test]
+    fn the_source_follows_the_winner() {
+        if std::env::var_os("TFL_ENGINE_DIR").is_some() || std::env::var_os("TFL_MODEL").is_some() {
+            return;
+        }
+        struct Answer(PathBuf);
+        impl TextStages for Answer {
+            fn resolve_path(&self, key: &str) -> Option<PathBuf> {
+                (key == KEY_MODEL_PATH).then(|| self.0.clone())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("tfl-src-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (installed, mine) = (dir.join("installed.bin"), dir.join("mine.bin"));
+        std::fs::write(&installed, b"x").unwrap();
+        std::fs::write(&mine, b"x").unwrap();
+        let hooks: Arc<dyn TextStages> = Arc::new(Answer(installed.clone()));
+        let (_, _, src) = resolve_sources(&Settings::default(), Some(&hooks));
+        assert_eq!(src, Source::Provided);
+        let s = Settings {
+            model_path: Some(mine.display().to_string()),
+            ..Settings::default()
+        };
+        assert_eq!(resolve_sources(&s, Some(&hooks)).2, Source::Own);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[cfg(not(feature = "dev-paths"))]
     #[test]
     fn without_dev_paths_a_fresh_machine_needs_setup() {
@@ -1167,7 +1527,7 @@ Connection: close
             return;
         }
         let e = check_paths(&resolve_paths(&Settings::default())).unwrap_err();
-        assert!(e.starts_with("Setup needed"), "{e}");
+        assert!(e.contains("not installed"), "{e}");
     }
 
     #[test]
@@ -1271,7 +1631,7 @@ Connection: close
         let plan = Mutex::new(std::collections::VecDeque::from(plan));
         let limits = Arc::new(Mutex::new(Vec::new()));
         let l3 = limits.clone();
-        let requester: Requester = Arc::new(move |_, wav, _, _, limit| {
+        let requester: Requester = Arc::new(move |_, wav, _, _, _, limit| {
             if is_warm_up(wav) {
                 return Ok(text(""));
             }
@@ -1322,6 +1682,7 @@ Connection: close
             &encode_wav(&[0.0; 16]),
             "en",
             None,
+            0.0,
             Duration::from_millis(400),
         );
         assert!(r.is_err());
@@ -1469,6 +1830,262 @@ Connection: close
         assert_eq!(
             (res.unwrap().text.as_str(), restarts, r.launches()),
             ("ok", 1, 2)
+        );
+    }
+
+    fn host(vulkan: bool, vc_runtime: bool) -> Host {
+        Host { vulkan, vc_runtime }
+    }
+
+    #[test]
+    fn a_missing_library_exit_is_named_in_plain_words() {
+        let code = Some(0xC000_0135u32 as i32);
+        let vc = explain_exit("speech engine", code, &host(true, false)).unwrap();
+        assert_eq!(
+            vc,
+            "The speech engine cannot start: the Microsoft Visual C++ runtime is missing."
+        );
+        assert!(runtime_missing(&vc) && is_plain(&vc));
+        let llama = explain_exit("refinement runtime", code, &host(true, false)).unwrap();
+        assert!(
+            llama.starts_with("The refinement runtime cannot start"),
+            "{llama}"
+        );
+        // The runtime is there: the missing file is one of the pack's own.
+        let own = explain_exit("speech engine", code, &host(true, true)).unwrap();
+        assert!(
+            own.contains("Check and repair") && !runtime_missing(&own),
+            "{own}"
+        );
+    }
+
+    #[test]
+    fn no_vulkan_loader_says_so_first_and_other_exits_stay_raw() {
+        let code = Some(0xC000_0135u32 as i32);
+        let m = explain_exit("speech engine", code, &host(false, false)).unwrap();
+        assert_eq!(m, NO_VULKAN);
+        assert!(is_plain(&m) && !runtime_missing(&m));
+        for other in [Some(1), Some(0), Some(0xC000_0005u32 as i32), None] {
+            assert_eq!(
+                explain_exit("speech engine", other, &host(false, false)),
+                None
+            );
+        }
+        let dir = std::env::temp_dir().join(format!("tfl-vk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!vulkan_in(&dir), "no vulkan-1.dll here");
+        std::fs::write(dir.join("vulkan-1.dll"), b"x").unwrap();
+        assert!(vulkan_in(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_runtime_counts_as_present_system_wide_or_next_to_the_exe() {
+        use std::os::windows::process::ExitStatusExt;
+        let a = std::env::temp_dir().join(format!("tfl-vc-a-{}", std::process::id()));
+        let b = std::env::temp_dir().join(format!("tfl-vc-b-{}", std::process::id()));
+        for d in [&a, &b] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let (sys, app): (&Path, &Path) = (&a, &b);
+        assert!(!vc_runtime_in(&[sys, app]));
+        std::fs::write(a.join("msvcp140.dll"), b"x").unwrap();
+        std::fs::write(b.join("vcruntime140.dll"), b"x").unwrap();
+        assert!(!vc_runtime_in(&[sys, app]), "one of three is still missing");
+        std::fs::write(b.join("vcruntime140_1.dll"), b"x").unwrap();
+        assert!(
+            vc_runtime_in(&[sys, app]),
+            "split over both folders is enough"
+        );
+        assert!(!vc_runtime_in(&[sys]));
+        // The whole path: exit status in, plain sentence out; any other exit keeps the raw text.
+        let full = "Speech engine stopped during start (x). Last log lines: ".to_string();
+        let m = start_failure(
+            "speech engine",
+            ExitStatus::from_raw(0xC000_0135),
+            Some(&a),
+            full.clone(),
+        );
+        assert!(is_plain(&m), "{m}");
+        let other = start_failure(
+            "speech engine",
+            ExitStatus::from_raw(1),
+            Some(&a),
+            full.clone(),
+        );
+        assert_eq!(other, full);
+        for d in [&a, &b] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// The engine that ships with the app comes after the user's settings and an installed component, before the
+    /// development default; without a server in it, it is not a candidate at all.
+    #[test]
+    fn the_shipped_engine_sits_between_the_installed_one_and_the_dev_default() {
+        if std::env::var_os("TFL_ENGINE_DIR").is_some() || std::env::var_os("TFL_MODEL").is_some() {
+            return;
+        }
+        struct Answer(PathBuf);
+        impl TextStages for Answer {
+            fn resolve_path(&self, key: &str) -> Option<PathBuf> {
+                (key == KEY_ENGINE_DIR).then(|| self.0.clone())
+            }
+        }
+        let base = std::env::temp_dir().join(format!("tfl-ship-{}", std::process::id()));
+        let dir = |name: &str| {
+            let d = base.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("whisper-server.exe"), b"x").unwrap();
+            d
+        };
+        let (shipped, installed, mine) = (dir("shipped"), dir("installed"), dir("mine"));
+        let hooks: Arc<dyn TextStages> = Arc::new(Answer(installed.clone()));
+        let own = |d: &Path| Settings {
+            engine_dir: Some(d.display().to_string()),
+            ..Settings::default()
+        };
+        let dir_of = |s: &Settings, h: Option<&Arc<dyn TextStages>>, b: &Path| {
+            let (p, src, _) = sources_with(s, h, Some(b.to_path_buf()));
+            (p.exe.parent().unwrap().to_path_buf(), src)
+        };
+        let none = Settings::default();
+        assert_eq!(
+            dir_of(&none, None, &shipped),
+            (shipped.clone(), Source::Bundled)
+        );
+        assert_eq!(
+            dir_of(&none, Some(&hooks), &shipped),
+            (installed.clone(), Source::Provided),
+            "an installed component (an update) beats the shipped one"
+        );
+        assert_eq!(
+            dir_of(&own(&mine), Some(&hooks), &shipped),
+            (mine.clone(), Source::Own)
+        );
+        let gone = own(&base.join("gone"));
+        assert_eq!(
+            dir_of(&gone, None, &shipped),
+            (shipped.clone(), Source::Bundled),
+            "a dead setting falls through to the shipped engine"
+        );
+        // A folder without the server is no candidate (`bundled_dir`): the test exe has no `engine\` next to it.
+        assert_eq!(bundled_dir(), None);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    fn wait_status(e: &Engine, want: EngineStatus) -> Option<String> {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            if let Some((s, m)) = e.status() {
+                if s == want {
+                    return m;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("status stays {:?}, not {want:?}", e.status());
+    }
+
+    /// App start and settings changes: `missing` for files that are not there, `ready` after one start, which the
+    /// next check with the same paths does not repeat, `failed` for a server that does not stay up.
+    #[test]
+    fn readiness_is_missing_ready_or_failed() {
+        if std::env::var_os("TFL_ENGINE_DIR").is_some() || std::env::var_os("TFL_MODEL").is_some() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("tfl-ready-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("whisper-server.exe"), b"").unwrap();
+        std::fs::write(dir.join("m.bin"), b"").unwrap();
+        let there = Settings {
+            engine_dir: Some(dir.display().to_string()),
+            model_path: Some(dir.join("m.bin").display().to_string()),
+            ..Settings::default()
+        };
+        let bus = Arc::new(EventBus::default());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let log = events.clone();
+        bus.subscribe(move |e| {
+            if let Event::EngineStatus { status, .. } = e {
+                log.lock().unwrap().push(*status);
+            }
+        });
+        let launches = Arc::new(AtomicUsize::new(0));
+        let n = launches.clone();
+        let launcher: Launcher = Arc::new(move |_, _, _| {
+            n.fetch_add(1, Ordering::SeqCst);
+            let mut c = Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        });
+        let e = Engine::with(
+            bus.clone(),
+            dir.clone(),
+            launcher,
+            |_, _, _| true,
+            Arc::new(|_, _, _, _, _, _| Ok(text(""))),
+        );
+        // Before the first check nothing is known.
+        assert_eq!(e.status(), None);
+        if !cfg!(feature = "dev-paths") {
+            let gone = Settings {
+                engine_dir: Some(dir.join("gone").display().to_string()),
+                model_path: Some(dir.join("gone.bin").display().to_string()),
+                ..Settings::default()
+            };
+            assert!(e.missing(&gone).is_some());
+            e.check_ready_async(gone);
+            let why = wait_status(&e, EngineStatus::Missing).unwrap();
+            assert!(why.contains("not found"), "{why}");
+            assert_eq!(launches.load(Ordering::SeqCst), 0, "nothing to start");
+        }
+        assert_eq!(e.missing(&there), None);
+        e.check_ready_async(there.clone());
+        assert_eq!(wait_status(&e, EngineStatus::Ready), None);
+        assert!(e.is_running(), "the check started the server once");
+        e.stop();
+        e.check_ready_async(there.clone());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            launches.load(Ordering::SeqCst),
+            1,
+            "same paths: no second start"
+        );
+        assert!(!e.is_running());
+        assert_eq!(events.lock().unwrap().last(), Some(&EngineStatus::Ready));
+
+        // A server that ends during its start: failed, with the reason.
+        let crash: Launcher = Arc::new(|_, _, _| {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "exit", "1"]);
+            c
+        });
+        let bad = Engine::with(
+            Arc::new(EventBus::default()),
+            dir.clone(),
+            crash,
+            never,
+            Arc::new(post_inference),
+        );
+        bad.check_ready_async(there);
+        let why = wait_status(&bad, EngineStatus::Failed).unwrap();
+        assert!(why.contains("stopped during start"), "{why}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_removed_engine_file_names_the_repair() {
+        let p = EnginePaths {
+            exe: std::env::temp_dir()
+                .join("tfl-gone")
+                .join("whisper-server.exe"),
+            model: PathBuf::from("m.bin"),
+        };
+        let e = check_paths(&p).unwrap_err();
+        assert!(
+            e.contains("Check and repair") && e.contains("tfl-gone"),
+            "{e}"
         );
     }
 }

@@ -43,11 +43,11 @@ export interface FrontendModule {
   /** The module has its own window: the navigation gets a last entry "<title> ↗" that opens it. */
   external?: boolean;
   /**
-   * A card above all groups when something must be done first (the
-   * updater's "setup needed" card). Resolves true when the card is shown.
+   * The Setup page (the updater's): mounted always, `onNeeded` hears whether anything must still be done, so the window
+   * shows the page only while it is needed. Resolves true when it is needed now.
    */
-  mountSetup?(host: HTMLElement): Promise<boolean>;
-  /** Blocks this module puts into other sections, by section id, after that section: the updater's engine and runtime line and model list. */
+  mountSetup?(host: HTMLElement, onNeeded: (needed: boolean, busy: boolean) => void): Promise<boolean>;
+  /** Blocks this module puts into other sections, by section id. A block with `dataset.slot` goes into the `[data-slot]` element of that section, else it ends the section. */
   into?: Record<string, () => Promise<HTMLElement>>;
 }
 

@@ -172,6 +172,29 @@ pub fn render(entries: &[Entry], format: Format, off_min: i32, with_original: bo
     }
 }
 
+/// The dictations of an export in the JSON format (what `render` makes): (the entries, items skipped). `Err`: one
+/// sentence, nothing read. An item counts when it has a text and a time; the rest is skipped, not guessed.
+pub fn parse(text: &str) -> Result<(Vec<Entry>, usize), String> {
+    const NOT: &str = "This is not a history export of Trispr Flow Lite (use the JSON format).";
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|_| NOT.to_string())?;
+    let items = value.as_array().ok_or(NOT)?;
+    let entries: Vec<Entry> = items
+        .iter()
+        .filter(|i| i["text"].is_string() && i["at_ms"].is_u64())
+        .filter_map(|i| serde_json::from_value(i.clone()).ok())
+        .collect();
+    if entries.is_empty() {
+        return Err(if items.is_empty() {
+            "This file holds no dictations."
+        } else {
+            NOT
+        }
+        .into());
+    }
+    let skipped = items.len() - entries.len();
+    Ok((entries, skipped))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

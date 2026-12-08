@@ -7,8 +7,9 @@
 use crate::core::audio::{Capture, Captured};
 use crate::core::cleanup::{self, AudioInfo};
 use crate::core::dictation::{Dictation, RunningStats, StageTrace, Stats};
-use crate::core::engine::{Engine, Transcript};
+use crate::core::engine::{Engine, Transcript, RETRY_TEMPERATURE};
 use crate::core::events::{Event, EventBus};
+use crate::core::paste::Delivery;
 use crate::core::settings::SettingsStore;
 use crate::core::{spawn, spawn_or_log, Lock};
 use serde::Serialize;
@@ -20,6 +21,53 @@ use std::time::{Duration, Instant};
 pub const MIN_HOLD_MS: u64 = 250;
 pub const LIMIT_NOTE: &str =
     "Time limit reached — the take was pasted. Start a new take to continue.";
+/// After a take whose repeated words had to be cut (the overlay shows it shorter).
+pub const REPEAT_NOTE: &str = "Repeated words cut. Part of the recording may be missing.";
+
+/// The take that was refused because the speech engine or its model is not there; the overlay shows it as the
+/// one-line "Speech engine missing. Click to set up." and the click opens the settings (stage `engine`).
+pub const ENGINE_MISSING: &str = "Speech engine missing. Click to set up.";
+
+/// What the repeated-words guard did to a take (trace module `repeats`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Repeats {
+    /// The text looped; a second, hotter try came back clean.
+    Retried,
+    /// It looped again; the repeats were cut and the speech after them is probably lost.
+    Cut,
+}
+
+/// Whisper can loop inside its 30 s windows and never leave. A loop in `first`
+/// gets one more try (`retry`); a loop that stays is cut to one occurrence,
+/// from the longer of the two texts. A failed retry keeps `first`: the guard
+/// never loses the take.
+pub fn guard_loops(
+    first: Transcript,
+    retry: impl FnOnce() -> Result<Transcript, String>,
+) -> (Transcript, Option<Repeats>) {
+    if !cleanup::has_loop(&first.text) {
+        return (first, None);
+    }
+    let second = retry().ok();
+    let ms = first.ms + second.as_ref().map_or(0, |t| t.ms);
+    let second = match second {
+        Some(t) if !cleanup::has_loop(&t.text) => {
+            return (Transcript { ms, ..t }, Some(Repeats::Retried));
+        }
+        other => other,
+    };
+    let cut = |t: Transcript| Transcript {
+        text: cleanup::cut_loops(&t.text).unwrap_or_else(|| t.text.clone()),
+        ms,
+        ..t
+    };
+    let (a, b) = (cut(first), second.map(cut));
+    let best = match b {
+        Some(b) if b.text.len() > a.text.len() => b,
+        _ => a,
+    };
+    (best, Some(Repeats::Cut))
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,15 +102,21 @@ pub enum Input {
     Cancel,
     /// The take reached `max_take_s`.
     TimeLimit(u64),
+    /// `SILENT_END` of quiet after speech (`Quiet`); ends a push-to-talk take whose release was not seen.
+    Silent(u64),
     CaptureFailed(String),
+    /// The engine (or its model) is not there: the take never records.
+    EngineMissing,
     Captured(Captured),
     Transcribed(Result<Transcript, String>),
     /// The engine was restarted for this dictation (it failed or had ended).
     EngineRestarted,
+    /// The repeated-words guard changed the text; sent before `Transcribed`.
+    Repeats(Repeats),
     /// The text after all stages, and what each stage did.
     Refined(String, Vec<StageTrace>),
-    /// `Ok(target)`: the window the text went to, if known.
-    Pasted(Result<Option<isize>, String>),
+    /// What the paste did: sent to a window, or held (no text field).
+    Pasted(Result<Delivery, String>),
 }
 
 /// How the text stages of one dictation run.
@@ -91,7 +145,7 @@ impl StageKind {
 }
 
 /// The paste step; `paste::paste` in the app, a recorder in the self-test.
-pub type PasteFn = Arc<dyn Fn(&str) -> Result<Option<isize>, String> + Send + Sync>;
+pub type PasteFn = Arc<dyn Fn(&str) -> Result<Delivery, String> + Send + Sync>;
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -145,6 +199,8 @@ pub struct Machine {
     stats: RunningStats,
     /// The time limit ended the running take: cue now, note after the paste.
     limited: bool,
+    /// Repeated words were cut from the running take: note after the paste.
+    cut: bool,
 }
 
 impl Machine {
@@ -191,6 +247,11 @@ impl Machine {
             (S::Idle, Input::Toggle(t)) => self.begin(T::Toggle, t, stage, o),
             (S::Idle, Input::ExternalStart(t)) => self.begin(T::External, t, stage, o),
             (S::Recording, Input::PttUp(t)) if self.trigger == T::Ptt => self.end(t, o),
+            // The release was never seen (a game or another program hides it): speech, then silence, ends it.
+            (S::Recording, Input::Silent(t)) if self.trigger == T::Ptt => {
+                log::info!("pipeline: push-to-talk take ended by silence, no key release seen");
+                self.end(t, o)
+            }
             // The toggle key also ends a take a module started (hands-free).
             (S::Recording, Input::Toggle(t) | Input::ExternalStop(t)) if self.trigger != T::Ptt => {
                 self.end(t, o)
@@ -211,12 +272,27 @@ impl Machine {
             (S::Recording | S::Transcribing, Input::CaptureFailed(m)) => {
                 self.fail("microphone", m, o)
             }
+            (S::Recording, Input::EngineMissing) => self.fail("engine", ENGINE_MISSING.into(), o),
             (S::Transcribing, Input::Captured(c)) => {
                 self.peak_rms = c.peak_rms;
                 self.voiced_ms = c.voiced_ms;
                 o.push(Action::Transcribe(c.samples));
             }
             (S::Transcribing, Input::EngineRestarted) => self.take.engine_restarts += 1,
+            (S::Transcribing, Input::Repeats(g)) => {
+                self.cut = g == Repeats::Cut;
+                self.take.stages.push(StageTrace {
+                    module: "repeats",
+                    outcome: "changed",
+                    reason: Some(match g {
+                        Repeats::Retried => "repeated words, the second try was clean".into(),
+                        Repeats::Cut => {
+                            "repeated words cut, part of the recording may be missing".into()
+                        }
+                    }),
+                    ..StageTrace::default()
+                });
+            }
             (S::Transcribing, Input::Transcribed(Err(m))) => self.fail("transcription", m, o),
             (S::Transcribing, Input::Transcribed(Ok(t))) => {
                 let text = cleanup::clean(&t.text);
@@ -253,10 +329,18 @@ impl Machine {
                 let ms: Vec<f64> = ran.map(|t| t.ms).collect();
                 self.take.refine_ms =
                     (!ms.is_empty()).then(|| ms.iter().sum::<f64>().round() as u64);
-                self.take.stages = traces;
+                self.take.stages.extend(traces);
                 self.deliver(text, o);
             }
-            (S::Pasting, Input::Pasted(Ok(target))) => {
+            // Nothing was sent: the take ends "held"; the text waits (`Pipeline::last_text`). The hotkey that
+            // pastes it is filled in where the event is published.
+            (S::Pasting, Input::Pasted(Ok(Delivery::Held))) => {
+                o.push(Action::Publish(Event::PasteHeld {
+                    hotkey: String::new(),
+                }));
+                self.finish("held", None, o)
+            }
+            (S::Pasting, Input::Pasted(Ok(Delivery::Pasted(target)))) => {
                 o.push(Action::Publish(Event::Pasted { target }));
                 if self.limited {
                     // After `pasted`, which clears the header's last error. The
@@ -264,6 +348,12 @@ impl Machine {
                     o.push(Action::Publish(Event::Error {
                         stage: "recording".into(),
                         message: LIMIT_NOTE.into(),
+                    }));
+                }
+                if self.cut {
+                    o.push(Action::Publish(Event::Error {
+                        stage: "transcription".into(),
+                        message: REPEAT_NOTE.into(),
                     }));
                 }
                 self.finish("pasted", None, o)
@@ -280,6 +370,7 @@ impl Machine {
         self.pressed_at = at_ms;
         self.stage = stage;
         self.limited = false;
+        self.cut = false;
         self.take = Dictation {
             at_ms: crate::core::unix_ms(),
             ..Dictation::default()
@@ -321,6 +412,9 @@ pub struct Pipeline {
     stats: Arc<Mutex<Stats>>,
     /// The last `dictation_done` without its texts, for `get_status`: a window opened later draws the same header.
     last: Arc<Mutex<Option<Dictation>>>,
+    /// The text of the last dictation, for "paste last dictation". Memory only, never written.
+    last_text: Arc<Mutex<Option<String>>>,
+    bus: Arc<EventBus>,
     epoch: Instant,
 }
 
@@ -339,11 +433,14 @@ impl Pipeline {
         let state = Arc::new(Mutex::new(PipelineState::Idle));
         let stats = Arc::new(Mutex::new(Stats::default()));
         let last = Arc::new(Mutex::new(None));
+        let last_text = Arc::new(Mutex::new(None));
         let pipeline = Arc::new(Self {
             tx: Mutex::new(tx.clone()),
             state: state.clone(),
             stats: stats.clone(),
             last: last.clone(),
+            last_text: last_text.clone(),
+            bus: deps.bus.clone(),
             epoch: Instant::now(),
         });
         let epoch = pipeline.epoch;
@@ -358,6 +455,9 @@ impl Pipeline {
                     if let Action::Publish(Event::DictationDone(d)) = &action {
                         *stats.locked() = d.stats.clone();
                         *last.locked() = Some(d.without_texts());
+                    }
+                    if let Action::Publish(Event::TextReady { text, .. }) = &action {
+                        *last_text.locked() = Some(text.clone());
                     }
                     execute(action, &deps, &tx, &state, epoch);
                 }
@@ -387,6 +487,23 @@ impl Pipeline {
         self.last.locked().clone()
     }
 
+    pub fn last_text(&self) -> Option<String> {
+        self.last_text.locked().clone()
+    }
+
+    /// "Paste last dictation": the last text where the focus is now, without asking what has it (the user
+    /// said where). Only between takes.
+    pub fn paste_last(&self) {
+        let Some(text) = self
+            .last_text()
+            .filter(|_| self.state() == PipelineState::Idle)
+        else {
+            return;
+        };
+        let bus = self.bus.clone();
+        spawn_or_log("paste-last", move || paste_here(&bus, &text));
+    }
+
     /// For modules (VAD): like the toggle key; ignored unless idle.
     pub fn start_take(&self) {
         self.send(Input::ExternalStart(self.now_ms()));
@@ -400,6 +517,18 @@ impl Pipeline {
     /// Discard the running take (also bound to Esc while recording).
     pub fn cancel_take(&self) {
         self.send(Input::Cancel);
+    }
+}
+
+/// Paste `text` where the focus is and announce it like the paste of a dictation (`pasted`, or `error`).
+/// `Pasted` carries the window; the vocabulary learning watches it.
+pub fn paste_here(bus: &EventBus, text: &str) {
+    match crate::core::paste::paste_now(text) {
+        Ok(target) => bus.publish(Event::Pasted { target }),
+        Err(message) => bus.publish(Event::Error {
+            stage: "paste".into(),
+            message,
+        }),
     }
 }
 
@@ -440,15 +569,51 @@ fn level_loop(
     take: u64,
 ) {
     let started = Instant::now();
+    let (mut quiet, mut told) = (Quiet::default(), false);
     while *st.locked() == PipelineState::Recording && capture.is_take(take) {
         if started.elapsed() >= limit {
             let _ = tx.send(Input::TimeLimit(epoch.elapsed().as_millis() as u64));
             return;
         }
-        bus.publish(Event::Level {
-            rms: capture.level(),
-        });
+        let rms = capture.level();
+        bus.publish(Event::Level { rms });
+        let end = if crate::core::hotkey::release_blind() {
+            BLIND_END
+        } else {
+            SILENT_END
+        };
+        if !told && quiet.hear(rms, Instant::now(), end) {
+            told = true;
+            let _ = tx.send(Input::Silent(epoch.elapsed().as_millis() as u64));
+        }
         std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Quiet after speech: the safety net for a push-to-talk release nobody saw. Only a level above `VOICED` counts
+/// as speech; a mic too quiet for that never triggers it (today's behaviour).
+const VOICED: f32 = 0.02;
+const SILENT_END: Duration = Duration::from_secs(4);
+/// When the key release is known to be invisible (the library "released" at once, as in WoW) silence is the only end.
+const BLIND_END: Duration = Duration::from_millis(1500);
+
+#[derive(Default)]
+struct Quiet {
+    spoke: bool,
+    last_voiced: Option<Instant>,
+}
+
+impl Quiet {
+    /// True once `end` has passed since the last voiced level, after some speech.
+    fn hear(&mut self, rms: f32, now: Instant, end: Duration) -> bool {
+        if rms >= VOICED {
+            self.spoke = true;
+            self.last_voiced = Some(now);
+        }
+        self.spoke
+            && self
+                .last_voiced
+                .is_some_and(|t| now.duration_since(t) >= end)
     }
 }
 
@@ -462,6 +627,12 @@ fn execute(
     let no_thread = |what: &str| format!("could not start the {what} (system out of threads)");
     match action {
         Action::StartCapture => {
+            // Nothing is recorded for an engine that is not there: the take would end in an error anyway.
+            if let Some(why) = d.engine.missing(&d.settings.get()) {
+                log::warn!("pipeline: take refused: {why}");
+                let _ = tx.send(Input::EngineMissing);
+                return;
+            }
             let take = match d.capture.start() {
                 Ok(n) => n,
                 Err(e) => {
@@ -504,7 +675,25 @@ fn execute(
                 let restarted = || {
                     let _ = tx2.send(Input::EngineRestarted);
                 };
-                let r = engine.transcribe_with(&settings, &samples, prompt.as_deref(), &restarted);
+                let r = engine
+                    .transcribe_with(&settings, &samples, prompt.as_deref(), &restarted)
+                    .map(|first| {
+                        let retry = || {
+                            let p = prompt.as_deref();
+                            engine.transcribe_at(
+                                &settings,
+                                &samples,
+                                p,
+                                RETRY_TEMPERATURE,
+                                &restarted,
+                            )
+                        };
+                        let (text, guard) = guard_loops(first, retry);
+                        if let Some(g) = guard {
+                            let _ = tx2.send(Input::Repeats(g));
+                        }
+                        text
+                    });
                 let _ = tx2.send(Input::Transcribed(r));
             };
             worker(
@@ -530,6 +719,9 @@ fn execute(
             };
             worker("paste", tx, f, Input::Pasted(Err(no_thread("paste"))));
         }
+        Action::Publish(Event::PasteHeld { .. }) => d.bus.publish(Event::PasteHeld {
+            hotkey: d.settings.get().hotkey_paste_last,
+        }),
         Action::Publish(event) => {
             if let Event::StateChanged { state: s } = &event {
                 *state.locked() = *s;
@@ -642,7 +834,7 @@ mod tests {
         assert!(a.contains(&Action::FinishCapture));
         assert!(a.contains(&Action::Transcribe(vec![0.1; 16])));
         assert!(a.contains(&Action::Paste(JFK.trim().into())));
-        a.extend(m.on(Input::Pasted(Ok(None)), false));
+        a.extend(m.on(Input::Pasted(Ok(Delivery::Pasted(None))), false));
         assert!(a.contains(&Action::Publish(Event::Pasted { target: None })));
         assert_eq!(
             states(&a),
@@ -667,7 +859,7 @@ mod tests {
         a.extend(m.on(Input::Refined("Refined.".into(), vec![]), true));
         assert!(a.contains(&Action::Paste("Refined.".into())));
         assert_eq!(ready(&a).unwrap().0, "Refined.");
-        a.extend(m.on(Input::Pasted(Ok(None)), true));
+        a.extend(m.on(Input::Pasted(Ok(Delivery::Pasted(None))), true));
         assert_eq!(
             states(&a),
             vec![
@@ -732,6 +924,55 @@ mod tests {
     }
 
     #[test]
+    fn silence_ends_a_ptt_take_but_not_a_toggle_take() {
+        let mut m = Machine::default();
+        m.on(Input::PttDown(0), false);
+        let a = m.on(Input::Silent(6000), false);
+        assert!(a.contains(&Action::FinishCapture));
+        assert_eq!(m.state, S::Transcribing);
+        let mut t = Machine::default();
+        t.on(Input::Toggle(0), false);
+        assert!(t.on(Input::Silent(6000), false).is_empty());
+        assert_eq!(t.state, S::Recording);
+    }
+
+    #[test]
+    fn quiet_needs_speech_first_and_then_four_seconds() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut q = Quiet::default();
+        assert!(
+            !q.hear(0.001, at(0), SILENT_END),
+            "silence before any speech never ends it"
+        );
+        assert!(
+            !q.hear(0.001, at(10), SILENT_END),
+            "a mic too quiet to count as speech"
+        );
+        assert!(!q.hear(0.2, at(11), SILENT_END), "speech");
+        assert!(!q.hear(0.001, at(14), SILENT_END), "3 s of quiet");
+        assert!(
+            q.hear(0.001, at(15), SILENT_END),
+            "4 s of quiet after the speech"
+        );
+        let mut p = Quiet::default();
+        p.hear(0.2, at(0), SILENT_END);
+        assert!(!p.hear(0.001, at(3), SILENT_END));
+        assert!(
+            !p.hear(0.2, at(3), SILENT_END),
+            "speech again restarts the count"
+        );
+        assert!(!p.hear(0.001, at(6), SILENT_END));
+        let mut b = Quiet::default();
+        b.hear(0.2, at(0), BLIND_END);
+        assert!(!b.hear(0.001, at(1), BLIND_END), "1 s is not enough");
+        assert!(
+            b.hear(0.001, at(2), BLIND_END),
+            "a release known to be invisible waits 1.5 s"
+        );
+    }
+
+    #[test]
     fn presses_while_busy_are_ignored() {
         let mut m = Machine::default();
         m.on(Input::PttDown(0), false);
@@ -750,7 +991,9 @@ mod tests {
     fn release_without_press_is_ignored() {
         let mut m = Machine::default();
         assert!(m.on(Input::PttUp(10), false).is_empty());
-        assert!(m.on(Input::Pasted(Ok(None)), false).is_empty());
+        assert!(m
+            .on(Input::Pasted(Ok(Delivery::Pasted(None))), false)
+            .is_empty());
         assert_eq!(m.state, S::Idle);
     }
 
@@ -777,6 +1020,79 @@ mod tests {
         // Next press works again.
         m.on(Input::PttDown(10), false);
         assert_eq!(m.state, S::Recording);
+    }
+
+    #[test]
+    fn a_missing_engine_ends_the_take_with_its_own_error() {
+        let mut m = Machine::default();
+        m.on(Input::PttDown(0), false);
+        let a = m.on(Input::EngineMissing, false);
+        assert!(a.contains(&Action::Publish(Event::Error {
+            stage: "engine".into(),
+            message: ENGINE_MISSING.into()
+        })));
+        assert_eq!(m.state, S::Idle);
+        m.on(Input::PttDown(10), false);
+        assert_eq!(m.state, S::Recording, "the next press starts again");
+    }
+
+    /// Without the speech engine a key press records nothing: no capture, no level meter, the one error the
+    /// overlay turns into "Click to set up", and back to idle.
+    #[cfg(not(feature = "dev-paths"))]
+    #[test]
+    fn a_take_without_an_engine_is_refused_before_it_records() {
+        use crate::core::audio::{AudioConfig, Capture};
+        use crate::core::settings::{MicMode, Settings};
+        struct NoStages;
+        impl TextStages for NoStages {}
+        if std::env::var_os("TFL_ENGINE_DIR").is_some() || std::env::var_os("TFL_MODEL").is_some() {
+            return;
+        }
+        let gone = std::env::temp_dir().join(format!("tfl-noengine-{}", std::process::id()));
+        let settings = Arc::new(SettingsStore::in_memory(Settings {
+            engine_dir: Some(gone.display().to_string()),
+            model_path: Some(gone.join("m.bin").display().to_string()),
+            ..Settings::default()
+        }));
+        let config = AudioConfig {
+            mode: MicMode::PushToTalk,
+            device: None,
+            preroll_ms: 0,
+        };
+        let (capture, _fed) = Capture::spawn_fed(config, vec![0.5; 16_000], 16_000);
+        let bus = Arc::new(EventBus::default());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        bus.subscribe(move |e| log.locked().push(e.clone()));
+        let pipeline = Pipeline::spawn(Deps {
+            capture: capture.clone(),
+            engine: Engine::new(bus.clone(), gone.clone()),
+            settings,
+            bus,
+            stages: Arc::new(NoStages),
+            paste: Arc::new(|_| Ok(Delivery::Pasted(None))),
+        });
+        pipeline.start_take();
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until
+            && !seen
+                .locked()
+                .iter()
+                .any(|e| matches!(e, Event::DictationDone(_)))
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let seen = seen.locked().clone();
+        assert!(seen.contains(&Event::Error {
+            stage: "engine".into(),
+            message: ENGINE_MISSING.into()
+        }));
+        assert!(
+            !seen.iter().any(|e| matches!(e, Event::Level { .. })),
+            "no level meter ran"
+        );
+        assert_eq!(pipeline.state(), PipelineState::Idle);
     }
 
     #[test]
@@ -844,7 +1160,7 @@ mod tests {
         assert_eq!(m.state, S::Transcribing);
         m.on(Input::Captured(loud(16)), false);
         m.on(Input::Transcribed(Ok(tr(JFK))), false);
-        let a = m.on(Input::Pasted(Ok(None)), false);
+        let a = m.on(Input::Pasted(Ok(Delivery::Pasted(None))), false);
         let note = Action::Publish(Event::Error {
             stage: "recording".into(),
             message: LIMIT_NOTE.into(),
@@ -860,10 +1176,105 @@ mod tests {
         );
         // The next take starts clean: a normal end has no cue and no note.
         let a = ptt_run(&mut m, false, JFK);
-        let a2 = m.on(Input::Pasted(Ok(None)), false);
+        let a2 = m.on(Input::Pasted(Ok(Delivery::Pasted(None))), false);
         let all: Vec<_> = a.iter().chain(&a2).collect();
         assert!(!all.contains(&&Action::LimitCue));
         assert!(!all.contains(&&note));
+    }
+
+    const SENTENCE: &str = "We ship it on Friday.";
+
+    fn looping(times: usize, tail: &str) -> Transcript {
+        tr(&format!(
+            " First part. {}{tail}",
+            [SENTENCE; 40][..times].join(" ")
+        ))
+    }
+
+    #[test]
+    fn the_guard_leaves_a_clean_text_alone_and_never_asks_again() {
+        let (t, g) = guard_loops(tr(JFK), || panic!("no loop, no second try"));
+        assert_eq!((t.text.as_str(), g), (JFK, None));
+    }
+
+    #[test]
+    fn the_guard_takes_a_clean_second_try() {
+        let first = Transcript {
+            ms: 100,
+            ..looping(30, "")
+        };
+        let clean = Transcript {
+            ms: 150,
+            ..tr("First part. We ship it on Friday. Then more.")
+        };
+        let (t, g) = guard_loops(first, || Ok(clean));
+        assert_eq!(g, Some(Repeats::Retried));
+        assert_eq!(t.text, "First part. We ship it on Friday. Then more.");
+        assert_eq!(t.ms, 250, "both requests count");
+    }
+
+    #[test]
+    fn the_guard_cuts_a_loop_that_stays() {
+        let (t, g) = guard_loops(looping(30, ""), || Ok(looping(35, "")));
+        assert_eq!(g, Some(Repeats::Cut));
+        assert_eq!(t.text, format!(" First part. {SENTENCE}"));
+        // The longer cut text wins: the second try got further before it looped.
+        let second = tr(&format!(
+            "First part. {SENTENCE} Then it goes on. {}",
+            [SENTENCE; 9].join(" ")
+        ));
+        let (t, _) = guard_loops(looping(30, ""), || Ok(second));
+        assert!(t.text.contains("Then it goes on."), "{}", t.text);
+        assert!(!cleanup::has_loop(&t.text));
+    }
+
+    #[test]
+    fn a_failed_second_try_still_gives_the_cut_text() {
+        let (t, g) = guard_loops(looping(30, ""), || Err("engine stopped".into()));
+        assert_eq!(g, Some(Repeats::Cut));
+        assert_eq!(t.text, format!(" First part. {SENTENCE}"));
+    }
+
+    #[test]
+    fn a_cut_leaves_a_note_after_the_paste_and_a_trace() {
+        let mut m = Machine::default();
+        m.on(Input::PttDown(0), true);
+        m.on(Input::PttUp(2000), true);
+        m.on(Input::Captured(loud(16)), true);
+        m.on(Input::Repeats(Repeats::Cut), true);
+        m.on(Input::Transcribed(Ok(tr(JFK))), true);
+        let a = m.on(Input::Refined("Refined.".into(), vec![]), true);
+        let note = Action::Publish(Event::Error {
+            stage: "transcription".into(),
+            message: REPEAT_NOTE.into(),
+        });
+        assert!(!a.contains(&note), "nothing before the paste");
+        let a = m.on(Input::Pasted(Ok(Delivery::Pasted(None))), true);
+        let at = |x: &Action| a.iter().position(|y| y == x).unwrap();
+        assert!(at(&Action::Publish(Event::Pasted { target: None })) < at(&note));
+        let Some(Action::Publish(Event::DictationDone(d))) = a
+            .iter()
+            .find(|x| matches!(x, Action::Publish(Event::DictationDone(_))))
+        else {
+            panic!("no protocol");
+        };
+        assert_eq!(
+            (d.stages[0].module, d.stages[0].outcome),
+            ("repeats", "changed")
+        );
+        assert!(d.stages[0].reason.as_deref().unwrap().contains("cut"));
+        assert_eq!(d.outcome, "pasted");
+        // The next take starts clean; a retry that worked leaves a trace but no note.
+        let mut all = ptt_run(&mut m, false, JFK);
+        all.extend(m.on(Input::Pasted(Ok(Delivery::Pasted(None))), false));
+        assert!(!all.contains(&note));
+        m.on(Input::PttDown(0), false);
+        m.on(Input::PttUp(2000), false);
+        m.on(Input::Captured(loud(16)), false);
+        m.on(Input::Repeats(Repeats::Retried), false);
+        m.on(Input::Transcribed(Ok(tr(JFK))), false);
+        let a = m.on(Input::Pasted(Ok(Delivery::Pasted(None))), false);
+        assert!(!a.contains(&note));
     }
 
     #[test]
@@ -887,7 +1298,7 @@ mod tests {
         let mut m = Machine::default();
         for want in 1..=3 {
             let mut a = ptt_run(&mut m, false, JFK);
-            a.extend(m.on(Input::Pasted(Ok(None)), false));
+            a.extend(m.on(Input::Pasted(Ok(Delivery::Pasted(None))), false));
             assert_eq!(done(&a).id, Some(want));
         }
     }
@@ -926,7 +1337,10 @@ mod tests {
         assert_eq!(m.state, S::Transcribing);
         a.extend(m.on(Input::Refined("Fixed.".into(), vec![]), StageKind::None));
         assert!(a.contains(&Action::Paste("Fixed.".into())));
-        a.extend(m.on(Input::Pasted(Ok(Some(42))), StageKind::None));
+        a.extend(m.on(
+            Input::Pasted(Ok(Delivery::Pasted(Some(42)))),
+            StageKind::None,
+        ));
         assert_eq!(
             states(&a),
             vec![S::Recording, S::Transcribing, S::Pasting, S::Idle],
@@ -1040,7 +1454,7 @@ mod tests {
         let mut m = Machine::default();
         let mut a = ptt_run(&mut m, true, " hallo welt das ist ein test");
         a.extend(m.on(Input::Refined(final_text.into(), traces), true));
-        a.extend(m.on(Input::Pasted(Ok(None)), true));
+        a.extend(m.on(Input::Pasted(Ok(Delivery::Pasted(None))), true));
         done(&a)
     }
 
@@ -1110,6 +1524,26 @@ mod tests {
         assert_eq!(d.refine_ms, None, "nothing ran");
     }
 
+    /// No text field had the focus (stage 1): the take ends `held`, nothing is announced as pasted, the
+    /// text is in the protocol and the next take starts normally.
+    #[test]
+    fn a_held_paste_ends_the_take_as_held() {
+        let mut m = Machine::default();
+        let mut a = ptt_run(&mut m, false, JFK);
+        a.extend(m.on(Input::Pasted(Ok(Delivery::Held)), false));
+        assert!(a.contains(&Action::Publish(Event::PasteHeld {
+            hotkey: String::new()
+        })));
+        assert!(!a
+            .iter()
+            .any(|x| matches!(x, Action::Publish(Event::Pasted { .. }))));
+        let d = done(&a);
+        assert_eq!((d.outcome, d.reason), ("held", None));
+        assert_eq!(d.text.as_deref(), Some(JFK.trim()));
+        assert_eq!(m.state, S::Idle);
+        assert!(ptt_run(&mut m, false, JFK).contains(&Action::StartCapture));
+    }
+
     #[test]
     fn protocol_cancel_by_esc() {
         let mut m = Machine::default();
@@ -1164,7 +1598,7 @@ mod tests {
         m.on(Input::Captured(loud(16)), false);
         m.on(Input::EngineRestarted, false);
         let mut a = m.on(Input::Transcribed(Ok(tr(JFK))), false);
-        a.extend(m.on(Input::Pasted(Ok(None)), false));
+        a.extend(m.on(Input::Pasted(Ok(Delivery::Pasted(None))), false));
         let d = done(&a);
         assert_eq!((d.outcome, d.engine_restarts), ("pasted", 1));
         // A restart that did not help: failed, still counted.
@@ -1189,7 +1623,7 @@ mod tests {
         assert_eq!(d.reason.as_deref(), Some("transcription: no engine"));
         // Next take: counters go on, the take fields start empty.
         let mut a = ptt_run(&mut m, false, JFK);
-        a.extend(m.on(Input::Pasted(Ok(None)), false));
+        a.extend(m.on(Input::Pasted(Ok(Delivery::Pasted(None))), false));
         let d = done(&a);
         assert_eq!(d.stats.dictations, 2);
         assert_eq!(d.reason, None);
@@ -1207,7 +1641,7 @@ mod tests {
             if i % 2 == 0 {
                 m.on(Input::Refined("x y z".into(), vec![]), true);
             }
-            m.on(Input::Pasted(Ok(None)), false);
+            m.on(Input::Pasted(Ok(Delivery::Pasted(None))), false);
             assert_eq!(m.state, S::Idle, "round {i}");
         }
     }

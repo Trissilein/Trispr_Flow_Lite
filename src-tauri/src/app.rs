@@ -3,16 +3,21 @@
 
 use crate::core::audio::{self, AudioConfig, Capture};
 use crate::core::engine::Engine;
-use crate::core::events::{Event, EventBus, FRONTEND_EVENT};
+use crate::core::events::{EngineStatus, Event, EventBus, FRONTEND_EVENT};
 use crate::core::hotkey::{self, FieldError, PluginHost};
+use crate::core::pending::PendingPaste;
 use crate::core::pipeline::{Deps, Pipeline, PipelineState};
 use crate::core::settings::{Settings, SettingsStore};
-use crate::core::{data_dir, logging, paste, paths, platform, spawn, window, CoreHandles, Lock};
+use crate::core::{
+    data_dir, guard, logging, paste, paths, platform, settings, spawn, window, CoreHandles, Lock,
+    DEV_DIR, DIR,
+};
 use crate::modules::{self, ModuleContext, Registry, TrayItem};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -40,7 +45,14 @@ pub fn audio_config(s: &Settings) -> AudioConfig {
 
 pub fn run() {
     let data_dir = data_dir();
+    // First start of a developer build: copy from the installed app's folder. Before the log opens (it makes the folder).
+    let seeded = if data_dir.file_name().is_some_and(|n| n == DEV_DIR) {
+        guard::seed_dev(&data_dir.with_file_name(DIR), &data_dir)
+    } else {
+        vec![]
+    };
     logging::init(&data_dir.join("logs"));
+    seeded.iter().for_each(|l| log::info!("{l}"));
     log::info!("Trispr Flow Lite {} starting", env!("CARGO_PKG_VERSION"));
     let builder = tauri::Builder::default()
         // A second start opens settings; `--quit` ends the running app cleanly.
@@ -73,6 +85,8 @@ pub fn run() {
             system_stats,
             free_memory,
             engine_info,
+            export_settings,
+            import_settings,
             open_path,
             open_module_window
         ])
@@ -95,6 +109,12 @@ pub fn run() {
 }
 
 fn setup(app: &AppHandle, data_dir: PathBuf) -> tauri::Result<()> {
+    // Before anything below reads or rewrites the files: a copy outside the data folder (`core::guard`), and the
+    // lock that tells `--setup` this app runs.
+    guard::backup_now(&data_dir);
+    if !guard::hold(&data_dir) {
+        log::warn!("data lock: another process holds {}", data_dir.display());
+    }
     let settings = Arc::new(SettingsStore::load(data_dir.join("settings.json")));
     let s = settings.get();
     let bus = Arc::new(EventBus::default());
@@ -116,17 +136,50 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> tauri::Result<()> {
         capture: capture.clone(),
     });
     let last_error = Arc::new(Mutex::new(None));
+    let pending = PendingPaste::new(bus.clone());
     let (handle, errors, p) = (app.clone(), last_error.clone(), pipeline.clone());
+    let (pend, settings_now, eng) = (pending.clone(), settings.clone(), engine.clone());
     bus.subscribe(move |e| {
         match e {
+            // The engine's files may have changed (a setting, a download that finished): check them again; the
+            // check starts nothing when the paths are the ones already started.
+            Event::SettingsChanged | Event::TrayChanged => {
+                eng.check_ready_async(settings_now.get())
+            }
             Event::Error { stage, message } => {
                 *errors.locked() = Some(format!("{stage}: {message}"))
             }
-            Event::Pasted { .. } => *errors.locked() = None,
-            // Esc cancels a take; registered only while recording. The plugin
+            Event::Pasted { .. } => {
+                *errors.locked() = None;
+                // Pasted by the hotkey meanwhile: nothing left to wait for.
+                pend.cancel("replaced");
+            }
+            // No text field: stage 2 keeps the text for the next one, when the user asked for it.
+            Event::PasteHeld { .. } if settings_now.get().paste_on_focus => {
+                let wait = Duration::from_secs(settings_now.get().paste_wait_s.into());
+                p.last_text()
+                    .into_iter()
+                    .for_each(|text| pend.arm(text, wait));
+            }
+            // Esc cancels a take or a waiting paste; registered only then. The plugin
             // waits for the main thread, so this runs off the pipeline thread.
-            Event::StateChanged { .. } => {
-                let esc = hotkey::PluginEscape(handle.clone(), p.clone());
+            Event::StateChanged { .. }
+            | Event::PendingPaste { .. }
+            | Event::PendingEnded { .. } => {
+                // A new take replaces a waiting text; it must not land in the next field after it.
+                if matches!(
+                    e,
+                    Event::StateChanged {
+                        state: PipelineState::Recording
+                    }
+                ) {
+                    pend.cancel("replaced");
+                }
+                // The push-to-talk release hook lives only while a take records.
+                if let Event::StateChanged { state } = e {
+                    hotkey::sync_ptt_hook(*state);
+                }
+                let esc = hotkey::PluginEscape(handle.clone(), p.clone(), pend.clone());
                 let _ = spawn("esc", move || hotkey::sync_escape(&esc));
             }
             _ => {}
@@ -139,7 +192,13 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> tauri::Result<()> {
         bus: bus.clone(),
         data_dir: data_dir.clone(),
     });
-    setup_tray(app, &bus, &registry, &last_error)?;
+    setup_tray(
+        app,
+        &bus,
+        &registry,
+        &last_error,
+        (&pipeline, &pending, &settings),
+    )?;
     let core = Arc::new(Core {
         settings,
         bus,
@@ -153,9 +212,12 @@ fn setup(app: &AppHandle, data_dir: PathBuf) -> tauri::Result<()> {
     });
     apply_autostart(s.autostart);
     register_or_report(app, &core);
+    // First start, or setup still incomplete: the settings window opens on the first-run or Setup card.
+    let setup = core.engine.missing(&s).is_some();
+    // Once at start: the files, and a first start of the server so the first take does not wait for it.
+    core.engine.check_ready_async(s.clone());
     app.manage(core);
-    // First start: the settings window shows the first-run card.
-    if !s.first_run_done {
+    if !s.first_run_done || setup {
         open_settings_window(app);
     }
     log::info!("ready");
@@ -178,30 +240,27 @@ fn apply_autostart(want: bool) {
     }
 }
 
-/// Register the pair from `s`; on failure `old` comes back (if given).
+/// Register the hotkeys from `s`; on failure `old` comes back (if given).
 fn register_hotkeys(
     app: &AppHandle,
     core: &Core,
     s: &Settings,
     old: Option<&Settings>,
 ) -> Result<(), FieldError> {
-    let r = hotkey::register_pair(
-        &PluginHost(app.clone(), core.pipeline.clone()),
-        (&s.hotkey_ptt, &s.hotkey_toggle),
-        old.map(|o| (o.hotkey_ptt.as_str(), o.hotkey_toggle.as_str())),
-    );
+    let r = hotkey::register_all(&PluginHost(app.clone(), core.pipeline.clone()), s, old);
     match &r {
         Ok(()) => log::info!(
-            "hotkeys: {} (hold), {} (toggle)",
+            "hotkeys: {} (hold), {} (toggle), {} (paste last)",
             s.hotkey_ptt,
-            s.hotkey_toggle
+            s.hotkey_toggle,
+            s.hotkey_paste_last
         ),
         Err(e) => log::warn!("hotkeys: {}", e.message),
     }
     r
 }
 
-/// The settings' pair; a failure becomes an `error` event.
+/// The settings' hotkeys; a failure becomes an `error` event.
 fn register_or_report(app: &AppHandle, core: &Core) {
     if let Err(e) = register_hotkeys(app, core, &core.settings.get(), None) {
         core.bus.publish(Event::Error {
@@ -239,6 +298,8 @@ fn build_menu(
     for (module, spec) in registry.windows() {
         menu.append(&item(format!("window:{module}"), spec.title)?)?;
     }
+    // Waits for the next text field (the hotkey pastes at once); works with "Paste when a text field gets focus" off.
+    menu.append(&item("paste-last".into(), "Paste last dictation")?)?;
     let items = registry.tray_items();
     for (i, (_, it)) in items.iter().enumerate() {
         let id = format!("module:{i}");
@@ -264,7 +325,10 @@ fn setup_tray(
     bus: &Arc<EventBus>,
     registry: &Arc<Registry>,
     last_error: &Arc<Mutex<Option<String>>>,
+    (pipeline, pending, settings): (&Arc<Pipeline>, &Arc<PendingPaste>, &Arc<SettingsStore>),
 ) -> tauri::Result<()> {
+    let (pipeline, pending, settings) = (pipeline.clone(), pending.clone(), settings.clone());
+    let live = pipeline.clone();
     let status = MenuItem::with_id(app, "status", "Status: idle", false, None::<&str>)?;
     let (menu, items) = build_menu(app, &status, registry)?;
     let items = Arc::new(Mutex::new(items));
@@ -277,6 +341,13 @@ fn setup_tray(
         .on_menu_event(move |app, e| match e.id().as_ref() {
             "settings" => open_settings_window(app),
             "quit" => app.exit(0),
+            "paste-last" => {
+                let (pipeline, pending, settings) = (pipeline.clone(), pending.clone(), settings.clone());
+                let _ = spawn("tray-paste-last", move || {
+                    let wait = Duration::from_secs(settings.get().paste_wait_s.into());
+                    pipeline.last_text().into_iter().for_each(|t| pending.arm(t, wait));
+                });
+            }
             id if id.starts_with("window:") => {
                 let (app, module) = (app.clone(), id["window:".len()..].to_string());
                 // Not on the main thread: window creation waits for it.
@@ -326,19 +397,49 @@ fn setup_tray(
     #[cfg(windows)]
     let _ = tray.with_inner_tray_icon(|t| t.set_show_menu_on_right_click(false));
     let (handle, reg, errors) = (app.clone(), registry.clone(), last_error.clone());
+    // While the speech engine is missing every take is refused: "setup needed" replaces "idle" in the text and the
+    // tooltip (no icon of its own: the idle icon stays).
+    let missing = Arc::new(AtomicBool::new(false));
+    let show = {
+        let (tray, status, errors, missing) = (
+            tray.clone(),
+            status.clone(),
+            errors.clone(),
+            missing.clone(),
+        );
+        move |state: PipelineState| {
+            let label = serde_json::to_value(state).unwrap_or_default();
+            let label = label.as_str().unwrap_or_default().to_string();
+            let idle = state == PipelineState::Idle;
+            let (text, tip) = if idle && missing.load(Ordering::Acquire) {
+                (
+                    "Status: setup needed".to_string(),
+                    "Trispr Flow Lite: setup needed, speech engine missing".to_string(),
+                )
+            } else {
+                let tip = match errors.locked().as_ref() {
+                    Some(err) if idle => format!("Trispr Flow Lite: {err}"),
+                    _ => format!("Trispr Flow Lite: {label}"),
+                };
+                (format!("Status: {label}"), tip)
+            };
+            let _ = status.set_text(text);
+            let _ = tray.set_tooltip(Some(tip));
+        }
+    };
     bus.subscribe(move |e| match e {
         Event::StateChanged { state } => {
             let _ = tray.set_icon(Some(tray_image(*state)));
-            let label = serde_json::to_value(state).unwrap_or_default();
-            let label = label.as_str().unwrap_or_default();
-            let _ = status.set_text(format!("Status: {label}"));
-            let tip = match errors.locked().as_ref() {
-                Some(err) if *state == PipelineState::Idle => format!("Trispr Flow Lite: {err}"),
-                _ => format!("Trispr Flow Lite: {label}"),
-            };
-            let _ = tray.set_tooltip(Some(tip));
+            show(*state);
+        }
+        Event::EngineStatus { status, .. } => {
+            missing.store(*status == EngineStatus::Missing, Ordering::Release);
+            show(live.state());
         }
         Event::Error { stage, message } => {
+            if message == crate::core::pipeline::ENGINE_MISSING {
+                missing.store(true, Ordering::Release);
+            }
             let _ = status.set_text(format!("Status: {stage} error, see settings"));
             let _ = tray.set_tooltip(Some(format!("Trispr Flow Lite: {stage} error: {message}")));
         }
@@ -367,14 +468,16 @@ fn setup_tray(
 }
 
 pub fn open_settings_window(app: &AppHandle) {
+    open_settings_at(app, "");
+}
+
+/// Open the settings on `section` (a section id, "" = the first one): in the URL of a new window, as the
+/// `tfl:goto` event to an open one. The page shows Setup instead while setup is incomplete.
+pub fn open_settings_at(app: &AppHandle, section: &str) {
     let size = ((880.0, 640.0), (720.0, 480.0));
-    let Some(w) = window::open(
-        app,
-        "settings",
-        "settings/index.html",
-        "Trispr Flow Lite",
-        size,
-    ) else {
+    let url = format!("settings/index.html#{section}");
+    let Some(w) = window::open(app, "settings", &url, "Trispr Flow Lite", size) else {
+        let _ = app.emit_to("settings", "tfl:goto", section);
         return;
     };
     // Hotkeys paused for recording a new combination come back on close.
@@ -433,7 +536,7 @@ pub(crate) async fn update_settings(
         .settings
         .preview(&patch)
         .map_err(|m| FieldError::new(None, m))?;
-    hotkey::validate(&after.hotkey_ptt, &after.hotkey_toggle)?;
+    hotkey::validate(&after)?;
     after
         .check_modules()
         .map_err(|f| field(&f, "This must be on or off (true or false).".into()))?;
@@ -442,9 +545,14 @@ pub(crate) async fn update_settings(
     core.registry
         .check_settings(&before, &after)
         .map_err(|(f, m)| field(&f, m))?;
-    let rehook = (&before.hotkey_ptt, &before.hotkey_toggle)
-        != (&after.hotkey_ptt, &after.hotkey_toggle)
-        && !core.hotkeys_paused.load(Ordering::Acquire);
+    let keys = |s: &Settings| {
+        (
+            s.hotkey_ptt.clone(),
+            s.hotkey_toggle.clone(),
+            s.hotkey_paste_last.clone(),
+        )
+    };
+    let rehook = keys(&before) != keys(&after) && !core.hotkeys_paused.load(Ordering::Acquire);
     if rehook {
         register_hotkeys(&app, &core, &after, Some(&before))?;
     }
@@ -478,10 +586,14 @@ pub(crate) async fn update_settings(
 
 #[tauri::command]
 fn get_status(core: State<'_, Arc<Core>>) -> Value {
+    let bak = guard::backup_dir(&core.data_dir);
     json!({
         "version": env!("CARGO_PKG_VERSION"), "state": core.pipeline.state(),
         "engine_running": core.engine.is_running(), "last_error": *core.last_error.locked(),
+        // `status`: ready, missing, failed; null until the first check has finished.
+        "engine": core.engine.status().map(|(status, message)| json!({ "status": status, "message": message })),
         "data_dir": paths::normalize(&core.data_dir).display().to_string(),
+        "backups": { "dir": paths::normalize(&bak).display().to_string(), "count": guard::backups(&bak).len() },
         "modules": core.registry.infos(),
         "microphone": core.capture.mic_info(), "stats": core.pipeline.stats(),
         "last": core.pipeline.last(),
@@ -531,6 +643,40 @@ async fn engine_info(core: State<'_, Arc<Core>>) -> Result<Value, String> {
         whisper.version = v;
     }
     Ok(json!({ "whisper": whisper, "modules": modules }))
+}
+
+/// "Export settings": the whole settings file (vocabulary included) as a new file in `dir`; the path of the file.
+#[tauri::command]
+async fn export_settings(core: State<'_, Arc<Core>>, dir: String) -> Result<String, String> {
+    if paths::is_network(&dir) {
+        return Err(paths::NETWORK_REFUSED.into());
+    }
+    let file = settings::export_to(&core.settings.get(), std::path::Path::new(&dir))?;
+    log::info!("settings exported to {}", file.display());
+    Ok(file.display().to_string())
+}
+
+/// "Import settings": `commit` false reads and checks the file and says what is in it; true then applies it like
+/// `update_settings` (hotkeys, folders and modules are checked the same way; one error and nothing changes).
+#[tauri::command]
+async fn import_settings(
+    app: AppHandle,
+    core: State<'_, Arc<Core>>,
+    path: String,
+    commit: bool,
+) -> Result<Value, FieldError> {
+    if paths::is_network(&path) {
+        return Err(FieldError::new(None, paths::NETWORK_REFUSED));
+    }
+    let (patch, _, summary, skipped) =
+        settings::read_export(std::path::Path::new(&path)).map_err(|m| FieldError::new(None, m))?;
+    if commit {
+        update_settings(app, core, patch).await?;
+        log::info!(
+            "settings imported from {path} ({summary}; {skipped} paths of another PC left out)"
+        );
+    }
+    Ok(json!({ "summary": summary, "skipped": skipped, "committed": commit }))
 }
 
 /// Show an existing folder in Explorer; files are never opened or run.

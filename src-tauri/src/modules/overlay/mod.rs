@@ -18,9 +18,10 @@
 //! Every look also puts the window back on top of the other topmost windows (`pin`).
 //!
 //! All state lives on one worker thread that blocks on a channel; every window
-//! call is made there. Its only timeouts: a message showing and the idle look. `view.rs` (what to show) and `place.rs` (where) are pure and tested;
+//! call is made there. Its only timeouts: a message showing, the idle look and the end of a screen flash (`cue.rs`). `view.rs` (what to show) and `place.rs` (where) are pure and tested;
 //! this file is the window glue.
 
+mod cue;
 mod menu;
 mod place;
 mod view;
@@ -30,6 +31,7 @@ use crate::core::events::Event;
 use crate::core::pipeline::PipelineState;
 use crate::core::settings::SettingsStore;
 use crate::core::{spawn, Lock};
+use cue::{Alert, Cue};
 use place::{Anchor, Follow, Mon, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -74,6 +76,11 @@ struct Config {
     anchor: Option<Anchor>,
     /// Percent, for every style; the idle marker shows at a fixed share of it (view.rs).
     opacity: u8,
+    /// How something that needs the user is signalled (`cue.rs`).
+    alert: Alert,
+    /// The screen flash: `#rrggbb` (empty = the default amber) and its length in ms (`cue::FLASH_CHOICES`).
+    flash_color: String,
+    flash_ms: u32,
 }
 
 impl Default for Config {
@@ -85,6 +92,9 @@ impl Default for Config {
             card_width: None,
             anchor: None,
             opacity: OPACITY_DEFAULT,
+            alert: Alert::default(),
+            flash_color: String::new(),
+            flash_ms: cue::FLASH_MS,
         }
     }
 }
@@ -102,6 +112,8 @@ enum Msg {
     Preview(Kind, Option<u8>),
     /// Right-click at this point of the window (logical px): the quick menu; `None` = it closed.
     Menu(Option<(f64, f64)>),
+    /// The settings page: give the chosen cue once, so it can be heard and seen.
+    Alert,
     Stop,
 }
 
@@ -173,6 +185,8 @@ impl Module for Overlay {
             look_at: None,
             grid: grid.ok(),
             grid_on: None,
+            tint_last: None,
+            tint_until: None,
             grab: None,
         };
         spawn("overlay", move || worker.run(rx)).map_err(|e| e.to_string())
@@ -198,6 +212,10 @@ impl Module for Overlay {
             Event::StateChanged { .. }
                 | Event::Dropped { .. }
                 | Event::Error { .. }
+                | Event::TextReady { .. }
+                | Event::PasteHeld { .. }
+                | Event::PendingPaste { .. }
+                | Event::PendingEnded { .. }
                 | Event::Partial { .. }
                 | Event::SettingsChanged
         ) {
@@ -221,12 +239,22 @@ impl Module for Overlay {
                 let at = |k: &str| args[k].as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
                 Some(Msg::Menu(Some((at("x"), at("y")))))
             }
+            // A click on an error: the settings at About, where the last error sits with its fix
+            // (the page shows Setup instead while setup is incomplete).
+            "settings" => {
+                if let Some(app) = &ctx.app {
+                    crate::app::open_settings_at(app, "about");
+                }
+                None
+            }
             "move_mode" => {
                 let on = args.get("on").and_then(Value::as_bool).unwrap_or(true);
                 Some(Msg::MoveMode(on))
             }
             // The settings page while a slider or colour moves: a sample for a second, no move mode.
-            // `what` "pulse": refining; otherwise a take (with live text when that is on), at `opacity` if given.
+            // `what` "pulse": refining; "alert": the attention cue (sound, screen); otherwise a take (with live text
+            // when that is on), at `opacity` if given.
+            "preview" if args["what"] == "alert" => Some(Msg::Alert),
             "preview" => {
                 let kind = if args["what"] == "pulse" {
                     Kind::Refining
@@ -335,6 +363,9 @@ struct Worker {
     grid: Option<WebviewWindow>,
     /// Move mode: the monitor the grid covers.
     grid_on: Option<String>,
+    /// The grid window doubles as the screen flash: when the last one began, and when the window goes again (also after move mode).
+    tint_last: Option<Instant>,
+    tint_until: Option<Instant>,
 }
 
 /// When the idle marker next looks for the cursor: `LOOK_EVERY` after it appeared or was last
@@ -349,7 +380,7 @@ impl Worker {
         self.refresh_monitors();
         self.refresh();
         loop {
-            let next = [self.model.deadline(), self.look_at]
+            let next = [self.model.deadline(), self.look_at, self.tint_until]
                 .into_iter()
                 .flatten()
                 .min();
@@ -373,6 +404,10 @@ impl Worker {
                 }
             }
             self.model.tick(now);
+            if self.tint_until.is_some_and(|t| t <= now) {
+                self.tint_until = None;
+                self.end_tint();
+            }
             if self.look_at.is_some_and(|t| t <= now) {
                 self.look_at = None;
                 self.follow_tick();
@@ -389,7 +424,13 @@ impl Worker {
                 (self.cfg, self.live) = read_config(&self.settings);
                 self.model.set_options(options(&self.cfg, self.live));
             }
-            Msg::Event(e) => self.model.on_event(&e, now),
+            Msg::Event(e) => {
+                // Before the model sees it: whether a dictation waits changes what the event means.
+                let cue = cue::cue_for(self.cfg.alert, &e, self.model.waiting());
+                self.give(cue, now);
+                self.model.on_event(&e, now);
+            }
+            Msg::Alert => self.give(self.cfg.alert.cue(), now),
             Msg::Check => self.follow_tick(),
             Msg::MoveMode(on) => self.model.set_move_mode(on),
             Msg::Drag(phase) => self.drag(phase),
@@ -400,6 +441,43 @@ impl Worker {
             Msg::Stop => return false,
         }
         true
+    }
+
+    /// The parts of a cue that are not the view's: the system sound, and the screen flash. The bar flash is
+    /// `View::alert`. The flash is the move grid's window over the whole monitor with the cursor, click-through,
+    /// shown for one decay (`cue.rs`) and hidden again; the page plays it. It cannot show over an exclusive
+    /// fullscreen game; the sound does. Not in move mode (the grid is in use) and at most one a second.
+    fn give(&mut self, cue: Cue, now: Instant) {
+        if cue.sound {
+            crate::core::platform::limit_cue();
+        }
+        let Some(grid) = self.grid.clone().filter(|_| cue.screen) else {
+            return;
+        };
+        if self.grid_on.is_some() || !throttle(&mut self.tint_last, now, cue::FLASH_GAP) {
+            return;
+        }
+        self.refresh_monitors();
+        let at = self.cursor();
+        let Some(m) = place::pick(at, self.cur_mon.as_deref(), &self.mons) else {
+            return;
+        };
+        let b = m.bounds;
+        let _ = grid.set_ignore_cursor_events(true);
+        let _ = grid.set_position(PhysicalPosition::new(b.x, b.y));
+        let _ = grid.set_size(PhysicalSize::new(b.w as u32, b.h as u32));
+        let _ = grid.eval(cue::flash_script(&self.cfg.flash_color, self.cfg.flash_ms)); // before it shows: no leftover frame
+        let _ = grid.show();
+        pin(&grid);
+        pin(&self.window); // the overlay stays above the tint
+        self.tint_until = Some(now + cue::hide_after(self.cfg.flash_ms));
+    }
+
+    /// The screen flash is over: the window goes, unless move mode took it over meanwhile.
+    fn end_tint(&mut self) {
+        if let Some(grid) = self.grid.as_ref().filter(|_| self.grid_on.is_none()) {
+            let _ = grid.hide();
+        }
     }
 
     /// Show what the model says, if that changed.
@@ -514,8 +592,11 @@ impl Worker {
     fn sync_grid(&mut self) {
         let Some(grid) = &self.grid else { return };
         if self.shown.kind != Kind::Move {
+            // The lines go first, the window a moment later (`end_tint`): it is never shown again with them on.
             if self.grid_on.take().is_some() {
-                let _ = grid.hide();
+                let _ = grid.set_ignore_cursor_events(true);
+                let _ = grid.eval(cue::GRID_OFF);
+                self.tint_until = Some(Instant::now() + Duration::from_millis(100));
             }
             return;
         }
@@ -529,6 +610,8 @@ impl Worker {
             return;
         }
         let a = place::area(m);
+        let _ = grid.set_ignore_cursor_events(false); // the screen flash let the clicks through
+        let _ = grid.eval(cue::GRID_ON);
         let _ = grid.set_position(PhysicalPosition::new(a.x, a.y));
         let _ = grid.set_size(PhysicalSize::new(a.w as u32, a.h as u32));
         let _ = grid.show();
@@ -688,6 +771,7 @@ fn options(cfg: &Config, live: bool) -> Options {
     Options::new(cfg.show_idle, cfg.style, live, cfg.live_width)
         .with_opacity(cfg.opacity)
         .with_card_width(cfg.card_width)
+        .with_alert(cfg.alert)
 }
 
 /// How narrow and wide the card may be dragged: the live card (lines of text) or the plain one.
@@ -763,6 +847,21 @@ fn parse_event(v: &Value) -> Option<Event> {
             stage: text("stage")?,
             message: text("message")?,
         },
+        "text_ready" => Event::TextReady {
+            text: text("text")?,
+            duration_ms: 0,
+        },
+        "paste_held" => Event::PasteHeld {
+            hotkey: text("hotkey")?,
+        },
+        // `secs`: how long the wait still lasts.
+        "pending_paste" => Event::PendingPaste {
+            until_ms: crate::core::unix_ms() + v.get("secs")?.as_u64()? * 1000,
+        },
+        "pending_ended" => Event::PendingEnded {
+            reason: text("reason")?,
+            window: text("window"),
+        },
         _ => return None,
     })
 }
@@ -825,6 +924,36 @@ mod tests {
         assert_eq!(Config::default().anchor, None);
         assert_eq!(c.live_width, LIVE_DEFAULT);
         assert_eq!(c.opacity, OPACITY_DEFAULT);
+        assert_eq!(c.alert, Alert::Bar, "the default is today's bar flash");
+        let a: Config = crate::core::settings::tolerant_from_value(
+            Config::default(),
+            &json!({"alert": "screen_sound"}),
+        );
+        assert_eq!(options(&a, false).alert, Alert::ScreenSound);
+        let a: Config = crate::core::settings::tolerant_from_value(
+            Config::default(),
+            &json!({"alert": "loud"}),
+        );
+        assert_eq!(a.alert, Alert::Bar, "an unknown choice keeps the default");
+        assert_eq!(
+            (c.flash_color.as_str(), c.flash_ms),
+            ("", 150),
+            "amber, 150 ms"
+        );
+        let f: Config = crate::core::settings::tolerant_from_value(
+            Config::default(),
+            &json!({"flash_color": "#ffffff", "flash_ms": 400}),
+        );
+        assert_eq!((f.flash_color.as_str(), f.flash_ms), ("#ffffff", 400));
+        let f: Config = crate::core::settings::tolerant_from_value(
+            Config::default(),
+            &json!({"flash_color": 7, "flash_ms": "long"}),
+        );
+        assert_eq!(
+            (f.flash_color.as_str(), f.flash_ms),
+            ("", 150),
+            "wrong types keep the defaults"
+        );
         let o: Config =
             crate::core::settings::tolerant_from_value(Config::default(), &json!({"opacity": 35}));
         assert_eq!(options(&o, false).opacity, 35);
