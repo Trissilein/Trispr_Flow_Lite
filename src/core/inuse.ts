@@ -6,6 +6,7 @@ const same = (p: string): string => p.replace(/\//g, "\\").replace(/\\+$/, "").t
 
 /** Where it comes from. A module's answer is "models folder" when it lies in `modelsDir`, else "found". */
 export function sourceText(p: PathInUse, modelsDir: string): string {
+  if (p.source === "bundled") return "included";
   if (p.source !== "provided") return p.source === "own" ? "own path" : p.present ? "development path" : "-"; // a dev path that is not there is no source
   return p.path && modelsDir && same(p.path).startsWith(`${same(modelsDir)}\\`) ? "models folder" : "found";
 }

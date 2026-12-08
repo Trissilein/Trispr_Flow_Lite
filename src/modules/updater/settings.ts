@@ -32,10 +32,17 @@ interface Item {
   folder: string | null;
 }
 
+/** One line per component of the last run. A failure is red only while dictation cannot work; else it is a note. */
+function partText(s: UpdaterStatus): { red: string; note: string } {
+  const rows = s.live.parts.map((p) => ({ f: p.state === "failed", t: p.state === "failed" ? (p.message ?? "") : `${p.title}: ${p.state}` }));
+  const join = (red: boolean): string => rows.filter((r) => (r.f && s.setup_needed) === red).map((r) => r.t).join("\n");
+  return { red: [s.live.error, join(true)].filter(Boolean).join("\n"), note: join(false) };
+}
+
 export interface UpdaterStatus {
   line: string;
   busy: boolean;
-  live: { phase: "idle" | "checking" | "downloading" | "testing"; title: string; done: number; total: number; error: string | null; note: string | null };
+  live: { phase: "idle" | "checking" | "downloading" | "testing"; title: string; done: number; total: number; error: string | null; note: string | null; parts: { id: string; title: string; state: "ok" | "repaired" | "failed"; message: string | null }[] };
   setup_needed: boolean;
   /** The error names the Visual C++ runtime: "Get the runtime" opens Microsoft's page. */
   runtime_missing: boolean;
@@ -221,8 +228,8 @@ let reload: (() => Promise<void>) | undefined;
 function storageCard(): HTMLElement {
   const bar = progress();
   const found = h("div", { class: "pad up", hidden: true });
-  const note = h("p", { class: "hint" });
-  const fail = h("p", { class: "err", role: "alert" });
+  const note = h("p", { class: "hint", style: "white-space: pre-line" });
+  const fail = h("p", { class: "err", role: "alert", style: "white-space: pre-line" });
   const logs = button("Open log folder", () => openPath(last?.log_dir ?? ""), "btn sub sm");
   const runtime = button("Get the runtime", () => call("runtime"), "btn sub sm");
   const tail = h("div", { class: "pad up", hidden: true }, bar.node, note, fail, h("div", { class: "up-actions" }, runtime, logs));
@@ -274,11 +281,12 @@ function storageCard(): HTMLElement {
       );
     }
     bar.show(s);
-    const e = s.busy ? "" : (err || (p ? "" : (s.live.error ?? "")));
+    const lines = partText(s);
+    const e = s.busy ? "" : (err || (p ? "" : lines.red));
     fail.textContent = e;
     fail.hidden = logs.hidden = !e;
     runtime.hidden = !e || !s.runtime_missing;
-    note.textContent = s.busy || e || p ? "" : (s.live.note ?? "");
+    note.textContent = s.busy || p ? "" : [lines.note, s.live.note].filter(Boolean).join("\n");
     tail.hidden = bar.node.hidden && !note.textContent && !e; // no empty row
   }
   const folder = row("Models folder", "", h("span", { class: "row-control" }, pickModel, pick), undefined, "Where the engine and models live, one subfolder each. A folder that already holds models is used as it is.");
@@ -318,7 +326,7 @@ export async function mountSetupCard(host: HTMLElement, onNeeded: (needed: boole
   const bar = progress();
   const go = button("Download", () => call("setup").then(render), "btn");
   // A failed download stays on the card with its cause, "Try again" and the way to Storage.
-  const fail = h("p", { class: "err", role: "alert" });
+  const fail = h("p", { class: "err", role: "alert", style: "white-space: pre-line" });
   const storage = button("Open storage", () => document.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section: "storage" } })), "btn sub sm");
   const runtime = button("Get the runtime", () => call("runtime"), "btn sub sm");
   const card = h("section", { class: "card pad up up-call" }, title, text, fail, bar.node, h("div", { class: "up-actions" }, runtime, storage, go));
@@ -337,7 +345,7 @@ export async function mountSetupCard(host: HTMLElement, onNeeded: (needed: boole
     title.textContent = "Setup needed";
     const names = n.setup_names.map((t, i) => (i ? t.toLowerCase() : t)).join(" and ");
     text.textContent = n.setup_ready ? `${names} ${n.setup_names.length > 1 ? "are" : "is"} missing. One download of ${gb(n.setup_size)}, kept in ${n.models_dir}.` : n.line;
-    const err = n.busy ? "" : (n.live.error ?? "");
+    const err = n.busy ? "" : partText(n).red;
     fail.textContent = err;
     fail.hidden = !err;
     storage.hidden = false;

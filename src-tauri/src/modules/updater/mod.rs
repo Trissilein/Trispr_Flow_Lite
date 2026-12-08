@@ -59,8 +59,52 @@ struct Live {
     title: String,
     done: u64,
     total: u64,
+    /// A failure of the whole run (not of one component).
     error: Option<String>,
     note: Option<String>,
+    /// One result per component this run touched.
+    parts: Vec<Part>,
+}
+
+/// What one component came to in this run: `ok`, `repaired` or `failed` (then `message` says what to do).
+#[derive(Clone, Debug, Serialize)]
+struct Part {
+    id: String,
+    title: String,
+    state: &'static str,
+    message: Option<String>,
+}
+
+/// Records the result of `c` (replaces an earlier one of this run).
+fn part(ctx: &ModuleContext, c: &Component, state: &'static str, message: Option<String>) {
+    set_live(ctx, true, |x| {
+        x.parts.retain(|p| p.id != c.id);
+        x.parts.push(Part {
+            id: c.id.clone(),
+            title: c.title.clone(),
+            state,
+            message,
+        });
+    });
+}
+
+/// The sentence for a failed component: a permanent "not there" says where to get it by hand; anything else keeps
+/// the cause ("Try again later", the connection).
+fn failure(c: &Component, l: &Layout, e: &str) -> String {
+    let Some(url) = fetch::unavailable(e) else {
+        return format!("{}: {e}", c.title);
+    };
+    let how = if url.ends_with(".zip") {
+        "unzip it into"
+    } else {
+        "copy it into"
+    };
+    format!(
+        "{} is not available for download. Get it from {url}, {how} {}, then press Choose folder and pick {}.",
+        c.title,
+        l.id_dir(&c.id).display(),
+        l.root.display()
+    )
 }
 
 impl Live {
@@ -400,7 +444,13 @@ fn progress_line(l: &Live) -> String {
 /// The progress line and the error (each is not said twice in a row).
 fn say(l: &Live) {
     let mut said = rt().said.locked();
-    let error = l.error.as_ref().map(|e| format!("Error: {e}"));
+    let failed = l
+        .parts
+        .iter()
+        .rev()
+        .find(|p| p.state == "failed")
+        .and_then(|p| p.message.as_ref());
+    let error = l.error.as_ref().or(failed).map(|e| format!("Error: {e}"));
     for (line, last) in [(error.unwrap_or_default(), true), (progress_line(l), false)] {
         let seen = if last { &mut said.1 } else { &mut said.0 };
         if !line.is_empty() && *seen != line {
@@ -565,6 +615,11 @@ fn run(ctx: &ModuleContext, job: Job) {
                 let _ = l.edit(|st| st.pending.insert(c.id.clone(), c.version.clone()));
                 rt().has_pending.store(true, Ordering::Relaxed);
                 log::info!("updater: {} {} downloaded and unpacked", c.id, c.version);
+                let fixed = repaired
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|f| f.contains(&c.title));
+                part(ctx, c, if fixed { "repaired" } else { "ok" }, None);
             }
             // The user stopped it: no failure to explain.
             Err(_) if rt().cancel.load(Ordering::Relaxed) => {
@@ -574,12 +629,13 @@ fn run(ctx: &ModuleContext, job: Job) {
             }
             Err(e) => {
                 log::warn!("updater: {}: {e}", c.id);
-                set_live(ctx, true, |x| x.error = Some(format!("{}: {e}", c.title)));
+                part(ctx, c, "failed", Some(failure(c, &l, &e)));
             }
         }
     }
     activate_pending(ctx, &m, &l, job != Job::Check && job != Job::Activate);
-    if let Some(Some(fixed)) = repaired.filter(|_| rt().live.locked().error.is_none()) {
+    let all_fine = |x: &Live| x.error.is_none() && x.parts.iter().all(|p| p.state != "failed");
+    if let Some(Some(fixed)) = repaired.filter(|_| all_fine(&rt().live.locked())) {
         let said = if fixed.is_empty() {
             "Checked: everything is fine.".into()
         } else {
@@ -636,11 +692,14 @@ fn repair(ctx: &ModuleContext, m: &Manifest, l: &Layout) -> Option<Vec<String>> 
         let r = install::verify(c, &dir, &rt().cancel, true)
             .and_then(|()| install::needs_model(c).map_or(Ok(()), test));
         match r {
-            Ok(()) => log::info!(
-                "updater: {}: checked ({}), files and self-test ok",
-                c.id,
-                dir.display()
-            ),
+            Ok(()) => {
+                log::info!(
+                    "updater: {}: checked ({}), files and self-test ok",
+                    c.id,
+                    dir.display()
+                );
+                part(ctx, c, "ok", None);
+            }
             Err(_) if rt().cancel.load(Ordering::Relaxed) => return None,
             Err(e) => {
                 log::warn!(
@@ -809,7 +868,7 @@ fn copy_in(ctx: &ModuleContext, m: &Manifest, l: &Layout) {
                 src.display(),
                 dir.display()
             ),
-            Err(e) => set_live(ctx, true, |x| x.error = Some(format!("{}: {e}", c.title))),
+            Err(e) => part(ctx, c, "failed", Some(format!("{}: {e}", c.title))),
         }
     }
     activate_pending(ctx, m, l, true);
@@ -1013,7 +1072,7 @@ fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: 
                 st.pending.remove(&c.id);
                 st.failed.insert(c.id.clone(), c.version.clone());
             });
-            set_live(ctx, true, |x| x.error = Some(e));
+            part(ctx, c, "failed", Some(format!("{}: {e}", c.title)));
             continue;
         }
         // A failed switch keeps the version pending: tried again when idle.
@@ -1026,7 +1085,7 @@ fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: 
                 ))
             }),
             Ok(_) => {}
-            Err(e) => set_live(ctx, true, |x| x.error = Some(e)),
+            Err(e) => part(ctx, c, "failed", Some(format!("{}: {e}", c.title))),
         }
     }
     rt().has_pending
@@ -1116,7 +1175,7 @@ fn status(ctx: &ModuleContext) -> Value {
     json!({
         "line": line,
         // The error names the Visual C++ runtime: the setup and storage cards offer "Get the runtime".
-        "runtime_missing": live.error.as_deref().is_some_and(engine::runtime_missing),
+        "runtime_missing": live.error.iter().chain(live.parts.iter().filter_map(|p| p.message.as_ref())).any(|e| engine::runtime_missing(e)),
         "busy": rt().busy.load(Ordering::Relaxed),
         "live": live,
         "setup_needed": setup_needed,
@@ -2939,6 +2998,24 @@ one"
             .as_ref()
             .is_some_and(|e| e.contains("outside")));
         *rt().live.locked() = Live::default(); // the runtime is shared by all tests
+    }
+
+    /// A permanent "not there" tells where to get the file by hand; a transient failure keeps its own words.
+    #[test]
+    fn download_failures_are_typed() {
+        let c = manifest::tests::component("speech", "1", "https://x/e.zip", 1, "00");
+        let l = Layout::new(&fetch::tests::tmp("typed"));
+        let perm = "\u{1}unavailable:https://x/e.zip";
+        assert_eq!(fetch::unavailable(perm), Some("https://x/e.zip"));
+        let said = failure(&c, &l, perm);
+        assert!(said.contains("not available for download") && said.contains("https://x/e.zip"));
+        assert!(
+            said.contains("unzip it into") && said.contains("Choose folder"),
+            "{said}"
+        );
+        let later = "The server refused the download (HTTP 503). Try again later.";
+        assert_eq!(fetch::unavailable(later), None);
+        assert_eq!(failure(&c, &l, later), format!("speech: {later}"));
     }
 
     /// The engine that ships with the app counts as installed only when it is the manifest's build, file by file;

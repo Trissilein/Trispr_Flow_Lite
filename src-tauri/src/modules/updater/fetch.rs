@@ -69,7 +69,10 @@ pub fn fetch_text(url: &str) -> Result<String, String> {
     if let Some(p) = file_url_path(url).or_else(|| path.then(|| PathBuf::from(url))) {
         return std::fs::read_to_string(&p).map_err(|e| io_message(&p.display().to_string(), &e));
     }
-    let r = get(url, 0).map_err(|e| format!("{url}: {e}"))?;
+    let r = get(url, 0).map_err(|e| match unavailable(&e) {
+        Some(_) => format!("{url}: not available on the server (HTTP 401, 403 or 404)"),
+        None => format!("{url}: {e}"),
+    })?;
     let mut s = String::new();
     r.into_reader()
         .take(4 * 1024 * 1024)
@@ -199,6 +202,14 @@ fn open(url: &str, from: u64, size: u64) -> Result<(Box<dyn Read + Send>, u64), 
 
 const MAX_HOPS: usize = 8;
 
+/// Marks an error of HTTP 401, 403 or 404: the text after it is the URL that is not available.
+const PERMANENT: &str = "\u{1}unavailable:";
+
+/// The URL, when `err` says the download is permanently not available (not a transient failure).
+pub fn unavailable(err: &str) -> Option<&str> {
+    err.strip_prefix(PERMANENT)
+}
+
 /// GET that follows redirects itself: Hugging Face and GitHub send every
 /// download on to a CDN, and each target must pass `url_ok` again (no
 /// HTTPS -> HTTP). `from > 0` asks for the rest with Range on every hop.
@@ -214,9 +225,10 @@ fn get(url: &str, from: u64) -> Result<ureq::Response, String> {
         let r = req.call().map_err(|e| {
             log::warn!("updater: {e}");
             match e {
-                ureq::Error::Status(404, _) => {
-                    "The file is not available on the server (HTTP 404). Try again later."
-                        .to_string()
+                // Permanent: retrying will not help. `unavailable` turns this into the sentence.
+                ureq::Error::Status(401 | 403 | 404, _) => format!("{PERMANENT}{url}"),
+                ureq::Error::Status(429, _) => {
+                    "The server is busy (HTTP 429). Try again later.".to_string()
                 }
                 ureq::Error::Status(code, _) => {
                     format!("The server refused the download (HTTP {code}). Try again later.")

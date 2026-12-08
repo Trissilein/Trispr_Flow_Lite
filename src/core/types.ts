@@ -70,6 +70,8 @@ export interface Status {
   stats: DictationStats;
   /** The last take, `raw`/`cleaned` only as "same or not" and without stage outputs; null before the first. */
   last: Dictation | null;
+  /** Whisper engine readiness; null when no engine exists in this build. */
+  engine: { status: "ready" | "missing" | "failed"; message: string | null } | null;
 }
 
 /** Counters since app start; averages over the last `window` dictations. */
@@ -135,7 +137,7 @@ export interface PathInUse {
   path: string | null;
   /** Where a junction or symlink on the way leads, only when it differs from `path`. */
   real: string | null;
-  source: "own" | "dev" | "provided";
+  source: "own" | "dev" | "provided" | "bundled";
   present: boolean;
 }
 
@@ -169,4 +171,5 @@ export type AppEvent =
   | { type: "error"; stage: string; message: string }
   | { type: "settings_changed" }
   | { type: "engine"; running: boolean }
+  | { type: "engine_status"; status: "ready" | "missing" | "failed"; message: string | null }
   | ({ type: "dictation_done" } & Dictation);
