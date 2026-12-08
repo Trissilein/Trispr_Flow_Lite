@@ -4,6 +4,10 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.8.2 (2026-12-08)
+
+- Welcome: the steps are numbered and get a green check once used (hotkey changed or pressed, refinement switched, the microphone bar moved, input device opened). Done with steps left asks once whether to keep them as they are ("Keep and finish").
+
 ## 0.8.1 (2026-12-08)
 
 - Switching Refinement on now downloads everything it needs, the 2.7 GB model included, without a second click on Setup. The switch names the size. A switch made while the startup check runs is no longer lost.

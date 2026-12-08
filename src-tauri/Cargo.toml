@@ -1,6 +1,6 @@
 [package]
 name = "trispr-flow-lite"
-version = "0.8.1"
+version = "0.8.2"
 description = "Local dictation: hold a key, speak, release, text appears."
 edition = "2021"
 rust-version = "1.100"

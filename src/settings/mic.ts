@@ -13,8 +13,8 @@ const bars: ((rms: number | null) => void)[] = [];
 
 export function levelMeter(cls = "meter", onPeak?: () => void): HTMLElement {
   const m = meter(cls);
-  // 0.003 rms is about a tenth of the bar: above the noise floor.
-  bars.push((rms) => (m.feed(rms), rms !== null && rms > 0.003 && onPeak?.()));
+  // 0.01 rms (-40 dB) is a third of the bar: speech, not room noise.
+  bars.push((rms) => (m.feed(rms), rms !== null && rms > 0.01 && onPeak?.()));
   return m.el;
 }
 
