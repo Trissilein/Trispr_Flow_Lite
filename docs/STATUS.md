@@ -4,6 +4,10 @@ This file is the handover between sessions and machines. Read it first. Update i
 
 Last update: 2026-11-24 afternoon, home PC. Version 0.5.3: fixes on top of 0.5.0 (R7), nothing released.
 
+## 0.8.3 (2026-12-08, on `build/mvp-1`, not released)
+
+Refinement parts activate as soon as dictation is idle (no engine stop, no second click); pending-only setup card says "Finishing setup" with "Finish now"; `gb()` shows "<1 MB". Known flaky tests under load: `modules::tests::repeated_misses_skip_the_stage`, `core::guard::tests::only_the_last_five_stay...` (pass when rerun).
+
 ## 0.8.2 (2026-12-08, on `build/mvp-1`, not released)
 
 Welcome steps numbered and checked off; Done with untouched steps asks once. Owner confirmed on 0.8.1: refinement is fast, whisper runs on the dedicated NVIDIA GPU (log `gpu: NVIDIA RTX PRO 2000 Blackwell`). Not proven: the 0.8.2 Welcome card in the real window.

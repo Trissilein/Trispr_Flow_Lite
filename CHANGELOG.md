@@ -4,6 +4,11 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.8.3 (2026-12-08)
+
+- After the refinement download nothing more needs a click: its runtime and model switch in as soon as no dictation runs (they waited for the speech engine to stop, which they never use). If setup still has to finish, the card says "Downloaded. Finishing setup when dictation is idle." with "Finish now", instead of a fake "Download (1 MB)".
+- Sizes under 1 MB read "<1 MB"; nothing with no size is listed as a download.
+
 ## 0.8.2 (2026-12-08)
 
 - Welcome: the steps are numbered and get a green check once used (hotkey changed or pressed, refinement switched, the microphone bar moved, input device opened). Done with steps left asks once whether to keep them as they are ("Keep and finish").
