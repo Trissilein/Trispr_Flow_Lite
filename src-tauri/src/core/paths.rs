@@ -187,7 +187,10 @@ mod tests {
 
     #[test]
     fn a_junction_shows_its_real_target_a_plain_folder_does_not() {
-        let base = std::env::temp_dir().join(format!("tfl-real-{}", std::process::id()));
+        // The long form of TEMP: on a runner it is an 8.3 name (RUNNER~1), which `canonicalize` spells out.
+        let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let tmp = PathBuf::from(plain(&tmp.display().to_string()).unwrap());
+        let base = tmp.join(format!("tfl-real-{}", std::process::id()));
         let real = base.join("real");
         std::fs::create_dir_all(&real).unwrap();
         std::fs::write(real.join("m.bin"), b"x").unwrap();
