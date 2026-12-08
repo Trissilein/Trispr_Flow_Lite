@@ -13,7 +13,7 @@ export interface ProbeRow {
   new: boolean;
 }
 
-export const gb = (bytes: number): string => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`);
+export const gb = (bytes: number): string => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : bytes < 1e6 ? "<1 MB" : `${Math.round(bytes / 1e6)} MB`);
 
 /** The status column: a tick for what is there, the size for what is fetched. */
 export const status = (r: ProbeRow): string =>
@@ -24,6 +24,6 @@ export const place = (r: ProbeRow): string => (r.new ? `${r.path} (new subfolder
 
 /** The line under the table. */
 export function summary(rows: ProbeRow[]): string {
-  const get = rows.filter((r) => r.state === "download");
+  const get = rows.filter((r) => r.state === "download" && r.size > 0);
   return get.length ? `${get.length} download${get.length > 1 ? "s" : ""}, ${gb(get.reduce((n, r) => n + r.size, 0))}` : "Nothing to download";
 }

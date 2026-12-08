@@ -505,21 +505,41 @@ fn set_live(ctx: &ModuleContext, force: bool, f: impl FnOnce(&mut Live)) {
     }
 }
 
-/// Pipeline idle and the engine stopped. `interactive`: stop an idle engine.
-fn swap_allowed(ctx: &ModuleContext, interactive: bool) -> bool {
-    if ctx
+/// Pipeline idle and, for what touches the speech engine (`engine`), the engine stopped. `interactive`: stop an
+/// idle engine. A module's component (refinement) follows its path on its own: only no dictation.
+fn swap_allowed(ctx: &ModuleContext, interactive: bool, engine: bool) -> bool {
+    let busy = ctx
         .pipeline()
-        .is_some_and(|p| p.state() != PipelineState::Idle)
-    {
-        return false;
-    }
-    match ctx.engine().filter(|e| e.is_running()) {
-        Some(e) if interactive && e.is_idle() => {
-            e.stop();
+        .is_some_and(|p| p.state() != PipelineState::Idle);
+    let running = ctx.engine().filter(|e| e.is_running());
+    match swap_rule(
+        busy,
+        running.as_ref().map(|e| e.is_idle()),
+        interactive,
+        engine,
+    ) {
+        Some(stop) => {
+            if let Some(e) = running.filter(|_| stop) {
+                e.stop();
+            }
             true
         }
-        Some(_) => false,
-        None => true,
+        None => false,
+    }
+}
+
+/// The decision of `swap_allowed`: `None` = wait, `Some(stop)` = go (`stop`: the idle engine first).
+/// `engine_idle`: `None` = the engine is not running.
+fn swap_rule(
+    busy: bool,
+    engine_idle: Option<bool>,
+    interactive: bool,
+    touches_engine: bool,
+) -> Option<bool> {
+    match engine_idle {
+        _ if busy => None,
+        Some(idle) if touches_engine => (interactive && idle).then_some(true),
+        _ => Some(false),
     }
 }
 
@@ -702,7 +722,7 @@ fn space_short(need: u64, free: Option<u64>, dir: &Path) -> Option<String> {
 /// self-test. What fails is forgotten (a folder of ours is deleted, a file of the user's stays) and the run downloads
 /// it again. Returns what was fetched again, `None` when stopped.
 fn repair(ctx: &ModuleContext, m: &Manifest, l: &Layout) -> Option<Vec<String>> {
-    if !swap_allowed(ctx, true) {
+    if !swap_allowed(ctx, true, true) {
         set_live(ctx, true, |x| {
             x.error = Some("Dictation is running; try again when it is done.".into())
         });
@@ -1072,6 +1092,7 @@ fn record_check(l: &Layout, at_ms: u64) {
 /// Test and switch in every pending version, in manifest order, each one
 /// only while swapping is allowed.
 fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: bool) {
+    let mut switched = Vec::new();
     for c in &m.components {
         let st = l.load();
         if st.pending.get(&c.id) != Some(&c.version) {
@@ -1079,13 +1100,15 @@ fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: 
         }
         // A downloaded model nobody picked touches nothing that runs: no wait.
         let need = needed(m, c, &st, &ctx.settings.get());
-        if need && !swap_allowed(ctx, interactive) {
+        // A module component (refinement runtime, model) never waits for the speech engine, only for no dictation.
+        if need && !swap_allowed(ctx, interactive, !c.when.starts_with("module:")) {
             log::info!(
                 "updater: {} {} waits until dictation is idle",
                 c.id,
                 c.version
             );
-            return;
+            // Others may still go (a module component does not wait for the engine).
+            continue;
         }
         let dir = l.version_dir(&c.id, &c.version);
         let model = |key: &str| model_for_test(ctx, m, l, key);
@@ -1121,9 +1144,19 @@ fn activate_pending(ctx: &ModuleContext, m: &Manifest, l: &Layout, interactive: 
             Ok(_) => {}
             Err(e) => part(ctx, c, "failed", Some(format!("{}: {e}", c.title))),
         }
+        if !l.load().pending.contains_key(&c.id) {
+            switched.push(c.when.starts_with("module:"));
+        }
     }
     rt().has_pending
         .store(!l.load().pending.is_empty(), Ordering::Relaxed);
+    if !switched.is_empty() {
+        // The tray's setup entry goes; a running module server follows its new path.
+        ctx.bus.publish(Event::TrayChanged);
+        if switched.contains(&true) {
+            ctx.bus.publish(Event::SettingsChanged);
+        }
+    }
 }
 
 /// The model a self-test runs with for the setting `key`: the user's own file
@@ -1319,13 +1352,8 @@ fn pick_model(ctx: &ModuleContext, id: &str) -> Result<(), String> {
 /// A swap of what fills `key` may happen now: the speech engine is stopped for its model (an idle one at
 /// once); refinement needs no engine stop (its server follows the path), only no dictation.
 fn may_swap(ctx: &ModuleContext, key: &str) -> Result<(), String> {
-    let ok = if key == "model_path" {
-        swap_allowed(ctx, true)
-    } else {
-        ctx.pipeline()
-            .is_none_or(|p| p.state() == PipelineState::Idle)
-    };
-    ok.then_some(())
+    swap_allowed(ctx, true, key == "model_path")
+        .then_some(())
         .ok_or_else(|| "Dictation is running; try again when it is done.".into())
 }
 
@@ -3204,6 +3232,45 @@ one"
         assert_eq!(
             to_install(&items, Take::Setup, true),
             ["whisper-model-a", "whisper-model-b"]
+        );
+    }
+
+    /// A module component (refinement) activates as soon as no dictation runs, also while the speech engine
+    /// runs (the Idle event after a take never stops it); engine and speech components keep waiting for it.
+    #[test]
+    fn module_components_do_not_wait_for_the_engine() {
+        // (busy, engine idle?, interactive, touches engine) -> wait / go / stop the engine first
+        assert_eq!(swap_rule(true, None, true, false), None, "dictation runs");
+        assert_eq!(swap_rule(true, Some(true), true, true), None);
+        assert_eq!(
+            swap_rule(false, Some(false), false, false),
+            Some(false),
+            "module, engine busy"
+        );
+        assert_eq!(
+            swap_rule(false, Some(true), false, false),
+            Some(false),
+            "module, engine untouched"
+        );
+        assert_eq!(
+            swap_rule(false, None, false, true),
+            Some(false),
+            "no engine running"
+        );
+        assert_eq!(
+            swap_rule(false, Some(true), false, true),
+            None,
+            "engine runs, not asked"
+        );
+        assert_eq!(
+            swap_rule(false, Some(false), true, true),
+            None,
+            "engine takes a request"
+        );
+        assert_eq!(
+            swap_rule(false, Some(true), true, true),
+            Some(true),
+            "asked: stop the idle engine"
         );
     }
 

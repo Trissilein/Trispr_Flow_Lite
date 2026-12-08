@@ -348,13 +348,15 @@ export async function mountSetupCard(host: HTMLElement, onNeeded: (needed: boole
     }
     title.textContent = "Setup needed";
     const names = n.setup_names.map((t, i) => (i ? t.toLowerCase() : t)).join(" and ");
-    text.textContent = n.busy ? "Downloading and testing. This continues in the background; you can close the window." : n.setup_ready && names ? `${names} ${n.setup_names.length > 1 ? "are" : "is"} missing. One download of ${gb(n.setup_size)}, kept in ${n.models_dir}.` : n.line;
+    // Nothing left to fetch, only switching in (a take was running): it finishes by itself when dictation is idle.
+    const waiting = n.setup_ready && !names;
+    text.textContent = n.busy ? "Downloading and testing. This continues in the background; you can close the window." : waiting ? "Downloaded. Finishing setup when dictation is idle." : n.setup_ready && names ? `${names} ${n.setup_names.length > 1 ? "are" : "is"} missing. One download of ${gb(n.setup_size)}, kept in ${n.models_dir}.` : n.line;
     const err = n.busy ? "" : partText(n).red;
     fail.textContent = err;
     fail.hidden = !err;
     storage.hidden = false;
     runtime.hidden = !err || !n.runtime_missing;
-    go.textContent = err ? "Try again" : `Download ${names.toLowerCase()} (${gb(n.setup_size)})`;
+    go.textContent = err ? "Try again" : waiting ? "Finish now" : `Download ${names.toLowerCase()} (${gb(n.setup_size)})`;
     go.hidden = !n.setup_ready || n.busy;
     bar.show(n);
   }
