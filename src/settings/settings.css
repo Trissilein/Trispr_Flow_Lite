@@ -16,6 +16,7 @@ h3 { font-size: 16px; font-weight: 500; }
 .side button:hover, .side [aria-selected="true"] { color: var(--text); }
 .side [aria-selected="true"] { background: var(--raised); }
 .tabs { display: contents; }
+.side [data-badge]::after { content: ""; display: inline-block; width: 8px; height: 8px; margin-left: var(--s2); border-radius: 50%; background: var(--accent); }
 .side .ext { display: flex; justify-content: space-between; margin-top: auto; border: 1px solid var(--ext); color: var(--ext); font-weight: 500; }
 .side .ext:hover { background: color-mix(in srgb, var(--ext) 14%, transparent); color: var(--ext); }
 /* Thin scrollbar and a gutter on both edges: the margin is the same left and right whether or not the bar shows. */

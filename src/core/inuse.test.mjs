@@ -13,6 +13,7 @@ test("source: a module's answer is the models folder only inside it", () => {
   assert.equal(sourceText(p(), ""), "found");
   assert.equal(sourceText(p({ source: "own" }), "D:\\AIModels"), "own path");
   assert.equal(sourceText(p({ source: "dev" }), "D:\\AIModels"), "development path");
+  assert.equal(sourceText(p({ source: "dev", present: false }), "D:\\AIModels"), "-", "a dev path that is not there is no source");
 });
 
 test("shown: the real target follows an arrow, only when there is one", () => {

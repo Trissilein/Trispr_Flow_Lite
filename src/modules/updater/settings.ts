@@ -8,7 +8,7 @@
 // most four times a second while downloading.
 import { listen } from "@tauri-apps/api/event";
 import { sourceText, shown } from "../../core/inuse";
-import { engineInfo, getStatus, moduleCall, onAppEvent, openPath, pickFolder } from "../../core/ipc";
+import { engineInfo, getStatus, moduleCall, onAppEvent, openPath, pickFile, pickFolder } from "../../core/ipc";
 import type { PathInUse } from "../../core/types";
 import { row } from "../../settings/controls";
 import { button, errText, fold, h } from "../../ui/dom";
@@ -230,7 +230,9 @@ function storageCard(): HTMLElement {
   let err = "";
   const done = (s: UpdaterStatus): void => void ((err = ""), paint(s));
   const bad = (e: unknown): void => void ((err = errText(e)), last && paint(last));
-  const pick = button("Choose folder", () => pickFolder("Folder for the speech engine and models").then((d) => (d ? call("look", { dir: d }).then(done, bad) : undefined)), "btn sub sm");
+  const look = (d: string | null) => (d ? call("look", { dir: d }).then((s) => (s.probe?.rows.some((r) => r.state !== "download") ? call("folder", { dir: d }) : s)).then(done, bad) : undefined);
+  const pick = button("Choose folder", () => pickFolder("Folder for the speech engine and models", last?.models_dir).then(look), "btn sub sm");
+  const pickModel = button("Pick a model file", () => pickFile([{ name: "Whisper model", extensions: ["bin"] }], "Speech model file", last?.models_dir).then((f) => look(f && f.replace(/[\\/][^\\/]*$/, ""))), "btn sub sm");
   const repair = button("Check and repair", () => call("repair").then(done, bad), "btn sub sm");
   /** A table in the style of the probe: a header, then one row per entry (its class, then its cells; the last one is a path). */
   const table = (head: string[], rows: [string, ...string[]][], cls = ""): HTMLElement =>
@@ -245,7 +247,7 @@ function storageCard(): HTMLElement {
       const refinement = st.modules.find((m) => m.name === "refinement");
       const dir = last?.models_dir ?? "";
       const off = (t: string): [string, ...string[]] => ["pr-ok", t, "– Off", "", "Switched off"];
-      const line = (p: PathInUse): [string, ...string[]] => [p.present ? "pr-ok" : "pr-get", p.label, p.present ? "✓ present" : "– missing", sourceText(p, dir), shown(p)];
+      const line = (p: PathInUse): [string, ...string[]] => [p.present ? "pr-ok" : "pr-get", p.label, p.present ? "✓ present" : "– Not installed", sourceText(p, dir), shown(p)];
       const rows = [...info.whisper.in_use.map(line), ...(refinement && !refinement.enabled ? [off(PACKS.refinement.item), off(PACKS.refinement.models)] : info.modules.flatMap((m) => (m.paths ?? []).map(line)))];
       inUse.replaceChildren(h("p", { class: "hint" }, "In use"), table(["Component", "Status", "Source", "Where"], rows, "pr-use"));
     }).catch(() => undefined).finally(() => (reading = false));
@@ -255,7 +257,7 @@ function storageCard(): HTMLElement {
     last = s;
     where.textContent = s.models_dir;
     if (!s.busy) readUse(); // not on every progress push of a download
-    pick.disabled = repair.disabled = s.busy;
+    pick.disabled = pickModel.disabled = repair.disabled = s.busy;
     const p = s.probe;
     found.hidden = !p || s.busy;
     if (p) {
@@ -279,7 +281,7 @@ function storageCard(): HTMLElement {
     note.textContent = s.busy || e || p ? "" : (s.live.note ?? "");
     tail.hidden = bar.node.hidden && !note.textContent && !e; // no empty row
   }
-  const folder = row("Models folder", "", pick, undefined, "Where the engine and models live, one subfolder each. A folder that already holds models is used as it is.");
+  const folder = row("Models folder", "", h("span", { class: "row-control" }, pickModel, pick), undefined, "Where the engine and models live, one subfolder each. A folder that already holds models is used as it is.");
   const where = h("span", { class: "mono" });
   folder.el.querySelector(".hint")!.prepend(where);
   const card = h(
@@ -317,12 +319,14 @@ export async function mountSetupCard(host: HTMLElement, onNeeded: (needed: boole
   const go = button("Download", () => call("setup").then(render), "btn");
   // A failed download stays on the card with its cause, "Try again" and the way to Storage.
   const fail = h("p", { class: "err", role: "alert" });
-  const storage = button("Open storage", () => document.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section: "storage" } })));
+  const storage = button("Open storage", () => document.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section: "storage" } })), "btn sub sm");
   const runtime = button("Get the runtime", () => call("runtime"), "btn sub sm");
+  const card = h("section", { class: "card pad up up-call" }, title, text, fail, bar.node, h("div", { class: "up-actions" }, runtime, storage, go));
 
   function render(n: UpdaterStatus): void {
     s = n;
     onNeeded(n.setup_needed);
+    card.classList.toggle("up-call", n.setup_needed);
     if (!n.setup_needed) {
       title.textContent = "Ready";
       text.textContent = "Everything is installed. Hold the dictation key and speak.";
@@ -338,12 +342,12 @@ export async function mountSetupCard(host: HTMLElement, onNeeded: (needed: boole
     fail.hidden = !err;
     storage.hidden = false;
     runtime.hidden = !err || !n.runtime_missing;
-    go.textContent = err ? "Try again" : "Download";
+    go.textContent = err ? "Try again" : `Download ${names.toLowerCase()} (${gb(n.setup_size)})`;
     go.hidden = !n.setup_ready || n.busy;
     bar.show(n);
   }
 
-  host.append(h("section", { class: "card pad up" }, title, text, fail, bar.node, h("div", { class: "up-actions" }, runtime, storage, go)));
+  host.append(card);
   render(s);
   onStatus(render);
   return s.setup_needed;

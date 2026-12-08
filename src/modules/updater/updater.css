@@ -2,6 +2,9 @@
 .up { display: grid; gap: var(--s2); }
 .up > * { min-width: 0; }
 .tag[data-tone="warn"] { border-color: var(--ext); color: var(--ext); }
+.up-call { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface)); animation: up-pulse 900ms ease-out 1; }
+.up-call .btn:not(.sub) { padding: var(--s3) var(--s5); font-size: 16px; font-weight: 600; }
+@keyframes up-pulse { from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 60%, transparent); } to { box-shadow: 0 0 0 12px transparent; } }
 .up-live { display: flex; align-items: center; gap: var(--s3); }
 .up-progress { flex: 1; height: 8px; accent-color: var(--accent); }
 .up-actions { display: flex; justify-content: flex-end; gap: var(--s2); }

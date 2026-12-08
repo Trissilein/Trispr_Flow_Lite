@@ -92,6 +92,7 @@ export function buildShell(sections: Section[], first: string, links: Link[] = [
       const tab = tabs.get(id);
       if (!tab) return;
       tab.hidden = !on;
+      tab.toggleAttribute("data-badge", on); // a dot while it is shown: only Setup comes and goes
       if (!on && tab.getAttribute("aria-selected") === "true") select(order.find((o) => !tabs.get(o)?.hidden) ?? order[0]);
     },
   };
