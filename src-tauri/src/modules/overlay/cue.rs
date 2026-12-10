@@ -141,10 +141,36 @@ pub fn flash_script(hex: &str, stored: u32) -> String {
     format!("window.flash&&window.flash({args})")
 }
 
+/// The recording tone, played by the page of the grid window (its own entry in the volume mixer; the old app's Web
+/// Audio recipe): 600 to 800 Hz rising, 800 to 600 falling, 0.1 s, gain 0.3, 10 ms fade in. One shared AudioContext.
+pub fn tone_script(rising: bool) -> String {
+    let (a, b) = if rising { (600, 800) } else { (800, 600) };
+    format!(
+        "(()=>{{const c=window.tc??=new AudioContext(),t=c.currentTime,o=c.createOscillator(),g=c.createGain();c.resume();\
+         o.connect(g);g.connect(c.destination);o.frequency.setValueAtTime({a},t);o.frequency.linearRampToValueAtTime({b},t+.1);\
+         g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(.3,t+.01);g.gain.linearRampToValueAtTime(0,t+.1);\
+         o.start(t);o.stop(t+.1)}})()"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::settings::tolerant_from_value;
+
+    #[test]
+    fn tone_script_sweeps_both_ways() {
+        let up = tone_script(true);
+        assert!(
+            up.contains("setValueAtTime(600,t)")
+                && up.contains("linearRampToValueAtTime(800,t+.1)")
+        );
+        let down = tone_script(false);
+        assert!(
+            down.contains("setValueAtTime(800,t)")
+                && down.contains("linearRampToValueAtTime(600,t+.1)")
+        );
+    }
 
     fn on(alert: Alert, e: &Event, waiting: bool) -> Vec<&'static str> {
         let c = cue_for(alert, e, waiting);

@@ -132,6 +132,14 @@ static TEST_CURSOR: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 /// A take is recording (the tone's edge: rising on entering, falling on leaving).
 static RECORDING: AtomicBool = AtomicBool::new(false);
 
+/// The recording tone, played by the grid window's page (hidden, never focused): the script is queued, nothing waits.
+fn tone(ctx: &ModuleContext, rising: bool) {
+    let grid = ctx.app.as_ref().and_then(|a| a.get_webview_window(GRID));
+    if let Some(g) = grid {
+        let _ = g.eval(cue::tone_script(rising));
+    }
+}
+
 fn send(msg: Msg) -> bool {
     WORKER
         .locked()
@@ -204,10 +212,9 @@ impl Module for Overlay {
         // Partial text (a few per second) is the live preview.
         let now = Instant::now();
         if let Event::StateChanged { state } = event {
-            // The system plays it on its own thread: nothing blocks here.
             let rec = *state == PipelineState::Recording;
             if RECORDING.swap(rec, Ordering::Relaxed) != rec && read_config(&ctx.settings).0.tone {
-                crate::core::platform::tone(rec);
+                tone(ctx, rec);
             }
         }
         match event {
@@ -269,7 +276,7 @@ impl Module for Overlay {
             // when that is on), at `opacity` if given.
             "preview" if args["what"] == "alert" => Some(Msg::Alert),
             "preview" if args["what"] == "tone" => {
-                crate::core::platform::tone(true);
+                tone(ctx, true);
                 None
             }
             "preview" => {

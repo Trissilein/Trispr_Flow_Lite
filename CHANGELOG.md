@@ -6,7 +6,7 @@ All user-visible changes. Newest first.
 
 ## 0.8.4 (2026-12-10)
 
-- A short beep marks every take: rising when it starts, falling when it ends (the old app's tone, played natively, no audio file). Hands-free and module takes get it too. Overlay setting "Recording tone", on by default; switching it on plays the sample.
+- A short beep marks every take: rising when it starts, falling when it ends (the old app's tone, played by the overlay's page through Web Audio, so it has its own volume entry in the mixer; no audio file). Hands-free and module takes get it too. Overlay setting "Recording tone", on by default; switching it on plays the sample.
 
 ## 0.8.3 (2026-12-08)
 

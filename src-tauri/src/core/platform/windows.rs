@@ -717,71 +717,6 @@ pub fn limit_cue() {
     unsafe { MessageBeep(0x30) };
 }
 
-/// One recording tone as a 16-bit mono WAV in memory: a linear sweep 600 to 800 Hz (reversed when falling),
-/// 100 ms, 10 ms fades so it does not click.
-fn tone_wav(rising: bool) -> Vec<u8> {
-    const RATE: u32 = 22_050;
-    const N: usize = (RATE / 10) as usize;
-    const FADE: usize = (RATE / 100) as usize;
-    let (from, to) = if rising {
-        (600.0, 800.0)
-    } else {
-        (800.0, 600.0)
-    };
-    let secs = N as f64 / RATE as f64;
-    let mut out = Vec::with_capacity(44 + N * 2);
-    let len = (N * 2) as u32;
-    for part in [
-        &b"RIFF"[..],
-        &(36 + len).to_le_bytes(),
-        b"WAVEfmt ",
-        &16u32.to_le_bytes(),
-        &1u16.to_le_bytes(),
-        &1u16.to_le_bytes(),
-        &RATE.to_le_bytes(),
-        &(RATE * 2).to_le_bytes(),
-        &2u16.to_le_bytes(),
-        &16u16.to_le_bytes(),
-        b"data",
-        &len.to_le_bytes(),
-    ] {
-        out.extend_from_slice(part);
-    }
-    for i in 0..N {
-        let t = i as f64 / RATE as f64;
-        // Phase of a linear sweep: 2 pi (f0 t + (f1 - f0) t^2 / 2T).
-        let phase = std::f64::consts::TAU * (from * t + (to - from) * t * t / (2.0 * secs));
-        let fade = (i.min(N - 1 - i) as f64 / FADE as f64).min(1.0);
-        let v = (phase.sin() * fade * 0.3 * f64::from(i16::MAX)) as i16;
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
-}
-
-/// The tone a take's start (rising) or end (falling) makes. Returns at once: the system plays the
-/// in-memory sound on its own thread. A newer sound replaces one still playing.
-pub fn tone(rising: bool) {
-    // windows-sys has PlaySoundW only behind a media feature: declared here instead.
-    #[link(name = "winmm")]
-    extern "system" {
-        fn PlaySoundW(sound: *const u8, module: *mut core::ffi::c_void, flags: u32) -> i32;
-    }
-    const SND_ASYNC: u32 = 0x1;
-    const SND_NODEFAULT: u32 = 0x2;
-    const SND_MEMORY: u32 = 0x4;
-    static UP: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    static DOWN: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    let wav = if rising { &UP } else { &DOWN }.get_or_init(|| tone_wav(rising));
-    // SND_ASYNC with SND_MEMORY: the buffer must stay valid while it plays; the statics never drop.
-    unsafe {
-        PlaySoundW(
-            wav.as_ptr(),
-            std::ptr::null_mut(),
-            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
-        )
-    };
-}
-
 /// Mouse cursor position in physical pixels (virtual screen). One Win32
 /// call on the calling thread; Tauri's `cursor_position` goes through the
 /// main thread and cost 13 times the CPU cycles (overlay measurement).
@@ -1236,46 +1171,6 @@ pub mod test_clipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tone_wav_is_a_valid_bounded_sweep() {
-        for rising in [true, false] {
-            let w = tone_wav(rising);
-            let n = 2205; // 100 ms at 22.05 kHz
-            assert_eq!(w.len(), 44 + n * 2);
-            assert_eq!(&w[..4], b"RIFF");
-            assert_eq!(&w[8..16], b"WAVEfmt ");
-            assert_eq!(
-                u32::from_le_bytes(w[4..8].try_into().unwrap()) as usize,
-                w.len() - 8
-            );
-            assert_eq!(
-                u32::from_le_bytes(w[40..44].try_into().unwrap()) as usize,
-                n * 2
-            );
-            let s: Vec<i16> = w[44..]
-                .chunks(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            let peak = s.iter().map(|v| i32::from(*v).abs()).max().unwrap();
-            assert!(
-                peak > 5000 && peak <= (0.31 * 32767.0) as i32,
-                "peak {peak}"
-            );
-            assert!(s[0].abs() < 300 && s[n - 1].abs() < 300, "faded ends");
-        }
-        assert_ne!(tone_wav(true), tone_wav(false));
-    }
-
-    /// Plays the real sound: run by hand only (`cargo test -- --ignored tone_plays`).
-    #[test]
-    #[ignore]
-    fn tone_plays() {
-        tone(true);
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        tone(false);
-        std::thread::sleep(std::time::Duration::from_millis(300));
-    }
 
     /// The old app's recipe, proven in WoW: Ctrl as virtual key, V by scan code only (wVk 0).
     #[test]
