@@ -84,6 +84,10 @@ struct Config {
     flash_ms: u32,
     /// A short beep when a take starts (rising) and ends (falling).
     tone: bool,
+    /// The tone: volume in percent (10 to 100), pitch, length in ms (60 to 250); `cue::tone_script` clamps.
+    tone_volume: u32,
+    tone_pitch: cue::Pitch,
+    tone_ms: u32,
 }
 
 impl Default for Config {
@@ -99,6 +103,9 @@ impl Default for Config {
             flash_color: String::new(),
             flash_ms: cue::FLASH_MS,
             tone: true,
+            tone_volume: cue::TONE_VOLUME,
+            tone_pitch: cue::Pitch::default(),
+            tone_ms: cue::TONE_MS,
         }
     }
 }
@@ -134,9 +141,15 @@ static RECORDING: AtomicBool = AtomicBool::new(false);
 
 /// The recording tone, played by the grid window's page (hidden, never focused): the script is queued, nothing waits.
 fn tone(ctx: &ModuleContext, rising: bool) {
+    let c = read_config(&ctx.settings).0;
     let grid = ctx.app.as_ref().and_then(|a| a.get_webview_window(GRID));
     if let Some(g) = grid {
-        let _ = g.eval(cue::tone_script(rising));
+        let _ = g.eval(cue::tone_script(
+            rising,
+            c.tone_volume,
+            c.tone_pitch,
+            c.tone_ms,
+        ));
     }
 }
 
@@ -953,6 +966,19 @@ mod tests {
         let t: Config =
             crate::core::settings::tolerant_from_value(Config::default(), &json!({"tone": false}));
         assert!(!t.tone);
+        assert_eq!(
+            (c.tone_volume, c.tone_pitch, c.tone_ms),
+            (30, cue::Pitch::Mid, 100),
+            "the tone defaults are the old fixed beep"
+        );
+        let p: Config = crate::core::settings::tolerant_from_value(
+            Config::default(),
+            &json!({"tone_volume": 60, "tone_pitch": "high", "tone_ms": 200}),
+        );
+        assert_eq!(
+            (p.tone_volume, p.tone_pitch, p.tone_ms),
+            (60, cue::Pitch::High, 200)
+        );
         let a: Config = crate::core::settings::tolerant_from_value(
             Config::default(),
             &json!({"alert": "screen_sound"}),

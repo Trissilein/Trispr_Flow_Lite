@@ -1,4 +1,4 @@
-// Line budgets (docs/PLAN.md): Rust under 19,420 (raised 2026-11-23 for R4, then for the R6 move grid, then 2026-11-25 for the release wave and history retention; cut by the 0.7 reduction pass and again 2026-11-25 when Updates became one row without version management; raised 2026-11-27 for the setup rework, then 2026-11-27 find models, then 2026-11-27 data-loss guardrails, then 2026-11-27 Storage section, probe table and dev data folder, then 2026-11-27 the In use table with resolved paths, then 2026-11-28 paste focus, then 2026-11-29 game input, then 2026-12-03 fresh-PC fallbacks, then 2026-12-04 repeated-words guard, then 2026-12-04 the attention cue, then 2026-12-04 flash colour and duration, then 2026-12-04 paste confirmation: delayed clipboard rendering, then 2026-12-08 setup flow: bundled engine, readiness, refused take, typed download errors, then 2026-12-10 recording tone), TypeScript under 4,145 (raised 2026-11-27 for the In use table, 2026-11-28 paste focus, 2026-12-04 the attention cue, 2026-12-04 the flash options fold, 2026-12-08 setup flow), one
+// Line budgets (docs/PLAN.md): Rust under 19,420 (raised 2026-11-23 for R4, then for the R6 move grid, then 2026-11-25 for the release wave and history retention; cut by the 0.7 reduction pass and again 2026-11-25 when Updates became one row without version management; raised 2026-11-27 for the setup rework, then 2026-11-27 find models, then 2026-11-27 data-loss guardrails, then 2026-11-27 Storage section, probe table and dev data folder, then 2026-11-27 the In use table with resolved paths, then 2026-11-28 paste focus, then 2026-11-29 game input, then 2026-12-03 fresh-PC fallbacks, then 2026-12-04 repeated-words guard, then 2026-12-04 the attention cue, then 2026-12-04 flash colour and duration, then 2026-12-04 paste confirmation: delayed clipboard rendering, then 2026-12-08 setup flow: bundled engine, readiness, refused take, typed download errors, then 2026-12-10 recording tone), TypeScript under 4,145 (raised 2026-11-27 for the In use table, 2026-11-28 paste focus, 2026-12-04 the attention cue, 2026-12-04 the flash options fold, 2026-12-08 setup flow, 2026-12-10 tone options), one
 // stylesheet under 800. Reports, never fails. Run: npm run budget
 //
 // How Rust is counted (two numbers per area):
@@ -14,7 +14,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, sep, dirname, basename } from "node:path";
 
 const root = join(import.meta.dirname, "..");
-const BUDGET = { rust: 19900, ts: 4230, css: 800 };
+const BUDGET = { rust: 19900, ts: 4240, css: 800 };
 
 function walk(dir, ext) {
   const out = [];

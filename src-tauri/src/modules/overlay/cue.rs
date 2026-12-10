@@ -141,15 +141,42 @@ pub fn flash_script(hex: &str, stored: u32) -> String {
     format!("window.flash&&window.flash({args})")
 }
 
+/// `modules.overlay.tone_pitch`: scales both sweep ends of the tone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pitch {
+    Low,
+    #[default]
+    Mid,
+    High,
+}
+
+pub const TONE_VOLUME: u32 = 30;
+pub const TONE_MS: u32 = 100;
+
 /// The recording tone, played by the page of the grid window (its own entry in the volume mixer; the old app's Web
-/// Audio recipe): 600 to 800 Hz rising, 800 to 600 falling, 0.1 s, gain 0.3, 10 ms fade in. One shared AudioContext.
-pub fn tone_script(rising: bool) -> String {
-    let (a, b) = if rising { (600, 800) } else { (800, 600) };
+/// Audio recipe): 600 to 800 Hz rising, 800 to 600 falling (x0.75 low, x1.33 high), `ms` long (60 to 250), gain
+/// `volume` percent (10 to 100), fades in and out of a tenth of the length each. Inputs are clamped. One shared AudioContext.
+pub fn tone_script(rising: bool, volume: u32, pitch: Pitch, ms: u32) -> String {
+    let k = match pitch {
+        Pitch::Low => 0.75,
+        Pitch::Mid => 1.0,
+        Pitch::High => 1.33,
+    };
+    let hz = |f: f64| (f * k).round() as u32;
+    let (a, b) = if rising {
+        (hz(600.0), hz(800.0))
+    } else {
+        (hz(800.0), hz(600.0))
+    };
+    let ms = ms.clamp(60, 250);
+    let (len, fade) = (f64::from(ms) / 1000.0, f64::from(ms) / 10000.0);
+    let gain = f64::from(volume.clamp(10, 100)) / 100.0;
     format!(
         "(()=>{{const c=window.tc??=new AudioContext(),t=c.currentTime,o=c.createOscillator(),g=c.createGain();c.resume();\
-         o.connect(g);g.connect(c.destination);o.frequency.setValueAtTime({a},t);o.frequency.linearRampToValueAtTime({b},t+.1);\
-         g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(.3,t+.01);g.gain.linearRampToValueAtTime(0,t+.1);\
-         o.start(t);o.stop(t+.1)}})()"
+         o.connect(g);g.connect(c.destination);o.frequency.setValueAtTime({a},t);o.frequency.linearRampToValueAtTime({b},t+{len});\
+         g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime({gain},t+{fade});g.gain.setValueAtTime({gain},t+{len}-{fade});\
+         g.gain.linearRampToValueAtTime(0,t+{len});o.start(t);o.stop(t+{len})}})()"
     )
 }
 
@@ -160,15 +187,39 @@ mod tests {
 
     #[test]
     fn tone_script_sweeps_both_ways() {
-        let up = tone_script(true);
+        let up = tone_script(true, TONE_VOLUME, Pitch::Mid, TONE_MS);
         assert!(
             up.contains("setValueAtTime(600,t)")
-                && up.contains("linearRampToValueAtTime(800,t+.1)")
+                && up.contains("linearRampToValueAtTime(800,t+0.1)")
+                && up.contains("linearRampToValueAtTime(0.3,t+0.01)")
         );
-        let down = tone_script(false);
+        let down = tone_script(false, TONE_VOLUME, Pitch::Mid, TONE_MS);
         assert!(
             down.contains("setValueAtTime(800,t)")
-                && down.contains("linearRampToValueAtTime(600,t+.1)")
+                && down.contains("linearRampToValueAtTime(600,t+0.1)")
+        );
+    }
+
+    #[test]
+    fn tone_script_takes_pitch_and_clamps() {
+        let low = tone_script(true, 30, Pitch::Low, 100);
+        assert!(
+            low.contains("setValueAtTime(450,t)")
+                && low.contains("linearRampToValueAtTime(600,t+0.1)")
+        );
+        let high = tone_script(false, 30, Pitch::High, 100);
+        assert!(
+            high.contains("setValueAtTime(1064,t)")
+                && high.contains("linearRampToValueAtTime(798,t+0.1)")
+        );
+        let loud = tone_script(true, 900, Pitch::Mid, 5000);
+        assert!(
+            loud.contains("linearRampToValueAtTime(1,t+0.025)") && loud.contains("o.stop(t+0.25)")
+        );
+        let soft = tone_script(true, 0, Pitch::Mid, 0);
+        assert!(
+            soft.contains("linearRampToValueAtTime(0.1,t+0.006)")
+                && soft.contains("o.stop(t+0.06)")
         );
     }
 

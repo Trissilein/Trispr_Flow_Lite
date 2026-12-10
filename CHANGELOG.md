@@ -4,6 +4,10 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.8.5 (2026-12-10)
+
+- The overlay's settings section is now called "Feedback" and has three folds: Look (style, opacity, show when idle, move, colours), Alerts (alert style, flash colour and duration) and Tone. The recording tone gets volume (10 to 100 %), pitch (low, mid, high) and length (60 to 250 ms); each change plays the sample. The defaults sound as before.
+
 ## 0.8.4 (2026-12-10)
 
 - A short beep marks every take: rising when it starts, falling when it ends (the old app's tone, played by the overlay's page through Web Audio, so it has its own volume entry in the mixer; no audio file). Hands-free and module takes get it too. Overlay setting "Recording tone", on by default; switching it on plays the sample.
