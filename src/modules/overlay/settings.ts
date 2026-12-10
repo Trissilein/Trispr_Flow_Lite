@@ -48,6 +48,9 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   const showIdle = h("input", { type: "checkbox", class: "switch", role: "switch", checked: cfg["show_idle"] === true });
   showIdle.addEventListener("change", () => void patch({ show_idle: showIdle.checked }));
 
+  const tone = h("input", { type: "checkbox", class: "switch", role: "switch", checked: cfg["tone"] !== false });
+  tone.addEventListener("change", () => void patch({ tone: tone.checked }).then(() => tone.checked && moduleCall("overlay", "preview", { what: "tone" })).catch(() => undefined));
+
   // Opacity: shown live while the slider moves (the overlay at that opacity), saved on release.
   const opacity = rangeInput(20, 100, 5, num("opacity", 90), "%", (v) => void patch({ opacity: v }), (v) => void moduleCall("overlay", "preview", { opacity: v }).catch(() => undefined));
   const move = button("Move overlay", () => moduleCall("overlay", "move_mode", { on: true }));
@@ -67,6 +70,7 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     row("Show when idle", "Keeps a small marker on screen between dictations.", showIdle).el,
     row("Move", "Drag it; a card's edges set its width. Snaps to the middle.", move).el,
     row("Alert style", "How you are alerted when something may need your action.", alert).el,
+    row("Recording tone", "A short beep when a take starts and ends.", tone).el,
     flash.el,
     colours.el,
   );
