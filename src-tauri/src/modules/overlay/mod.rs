@@ -35,6 +35,7 @@ use cue::{Alert, Cue};
 use place::{Anchor, Follow, Mon, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -81,6 +82,12 @@ struct Config {
     /// The screen flash: `#rrggbb` (empty = the default amber) and its length in ms (`cue::FLASH_CHOICES`).
     flash_color: String,
     flash_ms: u32,
+    /// A short beep when a take starts (rising) and ends (falling).
+    tone: bool,
+    /// The tone: volume in percent (10 to 100), pitch, length in ms (60 to 250); `cue::tone_script` clamps.
+    tone_volume: u32,
+    tone_pitch: cue::Pitch,
+    tone_ms: u32,
 }
 
 impl Default for Config {
@@ -95,6 +102,10 @@ impl Default for Config {
             alert: Alert::default(),
             flash_color: String::new(),
             flash_ms: cue::FLASH_MS,
+            tone: true,
+            tone_volume: cue::TONE_VOLUME,
+            tone_pitch: cue::Pitch::default(),
+            tone_ms: cue::TONE_MS,
         }
     }
 }
@@ -125,6 +136,22 @@ static VIEW: Mutex<Option<View>> = Mutex::new(None);
 static LAST_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
 /// Test hook (`TFL_OVERLAY_TEST`): where the worker believes the cursor is.
 static TEST_CURSOR: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+/// A take is recording (the tone's edge: rising on entering, falling on leaving).
+static RECORDING: AtomicBool = AtomicBool::new(false);
+
+/// The recording tone, played by the grid window's page (hidden, never focused): the script is queued, nothing waits.
+fn tone(ctx: &ModuleContext, rising: bool) {
+    let c = read_config(&ctx.settings).0;
+    let grid = ctx.app.as_ref().and_then(|a| a.get_webview_window(GRID));
+    if let Some(g) = grid {
+        let _ = g.eval(cue::tone_script(
+            rising,
+            c.tone_volume,
+            c.tone_pitch,
+            c.tone_ms,
+        ));
+    }
+}
 
 fn send(msg: Msg) -> bool {
     WORKER
@@ -192,11 +219,17 @@ impl Module for Overlay {
         spawn("overlay", move || worker.run(rx)).map_err(|e| e.to_string())
     }
 
-    fn on_event(&self, _ctx: &ModuleContext, event: &Event) {
+    fn on_event(&self, ctx: &ModuleContext, event: &Event) {
         // Level (40 per second) goes to the webview on the shared event channel; the
         // model does not need it, but it paces the cursor look while recording.
         // Partial text (a few per second) is the live preview.
         let now = Instant::now();
+        if let Event::StateChanged { state } = event {
+            let rec = *state == PipelineState::Recording;
+            if RECORDING.swap(rec, Ordering::Relaxed) != rec && read_config(&ctx.settings).0.tone {
+                tone(ctx, rec);
+            }
+        }
         match event {
             Event::StateChanged { state } if *state == PipelineState::Recording => {
                 // The take start places the overlay itself; the first look comes a moment later.
@@ -255,6 +288,10 @@ impl Module for Overlay {
             // `what` "pulse": refining; "alert": the attention cue (sound, screen); otherwise a take (with live text
             // when that is on), at `opacity` if given.
             "preview" if args["what"] == "alert" => Some(Msg::Alert),
+            "preview" if args["what"] == "tone" => {
+                tone(ctx, true);
+                None
+            }
             "preview" => {
                 let kind = if args["what"] == "pulse" {
                     Kind::Refining
@@ -925,6 +962,23 @@ mod tests {
         assert_eq!(c.live_width, LIVE_DEFAULT);
         assert_eq!(c.opacity, OPACITY_DEFAULT);
         assert_eq!(c.alert, Alert::Bar, "the default is today's bar flash");
+        assert!(c.tone, "the recording tone is on by default");
+        let t: Config =
+            crate::core::settings::tolerant_from_value(Config::default(), &json!({"tone": false}));
+        assert!(!t.tone);
+        assert_eq!(
+            (c.tone_volume, c.tone_pitch, c.tone_ms),
+            (30, cue::Pitch::Mid, 100),
+            "the tone defaults are the old fixed beep"
+        );
+        let p: Config = crate::core::settings::tolerant_from_value(
+            Config::default(),
+            &json!({"tone_volume": 60, "tone_pitch": "high", "tone_ms": 200}),
+        );
+        assert_eq!(
+            (p.tone_volume, p.tone_pitch, p.tone_ms),
+            (60, cue::Pitch::High, 200)
+        );
         let a: Config = crate::core::settings::tolerant_from_value(
             Config::default(),
             &json!({"alert": "screen_sound"}),
