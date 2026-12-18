@@ -252,7 +252,8 @@ let files: HTMLElement | undefined;
 
 export const refinement: FrontendModule = {
   name: "refinement",
-  order: 110,
+  order: 60,
+  category: "Text",
   title: "Refinement",
   description: "Tidies or rewrites your text with a local model (2.7 GB).",
   mountSettings,

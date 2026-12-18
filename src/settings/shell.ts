@@ -6,6 +6,7 @@ export interface Section {
   id: string;
   title: string;
   el: HTMLElement;
+  category?: string; // heading above the first section of a category (not focusable)
 }
 
 export interface Link {
@@ -45,7 +46,9 @@ export function buildShell(sections: Section[], first: string, links: Link[] = [
     pane.scrollTop = 0;
   };
 
+  let cat: string | undefined;
   for (const s of sections) {
+    if (s.category && s.category !== cat) list.append(h("div", { class: "cat", role: "presentation" }, (cat = s.category)));
     const tab = h("button", { type: "button", role: "tab", id: `tab-${s.id}`, "aria-controls": `panel-${s.id}` }, s.title);
     tab.addEventListener("click", () => select(s.id));
     tabs.set(s.id, tab);

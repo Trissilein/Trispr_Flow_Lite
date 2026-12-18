@@ -140,7 +140,7 @@ function appearanceGroup(): HTMLElement {
   );
 }
 
-function aboutGroup(status: Status): { el: HTMLElement; setError(msg: string | null): void } {
+function aboutGroup(status: Status): { el: HTMLElement; tail: HTMLElement[]; setError(msg: string | null): void } {
   const last = h("span", { class: "val mono" });
   const lastRow = h("div", { class: "row-control" });
   const goto = (section: string) => (): void => void document.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section } }));
@@ -175,8 +175,11 @@ function aboutGroup(status: Status): { el: HTMLElement; setError(msg: string | n
       h("p", {}, link("Licence", "LICENSE"), " · ", link("Third-party notices", "THIRD_PARTY_NOTICES.md"), " ", docErr),
     ),
   );
+  const memory = fold({ key: "about.memory", title: "Memory", note: "Video and app memory" });
+  mountFooter(memory.details.querySelector<HTMLElement>(".fold-body")!);
   return {
-    el: group("About", card(info("Version", h("span", { class: "val" }, status.version)), h("div", { class: "row" }, h("p", { class: "label" }, "Last error"), lastRow)), card(legal.el)),
+    el: group("About and updates", card(info("Version", h("span", { class: "val" }, status.version)))),
+    tail: [card(h("div", { class: "row" }, h("p", { class: "label" }, "Last error"), lastRow)), card(memory.el), card(legal.el)],
     setError: setLast,
   };
 }
@@ -224,19 +227,25 @@ async function main(): Promise<void> {
 
   // Everything is built before anything is shown, so the page does not jump.
   const placed: (Section & { order: number })[] = [
-    { id: "dictation", title: "Dictation", el: dictationGroup(), order: 10 },
-    { id: "microphone", title: "Microphone", el: micGroup(), order: 20 },
-    { id: "engine", title: "Engine", el: engine.el, order: 900 },
-    { id: "appearance", title: "Appearance", el: appearanceGroup(), order: 910 },
-    { id: "storage", title: "Storage", el: storageGroup(status), order: 915 },
-    { id: "about", title: "About", el: about.el, order: 920 },
+    { id: "dictation", title: "Dictation", el: dictationGroup(), order: 10, category: "Dictation" },
+    { id: "microphone", title: "Microphone", el: micGroup(), order: 20, category: "Dictation" },
+    { id: "engine", title: "Engine", el: engine.el, order: 900, category: "System" },
+    { id: "storage", title: "Storage", el: storageGroup(status), order: 910, category: "System" },
+    { id: "appearance", title: "Appearance", el: appearanceGroup(), order: 915, category: "System" },
+    { id: "about", title: "About and updates", el: about.el, order: 920, category: "System" },
   ];
   const known = new Map(frontendModules.map((m) => [m.name, m]));
   const links: Link[] = [];
-  // Own sections first, so a module can dock into another module's section.
+  // Own sections first, then the modules inside another section (a fold), then the blocks that modules put into sections.
   const mods = status.modules.map((info) => ({ info, mod: known.get(info.name) }));
-  for (const { info, mod } of mods.filter((m) => !m.mod?.section)) {
-    placed.push({ id: info.name, title: mod?.title ?? titleCase(info.name), el: await moduleBlock(info, mod, false), order: mod?.order ?? 500 });
+  const own = async (info: ModuleInfo, mod: FrontendModule | undefined, nested: boolean): Promise<void> => {
+    placed.push({ id: info.name, title: mod?.title ?? titleCase(info.name), el: await moduleBlock(info, mod, nested), order: mod?.order ?? 500, category: mod?.category ?? "More" });
+  };
+  for (const { info, mod } of mods.filter((m) => !m.mod?.section)) await own(info, mod, false);
+  for (const { info, mod } of mods.filter((m) => m.mod?.section)) {
+    const target = placed.find((p) => p.id === mod!.section);
+    if (target) target.el.append(await moduleBlock(info, mod, true));
+    else await own(info, mod, false);
   }
   for (const { mod } of mods) {
     for (const [id, build] of Object.entries(mod?.into ?? {})) {
@@ -246,12 +255,7 @@ async function main(): Promise<void> {
       (into?.querySelector(`[data-slot="${block.dataset.slot}"]`) ?? into)?.append(block);
     }
   }
-  for (const { info, mod } of mods.filter((m) => m.mod?.section)) {
-    const target = placed.find((p) => p.id === mod!.section);
-    const block = await moduleBlock(info, mod, !!target);
-    if (target) target.el.append(block);
-    else placed.push({ id: info.name, title: mod?.title ?? titleCase(info.name), el: block, order: mod?.order ?? 500 });
-  }
+  about.el.append(...about.tail); // after what the modules put into this page
   for (const { info, mod } of mods.filter((m) => m.mod?.external)) {
     links.push({ title: mod!.title ?? titleCase(info.name), open: () => void openModuleWindow(info.name).catch(() => undefined), shown: () => settings().modules[info.name]?.enabled ?? info.enabled });
   }
@@ -279,7 +283,6 @@ async function main(): Promise<void> {
   shell = buildShell(placed, placed[0].id, links);
   shell.show("setup", setupNeeded);
   app.append(shell.el);
-  mountFooter(app);
   // "Change under Engine": a link elsewhere asks for a section and, in it, a fold to open.
   document.addEventListener("tfl:goto", (e) => {
     const { section, foldKey } = (e as CustomEvent<{ section: string; foldKey?: string }>).detail;

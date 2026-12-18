@@ -94,7 +94,8 @@ async function mountSettings(host: HTMLElement): Promise<void> {
 
 export const overlay: FrontendModule = {
   name: "overlay",
-  order: 100,
+  order: 40,
+  category: "Dictation",
   title: "Feedback",
   description: "A small indicator that stays on top while you dictate. It never takes focus and lets clicks through.",
   mountSettings,
