@@ -161,9 +161,10 @@ pub fn backup_now(data: &Path) {
     }
 }
 
-/// First start of a dev build: COPY `settings.json`, `history\` and `logs\` of the installed app's folder `from` into
-/// the dev folder `to`, which must not exist yet (an existing one, or no `from`, changes nothing). Never moves,
-/// deletes or overwrites. The lines are for the log, which starts after this. A failure is a line, never fatal.
+/// First start of a dev build: COPY `settings.json`, `history\`, `logs\` and `components\state.json` of the installed
+/// app's folder `from` into the dev folder `to`, which must not exist yet (an existing one, or no `from`, changes
+/// nothing). The state file carries the model choice and the files found in the shared models folder (only the JSON,
+/// never component files; every entry is checked on disk when used). Never moves, deletes or overwrites. The lines are for the log, which starts after this. A failure is a line, never fatal.
 pub fn seed_dev(from: &Path, to: &Path) -> Vec<String> {
     if to.exists() || !from.is_dir() {
         return vec![];
@@ -172,7 +173,7 @@ pub fn seed_dev(from: &Path, to: &Path) -> Vec<String> {
         return vec![format!("dev data: cannot create {}: {e}", to.display())];
     }
     let (mut lines, mut total) = (vec![], 0);
-    for name in ["settings.json", "history", "logs"] {
+    for name in ["settings.json", "history", "logs", "components/state.json"] {
         let src = from.join(name);
         if src.exists() {
             let files = copy_tree(&src, &to.join(name), &mut lines);
@@ -191,7 +192,8 @@ pub fn seed_dev(from: &Path, to: &Path) -> Vec<String> {
 /// Copy a file or folder; a file that fails adds a line and the rest goes on. Returns the files copied.
 fn copy_tree(src: &Path, dst: &Path, lines: &mut Vec<String>) -> usize {
     let done = if src.is_file() {
-        std::fs::copy(src, dst).map(|_| 1)
+        let made = dst.parent().map_or(Ok(()), std::fs::create_dir_all);
+        made.and_then(|()| std::fs::copy(src, dst)).map(|_| 1)
     } else {
         std::fs::create_dir_all(dst).map(|()| {
             let items = std::fs::read_dir(src).into_iter().flatten().flatten();
@@ -349,7 +351,7 @@ mod tests {
         assert!(!app_running(&d));
     }
 
-    /// First dev start: the three items are copied byte-identical, the source stays as it was, and a second start
+    /// First dev start: the four items are copied byte-identical, the source stays as it was, and a second start
     /// (folder exists) or a missing source does nothing.
     #[test]
     fn dev_folder_is_seeded_by_copy_once_and_the_source_stays() {
@@ -363,18 +365,22 @@ mod tests {
             ("settings.json", "{\"a\":1}"),
             ("history/h-2026-11.jsonl", "one\ntwo\n"),
             ("logs/app.log", "log"),
+            ("components/state.json", "{\"chosen\":{}}"),
             ("components/model.bin", "big"),
         ];
         for (name, text) in files {
             std::fs::write(from.join(name), text).unwrap();
         }
         let lines = seed_dev(&from, &to);
-        assert_eq!(lines.len(), 4, "one per item plus the summary: {lines:?}");
-        assert!(lines[3].contains("3 files"));
-        for (name, text) in &files[..3] {
+        assert_eq!(lines.len(), 5, "one per item plus the summary: {lines:?}");
+        assert!(lines[4].contains("4 files"));
+        for (name, text) in &files[..4] {
             assert_eq!(std::fs::read_to_string(to.join(name)).unwrap(), *text);
         }
-        assert!(!to.join("components").exists(), "only the three items");
+        assert!(
+            !to.join("components/model.bin").exists(),
+            "the state file only, no component files"
+        );
         for (name, text) in files {
             assert_eq!(std::fs::read_to_string(from.join(name)).unwrap(), text);
         }

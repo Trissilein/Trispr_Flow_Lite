@@ -4,9 +4,13 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.8.7 (2026-12-18)
+
+- A development build's first start now also copies the installed app's model choice and the speech models it found (`components\state.json`), so it uses the same files and no longer shows the welcome and downloads the model again. Only the JSON is copied, never model or engine files.
+
 ## 0.8.6 (2026-12-18)
 
-- The settings navigation is grouped under three headings. Dictation: Dictation, Microphone, Hands-free (now a page of its own, no longer a fold in Microphone), Feedback. Text: Vocabulary, Refinement. System: Engine, Storage, Appearance, About and updates. History stays at the bottom and still opens its own window. The headings are buttons that fold their group (folded at start, animated) (remembered); the open section's group stays open.
+- The settings navigation is grouped under three headings. Dictation: General, Microphone, Hands-free (now a page of its own, no longer a fold in Microphone), Feedback. Text: Vocabulary, Refinement. System: Engine, Storage, Appearance, About and updates. History stays at the bottom and still opens its own window. The headings are buttons that fold their group with a short animation; groups start folded except the one holding the open section, and a folded group is highlighted while it holds the open section.
 - Engine now holds both model lists, speech model and refinement model (a fold each); Refinement keeps only its own settings.
 - About and updates gathers the version check (Check for updates), the Engine pack and Runtime pack lines, Last error, and two folds: Memory (video and app memory, Free memory; moved from the footer strip of the settings window) and Legal. The tray entry "Check for updates" and the overlay error click land there.
 
