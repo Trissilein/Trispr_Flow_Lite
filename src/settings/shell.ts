@@ -6,6 +6,7 @@ export interface Section {
   id: string;
   title: string;
   el: HTMLElement;
+  category?: string; // heading above the first section of a category (not focusable)
 }
 
 export interface Link {
@@ -43,12 +44,32 @@ export function buildShell(sections: Section[], first: string, links: Link[] = [
       if (on && focus) tab.focus();
     }
     pane.scrollTop = 0;
+    const open = tabs.get(id)?.dataset.cat; // opening a section opens its group; a folded group shows it holds the open one
+    if (open) fold(open, true);
+    for (const [c, hd] of heads) hd.toggleAttribute("data-current", c === open);
+  };
+  const heads = new Map<string, HTMLButtonElement>();
+  const fold = (c: string, on: boolean): void => {
+    heads.get(c)?.setAttribute("aria-expanded", String(on));
+    for (const t of tabs.values()) if (t.dataset.cat === c) t.toggleAttribute("data-folded", !on);
   };
 
+  let cat: string | undefined;
   for (const s of sections) {
+    if (s.category && s.category !== cat) {
+      const c = (cat = s.category);
+      const head = h("button", { type: "button", class: "cat", "aria-expanded": "true" }, c);
+      head.addEventListener("click", () => {
+        const on = head.getAttribute("aria-expanded") !== "true";
+        fold(c, on);
+      });
+      heads.set(c, head);
+      list.append(head);
+    }
     const tab = h("button", { type: "button", role: "tab", id: `tab-${s.id}`, "aria-controls": `panel-${s.id}` }, s.title);
     tab.addEventListener("click", () => select(s.id));
     tabs.set(s.id, tab);
+    if (s.category) tab.dataset.cat = s.category;
     s.el.id = `panel-${s.id}`;
     s.el.setAttribute("role", "tabpanel");
     s.el.setAttribute("aria-labelledby", tab.id);
@@ -64,7 +85,7 @@ export function buildShell(sections: Section[], first: string, links: Link[] = [
   const sync = (): void => links.forEach((l, i) => (extras[i].hidden = !l.shown()));
 
   list.addEventListener("keydown", (e) => {
-    const vis = order.filter((id) => !tabs.get(id)?.hidden);
+    const vis = order.filter((id) => !tabs.get(id)?.hidden && !tabs.get(id)?.hasAttribute("data-folded"));
     const at = vis.findIndex((id) => tabs.get(id) === document.activeElement);
     if (at < 0) return;
     const next = { ArrowDown: at + 1, ArrowRight: at + 1, ArrowUp: at - 1, ArrowLeft: at - 1, Home: 0, End: vis.length - 1 }[e.key];
@@ -73,6 +94,7 @@ export function buildShell(sections: Section[], first: string, links: Link[] = [
     select(vis[(next + vis.length) % vis.length], true);
   });
 
+  for (const c of heads.keys()) fold(c, false); // start folded; select() opens the active group
   select(first);
   sync();
   return {

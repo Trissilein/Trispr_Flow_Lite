@@ -1,4 +1,4 @@
-// Hands-free in the settings window: a fold inside the Microphone section, the switch in its title. Inside (always, disabled while off):
+// Hands-free in the settings window: a section of its own under Dictation, the switch on top. Inside:
 // the sensitivity, a live "hearing speech / silence" display, pause, and the notes that say why hands-free does
 // not work right now, each with its fix. The display asks four times a second, only while it is on screen.
 import { getSettings, moduleCall, onAppEvent, updateSettings } from "../../core/ipc";
@@ -103,8 +103,8 @@ async function mountSettings(host: HTMLElement): Promise<void> {
 
 export const vad: FrontendModule = {
   name: "vad",
-  order: 130,
-  section: "microphone",
+  order: 30,
+  category: "Dictation",
   title: "Hands-free",
   description: "Starts when you speak, stops after a pause. No key needed.",
   help: "Needs the microphone mode Never miss a word.",

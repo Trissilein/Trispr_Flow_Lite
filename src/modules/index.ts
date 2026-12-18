@@ -34,6 +34,8 @@ export interface FrontendModule {
   onEnabledChange?(enabled: boolean): void;
   /** Position in the settings navigation; lower comes first (default 500). */
   order?: number;
+  /** Heading in the navigation that the module's own section sits under ("Dictation", "Text"); none: "More". */
+  category?: string;
   /**
    * ID of a settings section (e.g. "engine", or another module's name) that takes this module inside it
    * instead of giving it a section of its own: a closed fold with the switch in its title line, or one

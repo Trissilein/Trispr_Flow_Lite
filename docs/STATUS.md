@@ -4,6 +4,10 @@ This file is the handover between sessions and machines. Read it first. Update i
 
 Last update: 2026-11-24 afternoon, home PC. Version 0.5.3: fixes on top of 0.5.0 (R7), nothing released.
 
+## 0.8.6 settings categories (2026-12-18, branch `feat/settings-categories`, PR to main, not merged)
+
+Owner-approved restructure of the settings navigation (rows, labels and keys unchanged): headings Dictation / Text / System, Hands-free its own page, Vocabulary and Refinement under Text, model lists on Engine, About merged with Updates ("About and updates": check, packs, Last error, Memory fold from the old footer strip, Legal). Goto targets: tray "Check for updates" -> about (fold `module.updater`), overlay error -> about. TypeScript budget raised 14 lines to 4,254 (CLAUDE.md). Proof: see the PR. Not proven here unless the PR says so: a look at the real window.
+
 ## 0.8.3 (2026-12-08, on `build/mvp-1`, not released)
 
 Refinement parts activate as soon as dictation is idle (no engine stop, no second click); pending-only setup card says "Finishing setup" with "Finish now"; `gb()` shows "<1 MB". Known flaky tests under load: `modules::tests::repeated_misses_skip_the_stage`, `core::guard::tests::only_the_last_five_stay...` (pass when rerun).

@@ -4,6 +4,12 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.8.6 (2026-12-18)
+
+- The settings navigation is grouped under three headings. Dictation: Dictation, Microphone, Hands-free (now a page of its own, no longer a fold in Microphone), Feedback. Text: Vocabulary, Refinement. System: Engine, Storage, Appearance, About and updates. History stays at the bottom and still opens its own window. The headings are buttons that fold their group (folded at start, animated) (remembered); the open section's group stays open.
+- Engine now holds both model lists, speech model and refinement model (a fold each); Refinement keeps only its own settings.
+- About and updates gathers the version check (Check for updates), the Engine pack and Runtime pack lines, Last error, and two folds: Memory (video and app memory, Free memory; moved from the footer strip of the settings window) and Legal. The tray entry "Check for updates" and the overlay error click land there.
+
 ## 0.8.5 (2026-12-10)
 
 - The overlay's settings section is now called "Feedback" and has three folds: Look (style, opacity, show when idle, move, colours), Alerts (alert style, flash colour and duration) and Tone. The recording tone gets volume (10 to 100 %), pitch (low, mid, high) and length (60 to 250 ms); each change plays the sample. The defaults sound as before.

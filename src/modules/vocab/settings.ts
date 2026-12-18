@@ -118,7 +118,8 @@ async function mountSettings(host: HTMLElement): Promise<void> {
 
 export const vocab: FrontendModule = {
   name: "vocab",
-  order: 120,
+  order: 50,
+  category: "Text",
   title: "Vocabulary",
   description: "Terms help spelling; corrections fix words it keeps getting wrong.",
   mountSettings,

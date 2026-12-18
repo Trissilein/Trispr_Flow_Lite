@@ -1,6 +1,6 @@
 // Engine section: what technology runs (speech engine and version, backend, model, the facts each module reports).
-// The model list and the engine pack line come from the updater module (`into`); memory is in the footer strip.
-// The two time limits sit in the closed "Advanced" fold; Updates (a module) docks after it. Paths are in Storage.
+// The model lists (speech, and what modules add such as the refinement model) come from the updater module (`into`, slot "models").
+// The two time limits sit in the closed "Advanced" fold. Paths are in Storage; memory and packs are under About and updates.
 import { engineInfo } from "../core/ipc";
 import type { EngineReport } from "../core/types";
 import { frontendModules } from "../modules";
@@ -61,7 +61,7 @@ export function engineGroup(): Engine {
     row("Stop after idle", "Frees graphics memory after this time without dictation.", select("engine_idle_timeout_s", IDLE_OPTIONS, String, Number, (v) => `${Math.round(Number(v) / 60)} minutes`), "engine_idle_timeout_s").el,
     row("Longest recording", "Hard limit per take. At the limit the take ends like a key release and is still pasted.", select("max_take_s", TAKE_OPTIONS, String, Number, (v) => `${v} seconds`), "max_take_s").el,
   );
-  const el = group("Engine", facts, card(advanced.el));
+  const el = group("Engine", facts, h("div", { "data-slot": "models" }), card(advanced.el));
 
   function paint(r: EngineReport): void {
     const w = r.whisper;

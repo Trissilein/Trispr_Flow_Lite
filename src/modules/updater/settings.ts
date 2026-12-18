@@ -134,22 +134,28 @@ const PACKS = {
   refinement: { label: "Runtime pack", item: "Refinement runtime", models: "Refinement model", group: "modules.refinement.model_path" },
 };
 
-/** What the updater adds to a section where its things are picked: the engine or runtime line, and the model list in a fold. */
-async function componentBlock(kind: keyof typeof PACKS): Promise<HTMLElement> {
-  const p = PACKS[kind];
-  const control = h("span", { class: "row-control" });
-  const list = h("div", { class: "pad up" });
-  const models = fold({ key: `models.${kind}`, title: p.models, note: "Pick, download or delete" }, list);
-  const line = row(p.label, "", control).el;
-  const paint = (s: UpdaterStatus): void => {
-    const c = s.components.find((x) => x.title === p.item);
-    line.querySelector(".hint")!.textContent = c?.state === "external" ? "Your own folder" : c?.installed ? `Version ${c.installed}` : "Not installed";
-    control.replaceChildren(...(c?.state === "external" && c.folder ? [button("Open folder", () => openPath(c.folder ?? ""), "link")] : []), chip(packChip(c)));
-    list.replaceChildren(modelTable(p.group, s, paint));
-  };
+/** What the updater adds to other sections: `packs` (About and updates: the engine and runtime line) and `models` (Engine: the model lists, a fold each; one for a module that is not there or off is left out). */
+async function componentBlock(part: "packs" | "models"): Promise<HTMLElement> {
+  const kinds = Object.keys(PACKS) as (keyof typeof PACKS)[];
+  const parts = kinds.map((kind) => {
+    const p = PACKS[kind];
+    const [control, list] = [h("span", { class: "row-control" }), h("div", { class: "pad up" })];
+    const line = row(p.label, "", control).el;
+    const el = part === "packs" ? line : fold({ key: `models.${kind}`, title: p.models, note: "Pick, download or delete" }, list).el;
+    return (s: UpdaterStatus): HTMLElement => {
+      const c = s.components.find((x) => x.title === p.item);
+      el.hidden = !c || (part === "models" && kind !== "speech" && c.state === "off");
+      line.querySelector(".hint")!.textContent = c?.state === "external" ? "Your own folder" : c?.installed ? `Version ${c.installed}` : "Not installed";
+      control.replaceChildren(...(c?.state === "external" && c.folder ? [button("Open folder", () => openPath(c.folder ?? ""), "link")] : []), chip(packChip(c)));
+      list.replaceChildren(modelTable(p.group, s, paint));
+      return el;
+    };
+  });
+  const block = h("div", { class: "card", "data-slot": "models" });
+  const paint = (s: UpdaterStatus): void => block.replaceChildren(...parts.map((f) => f(s)));
   await call("status").then(paint, () => undefined);
   onStatus(paint);
-  return h("div", { class: "card" }, line, models.el);
+  return block;
 }
 
 /** The app's chip: the verdict of the last check, "Checking…" while one runs. */
@@ -164,8 +170,7 @@ function appChip(a: AppVerdict | null, checking: boolean, err: string): Chip {
 
 async function mountSettings(host: HTMLElement): Promise<void> {
   const control = h("span", { class: "row-control" });
-  const r = row("Trispr Flow Lite", "", control);
-  const name = r.el.querySelector("label")!;
+  const r = row("Check for updates", "", control);
   const text = r.el.querySelector(".hint")!;
   let last: UpdaterStatus | undefined;
   // A check in progress: since = when it began (0 none). "Checking…" shows for at least 400 ms and until the result is in.
@@ -178,14 +183,13 @@ async function mountSettings(host: HTMLElement): Promise<void> {
   let shown = 0;
   let done: (() => void) | undefined;
   const begin = (at: number): void => void ((since = at), (from = Date.now()), (seenBusy = false), (err = ""));
-  const go = (): void => void document.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section: "engine", foldKey: "module.updater" } }));
+  const go = (): void => void document.dispatchEvent(new CustomEvent("tfl:goto", { detail: { section: "about", foldKey: "module.updater" } }));
   const fail = (e: unknown): void => void ((err = errText(e)), last && render(last));
   // The promise ends with the check, so the button stays disabled meanwhile.
   const check = button("Check now", () => new Promise<void>((end) => (begin(Date.now()), last && render(last), (done = end), call("check").then(render, (e) => ((since = 0), end(), fail(e))))), "btn sub sm");
 
   /** Switched off: the row stays, disabled (fold rule). */
   const off = (): void => {
-    name.textContent = "Updates are off";
     control.replaceChildren(chip(["– Off", "", "Switched off."]), check);
     check.disabled = true;
   };
@@ -202,7 +206,6 @@ async function mountSettings(host: HTMLElement): Promise<void> {
     const checking = !!since || s.live.phase === "checking";
     const install = !checking && s.app?.state === "newer" ? button("Install and restart", () => call("app_install").then(render, fail), "btn sm") : null;
     if (install) install.disabled = s.busy;
-    name.textContent = `Trispr Flow Lite ${s.version}`;
     // A failed download or a note of the last run is the only other thing this row ever says.
     text.textContent = s.live.error ?? s.live.note ?? "";
     check.disabled = s.busy;
@@ -370,11 +373,11 @@ export async function mountSetupCard(host: HTMLElement, onNeeded: (needed: boole
 export const updater: FrontendModule = {
   name: "updater",
   order: 900,
-  section: "engine",
+  section: "about",
   title: "Updates",
   description: "Checks for a new app version; the engine and runtime come with it.",
   mountSettings,
   onEnabledChange: (on) => on && void reload?.(),
   mountSetup: mountSetupCard,
-  into: { engine: () => componentBlock("speech"), refinement: () => componentBlock("refinement"), storage: async () => storageCard() },
+  into: { engine: () => componentBlock("models"), about: () => componentBlock("packs"), storage: async () => storageCard() },
 };
