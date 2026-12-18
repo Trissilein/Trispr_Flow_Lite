@@ -227,7 +227,7 @@ async function main(): Promise<void> {
 
   // Everything is built before anything is shown, so the page does not jump.
   const placed: (Section & { order: number })[] = [
-    { id: "dictation", title: "Dictation", el: dictationGroup(), order: 10, category: "Dictation" },
+    { id: "dictation", title: "General", el: dictationGroup(), order: 10, category: "Dictation" },
     { id: "microphone", title: "Microphone", el: micGroup(), order: 20, category: "Dictation" },
     { id: "engine", title: "Engine", el: engine.el, order: 900, category: "System" },
     { id: "storage", title: "Storage", el: storageGroup(status), order: 910, category: "System" },

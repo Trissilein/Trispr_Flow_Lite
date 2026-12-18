@@ -15,6 +15,8 @@ h3 { font-size: 16px; font-weight: 500; }
 .side button { padding: var(--s2) var(--s3); border: 0; border-radius: var(--radius); background: none; color: var(--muted); font: inherit; text-align: left; white-space: nowrap; cursor: pointer; }
 .side button:hover, .side [aria-selected="true"] { color: var(--text); }
 .side [aria-selected="true"] { background: var(--raised); }
+.side [role="tab"]:not([aria-selected="true"]):hover { background: color-mix(in srgb, var(--raised) 60%, transparent); }
+.side button { transition: background 120ms ease, transform 80ms ease; } .side button:active { transform: scale(0.97); }
 .tabs { display: contents; }
 .side .cat { display: flex; align-items: center; gap: var(--s2); margin-top: var(--s3); padding: var(--s2) var(--s3); background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--accent); font-size: 12px; font-weight: 600; }
 .side .cat::before { content: "›"; transition: transform 120ms ease; }
