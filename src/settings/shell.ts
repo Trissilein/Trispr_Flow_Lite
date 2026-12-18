@@ -64,7 +64,6 @@ export function buildShell(sections: Section[], first: string, links: Link[] = [
         const on = head.getAttribute("aria-expanded") !== "true";
         if (!on && tabs.get(cur)?.dataset.cat === c) return;
         fold(c, on);
-        localStorage.setItem(`tfl.cat.${c}`, on ? "1" : "0");
       });
       heads.set(c, head);
       list.append(head);
@@ -97,7 +96,7 @@ export function buildShell(sections: Section[], first: string, links: Link[] = [
     select(vis[(next + vis.length) % vis.length], true);
   });
 
-  for (const c of heads.keys()) if (localStorage.getItem(`tfl.cat.${c}`) === "0") fold(c, false);
+  for (const c of heads.keys()) fold(c, false); // start folded; select() opens the active group
   select(first);
   sync();
   return {
