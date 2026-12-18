@@ -19,6 +19,7 @@ h3 { font-size: 16px; font-weight: 500; }
 .side .cat { display: flex; align-items: center; gap: var(--s2); margin-top: var(--s3); padding: var(--s1) var(--s3); font-size: 12px; }
 .side .cat::before { content: "›"; transition: transform 120ms ease; }
 .side .cat[aria-expanded="true"]::before { transform: rotate(90deg); }
+.side .cat[data-current][aria-expanded="false"] { background: var(--raised); color: var(--text); }
 .side [data-cat] { padding-left: var(--s5); overflow: hidden; interpolate-size: allow-keywords; transition: height 160ms ease, opacity 160ms ease, padding-block 160ms ease, display 160ms allow-discrete; }
 .side [data-folded] { display: none; height: 0; padding-block: 0; opacity: 0; }
 @starting-style { .side [data-cat]:not([data-folded]) { height: 0; padding-block: 0; opacity: 0; } }

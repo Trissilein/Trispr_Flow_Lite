@@ -34,9 +34,7 @@ export function buildShell(sections: Section[], first: string, links: Link[] = [
   let order = sections.map((s) => s.id);
   const panels = new Map(sections.map((s) => [s.id, s]));
 
-  let cur = first;
   const select = (id: string, focus = false): void => {
-    cur = id;
     for (const [sid, tab] of tabs) {
       const on = sid === id;
       tab.setAttribute("aria-selected", String(on));
@@ -46,8 +44,9 @@ export function buildShell(sections: Section[], first: string, links: Link[] = [
       if (on && focus) tab.focus();
     }
     pane.scrollTop = 0;
-    const open = tabs.get(id)?.dataset.cat; // the group of the open section never stays folded
+    const open = tabs.get(id)?.dataset.cat; // opening a section opens its group; a folded group shows it holds the open one
     if (open) fold(open, true);
+    for (const [c, hd] of heads) hd.toggleAttribute("data-current", c === open);
   };
   const heads = new Map<string, HTMLButtonElement>();
   const fold = (c: string, on: boolean): void => {
@@ -62,7 +61,6 @@ export function buildShell(sections: Section[], first: string, links: Link[] = [
       const head = h("button", { type: "button", class: "cat", "aria-expanded": "true" }, c);
       head.addEventListener("click", () => {
         const on = head.getAttribute("aria-expanded") !== "true";
-        if (!on && tabs.get(cur)?.dataset.cat === c) return;
         fold(c, on);
       });
       heads.set(c, head);
