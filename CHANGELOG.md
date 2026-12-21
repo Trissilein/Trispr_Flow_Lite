@@ -4,6 +4,10 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.8.8 (2026-12-21)
+
+- Dictating with the focus on the desktop or the taskbar holds the text (yellow) even when Windows gives no focused element there; before, such a moment counted as unknown and pasted. The log now records the focus class and how long the check took for every paste ("paste: focus ... in N ms").
+
 ## 0.8.7 (2026-12-18)
 
 - A development build's first start now also copies the installed app's model choice and the speech models it found (`components\state.json`), so it uses the same files and no longer shows the welcome and downloads the model again. Only the JSON is copied, never model or engine files.

@@ -121,7 +121,10 @@ impl<C: Clip> Paster<C> {
 
     /// The paste of a dictation: held when the focus is on something that takes no text.
     pub fn paste(self: &Arc<Self>, text: &str) -> Result<Delivery, String> {
-        if self.clip.field() == Field::NotText {
+        let asked = Instant::now();
+        let field = self.clip.field();
+        log::info!("paste: focus {field:?} in {:?}", asked.elapsed());
+        if field == Field::NotText {
             log::info!("paste: held, the focus is not on a text field");
             return Ok(Delivery::Held);
         }

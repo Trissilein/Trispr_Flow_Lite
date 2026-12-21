@@ -54,9 +54,10 @@ const SHELL: [&str; 4] = [
 ];
 
 /// `None` is no element (UI Automation had nothing); `own`: it belongs to this app, which never takes a paste.
+/// Desktop and taskbar are `NotText` even without an element.
 pub fn classify(p: Option<&Props>, fg_class: &str, own: bool) -> Field {
     let Some(p) = p.filter(|_| !own) else {
-        return Field::Unknown;
+        return [Field::Unknown, Field::NotText][usize::from(SHELL.contains(&fg_class))];
     };
     let writable = p.read_only != Some(true);
     match p.control {
@@ -473,7 +474,20 @@ mod tests {
             ..p(EDIT)
         };
         assert_eq!(classify(Some(&edit), "", true), Field::Unknown);
-        assert_eq!(classify(None, "Shell_TrayWnd", false), Field::Unknown);
+        assert_eq!(classify(None, "Notepad", false), Field::Unknown);
+    }
+
+    /// No element on the desktop or taskbar (explorer busy, wallpaper tools): still no text field.
+    #[test]
+    fn the_desktop_without_an_element_is_not_text() {
+        for class in [
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+        ] {
+            assert_eq!(classify(None, class, false), Field::NotText, "{class}");
+        }
     }
 
     #[test]
