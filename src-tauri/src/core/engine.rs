@@ -929,7 +929,8 @@ fn inference_body(
     body.extend_from_slice(wav);
     body.extend_from_slice(b"\r\n");
     let prompt = prompt.map(str::trim).filter(|p| !p.is_empty());
-    // No timestamps. The temperature fallback is on (whisper's default
+    // With timestamps: without them whisper jumps a fixed 30 s and loses the
+    // words at the border. The temperature fallback is on (whisper's default
     // entropy and log probability limits): a decoder that loops inside a 30 s
     // window leaves it at a higher temperature. Not verbose_json: it names the
     // language but costs 35 to 45 ms per request (jfk.wav).
@@ -937,7 +938,7 @@ fn inference_body(
     let fields = [
         ("response_format", "json"),
         ("language", language),
-        ("no_timestamps", "true"),
+        ("no_timestamps", "false"),
         ("temperature", temperature.as_str()),
         ("temperature_inc", "0.2"),
         ("best_of", "1"),
@@ -1391,6 +1392,8 @@ Connection: close
         let body = String::from_utf8_lossy(&body);
         assert!(body.contains("name=\"temperature\"\r\n\r\n0.4\r\n"));
         assert!(body.contains("name=\"temperature_inc\"\r\n\r\n0.2\r\n"));
+        // Never without timestamps: takes over 30 s lose words at the window border.
+        assert!(body.contains("name=\"no_timestamps\"\r\n\r\nfalse\r\n"));
     }
 
     #[test]

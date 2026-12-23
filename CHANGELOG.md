@@ -4,6 +4,10 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.8.10 (2026-12-23)
+
+- Dictations over 30 seconds no longer lose words where Whisper moves from one 30-second window to the next.
+
 ## 0.8.9 (2026-12-23)
 
 - Refinement waits longer for longer dictations (2.5 s plus 6 ms per character, at most 15 s) instead of keeping the raw text after a fixed 2.5 s.
