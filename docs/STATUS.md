@@ -2,11 +2,17 @@
 
 This file is the handover between sessions and machines. Read it first. Update it and push before you stop.
 
-Last update: 2026-11-24 afternoon, home PC. Version 0.5.3: fixes on top of 0.5.0 (R7), nothing released.
+Last update: 2026-12-23, office PC. Version 0.9.1 on `main`; last GitHub release 0.8.7.
 
-## 0.9.0 chunking (2026-12-23, branch `feat/chunking`, not merged)
+## 0.9.1 (2026-12-23, on `main`)
 
-Module `chunking` (off by default) with refinement in blocks, spec `docs/PLAN-CHUNKING.md`, how it works: `docs/ARCHITECTURE.md` "Chunking". Not proven: a run with the real engine and microphone (wait after release, words at the cuts, GPU overlap).
+- 0.8.9 to 0.8.10: the refinement deadline grows with the text; Whisper is asked for timestamps, so takes over 30 s keep their words.
+- 0.9.0: module `chunking` (off by default, General, "Process long dictations while you speak"), refinement in blocks. How it works: `docs/ARCHITECTURE.md` "Chunking"; plan and measurements: `docs/PLAN-CHUNKING.md`.
+- 0.9.1: refinement pauses two minutes after two missed deadlines; llama-server drafts from the input (2 to 3 times faster).
+
+Proven with the real engines and synthetic speech (`--selftest <wav> --live`): a 68 s clip waits 2.8 s with chunking off, 0.4 s with it on. Not proven: real speech and microphone, a game running next to it.
+
+Next: a settings file that cannot be read is overwritten with defaults (`core/settings.rs`); requests to the own servers follow `HTTP_PROXY`; about 500 lines of test and developer code in the shipped exe; hands-free lost the first words after digital silence in the self-test.
 
 ## 0.8.6 settings categories (2026-12-18, branch `feat/settings-categories`, PR to main, not merged)
 
