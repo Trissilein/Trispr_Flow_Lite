@@ -182,6 +182,10 @@ pub trait Module: Send + Sync {
     fn text_stage(&self) -> Option<Duration> {
         None
     }
+    /// The deadline for this input; `base` is what `text_stage` returned.
+    fn stage_deadline(&self, base: Duration, _text: &str) -> Duration {
+        base
+    }
     /// Errors and missed deadlines keep the input text.
     fn transform_text(&self, _ctx: &ModuleContext, text: &str) -> Result<String, String> {
         Ok(text.to_string())
@@ -587,7 +591,8 @@ impl TextStages for Registry {
             return (text.to_string(), traces);
         };
         let mut current = text.to_string();
-        for (m, deadline) in self.stages_in_order() {
+        for (m, base) in self.stages_in_order() {
+            let deadline = m.stage_deadline(base, &current);
             let t = std::time::Instant::now();
             let trace = |outcome, reason: Option<String>| StageTrace {
                 module: m.name(),

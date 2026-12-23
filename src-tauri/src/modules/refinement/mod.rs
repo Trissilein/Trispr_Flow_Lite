@@ -294,9 +294,14 @@ impl Module for Refinement {
         Some(Duration::from_millis(DEADLINE_MS.load(Ordering::Relaxed)))
     }
 
+    fn stage_deadline(&self, base: Duration, text: &str) -> Duration {
+        config::deadline_for(base, text)
+    }
+
     fn transform_text(&self, ctx: &ModuleContext, text: &str) -> Result<String, String> {
         let cfg = config(ctx);
-        let until = Instant::now() + Duration::from_millis(cfg.active_deadline_ms());
+        let base = Duration::from_millis(cfg.active_deadline_ms());
+        let until = Instant::now() + config::deadline_for(base, text);
         match run(ctx, &cfg, text, until) {
             Ok(Outcome::Skipped(why)) => Err(super::skipped(why)),
             Ok(Outcome::Accepted(out)) => Ok(out),

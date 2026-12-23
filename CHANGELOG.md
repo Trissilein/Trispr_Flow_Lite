@@ -4,6 +4,10 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.8.9 (2026-12-23)
+
+- Refinement waits longer for longer dictations (2.5 s plus 6 ms per character, at most 15 s) instead of keeping the raw text after a fixed 2.5 s.
+
 ## 0.8.8 (2026-12-21)
 
 - Dictating with the focus on the desktop or the taskbar holds the text (yellow) even when Windows gives no focused element there; before, such a moment counted as unknown and pasted. The log now records the focus class and how long the check took for every paste ("paste: focus ... in N ms").

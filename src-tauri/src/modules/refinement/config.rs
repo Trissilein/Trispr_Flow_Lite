@@ -6,6 +6,7 @@ use super::presets::{self, Kind, Preset};
 use crate::core::paths::Source;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Dev defaults of the build PC (runtime folder, model), only with the
 /// `dev-paths` feature (see Cargo.toml) and never in tests, which see what an
@@ -24,6 +25,7 @@ const DEV: Option<(&str, &str)> = None;
 
 pub const MIN_DEADLINE_MS: u64 = 500;
 pub const MAX_DEADLINE_MS: u64 = 15_000;
+const MS_PER_CHAR: u64 = 6;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -142,6 +144,13 @@ pub fn check_paths(p: &Paths) -> Result<(), String> {
     Ok(())
 }
 
+/// The answer grows with the input, so the wait does too: `base` covers the fixed
+/// cost, each character adds its share (about 5 ms at 65 tokens/s on a laptop GPU).
+pub fn deadline_for(base: Duration, text: &str) -> Duration {
+    let extra = Duration::from_millis(text.chars().count() as u64 * MS_PER_CHAR);
+    (base + extra).min(Duration::from_millis(MAX_DEADLINE_MS).max(base))
+}
+
 /// Answer budget for one text. A clean answer is never longer than the input,
 /// so about one token per 3 characters plus headroom is enough; a rewrite may
 /// write more than it was given (a spec, a prompt), but not without limit.
@@ -155,6 +164,16 @@ pub fn max_tokens(text: &str, kind: Kind) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_long_text_waits_longer_up_to_the_cap() {
+        let ms = |base, chars: usize| {
+            super::deadline_for(super::Duration::from_millis(base), &"a".repeat(chars)).as_millis()
+        };
+        assert_eq!(ms(2500, 0), 2500);
+        assert_eq!(ms(2500, 1000), 8500);
+        assert_eq!(ms(2500, 6000), 15_000);
+    }
+
     use super::*;
     use crate::core::settings::Settings;
     use presets::{Origin, PROMPT_COPY_WORDS, PROMPT_MINIMAL};

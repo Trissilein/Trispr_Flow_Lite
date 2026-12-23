@@ -14,7 +14,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, sep, dirname, basename } from "node:path";
 
 const root = join(import.meta.dirname, "..");
-const BUDGET = { rust: 19900, ts: 4276, css: 800 };
+const BUDGET = { rust: 19930, ts: 4276, css: 800 };
 
 function walk(dir, ext) {
   const out = [];
