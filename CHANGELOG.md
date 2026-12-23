@@ -4,6 +4,11 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.9.0 (2026-12-23)
+
+- New optional switch "Process long dictations while you speak" (General page, off by default): dictations over about 20 seconds are transcribed and refined at your pauses, so the text appears sooner after you release the key. Uses a bit more GPU.
+- With the switch on, refinement checks long texts in blocks: one rejected part no longer discards the refinement of the whole dictation.
+
 ## 0.8.10 (2026-12-23)
 
 - Dictations over 30 seconds no longer lose words where Whisper moves from one 30-second window to the next.

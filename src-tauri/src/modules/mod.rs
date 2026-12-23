@@ -4,6 +4,8 @@
 //! module has its own event thread with a bounded queue; a text stage runs
 //! once at a time, and three missed deadlines skip it for three dictations.
 
+#[cfg(feature = "chunking")]
+pub mod chunking;
 #[cfg(feature = "history")]
 pub mod history;
 #[cfg(feature = "live_transcript")]
@@ -20,7 +22,7 @@ pub mod vad;
 pub mod vocab;
 
 use crate::core::audio::Capture;
-use crate::core::engine::Engine;
+use crate::core::engine::{Engine, Transcript};
 use crate::core::events::{Event, EventBus};
 use crate::core::paths::PathInUse;
 use crate::core::pipeline::{Pipeline, TextStages};
@@ -29,6 +31,7 @@ use crate::core::{spawn, Lock};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, SyncSender, TrySendError};
@@ -190,6 +193,13 @@ pub trait Module: Send + Sync {
     fn transform_text(&self, _ctx: &ModuleContext, text: &str) -> Result<String, String> {
         Ok(text.to_string())
     }
+    /// The transcript of this finished take, made while it ran; `None`: transcribe it as usual.
+    /// Bounds its own waits; a panic counts as `None`.
+    fn take_transcript(&self, _ctx: &ModuleContext, _samples: &[f32]) -> Option<Transcript> {
+        None
+    }
+    /// A text stage: the text so far of a running take, to work on ahead. Returns at once.
+    fn prepare(&self, _ctx: &ModuleContext, _text: &str) {}
     fn command(&self, _ctx: &ModuleContext, method: &str, _args: Value) -> Result<Value, String> {
         Err(format!("{}: unknown method '{method}'", self.name()))
     }
@@ -262,6 +272,8 @@ pub fn all() -> Vec<Arc<dyn Module>> {
     v.push(Arc::new(vocab::Vocab));
     #[cfg(feature = "live_transcript")]
     v.push(Arc::new(live_transcript::LiveTranscript));
+    #[cfg(feature = "chunking")]
+    v.push(Arc::new(chunking::Chunking::default()));
     #[cfg(feature = "updater")]
     v.push(Arc::new(updater::Updater));
     v
@@ -676,6 +688,31 @@ impl TextStages for Registry {
             .filter_map(|m| m.resolve_path(ctx, key))
             .find(|p| p.exists())
             .map(|p| crate::core::paths::normalize(&p))
+    }
+
+    fn take_transcript(&self, samples: &[f32]) -> Option<Transcript> {
+        let ctx = self.ctx.get()?;
+        self.enabled().find_map(|m| {
+            let asked = AssertUnwindSafe(|| m.take_transcript(ctx, samples));
+            catch_unwind(asked).unwrap_or_else(|_| {
+                log::error!("module {}: take_transcript panicked", m.name());
+                None
+            })
+        })
+    }
+
+    fn prepare(&self, text_so_far: &str) {
+        let Some(ctx) = self.ctx.get() else { return };
+        let mut text = text_so_far.to_string();
+        // Outside `stage_begin`: preparing never makes the real run "still busy" or counts a miss.
+        for (m, _) in self.stages_in_order() {
+            if !m.silent_stage() {
+                return m.prepare(ctx, &text);
+            }
+            if let Ok(out) = m.transform_text(ctx, &text) {
+                text = out;
+            }
+        }
     }
 
     fn engine_prompt(&self) -> Option<String> {
@@ -1376,6 +1413,47 @@ mod tests {
         assert_eq!((w[0].0, w[0].1.title), ("a", "A"));
         r.shutdown_all();
         assert!(r.windows().is_empty() && r.tech_info().is_empty());
+    }
+
+    /// Prepares and transcribes ahead; panics when asked for a transcript if told to.
+    struct Ahead(&'static str, bool, Arc<Mutex<Vec<String>>>);
+    impl Module for Ahead {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn default_enabled(&self) -> bool {
+            true
+        }
+        fn text_stage(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+        fn prepare(&self, _: &ModuleContext, text: &str) {
+            self.2.locked().push(text.into());
+        }
+        fn take_transcript(&self, _: &ModuleContext, samples: &[f32]) -> Option<Transcript> {
+            assert!(!self.1, "module bug");
+            (!samples.is_empty()).then(|| Transcript {
+                text: self.0.into(),
+                language: None,
+                ms: 1,
+                model: None,
+            })
+        }
+    }
+
+    #[test]
+    fn prepare_runs_the_silent_stages_first_and_a_panic_gives_no_transcript() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let r = tagged(vec![
+            Arc::new(Ahead("refinement", false, seen.clone())),
+            Arc::new(Tag("vocab", -10, true)),
+        ]);
+        r.prepare("so far");
+        assert_eq!(*seen.locked(), ["so far>vocab"]);
+        assert_eq!(r.take_transcript(&[0.0]).unwrap().text, "refinement");
+        assert_eq!(r.take_transcript(&[]), None);
+        let r = tagged(vec![Arc::new(Ahead("broken", true, seen))]);
+        assert_eq!(r.take_transcript(&[0.0]), None);
     }
 
     #[test]

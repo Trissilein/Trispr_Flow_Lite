@@ -9,6 +9,7 @@
         feature = "history",
         feature = "vocab",
         feature = "live_transcript",
+        feature = "chunking",
         feature = "updater"
     )),
     allow(dead_code, unused_imports)

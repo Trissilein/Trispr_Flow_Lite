@@ -1,6 +1,7 @@
 //! Speech detector: band-limited energy against an adaptive noise floor,
 //! with hysteresis and a minimum speech duration. Pure, no allocation per
-//! frame, tested on synthetic and recorded signals (see `scenarios`).
+//! frame, tested on synthetic and recorded signals (`modules/vad/scenarios`).
+//! For optional modules (hands-free, pause cuts); dictation itself needs none.
 //!
 //! Why energy and not a model: no dependency, about 100 lines, and it only has
 //! to answer "is someone talking to me" for a hands-free dictation, not to cut
@@ -35,7 +36,6 @@ const OFF_SHARE: f32 = 0.6;
 /// Never trigger below this band level, whatever the floor says (about -52 dBFS):
 /// a dead-quiet room must not turn the mic's own hiss into "speech".
 const ABS_ON_DB: f32 = -52.0;
-const ABS_OFF_DB: f32 = ABS_ON_DB - 3.0;
 const FLOOR_MIN_DB: f32 = -75.0;
 const FLOOR_DOWN: f32 = 0.10;
 const FLOOR_UP: f32 = 0.004;
@@ -55,6 +55,8 @@ const STUCK_RANGE_DB: f32 = 6.0;
 pub struct Tuning {
     pub on_db: f32,
     pub off_db: f32,
+    /// Never trigger below this band level (dBFS), whatever the floor says; off 3 dB lower.
+    pub abs_db: f32,
     pub hang_frames: u32,
 }
 
@@ -66,6 +68,7 @@ impl Tuning {
         Self {
             on_db,
             off_db: on_db * OFF_SHARE,
+            abs_db: ABS_ON_DB,
             hang_frames: hang_ms / 10,
         }
     }
@@ -147,11 +150,11 @@ impl Detector {
     }
 
     pub fn on_threshold_db(&self) -> f32 {
-        (self.floor_db + self.tuning.on_db).max(ABS_ON_DB)
+        (self.floor_db + self.tuning.on_db).max(self.tuning.abs_db)
     }
 
     fn off_threshold_db(&self) -> f32 {
-        (self.floor_db + self.tuning.off_db).max(ABS_OFF_DB)
+        (self.floor_db + self.tuning.off_db).max(self.tuning.abs_db - 3.0)
     }
 
     /// One 10 ms frame (`FRAME` samples, 16 kHz mono).

@@ -470,6 +470,17 @@ pub mod tests {
                             .push((port, String::from_utf8_lossy(&body).into_owned()));
                         h.fetch_add(1, Ordering::SeqCst);
                         std::thread::sleep(delay);
+                        // "*echo*": the sent text without its "ähm"; "Zebra" gets nonsense.
+                        let content = if content == "*echo*" {
+                            let sent: Value = serde_json::from_slice(&body).unwrap();
+                            let text = sent["messages"][1]["content"].as_str().unwrap();
+                            match text.contains("Zebra") {
+                                true => "x".into(),
+                                false => text.replace("ähm ", ""),
+                            }
+                        } else {
+                            content
+                        };
                         json!({"choices": [{"message": {"content": content}}]}).to_string()
                     } else {
                         "{}".into()

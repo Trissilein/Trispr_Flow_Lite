@@ -13,6 +13,7 @@
 //! `module_call` methods: `status`, `state`, `test`, `select`, `create`,
 //! `duplicate`, `update`, `delete`.
 
+mod ahead;
 mod config;
 mod guard;
 mod presets;
@@ -163,7 +164,7 @@ fn llama_build(exe: &Path) -> String {
 }
 
 /// What came back from the model and what the rules made of it.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Outcome {
     /// Too short or too long to send; the input stays.
     Skipped(&'static str),
@@ -265,6 +266,13 @@ impl Module for Refinement {
     }
 
     fn on_event(&self, ctx: &ModuleContext, event: &Event) {
+        // What was prepared belongs to one take only.
+        if let Event::StateChanged {
+            state: PipelineState::Recording | PipelineState::Idle,
+        } = event
+        {
+            ahead::clear();
+        }
         match event {
             // Load the model while the user is still speaking.
             Event::StateChanged {
@@ -298,11 +306,21 @@ impl Module for Refinement {
         config::deadline_for(base, text)
     }
 
+    fn prepare(&self, ctx: &ModuleContext, text: &str) {
+        ahead::prepare(ctx, config(ctx), text);
+    }
+
     fn transform_text(&self, ctx: &ModuleContext, text: &str) -> Result<String, String> {
         let cfg = config(ctx);
         let base = Duration::from_millis(cfg.active_deadline_ms());
         let until = Instant::now() + config::deadline_for(base, text);
-        match run(ctx, &cfg, text, until) {
+        let result = if ahead::prepared(&cfg) {
+            // A little early, so that the blocks done by then still count.
+            ahead::refine(ctx, &cfg, text, until - Duration::from_millis(150))
+        } else {
+            run(ctx, &cfg, text, until)
+        };
+        let outcome = match result {
             Ok(Outcome::Skipped(why)) => Err(super::skipped(why)),
             Ok(Outcome::Accepted(out)) => Ok(out),
             Ok(Outcome::Rejected { reason, output }) => Err(super::rejected_with(reason, &output)),
@@ -310,7 +328,9 @@ impl Module for Refinement {
                 log::warn!("refinement: {e}");
                 Err(failure_reason(&e).into())
             }
-        }
+        };
+        ahead::clear();
+        outcome
     }
 
     /// llama.cpp build (from `llama-server --version`, once per exe), model and preset.
@@ -345,7 +365,11 @@ impl Module for Refinement {
 
     /// The active preset and its kind, e.g. "Summary (rewrite)".
     fn stage_detail(&self, ctx: &ModuleContext) -> Option<String> {
-        Some(label(&config(ctx).active()))
+        let preset = label(&config(ctx).active());
+        Some(match ahead::kept() {
+            0 => preset,
+            n => format!("{preset}, blocks kept as spoken: {n}"),
+        })
     }
 
     fn model(&self, ctx: &ModuleContext) -> Option<String> {
@@ -468,6 +492,7 @@ impl Module for Refinement {
     }
 
     fn shutdown(&self, _ctx: &ModuleContext) {
+        ahead::clear();
         server().stop();
     }
 
@@ -1399,7 +1424,8 @@ mod tests {
 
     #[test]
     fn warm_up_on_recording_only_when_stopped_and_possible() {
-        // No runtime on this path: the event must not panic or spawn a start.
+        let _g = SERIAL.locked(); // `Recording` clears what another test prepared
+                                  // No runtime on this path: the event must not panic or spawn a start.
         let c = ctx(json!({"server_dir": r"Z:\nope"}));
         Refinement.on_event(
             &c,

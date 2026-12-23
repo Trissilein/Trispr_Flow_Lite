@@ -7,6 +7,7 @@ import { vad } from "./vad/settings";
 import { history } from "./history/settings";
 import { vocab } from "./vocab/settings";
 import { liveTranscript } from "./live_transcript/settings";
+import { chunking } from "./chunking/settings";
 import { updater } from "./updater/settings";
 
 export interface FrontendModule {
@@ -60,5 +61,6 @@ export const frontendModules: FrontendModule[] = [
   history,
   vocab,
   liveTranscript,
+  chunking,
   updater,
 ];
