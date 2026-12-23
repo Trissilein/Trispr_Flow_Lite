@@ -1,17 +1,33 @@
 # Plan: work on long dictations while the user is still speaking
 
-2026-12-23. Plan only, no product code. Based on `main` (0.8.8) and PR #10 (0.8.9, refinement deadline grows with text length; still open, CI green). Merge PR #10 before stage 1: both touch `modules/refinement/mod.rs`.
+2026-12-23. Plan only, no product code. Based on `main` (0.8.8) and PR #10 (0.8.9, refinement deadline grows with text length; still open, CI green). Merge PR #10 before step 1: both touch `modules/refinement/mod.rs`.
 
 Owner decision (2026-12-23): short dictations stay exactly as today; above a threshold the app works in chunks while the user speaks.
 
 ## Answer in short
 
-- The idea holds for **latency**: with all three stages the computed wait after release stays at about 1 s for 30 s, 60 s and 140 s of speech (today 2.2, 3.4, 4.7 s). Measured on synthetic speech on the office laptop; see "Measurement".
-- The gain comes from **refining during the recording** (stage 3). Background transcription alone (stage 2) saves 0.3 to 1.3 s, because one Whisper request costs about 0.3 s whatever its length up to 15 s and only 1.2 s at 90 s.
-- Stage 1 saves no time. It stops one rejected word from throwing away the whole refinement, and it is what stage 3 is built on.
-- **Quality on real speech is not proven.** Stages 2 and 3 should not be built before the measurement has been repeated on a few real recordings.
+Reviewed the same day; this section replaces the first version's build order.
 
-## Why it is worth it (the office laptop's own log)
+1. **First a small package** in the core and in refinement (step 1 below). It helps every dictation and needs no chunks.
+2. **Chunking becomes its own module** (owner, 2026-12-23), default off. Off means no thread, no microphone tap, no memory and today's path. It still helps only takes of about 20 s and more: roughly 20 s saved out of 209 s of waiting in 106 logged takes, on top of step 1 (estimate).
+3. Quality at the cuts is not proven on real speech. The module stays off by default until it is.
+
+What the module does not do: its code is still compiled into the exe and still counts in the line budget. Only a build without its Cargo feature leaves it out.
+
+## Step 1: the small package, before any chunking
+
+| Change | Measured on the office laptop | Where |
+|---|---|---|
+| Send `no_timestamps=false` | without timestamps whisper.cpp jumps a fixed 30 s and loses words at the border. Five 120 s TTS clips: 21 to 98 of 286 words wrong today, 17 to 19 with timestamps; 0 to 0.7 s slower at 120 s, no difference at 8 s | `core/engine.rs`, `inference_body` |
+| Start llama-server with `--spec-type ngram-simple --spec-ngram-simple-size-n 3 --spec-ngram-simple-size-m 32` | same text on three inputs; 298 characters 1.04 to 0.60 s, 1,075: 3.50 to 1.06 s, 2,633: 9.47 to 1.83 s | `modules/refinement/server.rs` |
+| Transcribe during the 300 ms grace time, keep the result only if the grace time holds no voice | not measured; at most 0.3 s per take | `core/pipeline.rs`, `core/audio.rs` |
+| Log the silence before the release and the pauses of a take (numbers only) | gives the missing facts for the module's threshold | `core/pipeline.rs` |
+
+Real wait from key release to paste, 106 takes in the log: under 5 s of speech 1.1 s (median), 5 to 15 s 1.4 to 1.6 s, 15 to 30 s 2.1 to 2.4 s, over 30 s 3.8 s.
+
+Checked and rejected: compressing the WAV (60 s cross the loopback in 5 ms), high-pass, voice EQ and simple noise reduction (no clear change in word errors on clean, fan and background-voice clips).
+
+## What the log says about long takes
 
 254 push-to-talk takes in `app.log` (lengths and outcomes only, no text):
 
@@ -39,7 +55,9 @@ Median take 8 s, 90th percentile 28 s, longest 75 s. Takes over 15 s are 24 % of
 
 ## Stages
 
-### Stage 1: refine and guard in sentence blocks, after release
+### Stage 1: refine and guard in sentence blocks
+
+Part of the refinement module. Build it together with the chunking module, which needs the same split.
 
 All inside `modules/refinement`; no core change.
 
@@ -57,20 +75,20 @@ Known limit: a correction that reaches back more than one sentence ("streich den
 
 ### Stage 2: transcribe finished chunks in the background
 
-- New `core/chunks.rs`: a pure chunker (frames in, cut positions out) plus a thread that lives only while recording. It reads `Capture::tap_take` (`core/audio.rs`), so it blocks on frames: **no timer**, nothing at idle. The tap drops frames only when its queue is full, and this consumer only appends, so give it a generous capacity.
-- Pause detection: move `modules/vad/detect.rs` (pure, tested, adaptive noise floor) to `core/` and use it from both. A fixed level would call a quiet microphone silent.
-- Each chunk goes through `Engine::transcribe_with` (dictation priority), not `transcribe_background`: the live preview then gets "busy", not the chunk. `guard_loops` applies per chunk.
-- Prompt: the last 200 characters of the text so far, then the vocabulary terms (Whisper cuts an over-long prompt at the front, so the terms survive). Measured on the 140 s clip: 33 word errors with the previous text, 70 without.
-- At release: wait for the running request, transcribe the rest (`samples[last_cut..]` of the finished take), join. Skip a rest with no voiced audio; Whisper invents text for silence.
-- The state machine does not change: `Action::Transcribe` still ends in `Input::Transcribed`.
+New module `chunking`: Cargo feature, `src-tauri/src/modules/chunking/`, setting `modules.chunking.enabled`, listed in `modules::all()`.
 
-Gain: 0.1 s (16 s), 0.3 s (30 s), 0.6 s (60 s), 1.3 s (140 s). Also the quality point under "The 30 s window".
+- **Life cycle:** `on_event(Recording)` subscribes with `capture().tap_take` and starts one thread that blocks on frames: no timer. The end of the take, a cancel or `shutdown` ends it. `modules/live_transcript` works the same way and is the pattern to follow.
+- **One new hook in the core:** `TextStages::take_transcript(&samples)` with a matching `Module` method, default `None`. The pipeline asks it before its own request. `None` (module off, take under the threshold, no pause, any error) means today's single pass over the full audio. The core never names the module.
+- **Requests:** `engine().transcribe_background`, so a dictation keeps priority. "busy" from the live preview is retried; if a chunk cannot be placed, the module gives up for this take.
+- **Pause detection:** move `modules/vad/detect.rs` (pure, tested, adaptive noise floor) to `core/` and use it from both.
+- **Prompt:** the last 200 characters so far, then the vocabulary terms. On the 138 s clip: 33 word errors with the previous text, 70 without.
+- **At release:** wait for the running request, transcribe the rest, join. Skip a rest without voiced audio. `guard_loops` applies per chunk.
 
-About 180 Rust lines plus the switch (below). Tests: the chunker on synthetic signals (no pause, pause before the threshold, minimum length), join and fallback with a fake engine, cancel.
+Tests: the chunker on synthetic signals, join and fallback with a fake engine, cancel, and "off means no tap and no thread" (as `no_tap_and_no_thread_outside_recording` in live_transcript).
 
 ### Stage 3: refine finished chunks during the recording
 
-- One new hook, `TextStages::prepare(text_so_far)`, called after each chunk transcript. The registry runs the quick stages (vocabulary) on it and hands it to refinement.
+- The second new hook, `TextStages::prepare(text_so_far)`, which the chunking module triggers after each chunk transcript. The registry runs the quick stages (vocabulary) on it and hands it to refinement.
 - Refinement splits it with the same function as stage 1 and refines every block that already has a further sentence after it. So **the last sentence is always held back** and "nein warte" at the start of the next chunk can still change it. In the measurement "auf Dienstag. Nein warte, auf Donnerstag" fell across a cut and came out right.
 - Results go into a per-take cache (block input to accepted output). At release, `transform_text` runs as today, finds the finished blocks and asks only for the rest. A block whose input differs (cleanup, vocabulary) misses the cache and is simply refined again: correct, only slower.
 
@@ -78,7 +96,7 @@ Gain: the wait becomes about 1 s at any length (table below).
 
 About 90 Rust lines. Tests: cache hit and miss, held-back sentence, take-back across a chunk border, cancel clears the cache, a block still running at release is awaited within the stage deadline.
 
-Ship stages 2 and 3 together: stage 2 alone is not worth a release.
+The waits in "Measurement" were taken before step 1; faster refinement shrinks the gain of this stage. Ship stages 1 to 3 together as the module's first version.
 
 ## Compared with Whisper-Streaming (LocalAgreement-2)
 
@@ -93,21 +111,21 @@ Ship stages 2 and 3 together: stage 2 alone is not worth a release.
 
 ## Settings
 
-One switch, nothing else:
+One switch, the module's own:
 
 | | |
 |---|---|
-| Where | General page, first card, below "Language" (it affects transcription and refinement, so not on the Refinement page) |
+| Where | General page, as a module row (`section: "dictation"`, like History) |
 | Label | Process long dictations while you speak |
 | Hint | Long dictations are prepared at your pauses, so the text appears sooner. Uses a bit more GPU. |
-| Key | `chunk_long` (core setting) |
-| Threshold | no field, no `settings.json` key: a constant until a real user needs another value |
+| Key | `modules.chunking.enabled`, default off |
+| Threshold | a constant in the module, no field |
 
-Stage 1 gets no switch: it only changes what happens to a long text when a part of it goes wrong.
+Step 1 gets no switch.
 
 ## Line budgets
 
-`npm run budget` on `main`: Rust 19,898 of 19,900, TypeScript 4,273 of 4,276. **Nothing fits without raising them.** Estimate: Rust +360 (stage 1: 70, stage 2: 190, stage 3: 100), TypeScript +3 to 5, CSS 0. Moving the detector is line-neutral.
+`npm run budget` on `main`: Rust 19,898 of 19,900, TypeScript 4,273 of 4,276. Nothing fits without raising them. Estimates: step 1 about 60 Rust; the module with its hooks and the block split about 380 Rust and 15 TypeScript. Being a module does not lower these numbers; it keeps the code apart and removable.
 
 ## Risks
 
@@ -154,8 +172,8 @@ What this does not show: quality at cuts in real speech (TTS pauses are clean an
 
 | # | Question | Recommendation |
 |---|---|---|
-| 1 | Raise the budgets (Rust about +360, TypeScript +5)? | Yes; stage 1 alone needs +70 Rust |
-| 2 | Threshold 15 s or 20 s? | 20 s, constant in code |
-| 3 | Switch default in the first release with stages 2 and 3 | Off; on after a week of the owner's own use |
-| 4 | Build stage 1 now, stages 2 and 3 only after the real-speech run? | Yes |
-| 5 | Stage 1 without a switch? | Yes |
+| 1 | Raise the budgets as above? | Yes, per step |
+| 2 | Order | Step 1, a few days of use, then the module |
+| 3 | Threshold | 20 s, checked against the pauses logged by step 1 |
+
+Decided by the owner on 2026-12-23: chunking is a module that runs only when switched on.
