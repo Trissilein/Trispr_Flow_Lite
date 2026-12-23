@@ -2,7 +2,7 @@
 //! setting each. Core reaches them only through events, `TextStages`,
 //! `module_call` and `ModuleContext`; it never names one. Each enabled
 //! module has its own event thread with a bounded queue; a text stage runs
-//! once at a time, and three missed deadlines skip it for three dictations.
+//! once at a time, and repeated missed deadlines pause it for a while.
 
 #[cfg(feature = "chunking")]
 pub mod chunking;
@@ -36,14 +36,16 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Events waiting for one module before new ones are dropped.
 const EVENT_QUEUE: usize = 256;
-/// Missed deadlines in a row before a text stage is skipped ...
-const MISS_LIMIT: u32 = 3;
-/// ... for this many dictations.
-const SKIP_AFTER_MISSES: u32 = 3;
+/// Missed deadlines without a success between them before a text stage pauses.
+const MISS_LIMIT: u32 = 2;
+/// How long it pauses; then one try, and a miss pauses it again (a game holds the graphics memory).
+const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 120_000 });
+/// A failure this close to the deadline was a wait for nothing too.
+const NEARLY: Duration = Duration::from_secs(1);
 /// At exit, modules get this long to handle their queued events.
 const SHUTDOWN_FLUSH: Duration = Duration::from_millis(1500);
 
@@ -289,7 +291,7 @@ pub struct ModuleInfo {
 struct StageState {
     running: Arc<AtomicBool>,
     misses: u32,
-    skip_left: u32,
+    paused_until: Option<Instant>,
 }
 
 /// A module's event queue and the number of events not yet handled.
@@ -546,12 +548,7 @@ impl Registry {
     fn stage_begin(&self, name: &'static str) -> Result<Arc<AtomicBool>, &'static str> {
         let mut stages = self.stages.locked();
         let st = stages.entry(name).or_default();
-        if st.skip_left > 0 {
-            st.skip_left -= 1;
-            log::warn!(
-                "module {name}: skipped after repeated misses ({} more)",
-                st.skip_left
-            );
+        if st.paused_until.is_some_and(|t| Instant::now() < t) {
             return Err("paused after repeated timeouts");
         }
         if st.running.swap(true, Ordering::AcqRel) {
@@ -565,14 +562,20 @@ impl Registry {
         let mut stages = self.stages.locked();
         let st = stages.entry(name).or_default();
         if !missed {
-            st.misses = 0;
+            *st = StageState {
+                running: st.running.clone(),
+                ..StageState::default()
+            };
             return;
         }
         st.misses += 1;
         if st.misses >= MISS_LIMIT {
-            st.misses = 0;
-            st.skip_left = SKIP_AFTER_MISSES;
-            log::warn!("module {name}: {MISS_LIMIT} missed deadlines, skipping the next {SKIP_AFTER_MISSES}");
+            st.paused_until = Some(Instant::now() + PAUSE);
+            log::warn!(
+                "module {name}: {} missed deadlines, paused for {} s",
+                st.misses,
+                PAUSE.as_secs()
+            );
         }
     }
 }
@@ -635,7 +638,13 @@ impl TextStages for Registry {
                 continue;
             }
             let result = rx.recv_timeout(deadline);
-            self.stage_end(m.name(), result.is_err());
+            let skipped = matches!(&result, Ok(Err(e)) if e.starts_with(SKIPPED));
+            let failed = matches!(&result, Ok(Err(e)) if !e.starts_with(REJECTED));
+            // A text it had nothing to do for says nothing about the stage.
+            if !skipped {
+                let late = failed && t.elapsed() + NEARLY >= deadline;
+                self.stage_end(m.name(), result.is_err() || late);
+            }
             let mut tr = match result {
                 Ok(Ok(out)) if !out.trim().is_empty() => {
                     let changed = out != current;
@@ -707,7 +716,15 @@ impl TextStages for Registry {
         // Outside `stage_begin`: preparing never makes the real run "still busy" or counts a miss.
         for (m, _) in self.stages_in_order() {
             if !m.silent_stage() {
-                return m.prepare(ctx, &text);
+                let paused = self
+                    .stages
+                    .locked()
+                    .get(m.name())
+                    .is_some_and(|s| s.paused_until.is_some_and(|t| Instant::now() < t));
+                if !paused {
+                    m.prepare(ctx, &text);
+                }
+                return;
             }
             if let Ok(out) = m.transform_text(ctx, &text) {
                 text = out;
@@ -935,27 +952,63 @@ mod tests {
     }
 
     #[test]
-    fn repeated_misses_skip_the_stage() {
+    fn repeated_misses_pause_the_stage_and_one_more_miss_pauses_it_again() {
         let (r, m, _) = counted(10, 40, false);
-        for _ in 0..MISS_LIMIT {
+        let miss = || {
             assert_eq!(r.run("abc"), "abc");
             std::thread::sleep(Duration::from_millis(80));
+        };
+        let calls = || m.calls.load(Ordering::SeqCst);
+        for _ in 0..MISS_LIMIT {
+            miss();
         }
-        let before = m.calls.load(Ordering::SeqCst);
-        for _ in 0..SKIP_AFTER_MISSES {
-            assert_eq!(r.run("abc"), "abc");
-        }
-        assert_eq!(
-            m.calls.load(Ordering::SeqCst),
-            before,
-            "skipped without a call"
-        );
+        let before = calls();
+        assert_eq!(r.run("abc"), "abc");
+        assert_eq!(calls(), before, "paused: no call");
+        std::thread::sleep(PAUSE);
+        miss();
+        assert_eq!(calls(), before + 1, "one try after the pause");
         r.run("abc");
-        assert_eq!(
-            m.calls.load(Ordering::SeqCst),
-            before + 1,
-            "tried again afterwards"
-        );
+        assert_eq!(calls(), before + 1, "that try missed too: paused at once");
+    }
+
+    /// The owner's log: 18 misses, never three in a row, because short dictations came between them.
+    #[test]
+    fn a_skipped_text_does_not_reset_the_misses_and_a_late_failure_counts() {
+        struct Slow;
+        impl Module for Slow {
+            fn name(&self) -> &'static str {
+                "refinement"
+            }
+            fn default_enabled(&self) -> bool {
+                true
+            }
+            fn text_stage(&self) -> Option<Duration> {
+                Some(Duration::from_millis(500))
+            }
+            fn transform_text(&self, _: &ModuleContext, text: &str) -> Result<String, String> {
+                match text {
+                    "short" => Err(skipped("text too short to refine")),
+                    "ok" => Ok("fine".into()),
+                    _ => Err("model did not answer in time".into()),
+                }
+            }
+        }
+        let r = tagged(vec![Arc::new(Slow)]);
+        let reason = |text: &str| {
+            std::thread::sleep(Duration::from_millis(20)); // the last run's thread ends
+            r.run_traced(text).1[0].reason.clone()
+        };
+        let paused = Some("paused after repeated timeouts".to_string());
+        for text in ["long", "ok", "long", "short"] {
+            assert_ne!(
+                reason(text),
+                paused,
+                "a success between two misses resets them"
+            );
+        }
+        assert_ne!(reason("long"), paused);
+        assert_eq!(reason("long"), paused, "the short text did not");
     }
 
     #[test]

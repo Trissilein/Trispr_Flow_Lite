@@ -25,6 +25,8 @@ The module is built (`modules/chunking`, default off), with timestamps from step
 
 Same words in both 68 s texts, and the take-back across a cut came out right. The hands-free end leaves 1.5 s of silence, so the last chunk is ready at release; with push-to-talk its transcription (about 0.3 to 0.5 s) comes on top. Real speech, a real microphone and a busy graphics card are not measured.
 
+With 0.9.1 (drafts from the input, `ngram-simple` 3/8) the same 68 s clip waits 2.8 s with the module off and 0.4 s with it on; when a chunk comes back without punctuation the module gives up and the take waits 2.8 s as with the module off (seen once in three runs). Longer drafts (32) were faster on normal text and 25 % slower on a text the model changes a lot.
+
 ## Step 1: the small package, before any chunking
 
 | Change | Measured on the office laptop | Where |

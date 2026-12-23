@@ -104,6 +104,15 @@ fn prompt(text: &str, vocabulary: Option<&str>) -> Option<String> {
     (!prompt.is_empty()).then_some(prompt)
 }
 
+/// Whisper sometimes writes a chunk in lower case without any punctuation. As the context of the next
+/// chunk it would hand that style on to the whole dictation, and nothing could be refined ahead.
+fn unpunctuated(text: &str) -> bool {
+    let text = text.trim();
+    text.split_whitespace().nth(7).is_some()
+        && text.starts_with(char::is_lowercase)
+        && !text.contains(['.', ',', '!', '?'])
+}
+
 /// Voice-like sound in `rest`, judged against the take's own loudness: a quiet microphone must
 /// not lose its last words.
 fn voiced(rest: &[f32], take: &[f32]) -> bool {
@@ -192,6 +201,7 @@ impl Take {
             match self.backend.transcribe(audio, prompt.as_deref()) {
                 Err(e) if e == "busy" && Instant::now() < until => std::thread::sleep(POLL),
                 Ok(t) if cleanup::has_loop(&t.text) => return Err("repeats itself".into()),
+                Ok(t) if unpunctuated(&t.text) => return Err("no punctuation".into()),
                 other => return other,
             }
         }

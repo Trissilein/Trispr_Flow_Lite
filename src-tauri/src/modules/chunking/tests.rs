@@ -242,10 +242,15 @@ fn a_take_under_the_threshold_or_without_a_pause_gives_nothing() {
 }
 
 #[test]
-fn a_failed_or_looping_request_gives_the_take_up() {
+fn a_failed_looping_or_unpunctuated_answer_gives_the_take_up() {
     let audio = long();
     let looping = "und so weiter ".repeat(12);
-    for bad in [Err("engine HTTP 500: secret"), Ok(looping.as_str())] {
+    let plain = "wollte kurz den stand zum nächsten release zusammenfassen die installation läuft";
+    for bad in [
+        Err("engine HTTP 500: secret"),
+        Ok(looping.as_str()),
+        Ok(plain),
+    ] {
         // As the first chunk and as the rest.
         for answers in [[bad, Ok("two"), Ok("x")], [Ok("one"), Ok("two"), bad]] {
             let fake = Fake::new(&answers);
