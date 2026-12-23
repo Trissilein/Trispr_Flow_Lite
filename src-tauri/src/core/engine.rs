@@ -868,7 +868,8 @@ impl Engine {
         let mut g = self.lock();
         g.background = false;
         g.last_used = Some(Instant::now());
-        result
+        let model = g.paths.as_ref().and_then(|p| file_name(&p.model));
+        result.map(|t| Transcript { model, ..t })
     }
 }
 
@@ -1160,6 +1161,17 @@ mod tests {
         );
         e.lock().background = false;
         assert!(e.is_idle());
+        // The answer names the model, as a dictation's does.
+        {
+            let mut g = e.lock();
+            g.base = fake_http(r#"{"text":"x"}"#);
+            g.paths = Some(EnginePaths {
+                exe: PathBuf::new(),
+                model: PathBuf::from("m.bin"),
+            });
+        }
+        let t = e.transcribe_background(&s, &[0.0; 16], None).unwrap();
+        assert_eq!(t.model.as_deref(), Some("m.bin"));
     }
 
     /// Minimal HTTP server answering every request with `body`; its base URL.

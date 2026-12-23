@@ -1,9 +1,8 @@
 use super::chunker::{MIN_CHUNK, THRESHOLD};
 use super::*;
-use crate::core::audio::{resample, AudioConfig, Capture};
+use crate::core::audio::{AudioConfig, Capture};
 use crate::core::settings::{MicMode, Settings};
 use crate::modules::Registry;
-use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::sync_channel;
 
 /// Speech-like sound: filtered noise (never periodic) with syllables three times a second.
@@ -87,16 +86,33 @@ fn a_quiet_microphone_still_has_pauses() {
     assert!(!voiced(&quiet(1.0), &audio));
 }
 
+/// Noise gate or stream start: digital silence first, then speech over room noise at -61 dBFS.
+#[test]
+fn a_silent_start_does_not_hide_the_pauses_in_room_noise() {
+    let mut x = 77u32;
+    let mut audio = quiet(1.5);
+    audio.extend(
+        take_of(&[12.0, -1.0, 10.0, -1.0, 5.0], 0.2)
+            .iter()
+            .map(|s| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                s + (x as f32 / u32::MAX as f32 - 0.5) * 0.0044
+            }),
+    );
+    let got = cuts(&audio);
+    assert!(near(&got, &[13.75, 24.75]), "{got:?}");
+}
+
 /// Answers from a list (then "busy"), notes what it was asked.
 #[derive(Default)]
 struct Fake {
     answers: Mutex<Vec<Result<String, String>>>,
-    rest_answer: Mutex<Option<String>>,
-    prompts: Mutex<Vec<Option<String>>>,
-    rests: Mutex<Vec<(usize, Option<String>)>>,
+    /// Samples and prompt of every request.
+    calls: Mutex<Vec<(usize, Option<String>)>>,
     prepared: Mutex<Vec<String>>,
-    chunks: AtomicUsize,
-    /// Held: a chunk request never answers until the sender is dropped.
+    /// Held: a request never answers until the sender is dropped.
     hold: Mutex<Option<Receiver<()>>>,
 }
 
@@ -110,34 +126,30 @@ fn transcript(text: String) -> Transcript {
 }
 
 impl Fake {
-    fn new(chunks: &[Result<&str, &str>], rest: &str) -> Arc<Self> {
+    fn new(answers: &[Result<&str, &str>]) -> Arc<Self> {
         let fake = Self::default();
-        *fake.answers.locked() = chunks
+        *fake.answers.locked() = answers
             .iter()
             .rev()
             .map(|a| a.map(String::from).map_err(String::from))
             .collect();
-        *fake.rest_answer.locked() = Some(rest.into());
         Arc::new(fake)
+    }
+
+    fn count(&self) -> usize {
+        self.calls.locked().len()
     }
 }
 
 impl Backend for Fake {
-    fn chunk(&self, _: &[f32], prompt: Option<&str>) -> Result<Transcript, String> {
-        self.chunks.fetch_add(1, Ordering::SeqCst);
-        self.prompts.locked().push(prompt.map(String::from));
+    fn transcribe(&self, samples: &[f32], prompt: Option<&str>) -> Result<Transcript, String> {
+        let call = (samples.len(), prompt.map(String::from));
+        self.calls.locked().push(call);
         if let Some(hold) = self.hold.locked().take() {
             let _ = hold.recv();
         }
         let answer = self.answers.locked().pop();
         answer.unwrap_or(Err("busy".into())).map(transcript)
-    }
-
-    fn rest(&self, samples: &[f32], prompt: Option<&str>) -> Result<Transcript, String> {
-        let prompt = prompt.map(String::from);
-        self.rests.locked().push((samples.len(), prompt));
-        let answer = self.rest_answer.locked().clone();
-        answer.map(transcript).ok_or("engine gone".into())
     }
 
     fn prepare(&self, text_so_far: &str) {
@@ -155,15 +167,17 @@ fn wait(what: &str, f: impl Fn() -> bool) {
     panic!("timeout: {what}");
 }
 
-/// A running take that has collected `heard`.
+/// A take whose recorder holds `heard` (16 kHz), as take number 1.
+fn source_of(heard: &[f32]) -> Source {
+    let heard = heard.to_vec();
+    Box::new(move |from| Some((1, RATE as u32, heard[from..].to_vec())))
+}
+
+/// A running take that has read `heard`.
 fn running(heard: &[f32], fake: &Arc<Fake>) -> Arc<Take> {
-    let (tx, rx) = sync_channel(1 << 14);
     let backend: Arc<dyn Backend> = fake.clone();
-    let take = Take::start(rx, backend, Some("Trispr".into())).unwrap();
-    for f in heard.chunks(160) {
-        tx.send(Arc::from(f)).unwrap();
-    }
-    wait("frames read", || {
+    let take = Take::start(source_of(heard), backend, Some("Trispr".into())).unwrap();
+    wait("audio read", || {
         take.collected.locked().audio.len() == heard.len()
     });
     take
@@ -179,7 +193,7 @@ fn long() -> Vec<f32> {
 #[test]
 fn chunks_and_rest_are_joined_and_carry_the_text_on_as_prompt() {
     let audio = long();
-    let fake = Fake::new(&[Ok(" First part."), Ok(" Second part.")], " Third.");
+    let fake = Fake::new(&[Ok(" First part."), Ok(" Second part."), Ok(" Third.")]);
     let take = running(&audio, &fake);
     wait("chunks done", || fake.prepared.locked().len() == 2);
     let t = take.finish(&audio, WAIT).unwrap();
@@ -188,21 +202,21 @@ fn chunks_and_rest_are_joined_and_carry_the_text_on_as_prompt() {
         (t.model.as_deref(), t.language.as_deref()),
         (Some("m.bin"), Some("de"))
     );
+    let calls = fake.calls.locked();
+    let prompts: Vec<_> = calls.iter().map(|c| c.1.as_deref().unwrap()).collect();
     assert_eq!(
-        *fake.prompts.locked(),
-        [Some("Trispr".into()), Some("First part. Trispr".into())]
-    );
-    let rests = fake.rests.locked();
-    assert_eq!(rests.len(), 1);
-    assert_eq!(
-        rests[0].1.as_deref(),
-        Some("First part. Second part. Trispr")
+        prompts,
+        [
+            "Trispr",
+            "First part. Trispr",
+            "First part. Second part. Trispr"
+        ]
     );
     let want = audio.len() - (23.25 * RATE as f32) as usize;
     assert!(
-        rests[0].0.abs_diff(want) < RATE / 5,
+        calls[2].0.abs_diff(want) < RATE / 5,
         "{} {want}",
-        rests[0].0
+        calls[2].0
     );
     assert_eq!(
         *fake.prepared.locked(),
@@ -213,52 +227,46 @@ fn chunks_and_rest_are_joined_and_carry_the_text_on_as_prompt() {
 #[test]
 fn a_rest_without_voice_is_not_transcribed() {
     let audio = take_of(&[12.0, -10.0], 0.2);
-    let fake = Fake::new(&[Ok("All of it.")], "Thank you.");
+    let fake = Fake::new(&[Ok("All of it."), Ok("Thank you.")]);
     let t = running(&audio, &fake).finish(&audio, WAIT).unwrap();
-    assert_eq!(t.text, "All of it.");
-    assert!(fake.rests.locked().is_empty());
+    assert_eq!((t.text.as_str(), fake.count()), ("All of it.", 1));
 }
 
 #[test]
 fn a_take_under_the_threshold_or_without_a_pause_gives_nothing() {
     for audio in [take_of(&[12.0, -1.0, 5.0], 0.2), take_of(&[25.0], 0.2)] {
-        let fake = Fake::new(&[], "x");
+        let fake = Fake::new(&[]);
         assert_eq!(running(&audio, &fake).finish(&audio, WAIT), None);
-        assert_eq!(fake.chunks.load(Ordering::SeqCst), 0);
-        assert!(fake.rests.locked().is_empty());
+        assert_eq!(fake.count(), 0);
     }
 }
 
 #[test]
-fn a_failed_or_looping_chunk_gives_the_take_up() {
+fn a_failed_or_looping_request_gives_the_take_up() {
     let audio = long();
     let looping = "und so weiter ".repeat(12);
-    for first in [Err("engine HTTP 500: secret"), Ok(looping.as_str())] {
-        let fake = Fake::new(&[first, Ok("two")], "x");
-        assert_eq!(running(&audio, &fake).finish(&audio, WAIT), None);
-        assert!(fake.rests.locked().is_empty());
+    for bad in [Err("engine HTTP 500: secret"), Ok(looping.as_str())] {
+        // As the first chunk and as the rest.
+        for answers in [[bad, Ok("two"), Ok("x")], [Ok("one"), Ok("two"), bad]] {
+            let fake = Fake::new(&answers);
+            assert_eq!(running(&audio, &fake).finish(&audio, WAIT), None);
+        }
     }
-    // A failing rest too.
-    let fake = Fake::new(&[Ok("one"), Ok("two")], "x");
-    *fake.rest_answer.locked() = None;
-    assert_eq!(running(&audio, &fake).finish(&audio, WAIT), None);
 }
 
 #[test]
 fn a_busy_engine_is_tried_again() {
     let audio = take_of(&[12.0, -10.0], 0.2);
-    let fake = Fake::new(&[Err("busy"), Err("busy"), Ok("At last.")], "");
+    let fake = Fake::new(&[Err("busy"), Err("busy"), Ok("At last.")]);
     let t = running(&audio, &fake).finish(&audio, WAIT).unwrap();
-    assert_eq!(
-        (t.text.as_str(), fake.chunks.load(Ordering::SeqCst)),
-        ("At last.", 3)
-    );
+    assert_eq!((t.text.as_str(), fake.count()), ("At last.", 3));
 }
 
 #[test]
 fn an_engine_that_never_answers_does_not_hold_the_dictation() {
+    assert!(RESULT_WAIT <= Duration::from_secs(3));
     let audio = long();
-    let fake = Fake::new(&[Ok("one"), Ok("two")], "x");
+    let fake = Fake::new(&[Ok("one"), Ok("two")]);
     let (release, hold) = sync_channel(1);
     *fake.hold.locked() = Some(hold);
     let take = running(&audio, &fake);
@@ -272,81 +280,79 @@ fn an_engine_that_never_answers_does_not_hold_the_dictation() {
 #[test]
 fn audio_that_is_not_the_takes_gives_nothing() {
     let audio = long();
-    // One 10 ms frame lost on the way, in the middle of the first chunk.
-    let mut heard = audio.clone();
-    heard.drain(6 * RATE..6 * RATE + 160);
-    let fake = Fake::new(&[Ok("one"), Ok("two")], "x");
-    assert_eq!(running(&heard, &fake).finish(&audio, WAIT), None);
-    // Another recording altogether.
-    let other = take_of(&[27.0, -1.0, 2.0], 0.1);
-    let fake = Fake::new(&[Ok("one"), Ok("two")], "x");
-    assert_eq!(running(&audio, &fake).finish(&other, WAIT), None);
-    // A take that is shorter than what was collected.
-    let fake = Fake::new(&[Ok("one"), Ok("two")], "x");
-    assert_eq!(
-        running(&audio, &fake).finish(&audio[..15 * RATE], WAIT),
-        None
-    );
-    assert!(fake.rests.locked().is_empty());
+    let gives = |samples: &[f32]| {
+        let fake = Fake::new(&[Ok("one"), Ok("two"), Ok("three")]);
+        running(&audio, &fake).finish(samples, WAIT)
+    };
+    assert!(gives(&audio).is_some());
+    // Another recording, a shorter one, and one sample that differs.
+    assert_eq!(gives(&take_of(&[27.0, -1.0, 2.0], 0.1)), None);
+    assert_eq!(gives(&audio[..15 * RATE]), None);
+    let mut changed = audio.clone();
+    changed[6 * RATE] += 1e-4;
+    assert_eq!(gives(&changed), None);
 }
 
+/// Before the take starts there is nothing to read; a newer take ends the reading.
 #[test]
-fn a_start_before_the_take_and_a_shifted_resampler_still_match() {
-    let audio = take_of(&[5.0], 0.2);
-    // The tap began 500 samples before the take did.
-    let mut early = speech(0.1, 0.2)[..500].to_vec();
-    early.extend_from_slice(&audio);
-    assert_eq!(align::follows(&early, 0, &audio), Some(audio.len()));
-    // A resampler whose phase is one device sample off (48 kHz).
-    let device = resample(&audio, RATE as u32, 48_000);
-    let take = resample(&device, 48_000, RATE as u32);
-    let tapped = resample(&device[1..], 48_000, RATE as u32);
-    let end = align::follows(&tapped[..4 * RATE], 0, &take).unwrap();
-    assert!(end.abs_diff(4 * RATE) <= 1, "{end}");
+fn only_one_take_is_read() {
+    let audio = take_of(&[2.0], 0.2);
+    let (mut polls, a) = (0, audio.clone());
+    let source: Source = Box::new(move |_| {
+        polls += 1;
+        match polls {
+            1 => None,
+            2 => Some((4, RATE as u32, a[..RATE].to_vec())),
+            _ => Some((5, RATE as u32, a.clone())),
+        }
+    });
+    let backend: Arc<dyn Backend> = Fake::new(&[]);
+    let take = Take::start(source, backend, None).unwrap();
+    // The reader is gone when it has dropped its handle.
+    wait("reader ends", || Arc::strong_count(&take) == 1);
+    assert_eq!(take.collected.locked().audio, audio[..RATE]);
 }
 
-/// The real capture path at 48 kHz (backlog, live resampler, pre-roll) in both mic modes,
-/// subscribed before the take starts and then, with the resampler holding history, after it.
+/// The real capture path: what is read while the take runs is, bit for bit, the start of what the
+/// take hands over, in both mic modes, when reading begins before the key press and after it.
 #[test]
-fn collected_tap_audio_is_recognised_as_the_take() {
-    let signal = resample(&take_of(&[9.0], 0.2), RATE as u32, 48_000);
-    for mode in [MicMode::AlwaysOpen, MicMode::PushToTalk] {
+fn audio_read_from_a_running_take_starts_the_finished_one() {
+    let signal: Vec<f32> = take_of(&[9.0], 0.2).repeat(3);
+    for (mode, rate) in [(MicMode::AlwaysOpen, 48_000), (MicMode::PushToTalk, 44_100)] {
         let config = AudioConfig {
             mode,
             device: None,
             preroll_ms: 1500,
         };
-        let (capture, fed) = Capture::spawn_fed(config, signal.clone(), 48_000);
+        let (capture, fed) = Capture::spawn_fed(config, signal.clone(), rate);
         std::thread::sleep(Duration::from_millis(1700));
         for late in [false, true] {
-            let early = (!late).then(|| capture.tap_take(4096));
-            capture.start().unwrap();
-            std::thread::sleep(Duration::from_millis(if late { 500 } else { 0 }));
-            let rx = early.unwrap_or_else(|| capture.tap_take(4096));
-            std::thread::sleep(Duration::from_millis(2500));
-            let take = capture.finish(0).unwrap().samples;
-            let frames: Vec<_> = rx.try_iter().collect();
-            let heard: Vec<f32> = frames.iter().flat_map(|f| f.to_vec()).collect();
-            let part = &heard[..2 * RATE];
-            let end = align::follows(part, frames[0].len(), &take);
-            let end = end.unwrap_or_else(|| panic!("{mode:?} late={late}: not recognised"));
-            assert!(end.abs_diff(part.len()) < RATE / 10, "{mode:?} {end}");
-            std::thread::sleep(Duration::from_millis(200));
+            let read = capture.clone();
+            let source: Source = Box::new(move |from| read.take_since(from));
+            let backend: Arc<dyn Backend> = Fake::new(&[]);
+            if late {
+                capture.start().unwrap();
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            let take = Take::start(source, backend.clone(), None).unwrap();
+            if !late {
+                std::thread::sleep(Duration::from_millis(250));
+                capture.start().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(1500));
+            let samples = capture.finish(0).unwrap().samples;
+            take.abandon();
+            let read = take.collected.locked().audio.clone();
+            assert!(read.len() > RATE, "{mode:?} late={late}: {}", read.len());
+            assert!(samples.starts_with(&read), "{mode:?} late={late}");
         }
         drop(fed);
     }
 }
 
-fn frames_of(
-    audio: &[f32],
-    fake: &Arc<Fake>,
-) -> Option<(Frames, Arc<dyn Backend>, Option<String>)> {
-    let (tx, rx) = sync_channel(1 << 14);
-    for f in audio.chunks(160) {
-        tx.send(Arc::from(f)).unwrap();
-    }
+fn source(audio: &[f32], fake: &Arc<Fake>) -> Option<(Source, Arc<dyn Backend>, Option<String>)> {
     let backend: Arc<dyn Backend> = fake.clone();
-    Some((rx, backend, None))
+    Some((source_of(audio), backend, None))
 }
 
 fn ctx() -> ModuleContext {
@@ -359,7 +365,7 @@ fn ctx() -> ModuleContext {
 }
 
 #[test]
-fn off_or_idle_means_no_tap_and_no_thread() {
+fn off_or_idle_means_nothing_is_read() {
     let chunking = Chunking::default();
     for s in [
         PipelineState::Idle,
@@ -386,24 +392,24 @@ fn a_session_is_used_once_and_never_leaks_into_another_take() {
     let audio = long();
     let chunking = Chunking::default();
     let start = |fake: &Arc<Fake>| {
-        chunking.on_state(PipelineState::Recording, || frames_of(&audio, fake));
+        chunking.on_state(PipelineState::Recording, || source(&audio, fake));
         let take = chunking.current.locked().clone().unwrap();
-        wait("frames read", || {
+        wait("audio read", || {
             take.collected.locked().audio.len() == audio.len()
         });
         take
     };
     // Cancelled.
-    start(&Fake::new(&[Ok("one"), Ok("two")], "x"));
+    start(&Fake::new(&[Ok("one"), Ok("two")]));
     chunking.on_state(PipelineState::Idle, || None);
     assert_eq!(chunking.take_transcript(&ctx(), &audio), None);
     // Replaced before anything asked for it.
-    let old = start(&Fake::new(&[Ok("one"), Ok("two")], "x"));
+    let old = start(&Fake::new(&[Ok("one"), Ok("two")]));
     chunking.on_state(PipelineState::Recording, || None);
     assert!(old.dead.load(Ordering::SeqCst));
     assert_eq!(chunking.take_transcript(&ctx(), &audio), None);
     // Used once.
-    start(&Fake::new(&[Ok("one"), Ok("two")], "three"));
+    start(&Fake::new(&[Ok("one"), Ok("two"), Ok("three")]));
     chunking.on_state(PipelineState::Transcribing, || None);
     let first = chunking.take_transcript(&ctx(), &audio);
     assert_eq!(first.unwrap().text, "one two three");

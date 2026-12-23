@@ -47,6 +47,8 @@ pub const MIN_SPEECH_FRAMES: u32 = 12;
 pub const HANGOVER_MS: u32 = 1500;
 /// Shortest wait for the end, whatever the grace time (a breath inside a sentence is up to 250 ms).
 pub const MIN_HANG_MS: u32 = 300;
+/// How fast the recent speech peak falls, per frame.
+const PEAK_DECAY_DB: f32 = 0.02;
 const STUCK_FRAMES: usize = 300;
 const STUCK_RANGE_DB: f32 = 6.0;
 
@@ -57,6 +59,9 @@ pub struct Tuning {
     pub off_db: f32,
     /// Never trigger below this band level (dBFS), whatever the floor says; off 3 dB lower.
     pub abs_db: f32,
+    /// Also quiet: this far under the recent speech peak, whatever the floor says (a floor learned
+    /// from digital silence sits under the room noise). Infinite: only the floor counts.
+    pub below_peak_db: f32,
     pub hang_frames: u32,
 }
 
@@ -69,6 +74,7 @@ impl Tuning {
             on_db,
             off_db: on_db * OFF_SHARE,
             abs_db: ABS_ON_DB,
+            below_peak_db: f32::INFINITY,
             hang_frames: hang_ms / 10,
         }
     }
@@ -120,6 +126,7 @@ pub struct Detector {
     band: [Biquad; 2],
     floor_db: f32,
     have_floor: bool,
+    peak_db: f32,
     speech: bool,
     score: u32,
     quiet: u32,
@@ -134,6 +141,7 @@ impl Detector {
             band: [Biquad::new(true, 250.0), Biquad::new(false, 3500.0)],
             floor_db: FLOOR_MIN_DB,
             have_floor: false,
+            peak_db: f32::NEG_INFINITY,
             speech: false,
             score: 0,
             quiet: 0,
@@ -154,7 +162,9 @@ impl Detector {
     }
 
     fn off_threshold_db(&self) -> f32 {
-        (self.floor_db + self.tuning.off_db).max(self.tuning.abs_db - 3.0)
+        (self.floor_db + self.tuning.off_db)
+            .max(self.tuning.abs_db - 3.0)
+            .max(self.peak_db - self.tuning.below_peak_db)
     }
 
     /// One 10 ms frame (`FRAME` samples, 16 kHz mono).
@@ -171,6 +181,7 @@ impl Detector {
             self.have_floor = true;
             self.floor_db = e.max(FLOOR_MIN_DB);
         }
+        self.peak_db = (self.peak_db - PEAK_DECAY_DB).max(e);
         let (on, off) = (self.on_threshold_db(), self.off_threshold_db());
 
         if !self.speech {

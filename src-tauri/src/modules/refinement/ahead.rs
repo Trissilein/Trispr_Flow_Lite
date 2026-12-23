@@ -3,9 +3,10 @@
 //! sentence after it is refined in the background and kept. `transform_text` then asks only for
 //! the rest. Without `prepare` for the take nothing of this runs: one request for the whole text.
 
-use super::config::{Config, MAX_DEADLINE_MS};
+use super::config::{self, Config};
 use super::presets::Kind;
 use super::{guard, run, Outcome};
+use crate::core::pipeline::PipelineState;
 use crate::core::{spawn, Lock};
 use crate::modules::ModuleContext;
 use std::collections::{HashMap, VecDeque};
@@ -66,6 +67,8 @@ struct State {
     worker: bool,
     /// Bumped by `reset`: a request made before stores nothing.
     take: u64,
+    /// The take is over (released or gone): nothing further is prepared until the next one.
+    closed: bool,
     /// Blocks the last run kept as spoken.
     kept: usize,
 }
@@ -84,10 +87,15 @@ fn shared() -> &'static (Mutex<State>, Condvar) {
     S.get_or_init(Default::default)
 }
 
-/// Forget what was prepared: a new take, or this one is over.
-pub fn clear() {
-    let (state, changed) = shared();
-    state.locked().reset();
+/// A new take opens with nothing prepared, its release closes it, idle forgets it.
+pub fn on_state(state: PipelineState) {
+    let (shared, changed) = shared();
+    let mut s = shared.locked();
+    s.closed = state != PipelineState::Recording;
+    s.queue.clear();
+    if matches!(state, PipelineState::Recording | PipelineState::Idle) {
+        s.reset();
+    }
     changed.notify_all();
 }
 
@@ -99,6 +107,9 @@ pub fn prepare(ctx: &ModuleContext, cfg: Config, text: &str) {
     let mut blocks = blocks(text.trim());
     blocks.pop(); // the last sentence may still be taken back
     let mut s = shared().0.locked();
+    if s.closed {
+        return;
+    }
     if s.cfg.active() != cfg.active() {
         s.reset();
     }
@@ -113,26 +124,50 @@ pub fn prepare(ctx: &ModuleContext, cfg: Config, text: &str) {
     }
     if !s.worker && !s.queue.is_empty() {
         let ctx = ctx.clone();
-        s.worker = spawn("refine-ahead", move || work(&ctx)).is_ok();
+        let request = move |cfg: &Config, block: &str| {
+            // The same limit as for a dictation: a request left over must not hold the model long.
+            let base = Duration::from_millis(cfg.active_deadline_ms());
+            let until = Instant::now() + config::deadline_for(base, block);
+            run(&ctx, cfg, block, until)
+        };
+        s.worker = spawn("refine-ahead", move || work(request)).is_ok();
     }
 }
 
-/// One block after the other until the queue is empty.
-fn work(ctx: &ModuleContext) {
+/// Frees the worker's marks when it panics, so that a later take prepares again.
+struct Panicked;
+
+impl Drop for Panicked {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let (state, changed) = shared();
+            let mut s = state.locked();
+            (s.worker, s.running) = (false, None);
+            s.queue.clear();
+            changed.notify_all();
+        }
+    }
+}
+
+/// One block after the other until the queue is empty; the first failure empties it.
+fn work(request: impl Fn(&Config, &str) -> Result<Outcome, String>) {
     let (state, changed) = shared();
+    let _guard = Panicked;
     let mut s = state.locked();
     while let Some(block) = s.queue.pop_front() {
         let (cfg, take) = (s.cfg.clone(), s.take);
         s.running = Some(block.clone());
         drop(s);
-        let until = Instant::now() + Duration::from_millis(MAX_DEADLINE_MS);
-        let outcome = run(ctx, &cfg, &block, until);
+        let outcome = request(&cfg, &block);
         s = state.locked();
         if s.take == take {
             s.running = None;
             match outcome {
                 Ok(o) => drop(s.done.insert(block, o)),
-                Err(e) => log::warn!("refinement: {e}"),
+                Err(e) => {
+                    log::warn!("refinement: {e}");
+                    s.queue.clear();
+                }
             }
         }
         changed.notify_all();
@@ -143,6 +178,7 @@ fn work(ctx: &ModuleContext) {
 /// At release: was something prepared with this preset? Nothing further is started ahead.
 pub fn prepared(cfg: &Config) -> bool {
     let mut s = shared().0.locked();
+    s.closed = true;
     s.queue.clear();
     s.kept = 0;
     s.cfg.active() == cfg.active() && (s.running.is_some() || !s.done.is_empty())
@@ -171,19 +207,35 @@ fn ready(block: &str, until: Instant) -> Option<Result<Outcome, String>> {
 
 /// Refine `text` block by block, prepared ones taken as they are. A rejected or failed block
 /// keeps its spoken text; only when no block could be refined is the whole run rejected or failed.
+/// Past `until`, or after a failed request, only prepared blocks count: a further request could
+/// restart the server and outlast the stage deadline. Also returns how many blocks were prepared
+/// and how many were asked now.
 pub fn refine(
     ctx: &ModuleContext,
     cfg: &Config,
     text: &str,
     until: Instant,
-) -> Result<Outcome, String> {
+) -> (Result<Outcome, String>, usize, usize) {
     let blocks = blocks(text.trim());
     let (mut out, mut proposals) = (String::new(), Vec::new());
     let (mut accepted, mut kept) = (false, 0);
     let (mut rejected, mut failed, mut skipped) = (None, None, "");
+    let (mut prepared, mut asked) = (0, 0);
     for block in &blocks {
         let input = block.trim();
-        let outcome = ready(input, until).unwrap_or_else(|| run(ctx, cfg, input, until));
+        let outcome = match ready(input, until) {
+            Some(made) => {
+                prepared += usize::from(made.is_ok());
+                made
+            }
+            None if failed.is_some() || Instant::now() >= until => {
+                Err("refinement request timed out".into())
+            }
+            None => {
+                asked += 1;
+                run(ctx, cfg, input, until)
+            }
+        };
         match outcome {
             Ok(Outcome::Accepted(o)) => {
                 accepted = true;
@@ -210,26 +262,22 @@ pub fn refine(
         out.push_str(&block[block.trim_end().len()..]);
     }
     shared().0.locked().kept = kept;
-    if accepted {
-        if kept > 0 {
-            let all = blocks.len();
-            log::info!("refinement: {kept} of {all} blocks kept as spoken");
-        }
-        return Ok(Outcome::Accepted(out));
-    }
-    match (rejected, failed) {
+    let outcome = match (rejected, failed) {
+        _ if accepted => Ok(Outcome::Accepted(out)),
         (Some(reason), _) => Ok(Outcome::Rejected {
             output: proposals.join(" "),
             reason,
         }),
         (None, Some(e)) => Err(e),
         (None, None) => Ok(Outcome::Skipped(skipped)),
-    }
+    };
+    (outcome, prepared, asked)
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::server::tests::{fake_server, set_override, SERIAL};
+    use super::super::server::Conn;
     use super::super::Refinement;
     use super::*;
     use crate::core::events::{Event, EventBus};
@@ -266,7 +314,7 @@ mod tests {
     }
 
     fn echo(delay_ms: u64) -> Arc<AtomicUsize> {
-        clear();
+        on_state(PipelineState::Recording);
         let (conn, hits) = fake_server(Duration::from_millis(delay_ms), "*echo*");
         set_override(Some(conn));
         hits
@@ -421,6 +469,7 @@ mod tests {
             .ends_with(", blocks kept as spoken: 1"));
         // All rejected: reported as such, like one request.
         let all = [long("Zebra"), long("Zebra zwei")].join(" ");
+        on_state(PipelineState::Recording);
         Refinement.prepare(&c, &all);
         settled(1);
         let e = Refinement.transform_text(&c, &all).unwrap_err();
@@ -435,6 +484,7 @@ mod tests {
         let c = ctx();
         let text = three();
         for state in [PipelineState::Recording, PipelineState::Idle] {
+            on_state(PipelineState::Recording);
             Refinement.prepare(&c, &text);
             settled(2);
             Refinement.on_event(&c, &Event::StateChanged { state });
@@ -443,6 +493,7 @@ mod tests {
             assert_eq!(count(&hits), before + 1, "{state:?}");
         }
         // Release does not clear it.
+        on_state(PipelineState::Recording);
         Refinement.prepare(&c, &text);
         settled(2);
         let state = PipelineState::Transcribing;
@@ -454,6 +505,110 @@ mod tests {
         let before = count(&hits);
         assert_eq!(Refinement.transform_text(&c, &text), Ok(refined(&text)));
         assert_eq!(count(&hits), before + 1);
+        set_override(None);
+    }
+
+    #[test]
+    fn past_the_deadline_only_prepared_blocks_count_and_nothing_is_asked() {
+        let _g = SERIAL.locked();
+        let hits = echo(0);
+        let c = ctx();
+        let text = three();
+        Refinement.prepare(&c, &text);
+        settled(2);
+        let cfg = super::super::config(&c);
+        let (outcome, prepared, asked) = refine(&c, &cfg, &text, Instant::now());
+        let want = [
+            refined(&long("Alpha")),
+            refined(&long("Beta")),
+            long("Gamma"),
+        ]
+        .join(" ");
+        assert_eq!(outcome, Ok(Outcome::Accepted(want)));
+        assert_eq!((prepared, asked, count(&hits)), (2, 0, 2));
+        set_override(None);
+    }
+
+    #[test]
+    fn after_a_failed_request_no_further_one_is_made() {
+        let _g = SERIAL.locked();
+        echo(0);
+        set_override(Some(Conn {
+            port: 9,
+            api_key: "k".into(),
+        }));
+        let c = ctx();
+        let cfg = super::super::config(&c);
+        let later = Instant::now() + Duration::from_secs(20);
+        let (outcome, prepared, asked) = refine(&c, &cfg, &three(), later);
+        assert!(outcome.unwrap_err().starts_with("refinement request"));
+        assert_eq!((prepared, asked), (0, 1));
+        set_override(None);
+    }
+
+    #[test]
+    fn a_request_made_ahead_has_the_deadline_of_its_block() {
+        let _g = SERIAL.locked();
+        echo(8000);
+        let c = ctx();
+        c.settings
+            .update(
+                &json!({"modules": {"refinement": {"deadline_ms": 500}}}),
+                |_| Ok(()),
+            )
+            .unwrap();
+        let t = Instant::now();
+        Refinement.prepare(&c, &three());
+        for _ in 0..1000 {
+            let s = shared().0.locked();
+            if s.running.is_none() && s.queue.is_empty() {
+                break;
+            }
+            drop(s);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // 500 ms plus 6 ms a character; the failure empties the queue, so no second wait.
+        let took = t.elapsed();
+        assert!(
+            took > Duration::from_millis(1500) && took < Duration::from_millis(3000),
+            "{took:?}"
+        );
+        assert!(shared().0.locked().done.is_empty());
+        set_override(None);
+    }
+
+    #[test]
+    fn a_panicking_worker_does_not_stop_later_preparing() {
+        let _g = SERIAL.locked();
+        echo(0);
+        {
+            let mut s = shared().0.locked();
+            s.queue.extend(["one".to_string(), "two".to_string()]);
+            s.worker = true;
+        }
+        let crashed = std::thread::spawn(|| work(|_, _| panic!("model bug"))).join();
+        assert!(crashed.is_err());
+        {
+            let s = shared().0.locked();
+            assert!(!s.worker && s.running.is_none() && s.queue.is_empty());
+        }
+        Refinement.prepare(&ctx(), &three());
+        settled(2);
+        set_override(None);
+    }
+
+    #[test]
+    fn nothing_is_prepared_once_the_take_is_closed() {
+        let _g = SERIAL.locked();
+        let hits = echo(0);
+        let c = ctx();
+        for state in [PipelineState::Transcribing, PipelineState::Idle] {
+            on_state(state);
+            Refinement.prepare(&c, &three());
+            assert!(shared().0.locked().queue.is_empty(), "{state:?}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(count(&hits), 0);
         set_override(None);
     }
 

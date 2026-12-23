@@ -267,11 +267,8 @@ impl Module for Refinement {
 
     fn on_event(&self, ctx: &ModuleContext, event: &Event) {
         // What was prepared belongs to one take only.
-        if let Event::StateChanged {
-            state: PipelineState::Recording | PipelineState::Idle,
-        } = event
-        {
-            ahead::clear();
+        if let Event::StateChanged { state } = event {
+            ahead::on_state(*state);
         }
         match event {
             // Load the model while the user is still speaking.
@@ -314,12 +311,18 @@ impl Module for Refinement {
         let cfg = config(ctx);
         let base = Duration::from_millis(cfg.active_deadline_ms());
         let until = Instant::now() + config::deadline_for(base, text);
-        let result = if ahead::prepared(&cfg) {
-            // A little early, so that the blocks done by then still count.
-            ahead::refine(ctx, &cfg, text, until - Duration::from_millis(150))
+        let started = Instant::now();
+        let (result, ready, asked) = if ahead::prepared(&cfg) {
+            // Early enough to hand over what is done, a server being stopped included (550 ms).
+            ahead::refine(ctx, &cfg, text, until - Duration::from_millis(800))
         } else {
-            run(ctx, &cfg, text, until)
+            (run(ctx, &cfg, text, until), 0, 1)
         };
+        log::info!(
+            "refinement: {ready} blocks prepared, {asked} asked after release, {} kept as spoken, {} ms",
+            ahead::kept(),
+            started.elapsed().as_millis()
+        );
         let outcome = match result {
             Ok(Outcome::Skipped(why)) => Err(super::skipped(why)),
             Ok(Outcome::Accepted(out)) => Ok(out),
@@ -329,7 +332,7 @@ impl Module for Refinement {
                 Err(failure_reason(&e).into())
             }
         };
-        ahead::clear();
+        ahead::on_state(PipelineState::Idle);
         outcome
     }
 
@@ -492,7 +495,7 @@ impl Module for Refinement {
     }
 
     fn shutdown(&self, _ctx: &ModuleContext) {
-        ahead::clear();
+        ahead::on_state(PipelineState::Idle);
         server().stop();
     }
 

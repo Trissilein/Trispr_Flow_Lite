@@ -8,11 +8,13 @@ pub const THRESHOLD: usize = 20 * RATE;
 pub const MIN_CHUNK: usize = 10 * RATE;
 /// Silence that counts as a pause; the cut lies in the middle of these 500 ms.
 const PAUSE: usize = RATE / 2;
-/// Speech is 9 dB over the noise floor, down to -65 dBFS (a quiet microphone).
+/// Speech is 9 dB over the noise floor, down to -65 dBFS (a quiet microphone); 30 dB under its own
+/// recent peak counts as silence, so room noise after a digitally silent start does not hide pauses.
 const TUNING: Tuning = Tuning {
     on_db: 9.0,
     off_db: 5.4,
     abs_db: -65.0,
+    below_peak_db: 30.0,
     hang_frames: (PAUSE / FRAME) as u32,
 };
 
