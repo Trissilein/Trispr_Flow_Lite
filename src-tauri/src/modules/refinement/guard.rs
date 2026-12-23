@@ -267,6 +267,12 @@ fn marker_at(toks: &[Tok], i: usize) -> Option<usize> {
     }
 }
 
+/// The text starts by taking something back ("Nein warte").
+pub fn opens_with_take_back(text: &str) -> bool {
+    let toks = tokens(text);
+    !toks.is_empty() && marker_at(&toks, 0).is_some()
+}
+
 /// A word the sense depends on, with the keys the output must offer for it.
 struct Need {
     keys: Vec<String>,

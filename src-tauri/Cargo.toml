@@ -1,6 +1,6 @@
 [package]
 name = "trispr-flow-lite"
-version = "0.8.8"
+version = "0.9.1"
 description = "Local dictation: hold a key, speak, release, text appears."
 edition = "2021"
 rust-version = "1.100"
@@ -10,7 +10,7 @@ publish = false
 # Optional modules. Each feature compiles one folder under src/modules/.
 # `--no-default-features` builds a working dictation app without any of them.
 [features]
-default = ["overlay", "refinement", "vad", "history", "vocab", "live_transcript", "updater"]
+default = ["overlay", "refinement", "vad", "history", "vocab", "live_transcript", "chunking", "updater"]
 # Development paths of the build PC (spikes/, D:\GIT\whisper.cpp\models) as the
 # last fallback for engine, model and refinement runtime. Not in `default`:
 # `npm run app` (the dev exe) and `npm run check` add it explicitly.
@@ -21,6 +21,7 @@ vad = []
 history = ["dep:base64"]
 vocab = []
 live_transcript = []
+chunking = []
 # updater: zip (unpack packs), sha2 (already in the lock via tauri), native-tls
 # (Windows' own TLS for ureq: system certificate store, no root bundle to keep
 # current).

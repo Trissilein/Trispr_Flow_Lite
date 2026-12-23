@@ -145,6 +145,11 @@ impl Server {
             // Same flags as the M10 measurement: one slot, all layers on the GPU, no thinking.
             .args(["-c", "4096", "--parallel", "1", "-ngl", "99"])
             .args(["--reasoning-budget", "0", "--no-webui"])
+            // The answer mostly repeats the input: draft from it. Same text, 2 to 3 times faster; short
+            // drafts (8), so a text the model changes a lot is hardly slower (32: 25 %).
+            .args(["--spec-type", "ngram-simple"])
+            .args(["--spec-ngram-simple-size-n", "3"])
+            .args(["--spec-ngram-simple-size-m", "8"])
             .current_dir(paths.exe.parent().unwrap_or(Path::new(".")));
         crate::core::engine::pin_gpu(&mut cmd);
         let started = Instant::now();
@@ -470,6 +475,17 @@ pub mod tests {
                             .push((port, String::from_utf8_lossy(&body).into_owned()));
                         h.fetch_add(1, Ordering::SeqCst);
                         std::thread::sleep(delay);
+                        // "*echo*": the sent text without its "ähm"; "Zebra" gets nonsense.
+                        let content = if content == "*echo*" {
+                            let sent: Value = serde_json::from_slice(&body).unwrap();
+                            let text = sent["messages"][1]["content"].as_str().unwrap();
+                            match text.contains("Zebra") {
+                                true => "x".into(),
+                                false => text.replace("ähm ", ""),
+                            }
+                        } else {
+                            content
+                        };
                         json!({"choices": [{"message": {"content": content}}]}).to_string()
                     } else {
                         "{}".into()

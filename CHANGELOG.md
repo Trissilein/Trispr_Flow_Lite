@@ -4,6 +4,24 @@ All user-visible changes. Newest first.
 
 ## Unreleased
 
+## 0.9.1 (2026-12-23)
+
+- Refinement answers 2 to 3 times faster with the same text; a text it changes a lot takes as long as before.
+- When refinement misses its deadline twice without a success in between (for example while a game fills the graphics memory), it pauses for two minutes and the spoken text is pasted at once. Before, short dictations in between kept this from ever happening.
+
+## 0.9.0 (2026-12-23)
+
+- New optional switch "Process long dictations while you speak" (General page, off by default): dictations over about 20 seconds are transcribed and refined at your pauses, so the text appears sooner after you release the key. Uses a bit more GPU.
+- With the switch on, refinement checks long texts in blocks: one rejected part no longer discards the refinement of the whole dictation.
+
+## 0.8.10 (2026-12-23)
+
+- Dictations over 30 seconds no longer lose words where Whisper moves from one 30-second window to the next.
+
+## 0.8.9 (2026-12-23)
+
+- Refinement waits longer for longer dictations (2.5 s plus 6 ms per character, at most 15 s) instead of keeping the raw text after a fixed 2.5 s.
+
 ## 0.8.8 (2026-12-21)
 
 - Dictating with the focus on the desktop or the taskbar holds the text (yellow) even when Windows gives no focused element there; before, such a moment counted as unknown and pasted. The log now records the focus class and how long the check took for every paste ("paste: focus ... in N ms").

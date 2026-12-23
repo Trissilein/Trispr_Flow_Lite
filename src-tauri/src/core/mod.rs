@@ -4,6 +4,7 @@
 pub mod audio;
 pub mod child;
 pub mod cleanup;
+pub mod detect;
 pub mod dictation;
 pub mod engine;
 pub mod errors;

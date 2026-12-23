@@ -12,11 +12,11 @@
 //! `module_call` methods: `status`, `pause` (`{ on: bool }`, not persisted).
 
 mod control;
-mod detect;
 #[cfg(test)]
 mod scenarios;
 
 use super::{Module, ModuleContext, TrayItem};
+use crate::core::detect;
 use crate::core::events::Event;
 use crate::core::pipeline::{Pipeline, PipelineState};
 use crate::core::settings::{MicMode, Settings};

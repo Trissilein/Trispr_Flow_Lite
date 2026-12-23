@@ -2,8 +2,10 @@
 //! setting each. Core reaches them only through events, `TextStages`,
 //! `module_call` and `ModuleContext`; it never names one. Each enabled
 //! module has its own event thread with a bounded queue; a text stage runs
-//! once at a time, and three missed deadlines skip it for three dictations.
+//! once at a time, and repeated missed deadlines pause it for a while.
 
+#[cfg(feature = "chunking")]
+pub mod chunking;
 #[cfg(feature = "history")]
 pub mod history;
 #[cfg(feature = "live_transcript")]
@@ -20,7 +22,7 @@ pub mod vad;
 pub mod vocab;
 
 use crate::core::audio::Capture;
-use crate::core::engine::Engine;
+use crate::core::engine::{Engine, Transcript};
 use crate::core::events::{Event, EventBus};
 use crate::core::paths::PathInUse;
 use crate::core::pipeline::{Pipeline, TextStages};
@@ -29,18 +31,21 @@ use crate::core::{spawn, Lock};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Events waiting for one module before new ones are dropped.
 const EVENT_QUEUE: usize = 256;
-/// Missed deadlines in a row before a text stage is skipped ...
-const MISS_LIMIT: u32 = 3;
-/// ... for this many dictations.
-const SKIP_AFTER_MISSES: u32 = 3;
+/// Missed deadlines without a success between them before a text stage pauses.
+const MISS_LIMIT: u32 = 2;
+/// How long it pauses; then one try, and a miss pauses it again (a game holds the graphics memory).
+const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 120_000 });
+/// A failure this close to the deadline was a wait for nothing too.
+const NEARLY: Duration = Duration::from_secs(1);
 /// At exit, modules get this long to handle their queued events.
 const SHUTDOWN_FLUSH: Duration = Duration::from_millis(1500);
 
@@ -182,10 +187,21 @@ pub trait Module: Send + Sync {
     fn text_stage(&self) -> Option<Duration> {
         None
     }
+    /// The deadline for this input; `base` is what `text_stage` returned.
+    fn stage_deadline(&self, base: Duration, _text: &str) -> Duration {
+        base
+    }
     /// Errors and missed deadlines keep the input text.
     fn transform_text(&self, _ctx: &ModuleContext, text: &str) -> Result<String, String> {
         Ok(text.to_string())
     }
+    /// The transcript of this finished take, made while it ran; `None`: transcribe it as usual.
+    /// Bounds its own waits; a panic counts as `None`.
+    fn take_transcript(&self, _ctx: &ModuleContext, _samples: &[f32]) -> Option<Transcript> {
+        None
+    }
+    /// A text stage: the text so far of a running take, to work on ahead. Returns at once.
+    fn prepare(&self, _ctx: &ModuleContext, _text: &str) {}
     fn command(&self, _ctx: &ModuleContext, method: &str, _args: Value) -> Result<Value, String> {
         Err(format!("{}: unknown method '{method}'", self.name()))
     }
@@ -258,6 +274,8 @@ pub fn all() -> Vec<Arc<dyn Module>> {
     v.push(Arc::new(vocab::Vocab));
     #[cfg(feature = "live_transcript")]
     v.push(Arc::new(live_transcript::LiveTranscript));
+    #[cfg(feature = "chunking")]
+    v.push(Arc::new(chunking::Chunking::default()));
     #[cfg(feature = "updater")]
     v.push(Arc::new(updater::Updater));
     v
@@ -273,7 +291,7 @@ pub struct ModuleInfo {
 struct StageState {
     running: Arc<AtomicBool>,
     misses: u32,
-    skip_left: u32,
+    paused_until: Option<Instant>,
 }
 
 /// A module's event queue and the number of events not yet handled.
@@ -530,12 +548,7 @@ impl Registry {
     fn stage_begin(&self, name: &'static str) -> Result<Arc<AtomicBool>, &'static str> {
         let mut stages = self.stages.locked();
         let st = stages.entry(name).or_default();
-        if st.skip_left > 0 {
-            st.skip_left -= 1;
-            log::warn!(
-                "module {name}: skipped after repeated misses ({} more)",
-                st.skip_left
-            );
+        if st.paused_until.is_some_and(|t| Instant::now() < t) {
             return Err("paused after repeated timeouts");
         }
         if st.running.swap(true, Ordering::AcqRel) {
@@ -549,14 +562,20 @@ impl Registry {
         let mut stages = self.stages.locked();
         let st = stages.entry(name).or_default();
         if !missed {
-            st.misses = 0;
+            *st = StageState {
+                running: st.running.clone(),
+                ..StageState::default()
+            };
             return;
         }
         st.misses += 1;
         if st.misses >= MISS_LIMIT {
-            st.misses = 0;
-            st.skip_left = SKIP_AFTER_MISSES;
-            log::warn!("module {name}: {MISS_LIMIT} missed deadlines, skipping the next {SKIP_AFTER_MISSES}");
+            st.paused_until = Some(Instant::now() + PAUSE);
+            log::warn!(
+                "module {name}: {} missed deadlines, paused for {} s",
+                st.misses,
+                PAUSE.as_secs()
+            );
         }
     }
 }
@@ -587,7 +606,8 @@ impl TextStages for Registry {
             return (text.to_string(), traces);
         };
         let mut current = text.to_string();
-        for (m, deadline) in self.stages_in_order() {
+        for (m, base) in self.stages_in_order() {
+            let deadline = m.stage_deadline(base, &current);
             let t = std::time::Instant::now();
             let trace = |outcome, reason: Option<String>| StageTrace {
                 module: m.name(),
@@ -618,7 +638,13 @@ impl TextStages for Registry {
                 continue;
             }
             let result = rx.recv_timeout(deadline);
-            self.stage_end(m.name(), result.is_err());
+            let skipped = matches!(&result, Ok(Err(e)) if e.starts_with(SKIPPED));
+            let failed = matches!(&result, Ok(Err(e)) if !e.starts_with(REJECTED));
+            // A text it had nothing to do for says nothing about the stage.
+            if !skipped {
+                let late = failed && t.elapsed() + NEARLY >= deadline;
+                self.stage_end(m.name(), result.is_err() || late);
+            }
             let mut tr = match result {
                 Ok(Ok(out)) if !out.trim().is_empty() => {
                     let changed = out != current;
@@ -671,6 +697,39 @@ impl TextStages for Registry {
             .filter_map(|m| m.resolve_path(ctx, key))
             .find(|p| p.exists())
             .map(|p| crate::core::paths::normalize(&p))
+    }
+
+    fn take_transcript(&self, samples: &[f32]) -> Option<Transcript> {
+        let ctx = self.ctx.get()?;
+        self.enabled().find_map(|m| {
+            let asked = AssertUnwindSafe(|| m.take_transcript(ctx, samples));
+            catch_unwind(asked).unwrap_or_else(|_| {
+                log::error!("module {}: take_transcript panicked", m.name());
+                None
+            })
+        })
+    }
+
+    fn prepare(&self, text_so_far: &str) {
+        let Some(ctx) = self.ctx.get() else { return };
+        let mut text = text_so_far.to_string();
+        // Outside `stage_begin`: preparing never makes the real run "still busy" or counts a miss.
+        for (m, _) in self.stages_in_order() {
+            if !m.silent_stage() {
+                let paused = self
+                    .stages
+                    .locked()
+                    .get(m.name())
+                    .is_some_and(|s| s.paused_until.is_some_and(|t| Instant::now() < t));
+                if !paused {
+                    m.prepare(ctx, &text);
+                }
+                return;
+            }
+            if let Ok(out) = m.transform_text(ctx, &text) {
+                text = out;
+            }
+        }
     }
 
     fn engine_prompt(&self) -> Option<String> {
@@ -893,27 +952,63 @@ mod tests {
     }
 
     #[test]
-    fn repeated_misses_skip_the_stage() {
+    fn repeated_misses_pause_the_stage_and_one_more_miss_pauses_it_again() {
         let (r, m, _) = counted(10, 40, false);
-        for _ in 0..MISS_LIMIT {
+        let miss = || {
             assert_eq!(r.run("abc"), "abc");
             std::thread::sleep(Duration::from_millis(80));
+        };
+        let calls = || m.calls.load(Ordering::SeqCst);
+        for _ in 0..MISS_LIMIT {
+            miss();
         }
-        let before = m.calls.load(Ordering::SeqCst);
-        for _ in 0..SKIP_AFTER_MISSES {
-            assert_eq!(r.run("abc"), "abc");
-        }
-        assert_eq!(
-            m.calls.load(Ordering::SeqCst),
-            before,
-            "skipped without a call"
-        );
+        let before = calls();
+        assert_eq!(r.run("abc"), "abc");
+        assert_eq!(calls(), before, "paused: no call");
+        std::thread::sleep(PAUSE);
+        miss();
+        assert_eq!(calls(), before + 1, "one try after the pause");
         r.run("abc");
-        assert_eq!(
-            m.calls.load(Ordering::SeqCst),
-            before + 1,
-            "tried again afterwards"
-        );
+        assert_eq!(calls(), before + 1, "that try missed too: paused at once");
+    }
+
+    /// The owner's log: 18 misses, never three in a row, because short dictations came between them.
+    #[test]
+    fn a_skipped_text_does_not_reset_the_misses_and_a_late_failure_counts() {
+        struct Slow;
+        impl Module for Slow {
+            fn name(&self) -> &'static str {
+                "refinement"
+            }
+            fn default_enabled(&self) -> bool {
+                true
+            }
+            fn text_stage(&self) -> Option<Duration> {
+                Some(Duration::from_millis(500))
+            }
+            fn transform_text(&self, _: &ModuleContext, text: &str) -> Result<String, String> {
+                match text {
+                    "short" => Err(skipped("text too short to refine")),
+                    "ok" => Ok("fine".into()),
+                    _ => Err("model did not answer in time".into()),
+                }
+            }
+        }
+        let r = tagged(vec![Arc::new(Slow)]);
+        let reason = |text: &str| {
+            std::thread::sleep(Duration::from_millis(20)); // the last run's thread ends
+            r.run_traced(text).1[0].reason.clone()
+        };
+        let paused = Some("paused after repeated timeouts".to_string());
+        for text in ["long", "ok", "long", "short"] {
+            assert_ne!(
+                reason(text),
+                paused,
+                "a success between two misses resets them"
+            );
+        }
+        assert_ne!(reason("long"), paused);
+        assert_eq!(reason("long"), paused, "the short text did not");
     }
 
     #[test]
@@ -1371,6 +1466,47 @@ mod tests {
         assert_eq!((w[0].0, w[0].1.title), ("a", "A"));
         r.shutdown_all();
         assert!(r.windows().is_empty() && r.tech_info().is_empty());
+    }
+
+    /// Prepares and transcribes ahead; panics when asked for a transcript if told to.
+    struct Ahead(&'static str, bool, Arc<Mutex<Vec<String>>>);
+    impl Module for Ahead {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn default_enabled(&self) -> bool {
+            true
+        }
+        fn text_stage(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+        fn prepare(&self, _: &ModuleContext, text: &str) {
+            self.2.locked().push(text.into());
+        }
+        fn take_transcript(&self, _: &ModuleContext, samples: &[f32]) -> Option<Transcript> {
+            assert!(!self.1, "module bug");
+            (!samples.is_empty()).then(|| Transcript {
+                text: self.0.into(),
+                language: None,
+                ms: 1,
+                model: None,
+            })
+        }
+    }
+
+    #[test]
+    fn prepare_runs_the_silent_stages_first_and_a_panic_gives_no_transcript() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let r = tagged(vec![
+            Arc::new(Ahead("refinement", false, seen.clone())),
+            Arc::new(Tag("vocab", -10, true)),
+        ]);
+        r.prepare("so far");
+        assert_eq!(*seen.locked(), ["so far>vocab"]);
+        assert_eq!(r.take_transcript(&[0.0]).unwrap().text, "refinement");
+        assert_eq!(r.take_transcript(&[]), None);
+        let r = tagged(vec![Arc::new(Ahead("broken", true, seen))]);
+        assert_eq!(r.take_transcript(&[0.0]), None);
     }
 
     #[test]

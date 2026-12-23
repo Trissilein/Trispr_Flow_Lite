@@ -183,6 +183,12 @@ pub trait TextStages: Send + Sync {
     fn resolve_path(&self, _key: &str) -> Option<std::path::PathBuf> {
         None
     }
+    /// The transcript of the take in `samples`, made ahead while it ran; `None`: transcribe it now.
+    fn take_transcript(&self, _samples: &[f32]) -> Option<Transcript> {
+        None
+    }
+    /// The text so far of a running take, for stages that can work ahead. Returns at once.
+    fn prepare(&self, _text_so_far: &str) {}
 }
 
 #[derive(Debug, Default)]
@@ -671,7 +677,13 @@ fn execute(
         Action::Transcribe(samples) => {
             let (engine, tx2, settings) = (d.engine.clone(), tx.clone(), d.settings.get());
             let prompt = d.stages.engine_prompt();
+            let stages = d.stages.clone();
             let f = move || {
+                // A module may have transcribed the take while it ran.
+                if let Some(t) = stages.take_transcript(&samples) {
+                    let _ = tx2.send(Input::Transcribed(Ok(t)));
+                    return;
+                }
                 let restarted = || {
                     let _ = tx2.send(Input::EngineRestarted);
                 };
@@ -1034,6 +1046,41 @@ mod tests {
         assert_eq!(m.state, S::Idle);
         m.on(Input::PttDown(10), false);
         assert_eq!(m.state, S::Recording, "the next press starts again");
+    }
+
+    #[test]
+    fn a_transcript_made_ahead_replaces_the_engine_request() {
+        use crate::core::audio::{AudioConfig, Capture};
+        use crate::core::settings::{MicMode, Settings};
+        struct Ready;
+        impl TextStages for Ready {
+            fn take_transcript(&self, samples: &[f32]) -> Option<Transcript> {
+                Some(tr(&format!("{} samples", samples.len())))
+            }
+        }
+        let capture = Capture::spawn(AudioConfig {
+            mode: MicMode::PushToTalk,
+            device: None,
+            preroll_ms: 0,
+        });
+        let bus = Arc::new(EventBus::default());
+        let deps = Deps {
+            capture,
+            // Never asked: it is not running and has no files.
+            engine: Engine::new(bus.clone(), std::env::temp_dir()),
+            settings: Arc::new(SettingsStore::in_memory(Settings::default())),
+            bus,
+            stages: Arc::new(Ready),
+            paste: Arc::new(|_| Ok(Delivery::Held)),
+        };
+        let (tx, rx) = channel();
+        let state = Arc::new(Mutex::new(S::Transcribing));
+        let action = Action::Transcribe(vec![0.0; 32]);
+        execute(action, &deps, &tx, &state, Instant::now());
+        match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Input::Transcribed(Ok(t)) => assert_eq!(t.text, "32 samples"),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// Without the speech engine a key press records nothing: no capture, no level meter, the one error the

@@ -91,7 +91,7 @@ Wave 1 (accepted by the orchestrator 2026-11-21: `npm run check` exit 0, 53 test
 Wave 2 and core fixes (accepted 2026-11-21: `npm run check` exit 0, 134 tests with default features, 80 without, self-test ok; pushed):
 
 - Read "New in core" in `docs/ARCHITECTURE.md` before building a module: `ctx.pipeline()`, `ctx.engine()` (`transcribe_background`, returns `Err("busy")` while a dictation runs), `ctx.capture()` (`tap`, 16 kHz frames), `Module::engine_prompt`, events `partial` and `text_ready { id, duration_ms, language, at_ms }`.
-- `on_event` runs on the module's own thread. A text stage runs once at a time per module; three deadline misses skip it for three dictations.
+- `on_event` runs on the module's own thread. A text stage runs once at a time per module; two deadline misses without a success between them pause it for two minutes.
 - `ModuleContext` is built by literal in module tests. Never add a field to it; hang new handles on the bus like the existing ones.
 - Pipeline publishes `dropped`/`error` before `state_changed(idle)`. Display logic must wait for idle.
 - All window calls of a module belong on its own worker thread; `on_event` only sends a message. Never hold a lock across a window call.

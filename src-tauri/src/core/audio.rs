@@ -23,6 +23,8 @@ pub struct Recorder {
     ring: VecDeque<f32>,
     ring_cap: usize,
     take: Option<Vec<f32>>,
+    /// Number of the running (or last) take, counted by `start`.
+    takes: u64,
 }
 
 impl Recorder {
@@ -54,7 +56,14 @@ impl Recorder {
         let pre: Vec<f32> = self.ring.drain(..).collect();
         let clipped = pre.iter().filter(|v| v.abs() >= 1.0).count() as u64;
         self.take = Some(pre);
+        self.takes += 1;
         clipped
+    }
+
+    /// The running take: its number and its samples from `from` on.
+    fn since(&self, from: usize) -> Option<(u64, Vec<f32>)> {
+        let new = self.take.as_ref()?.get(from..).unwrap_or_default();
+        Some((self.takes, new.to_vec()))
     }
 
     /// What a take started now would hold: the running take, or the ring.
@@ -544,6 +553,14 @@ impl Capture {
         f32::from_bits(self.shared.last_level.load(Ordering::Relaxed))
     }
 
+    /// The running take's number, the device rate and the samples from `from` on, as the take
+    /// will hand them over (`finish`), none lost: for work done while it runs. `None` without a take.
+    pub fn take_since(&self, from: usize) -> Option<(u64, u32, Vec<f32>)> {
+        let (take, new) = self.shared.recorder.locked().since(from)?;
+        // Read after the samples: the rate is set before the first one arrives.
+        Some((take, self.shared.rate.load(Ordering::Relaxed), new))
+    }
+
     pub fn mic_info(&self) -> MicInfo {
         let s = &self.shared;
         let half_second = s.rate.load(Ordering::Relaxed) as u64 / 2;
@@ -878,6 +895,7 @@ mod tests {
                 ring: VecDeque::with_capacity(ring_cap),
                 ring_cap,
                 take: None,
+                takes: 0,
             }
         }
 
@@ -971,6 +989,34 @@ mod tests {
             let out = resample(&sine(12_000.0, rate, 1.0), rate, TARGET_RATE);
             let r = rms(&out[200..15_800]);
             assert!(r < 0.01, "rate {rate}: alias rms {r}");
+        }
+    }
+
+    /// A take read in pieces while it runs is bit for bit the start of the finished one.
+    #[test]
+    fn a_stream_resampled_in_odd_pieces_is_bit_equal_to_the_batch() {
+        for rate in [48_000, 44_100] {
+            let input: Vec<f32> = (0..rate * 3)
+                .map(u64::from)
+                .map(|i| ((i * 7919 + i * i * 31) % 2003) as f32 / 2003.0 - 0.5)
+                .collect();
+            let batch = resample(&input, rate, TARGET_RATE);
+            let mut r = StreamResampler::new(rate, TARGET_RATE);
+            let (mut out, mut at) = (Vec::new(), 0);
+            for size in [1, 7, 441, 480, 1023, 4801, 13].iter().cycle() {
+                let end = (at + size).min(input.len());
+                r.push(&input[at..end], &mut out);
+                at = end;
+                if at == input.len() {
+                    break;
+                }
+            }
+            assert!(out.len() + 64 > batch.len(), "rate {rate}");
+            let same = out
+                .iter()
+                .zip(&batch)
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+            assert!(same && out.len() <= batch.len(), "rate {rate}");
         }
     }
 
