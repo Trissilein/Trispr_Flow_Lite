@@ -14,6 +14,17 @@ Reviewed the same day; this section replaces the first version's build order.
 
 What the module does not do: its code is still compiled into the exe and still counts in the line budget. Only a build without its Cargo feature leaves it out.
 
+## Built and measured (0.9.0, 2026-12-23)
+
+The module is built (`modules/chunking`, default off), with timestamps from step 1. Real exe, real engines, clips fed in real time (`--selftest <wav> --live`, synthetic German speech, office laptop, no game running). Wait = transcription + refinement after the release:
+
+| Clip | Off | On |
+|---|---|---|
+| 34 s | 2.68 s | 0.85 s |
+| 68 s, two runs each | 4.81 and 4.70 s | 0.82 and 0.88 s |
+
+Same words in both 68 s texts, and the take-back across a cut came out right. The hands-free end leaves 1.5 s of silence, so the last chunk is ready at release; with push-to-talk its transcription (about 0.3 to 0.5 s) comes on top. Real speech, a real microphone and a busy graphics card are not measured.
+
 ## Step 1: the small package, before any chunking
 
 | Change | Measured on the office laptop | Where |
